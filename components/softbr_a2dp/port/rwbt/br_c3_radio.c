@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "br_bb_time.h"
 #include "br_c3_radio.h"
+#include "softbr_features.h"
 
 #if !defined(CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM) || !CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM
 #error "br_c3_radio.c requires CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y"
@@ -2995,7 +2996,7 @@ IRAM_ATTR static bool rep_push(const br_radio_tx_req_t *in)
     s_rtx.pending = true;
     s_rtx.unsent  = false;
     s_rep.pushed  = true;
-    static const uint8_t prio[4] = {C3_REPLY_PRIO, 0u, 0u, 15u};
+    static DRAM_ATTR const uint8_t prio[4] = {C3_REPLY_PRIO, 0u, 0u, 15u}; /* read while the flash is written */
     REG32(C3_TIMGENCNTL) = (REG32(C3_TIMGENCNTL) & ~0x03FF0000u) | ((C3_ABORT_ANSWER * 2u) << 16);
     push_et(sl->cs_idx, c3_make_dummy(true, sl->slot_id, sl->gen), hs, hus, 2u * (uint32_t)tx->duration_us, prio);
     s_rst.pushed++;
@@ -3851,7 +3852,6 @@ size_t br_c3_radio_text(char *out, size_t size)
  *                     on with the next case) */
 #include "esp_system.h"
 #include "esp_mac.h"
-#include "softbr_features.h"
 
 #define SP_TIMGENCNTL 0x600310E0u
 #define SP_PWRUP_1M   0x60031080u

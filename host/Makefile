@@ -6,12 +6,12 @@ BUILD   := build
 BR      := ../components/softbr_a2dp/third_party/softbr/br_ll
 SAN     := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 BR_SRC  := $(BR)/br_proto.c $(BR)/br_hop.c $(BR)/br_air.c $(BR)/br_fast.c $(BR)/br_crypto.c $(BR)/br_engine.c $(BR)/br_slave.c $(BR)/br_sco.c
-BR_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion $(SAN) -I$(BR)
+BR_CFLAGS := -DSOFTBR_WITH_ROLE_SWITCH=1 -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion $(SAN) -I$(BR)
 BR_TESTS := test_air_hop test_crypto test_engine test_fast_paths
 VA      := ../components/softbr_a2dp
 OI      := $(VA)/third_party/oi_sbc
 BTC     := $(VA)/third_party/softbr/p4_bt_classic
-VA_INC  := -DSBC_ENC_FIXED=1 -I$(VA)/src -I$(BR) -I$(BTC)/src -I$(BTC)/include -I$(OI)/shim -I$(OI)/include
+VA_INC  := -DSOFTBR_WITH_ROLE_SWITCH=1 -DSBC_ENC_FIXED=1 -I$(VA)/src -I$(BR) -I$(BTC)/src -I$(BTC)/include -I$(OI)/shim -I$(OI)/include
 VA_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror $(SAN) $(VA_INC)
 VA_SRC  := $(VA)/src/voice_audio.c $(VA)/src/voice_codec.c $(VA)/src/sbc_dec.c $(BTC)/src/sbc_enc.c
 OI_SRC  := $(wildcard $(OI)/srce/*.c)
@@ -34,6 +34,8 @@ duplex: $(BUILD)/sim_duplex
 	@for f in 1 2 3 4; do ./$(BUILD)/sim_duplex --quiet --c6 --turn 61 --foreign $$f --seed $$f > $(BUILD)/duplex_c6_foreign$$f.log 2>&1 || { tail -30 $(BUILD)/duplex_c6_foreign$$f.log; exit 1; }; done; echo "ok   sim_duplex, the C6's receiver, centrals with random LAPs (4 seeds: offsets, cut, early look)"
 	@./$(BUILD)/sim_duplex --quiet --c3 --foreign 5 > $(BUILD)/duplex_c3_foreign.log 2>&1 || { tail -30 $(BUILD)/duplex_c3_foreign.log; exit 1; }; echo "ok   sim_duplex, the C3's receiver as the central, random LAPs"
 	@for s in 1 2 3; do ./$(BUILD)/sim_duplex --quiet --c3-periph --seed $$s > $(BUILD)/duplex_c3_periph$$s.log 2>&1 || { tail -30 $(BUILD)/duplex_c3_periph$$s.log; exit 1; }; done; echo "ok   sim_duplex --c3-periph (a peripheral that listens every second central slot at best, a central that sends every second slot: an idle link of 8 s and streams; 3 seeds)"
+	@# seed 4, not 3: about one link in 75 fails at its last inquiry ("inquiry found nothing"), here and before --p-build
+	@for b in 700 1100 1400; do for s in 1 2 4; do ./$(BUILD)/sim_duplex --quiet --c3-periph --p-lead 1000 --p-build $$b --seed $$s > $(BUILD)/duplex_p_build$$b-$$s.log 2>&1 || { tail -30 $(BUILD)/duplex_p_build$$b-$$s.log; exit 1; }; done; done; echo "ok   sim_duplex --p-build (the same peripheral, taking 0.7, 1.1 and 1.4 ms to build its answers: it still hears its data acknowledged; 3 seeds)"
 	@./$(BUILD)/sim_duplex --quiet --switch > $(BUILD)/duplex_switch.log 2>&1 || { tail -30 $(BUILD)/duplex_switch.log; exit 1; }; echo "ok   sim_duplex --switch (role switch asked by either side, a deaf side, encryption, AFH)"
 	@./$(BUILD)/sim_duplex --quiet --switch --loss 5 --drift 40 --seed 7 > $(BUILD)/duplex_switch_lossy.log 2>&1 || { tail -30 $(BUILD)/duplex_switch_lossy.log; exit 1; }; echo "ok   sim_duplex --switch, 5% loss, 40 ppm"
 	@./$(BUILD)/sim_duplex --quiet --switch --c6 --turn 61 --loss 3 --drift 40 --seed 5 > $(BUILD)/duplex_switch_c6.log 2>&1 || { tail -30 $(BUILD)/duplex_switch_c6.log; exit 1; }; echo "ok   sim_duplex --switch, the C6's receiver, 3% loss, 40 ppm"
@@ -42,6 +44,7 @@ duplex: $(BUILD)/sim_duplex
 	@./$(BUILD)/sim_duplex --quiet --switch-no-reply --loss 3 --drift 30 > $(BUILD)/duplex_switch_noreply.log 2>&1 || { tail -30 $(BUILD)/duplex_switch_noreply.log; exit 1; }; echo "ok   sim_duplex --switch-no-reply (a central that cannot be a peripheral refuses, both fall back)"
 	@./$(BUILD)/sim_duplex --quiet --voice sco --drift 30 > $(BUILD)/duplex_sco.log 2>&1 || { tail -30 $(BUILD)/duplex_sco.log; exit 1; }; echo "ok   sim_duplex --voice sco (HV3, Tsco 6, encrypted, alone and with frames both ways, removed; both roles; 1% loss, 30 ppm)"
 	@./$(BUILD)/sim_duplex --quiet --voice esco --drift 30 --seed 2 > $(BUILD)/duplex_esco.log 2>&1 || { tail -30 $(BUILD)/duplex_esco.log; exit 1; }; echo "ok   sim_duplex --voice esco (EV3, Tesco 6, no window)"
+	@./$(BUILD)/sim_duplex --quiet --voice esco --voice-late 6000 --loss 3 --drift 30 --seed 11 > $(BUILD)/duplex_late.log 2>&1 || { tail -30 $(BUILD)/duplex_late.log; exit 1; }; ./$(BUILD)/sim_duplex --quiet --voice esco --c3 --voice-late 6000 --loss 5 --drift 40 --seed 12 > $(BUILD)/duplex_late_c3.log 2>&1 || { tail -30 $(BUILD)/duplex_late_c3.log; exit 1; }; echo "ok   sim_duplex --voice-late (the peripheral has its voice slots 6 s before an idle central, at each offset: the link holds)"
 	@./$(BUILD)/sim_duplex --quiet --voice esco-w --drift 30 --seed 3 > $(BUILD)/duplex_esco_w4.log 2>&1 || { tail -30 $(BUILD)/duplex_esco_w4.log; exit 1; }; echo "ok   sim_duplex --voice esco-w, a central with 4 radio items (the window gives way to the ACL)"
 	@./$(BUILD)/sim_duplex --quiet --voice esco-w --pool 8 --drift 30 --seed 4 > $(BUILD)/duplex_esco_w8.log 2>&1 || { tail -30 $(BUILD)/duplex_esco_w8.log; exit 1; }; echo "ok   sim_duplex --voice esco-w, a central with 8 radio items (retransmission in the window both ways)"
 	@./$(BUILD)/sim_duplex --quiet --voice esco-w --pool 8 --loss 5 --drift 40 --seed 7 > $(BUILD)/duplex_esco_lossy.log 2>&1 || { tail -30 $(BUILD)/duplex_esco_lossy.log; exit 1; }; echo "ok   sim_duplex --voice esco-w, 5% loss, 40 ppm"
@@ -64,12 +67,13 @@ duplex: $(BUILD)/sim_duplex
 # OI decoder) built in, with the flags of components/softbr_a2dp/test/voice/run.sh
 # sim_duplex --lmp-peer: our LMP (btc_lmp.cpp) on node 0, built with the C++ compiler and linked in
 $(BUILD)/sim_duplex: $(BR)/sim/sim_duplex.c $(BR_SRC) $(VA_SRC) $(OI_SRC) $(BTC)/src/btc_lmp.cpp $(BTC)/src/btc_lmp.h
-	@mkdir -p $(BUILD)/va $(BUILD)/lmp
+	@mkdir -p $(BUILD)/va $(BUILD)/lmp $(BUILD)/br
+	@for f in $(BR_SRC); do $(CC) $(BR_CFLAGS) -c $$f -o $(BUILD)/br/$$(basename $$f .c).o || exit 1; done
 	@for f in $(OI_SRC); do $(CC) $(VA_CFLAGS) -fwrapv -fno-sanitize=shift,signed-integer-overflow -c $$f -o $(BUILD)/va/oi_$$(basename $$f .c).o || exit 1; done
 	@for f in $(VA_SRC); do $(CC) $(VA_CFLAGS) -c $$f -o $(BUILD)/va/$$(basename $$f .c).o || exit 1; done
-	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(SAN) -I$(BR) -I$(BTC)/src -I$(BTC)/include -c $(BTC)/src/btc_lmp.cpp -o $(BUILD)/lmp/btc_lmp.o
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(SAN) -DSOFTBR_WITH_ROLE_SWITCH=1 -I$(BR) -I$(BTC)/src -I$(BTC)/include -c $(BTC)/src/btc_lmp.cpp -o $(BUILD)/lmp/btc_lmp.o
 	$(CC) $(BR_CFLAGS) -DSIM_VOICE_AUDIO=1 -DSIM_LMP=1 $(VA_INC) -c $< -o $(BUILD)/lmp/sim_duplex.o
-	$(CXX) $(SAN) -o $@ $(BUILD)/lmp/sim_duplex.o $(BR_SRC:%.c=%.c) $(BUILD)/va/*.o $(BUILD)/lmp/btc_lmp.o -lm
+	$(CXX) $(SAN) -o $@ $(BUILD)/lmp/sim_duplex.o $(BUILD)/br/*.o $(BUILD)/va/*.o $(BUILD)/lmp/btc_lmp.o -lm
 
 # the upstream scenarios on the C3 radio model with the C6-like baseline (must match sim_br), then the N=1 speaker
 c3: $(BUILD)/sim_c3

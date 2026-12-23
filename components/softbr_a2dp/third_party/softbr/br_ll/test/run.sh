@@ -5,7 +5,7 @@ set -e
 D=$(cd "$(dirname "$0")/.." && pwd)
 B=${TMPDIR:-/tmp}/br_ll_test
 mkdir -p "$B"
-CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I$D"
+CFLAGS="-DSOFTBR_WITH_ROLE_SWITCH=1 -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I$D"
 SRC="$D/br_proto.c $D/br_hop.c $D/br_air.c $D/br_fast.c $D/br_crypto.c $D/br_engine.c $D/br_slave.c $D/br_sco.c"
 rc=0
 for t in test_air_hop test_crypto test_engine test_fast_paths; do

@@ -7,13 +7,24 @@
  */
 #pragma once
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h" /* the chip */
+#endif
+
 #ifndef SOFTBR_MEMORY_LOW
 #define SOFTBR_MEMORY_LOW 0
 #endif
 
 #if SOFTBR_MEMORY_LOW
 #ifndef BR_CONST_TABLES
-#define BR_CONST_TABLES 1             /* the CRC, whitening and cipher tables stay in flash */
+/* The CRC, whitening and cipher tables stay in flash. Not where an ESP32-C3 or S3 may be connected to: it takes 1000
+ * to 1300 us instead of about 750 to build an answer then, and hears too little of a busy central
+ * (docs/hardware-hacks.md 103). */
+#if SOFTBR_WITH_INCOMING && (defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3))
+#define BR_CONST_TABLES 0
+#else
+#define BR_CONST_TABLES 1
+#endif
 #endif
 #ifndef BTC_PCM_RING_FRAMES
 #define BTC_PCM_RING_FRAMES 3328u     /* 75 ms at 44.1 kHz */

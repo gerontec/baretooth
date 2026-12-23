@@ -101,6 +101,9 @@ Evidence tags used throughout:
   - [100. C3/S3 answers cancelled through their payload bytes after the pre-fetch](#100-c3s3-answers-cancelled-through-their-payload-bytes-after-the-pre-fetch)
   - [101. C3/S3 the answer item's slot kept out of the pool (3 pairs at most)](#101-c3s3-the-answer-items-slot-kept-out-of-the-pool-3-pairs-at-most)
   - [102. C6 central: the search for an answer counts from the end of the packet before it](#102-c6-central-the-search-for-an-answer-counts-from-the-end-of-the-packet-before-it)
+  - [103. C3/S3 peripheral: the per-packet tables stay in RAM](#103-c3s3-peripheral-the-per-packet-tables-stay-in-ram)
+  - [104. C3/S3 no constant of an interrupt in flash, checked in the image](#104-c3s3-no-constant-of-an-interrupt-in-flash-checked-in-the-image)
+  - [105. C3/S3 peripheral: a NULL alone in the window after our data](#105-c3s3-peripheral-a-null-alone-in-the-window-after-our-data)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -112,6 +115,7 @@ Evidence tags used throughout:
   - [91. Each slot hops on the map in force at its own clock (map changes during a call)](#91-each-slot-hops-on-the-map-in-force-at-its-own-clock-map-changes-during-a-call)
   - [92. The peripheral's second free central slot, and a central that sends its ACL only there (test)](#92-the-peripherals-second-free-central-slot-and-a-central-that-sends-its-acl-only-there-test)
   - [93. C3/S3 central: our voice packet still goes out in an instance given to the ACL](#93-c3s3-central-our-voice-packet-still-goes-out-in-an-instance-given-to-the-acl)
+  - [106. eSCO peripheral: silent voice slots shared with the ACL until the central is heard](#106-esco-peripheral-silent-voice-slots-shared-with-the-acl-until-the-central-is-heard)
 - [Audio](#audio)
   - [53. Software 40 dB volume attenuation when peer rejects AVRCP SetAbsoluteVolume](#53-software-40-db-volume-attenuation-when-peer-rejects-avrcp-setabsolutevolume)
   - [54. RTP sequence and timestamp advance only when a media packet is accepted](#54-rtp-sequence-and-timestamp-advance-only-when-a-media-packet-is-accepted)
@@ -785,7 +789,7 @@ Evidence tags used throughout:
 - **Problem**: The engine builds every answer of a slot (data, NULL, next, after 1 and 3 slots, with E0) before handing
   the window to the radio; on the C6 that took longer than the margin, and every window came too late (inquiry heard 0).
 - **What was done**: `sl_built` measures the time from the start of an arm to the hand-over and adds the longest recent
-  one (fading by a sixteenth a slot, at most `SL_BUILD_MAX_US`: 600 us when measured below, 1100 us
+  one (fading by a sixteenth a slot, at most `SL_BUILD_MAX_US`: 600 us when measured below, 1600 us
   now) to the lead.
 - **Evidence**: **hardware measured**: inquiry heard 0 of 0 before, 52 heard and 51 answered in 45 s after (2026-12-16).
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_built`, `sl_lead`)
@@ -1116,9 +1120,56 @@ Evidence tags used throughout:
   packet (`br_c6_search_us`). Page and inquiry windows are as they were.
 - **Evidence**: **hardware measured**, C6 to C3 with a chosen packet length: before, 0 answers to 3,700 packets of 112 to
   119 bytes, while full ones were answered; after, every length from 40 to 175 bytes is answered, 97 % of the time at 40
-  bytes and 54 to 63 % at 168. `c6/test/test_br_c6_timing.c` goes through all lengths.
+  bytes and 54 to 63 % at 168. An inquiry window lasts 799 us instead of 723, which changes nothing else. `c6/test/test_br_c6_timing.c` goes through all lengths.
 - **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_timing.h`, `br_c6_radio.c` `insert_rx_item()`
 - **Status**: in use; not yet run with headphones
+
+### 103. C3/S3 peripheral: the per-packet tables stay in RAM
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-24)
+- **Problem**: With the CRC, whitening and cipher tables in flash (`BR_CONST_TABLES=1`, 5.9 KB of RAM saved) the C3 takes
+  970 to 1,330 us to build an answer instead of 720 to 810. Together with the 872 us an item needs ahead of time (entry
+  99) that is too long for the next central slot but one, so it hears less of what the central sends.
+- **What was done**: The low memory setting takes the tables from flash only on a C6, or on a C3 or S3 that nobody can
+  connect to (`SOFTBR_INCOMING` off). As the central a C3 with the tables in flash streams as it does without.
+- **Evidence**: **hardware measured**, C6 source to C3 sink with entry 105 in both: tables in flash, 377 packets sent and
+  229 dropped in 35 s, bitpool 10; tables in RAM, 2,323 sent in 60 s and none dropped. C3 source to C6 sink with the
+  tables in flash, 50 s without a packet lost.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/softbr_memory.h`, `components/softbr_a2dp/Kconfig`
+- **Status**: in use
+
+### 104. C3/S3 no constant of an interrupt in flash, checked in the image
+- **Chips**: C3, S3 (seen on the C3)
+- **Origin**: local change (2026-12-24)
+- **Problem**: Interrupts go on while the flash is written, and one that reads flash then stops the chip ("Cache error").
+  The answer of a peripheral is pushed from a timer interrupt, and the item's priorities were a `static const` array
+  inside that function: the function was in IRAM, its constant in flash. A C3 that saved a new pairing while it answered
+  crashed. In 0.2.0 as well.
+- **What was done**: The array is `DRAM_ATTR`. `tools/check_iram.py` goes through the finished image and lists what the
+  library's IRAM code takes from flash; CI runs it on every example. It names this array in the old images and nothing
+  else.
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `rep_push()`, `tools/check_iram.py`
+- **Status**: in use
+
+### 105. C3/S3 peripheral: a NULL alone in the window after our data
+- **Chips**: C3, S3 (measured on the C3); the engine does it on any radio whose lead asks for it
+- **Origin**: local change (2026-12-24)
+- **Problem**: A central acknowledges a packet once, in the next packet it sends, and a C6 with work to do sends every
+  second central slot. A C3 builds the answers of a window before it opens it: the packet that waits, a NULL and the
+  packet after it, each for the end of a 1-slot and of a 3-slot packet. That took it past the slot with the
+  acknowledgement, so it sent the same packet again and missed the acknowledgement again, for ever. The link stayed up
+  while no L2CAP channel opened, or the sound stopped. In 0.2.0 as well.
+- **What was done**: The window right after a packet of ours has a NULL for its only answer when the full set would be too
+  late for the acknowledgement and the NULL alone is not (`sl_link_arm`, `br_xchg_t.light`). The packet goes again in the
+  window after that if it has to. The two kinds of window have their own estimate of the time to build. After a 1-slot
+  packet a window that cannot make the central's next slot but one goes to the one after it, on the same half of the
+  slots.
+- **Evidence**: **simulator** (`sim_duplex --c3-periph --p-lead 1000 --p-build N`, 12 seeds each): with 1.1 and 1.4 ms to
+  build, no stream got through before, every one after. **Hardware measured**, C6 source to C3 sink: before, runs with
+  none to 128 packets lost in a minute, and with the tables in flash no channel at all; after, 1,195, 2,251 (low memory
+  setting) and 2,323 packets without a loss.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_arm`, `sl_built`, `sl_which`)
+- **Status**: in use
 
 ## Voice
 
@@ -1359,6 +1410,23 @@ Evidence tags used throughout:
 - **Status**: in use
 
 ---
+
+### 106. eSCO peripheral: silent voice slots shared with the ACL until the central is heard
+- **Chips**: all (engine); seen with a C3 as the central and a C6 as the peripheral
+- **Origin**: local change (2026-12-24)
+- **Problem**: The peripheral reserves the voice slots when it sends its LMP_accepted_ext, the central when it hears it. An
+  idle central polls every 24 slots, which is four instances of Tesco 6: always at the same place in an instance, and in
+  one of three cases that is the reserved slot. The peripheral listened for voice only there, never heard the central
+  again, the acceptance never got out, and the link ended after 5 s by supervision timeout. In 0.2.0 as well.
+- **What was done**: As long as the central has not been heard on the voice link, and again after 32 instances in a row
+  without it (120 ms), the peripheral gives half of the instances to the ACL, picked by a hash of their number so that no
+  poll rhythm fits (`sco_given`). The first voice packet heard ends it. The host still gets one packet per instance.
+- **Evidence**: **simulator** (`sim_duplex --voice-late 6000`: the peripheral 6 s ahead of an idle central, at each of the
+  three offsets): the link was lost in 48 of 48 runs before and held in 48 of 48 after. **Hardware**: a call whose link
+  ended like this once (5 s after "audio up" on the C6 alone, 1,200 instances without a packet).
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_sco.c` (`sco_given`, `periph_fill`,
+  `br_sco_periph_acl_room`)
+- **Status**: in use
 
 ## Audio
 

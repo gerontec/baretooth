@@ -30,12 +30,14 @@
  *       (it wants a 2-slot window, always), offer-t12 (it asks first for 2-EV3 at Tesco 12, then EV5), refuse-esco (it
  *       refuses every eSCO request: 0x1A) or race (it asks at the same moment as we do). Node 0 is the central, then
  *       the peripheral (with --c3 the central only: the C3's limits are the central's). The voice mode is the outcome
+ * --voice-late <ms> (local change): with --voice, the peripheral reserves the voice slots that long before the central,
+ * as it does until its LMP_accepted is heard, with the central idle; at each offset an instance has. The link has to hold.
  * --afh-change (local change): with --voice, a phase without loss and without map changes, then one with six hop map
  *       changes (LMP_set_afh with an instant): no packet lost beyond the first phase's, nothing sent off the map
  * --acl-second (local change): with --voice, the central sends its ACL in the second free central slot of an instance
  *       only (BR_SCO_FLAG_ACL_SECOND, a test of how the peripheral hears a central of another make)
  */
-#include "br_engine.h"
+#include "br_engine_int.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +167,8 @@ typedef struct {
 	int64_t      busy_until;  /* local change, --c3 voice runs: the radio is on a reception until then */
 	uint32_t     busy_tag;    /* ... that reception's slot tag */
 	uint32_t     gap_hits;    /* ... items that never started because of it */
+	uint32_t     built_tag;   /* local change, --p-build: the exchange whose build time op_now has told */
+	uint32_t     built_us;    /* ... and what it was: the radio gets the exchange that much later */
 } node_t;
 
 static struct {
@@ -187,6 +191,8 @@ static struct {
 	uint32_t c3_long_3slot; /* of them, with a 3-slot packet */
 	uint32_t p_lead_us;    /* local change: the peripheral's lead, when not lead_us (--p-lead; the C3 peripheral) */
 	uint32_t c_lead_us;    /* local change: the central's (--c-lead; the C6 central has work every second slot) */
+	uint32_t p_build_us;   /* local change: the peripheral takes this long to build a data packet's answers, a third of
+	                        * it for a NULL alone (--p-build; the C3) */
 	uint32_t idle_ms;      /* local change: an idle link (POLLs only) this long after the LMP exchange (--idle) */
 	bool     c3p;          /* local change: --c3-periph, the C3 as the peripheral of a C6 (leads, idle link, 1-slot
 	                        * packets from the peripheral; node 0 the central only) */
@@ -320,7 +326,8 @@ static int put_rx(node_t *n, const br_radio_rx_req_t *rx, uint8_t kind)
 {
 	const int64_t ta = true_of(n, rx->anchor_us);
 	const int64_t t0 = ta - (int64_t)W.early_us * NS;
-	if (t0 < W.now + (int64_t)lead_of(n) * NS || pool_full(n, kind == IT_RXR ? 2 : 1)) {
+	const int64_t built = (kind == IT_RXR && n->built_tag == rx->slot_tag) ? (int64_t)n->built_us * NS : 0;
+	if (t0 < W.now + built + (int64_t)lead_of(n) * NS || pool_full(n, kind == IT_RXR ? 2 : 1)) {
 		n->refused++;
 		return -1;
 	}
@@ -394,7 +401,19 @@ static void op_caps(void *ctx, br_radio_caps_t *out)
 
 static uint32_t op_now(void *ctx)
 {
-	return local_us((node_t *)ctx, W.now);
+	node_t *n = (node_t *)ctx;
+	uint32_t t = local_us(n, W.now);
+	if (W.p_build_us != 0u && n->id == P && n->eng != NULL) {
+		/* local change: nothing takes time here, so the one look at the clock between the building of an exchange's
+		 * answers and its hand-over to the radio (sl_built) gets the time it would have taken */
+		const br_xchg_t *x = &n->eng->sl.x;
+		if (x->armed && x->kind == XK_LINK && x->rx_tag != n->built_tag) {
+			n->built_tag = x->rx_tag;
+			n->built_us  = (x->has_data && !x->light) ? W.p_build_us : W.p_build_us / 3u;
+			t += n->built_us;
+		}
+	}
+	return t;
 }
 
 static void op_random(void *ctx, uint8_t *buf, uint16_t len)
@@ -1197,7 +1216,8 @@ static int stream(uint32_t c2p, uint16_t lc, uint32_t p2c, uint16_t lp, uint32_t
 	const uint32_t want_c2p = W.n[P].h.sdu_rx + c2p;
 	const uint32_t want_p2c = W.n[C].h.sdu_rx + p2c;
 	bool ok = false;
-	const int64_t end = W.now + (int64_t)ms * 1000000LL;
+	/* local change, --p-build over 900 us: a peripheral that hears every sixth central slot after its packets */
+	const int64_t end = W.now + (int64_t)ms * (W.p_build_us > 900u ? 3 : 1) * 1000000LL;
 	while (W.now < end) {
 		while (W.n[C].sdu_sent < send_c && send_sdu(&W.n[C], lc)) {
 		}
@@ -1808,6 +1828,7 @@ static int run_switch(int b, int a)
 static int v_mode; /* 0 off, 1 sco, 2 esco, 3 esco with a window */
 static bool g_acl_second; /* --acl-second */
 static bool g_afh_change; /* --afh-change */
+static uint32_t g_voice_late; /* --voice-late: ms */
 static uint8_t g_pool = 4u;
 
 static void voice_counts(host_t *h, uint32_t *rx, uint32_t *good)
@@ -2391,6 +2412,19 @@ static int run_voice(int central, int periph)
 		printf("  negotiated: %s\n", names[v_mode]);
 	}
 #endif
+	for (uint8_t d = 0u; g_voice_late != 0u && d < 6u; d += 2u) {
+		const uint8_t esco = v_mode >= 2 ? 1u : 0u;
+		const uint8_t add[10] = { 0x00u, 0x0Bu, esco, 2u, 6u, d, 0u, 0u, BR_SCO_PKT_BYTES, 0x55u };
+		const uint8_t rem[2]  = { 0x00u, 0x0Bu };
+		send_vendor(p, BR_VS_SCO_ADD, add, 10u);
+		CHECK(p->h.last_status == 0u, "BR_VS_SCO_ADD refused on the peripheral (0x%02X)", p->h.last_status);
+		run_until(NULL, g_voice_late);
+		printf("  the peripheral %u ms ahead with voice at offset %u: link %s\n", (unsigned)g_voice_late, d,
+				both_conn() ? "up" : "lost");
+		CHECK(both_conn(), "the link did not outlive a peripheral with voice at offset %u and an idle central", d);
+		send_vendor(p, BR_VS_SCO_REMOVE, rem, 2u);
+		run_until(NULL, 50u);
+	}
 	if (!g_peer_case) {
 		/* what LMP would have agreed on: Tsco 6, Dsco 2, initialization 1, LT_ADDR 2 for eSCO */
 		const uint8_t esco = v_mode >= 2 ? 1u : 0u;
@@ -2703,6 +2737,8 @@ int main(int argc, char **argv)
 			W.p_lead_us = 1300u;
 			W.c_lead_us = 1000u;
 			W.idle_ms   = 8000u;
+		} else if (!strcmp(argv[i], "--p-build") && i + 1 < argc) {
+			W.p_build_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--idle") && i + 1 < argc) {
 			W.idle_ms = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--pool") && i + 1 < argc) {
@@ -2711,6 +2747,8 @@ int main(int argc, char **argv)
 			g_acl_second = true;
 		} else if (!strcmp(argv[i], "--afh-change")) {
 			g_afh_change = true;
+		} else if (!strcmp(argv[i], "--voice-late") && i + 1 < argc) {
+			g_voice_late = (uint32_t)atoi(argv[++i]);
 #if SIM_LMP
 		} else if (!strcmp(argv[i], "--lmp-peer") && i + 1 < argc) {
 			++i;

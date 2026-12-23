@@ -122,7 +122,7 @@ and the sniffer centred on 2439 MHz (`tools/br_sniff.py --addr <central> --lt-ad
 calibrated (`BR_STAMP_US`, 40 to 43) the same measurement gave +3.10 us (sd 0.82, 72 exchanges).
 
 The C6 heard 80 % of the central's POLLs (48 362 of 60 448): its next window is queued only once the last one is
-reported, with a lead that includes the time to build the answers (up to 600 us in this run; 1100 us now), and so it misses some central slots.
+reported, with a lead that includes the time to build the answers (up to 600 us in this run; 1600 us now), and so it misses some central slots.
 
 The ladder stops at AVDTP: the C6 runs the A2DP source runtime, whose SDP server has no A2DP sink record and whose
 AVDTP endpoint is a source, so the C3 finds no audio sink and closes the link after 12 s (`the device did not open
@@ -346,6 +346,10 @@ to repeat.
   SCO or eSCO packets as the peripheral yet. Inquiry answers carry no extended inquiry response (the engine has none).
 
 ## Open
+
+- About one simulated link in 75 (`sim_duplex --c3-periph`, any version so far) ends with an inquiry that finds nothing:
+  the peripheral hears one ID and no second one, also when the inquiry lasts 10.24 s. The cause is not known; seeds 21
+  and 84 show it with 0.2.0.
 
 - The C3 as peripheral hears at most every fourth slot of the central (one exchange armed at a time, through the
   arbiter): 1-slot packets from it top out near 86 kbit/s of DH1 payload ("The ESP32-C3 as peripheral").

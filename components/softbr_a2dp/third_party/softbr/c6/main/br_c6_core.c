@@ -29,13 +29,13 @@
 #include "nimble/npl_freertos.h"
 #include "nvs.h"
 
+#include "softbr_features.h"
 #include "br_c6.h"
 #include "br_c6_crash.h"
 #include "br_crypto.h"
 #include "cis_c6.h"
 #if CONFIG_CYBERDECK_WIFI_TAP
 #include "wifi_tap.h"
-#include "softbr_features.h"
 #endif
 
 static const char *TAG = "br_c6";

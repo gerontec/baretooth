@@ -1131,7 +1131,8 @@ int br_c6_schedule_tx_rx(void *ctx, const br_radio_tx_req_t *tx_req, const br_ra
 		rx_s->busy = false;
 		return -1;
 	}
-	if (insert_rx_slot(rx_s, rx_req, tx_end_us + 8u, s_rx_recipe) != 0) {
+	const uint32_t after = tx_end_us + 8u;
+	if (insert_rx_slot(rx_s, rx_req, after != 0u ? after : 1u /* 0: no TX before it */, s_rx_recipe) != 0) {
 		/* Roll back queued TX slot cleanly so TX never fires orphaned without RX */
 		cancel_slot(tx_s);
 		return -1;

@@ -47,6 +47,7 @@
 #define SCO_RX_DUR_US 500u    /* central: the RX window of the peripheral's answer, as for ACL pairs */
 #define BR_SCO_YIELD_WORK 4u    /* instances: at most a quarter of them lost while the ACL has work */
 #define BR_SCO_YIELD_IDLE 128u  /* 480 ms between polls otherwise */
+#define SCO_QUIET         32u   /* peripheral: instances without the central (sco_given) */
 
 static inline int32_t cdiff(uint32_t a, uint32_t b)
 {
@@ -74,6 +75,25 @@ static uint32_t next_reserved(const br_sco_t *s, uint32_t clk)
 		clk = (clk + 4u) & CLK_MASK;
 	}
 	return clk;
+}
+
+/* Local change. Peripheral, eSCO: whether the reserved slot at clk goes to the ACL, as long as the central is not heard
+ * on the voice link. We reserve the slots when we send LMP_accepted_ext, the central when it hears it. Until then it may
+ * be idle, and one that polls every 24 slots (ours) does so at the same place of every fourth instance: in one of three
+ * cases in the reserved slot, where we listened for voice only. We never heard it again, it never got the acceptance,
+ * and the link ended by supervision timeout (2026-12-24, sim_duplex --voice-late). Half of the instances, picked by
+ * number without a rhythm, are enough; the first voice packet ends it. */
+static bool sco_given(const br_sco_t *s, uint32_t clk)
+{
+	if (!s->esco || s->quiet < SCO_QUIET) {
+		return false;
+	}
+	for (uint8_t i = 0; i < BR_SCO_FLIGHT; i++) {
+		if (s->it[i].used && s->it[i].clk == clk) {
+			return false; /* queued for voice before */
+		}
+	}
+	return ((slotnum(s, clk) / (s->t_ticks / 2u)) * 0x9E3779B1u) >> 31 != 0u;
 }
 
 static void caps_of(br_engine_t *e, br_radio_caps_t *caps)
@@ -191,6 +211,7 @@ uint8_t br_sco_add(br_engine_t *e, const uint8_t *p, uint8_t len)
 	s->init2   = (flags & 0x02u) != 0u;
 	s->len     = n;
 	s->idle    = idle;
+	s->quiet   = BR_PERIPH(e) ? SCO_QUIET : 0u;
 	/* the test of the second free central slot, where there is one: a central whose radio holds the slot after a
 	 * reception (an instance given up whole), or T 6 + W slots or more (at T 6 with a window the slot after it is the
 	 * only free one: the ACL would never have room) */
@@ -361,6 +382,11 @@ static void missed(br_engine_t *e, uint32_t inst, bool past, bool busy)
 static void instance_rx(br_engine_t *e, const br_sco_item_t *it, bool heard, bool good, bool bad, const uint8_t *pay)
 {
 	br_sco_t *s = &e->sco;
+	if (heard) {
+		s->quiet = 0u;
+	} else if (!it->window && s->quiet < 0xFFFFu) {
+		s->quiet++;
+	}
 	if (!it->window) {
 		if (s->rx_open) {
 			deliver(e); /* the window of the instance before was never reported */
@@ -438,8 +464,13 @@ bool br_sco_periph_acl_room(br_engine_t *e, uint32_t clk, uint32_t *from_clk, ui
 		return br_sco_acl_room(e, from_clk, to_clk);
 	}
 	uint32_t rn = next_reserved(s, (clk + 1u) & CLK_MASK); /* the first reserved slot after clk */
-	uint32_t a  = (rn - s->t_ticks + 4u + s->w_ticks) & CLK_MASK;
-	uint32_t from = (cdiff(clk, a) < 0) ? a : clk;
+	uint32_t a  = (rn - s->t_ticks) & CLK_MASK;            /* and the last one not after it */
+	for (uint8_t i = 0; i < 16u && sco_given(s, rn); i++) {
+		rn = (rn + s->t_ticks) & CLK_MASK;
+	}
+	const bool given = sco_given(s, a);
+	a = (a + 4u + s->w_ticks) & CLK_MASK;
+	uint32_t from = (cdiff(clk, a) < 0 && !given) ? a : clk;
 	if (cdiff(rn, from) < 4) {
 		from = (rn + 4u + s->w_ticks) & CLK_MASK; /* no slot left before it: the next instance's room */
 		rn   = (rn + s->t_ticks) & CLK_MASK;
@@ -827,6 +858,15 @@ static void periph_fill(br_engine_t *e, bool hold)
 		if (!late && hold && !acl_n && s->last_valid &&
 		    cdiff((cand - s->t_ticks + 4u + s->w_ticks) & CLK_MASK, earliest) >= 0 && (uint8_t)(used + 1u) <= pool) {
 			return; /* the exchange first, in the room before it */
+		}
+		if (!late && sco_given(s, cand)) {
+			inst_payload(s, cand, false); /* the host's rhythm goes on */
+			lost(e, cand);
+			s->diag.yielded++;
+			s->last_valid = true;
+			s->last_clk   = cand;
+			s->last_win   = true;
+			continue;
 		}
 		const bool ok = !late && periph_queue(e, cand, false, early, m);
 		if (!ok && !late) {

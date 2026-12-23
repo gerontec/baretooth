@@ -119,6 +119,7 @@ typedef struct {
 	uint32_t deadline_us;     /* past this the report is taken as lost */
 	uint32_t sw_hi;           /* upper half of the access code listened for */
 	bool     has_data;        /* reply[n][0] holds a data packet */
+	bool     light;           /* local change: ... that was not built this time: the answer is a NULL (sl_link_arm) */
 	bool     data_is_l2cap;
 	bool     reply_ok[2];     /* the answers after a 1-slot and after a 3-slot packet are built */
 	uint32_t reply_white[2];  /* whitening of their headers */
@@ -200,7 +201,9 @@ typedef struct {
 	uint8_t  arqn;            /* ARQN of our next answer; written from the interrupt */
 	volatile bool data_sent;  /* the data packet in flight has been on the air */
 	uint16_t build_us;        /* time from the start of an arm to the hand-over to the radio: the answers are built
-	                           * in between, on top of the radio's lead (0 in the simulator) */
+	                           * in between, on top of the radio's lead (0 in the simulator without --p-build) */
+	uint16_t light_us;        /* local change: the same for an exchange without its data packet (br_xchg_t.light) */
+	bool     last_x_data;     /* local change: the last exchange sent it */
 	bool     enc_tentative;   /* encryption started, but no encrypted payload of the central decoded yet */
 	bool     enc_stop_tentative; /* local change: encryption stopped, but no clear payload of the central decoded yet */
 	/* the answer the interrupt handed to the radio last, until the radio reports it */
@@ -303,6 +306,7 @@ typedef struct {
 	uint32_t yield_clk;
 	uint32_t yield_last;     /* the last instance given with it (yield_clk, or the next one with acl_second) */
 	uint16_t since_yield;
+	uint16_t quiet;          /* local change: instances in a row in which the voice link was not heard (sco_given) */
 	bool     acl_second;     /* BR_SCO_FLAG_ACL_SECOND (a test): the ACL in the second free central slot */
 	/* peripheral, written from the interrupt: whether the reserved slot of instance isr_inst brought a good packet */
 	volatile uint32_t isr_inst;
