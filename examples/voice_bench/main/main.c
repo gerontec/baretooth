@@ -271,7 +271,7 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
         s_call_active = value == 4;
         break;
     case SOFTBR_VOICE_EVT_RING:
-        ESP_LOGI(TAG, "RING");
+        ESP_LOGI(TAG, "RING%s", value ? " (its tone comes over the audio connection)" : "");
 #ifndef VOICE_BENCH_MANUAL
         (void)softbr_voice_answer();
 #endif
@@ -291,6 +291,28 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
     case SOFTBR_VOICE_EVT_MIC:
         ESP_LOGI(TAG, "microphone gain %d", value);
         break;
+#if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
+    case SOFTBR_VOICE_EVT_OTHER_CALL:
+        ESP_LOGI(TAG, "other call: %s %s", value == 0 ? "none" : value == 1 ? "waiting" : value == 2 ? "held" : "joined",
+                 text ? text : "");
+        break;
+    case SOFTBR_VOICE_EVT_CALLS:
+        ESP_LOGI(TAG, "the HF asks for %d (%s)", value, value == 0 ? "end the other" : value == 1 ? "end this one" :
+                 value == 2 ? "swap" : "join");
+        break;
+    case SOFTBR_VOICE_EVT_TONE:
+        ESP_LOGI(TAG, "tone %c", value);
+        break;
+    case SOFTBR_VOICE_EVT_ASSISTANT:
+        ESP_LOGI(TAG, "voice recognition %s", value ? "on" : "off");
+        break;
+    case SOFTBR_VOICE_EVT_BATTERY:
+        ESP_LOGI(TAG, "the headset's battery %d %%", value);
+        break;
+    case SOFTBR_VOICE_EVT_INDICATOR:
+        ESP_LOGI(TAG, "the phone's indicator %d: %d", value >> 8, value & 0xFF);
+        break;
+#endif
     default:
         break;
     }
@@ -325,7 +347,11 @@ static void help(void)
 {
     printf("commands: c [AA:BB:CC:DD:EE:FF] connect (the last device without an address), d disconnect,\n"
            "  a audio on, o audio off, r ring (AG), y answer, h hang up, g S M gains 0..15, t HZ tone sent (0 the\n"
-           "  default), s status\n");
+           "  default), s status, n [NUMBER] dial (HF: the number, or the last one again)\n");
+#if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
+    printf("  R NUMBER ring from a number (AG), x 0..3 two calls: end the other, end this one, swap, join, k TONES (HF),\n"
+           "  v 0|1 voice recognition, b PERCENT our battery (HF), i WHICH LEVEL the phone's indicator (AG)\n");
+#endif
 }
 
 static bool parse_addr(const char *s, uint8_t out[6])
@@ -366,9 +392,9 @@ static void status_line(void)
     tally_text(&w, tw, sizeof tw);
     tally_text(&a, ta, sizeof ta);
     const uint32_t lost_pm = st.packets_rx ? (uint32_t)((uint64_t)st.packets_lost * 1000u / st.packets_rx) : 0u;
-    ESP_LOGI(TAG, "link %d slc %d audio %s %s call %u | rx %lu lost %lu (%lu.%lu%%) concealed %lu over %lu | tx %lu "
+    ESP_LOGI(TAG, "link %d slc %d audio %s %s call %u other %u | rx %lu lost %lu (%lu.%lu%%) concealed %lu over %lu | tx %lu "
              "dropped %lu | usb dropped %lu", st.link, st.slc, st.audio ? (st.codec == 2 ? "mSBC" : "CVSD") : "off",
-             st.audio ? (st.esco ? "eSCO" : "SCO") : "", st.call, (unsigned long)st.packets_rx,
+             st.audio ? (st.esco ? "eSCO" : "SCO") : "", st.call, st.other_call, (unsigned long)st.packets_rx,
              (unsigned long)st.packets_lost, (unsigned long)(lost_pm / 10u), (unsigned long)(lost_pm % 10u),
              (unsigned long)st.frames_concealed, (unsigned long)st.rx_overflow, (unsigned long)st.packets_tx,
              (unsigned long)st.tx_dropped, (unsigned long)st.usb_dropped);
@@ -452,6 +478,30 @@ static void command(char *line)
     case 'r':
         err = softbr_voice_ring(NULL);
         break;
+    case 'R':
+        err = softbr_voice_ring(arg);
+        break;
+    case 'n':
+        err = AG ? softbr_voice_dial() : softbr_voice_dial_number(*arg ? arg : NULL);
+        break;
+#if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
+    case 'x':
+        err = softbr_voice_calls((softbr_voice_calls_t)atoi(arg));
+        break;
+    case 'k':
+        err = softbr_voice_tones(arg);
+        break;
+    case 'v':
+        err = softbr_voice_assistant(atoi(arg) != 0);
+        break;
+    case 'b':
+        err = softbr_voice_set_battery((uint8_t)atoi(arg));
+        break;
+    case 'i':
+        err = sscanf(arg, "%u %u", &g1, &g2) == 2 ?
+              softbr_voice_set_indicator((softbr_voice_indicator_t)g1, (uint8_t)g2) : ESP_ERR_INVALID_ARG;
+        break;
+#endif
     case 'y':
         err = softbr_voice_answer();
         break;
@@ -524,6 +574,12 @@ void app_main(void)
 #endif
 #ifdef VOICE_BENCH_HSP
     cfg.hsp_only = true;
+#endif
+#if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
+    cfg.assistant = AG;
+#ifdef VOICE_BENCH_RING_TONE
+    cfg.in_band_ring = AG;
+#endif
 #endif
     cfg.outputs = SOFTBR_VOICE_OUT_CB;
 #ifdef VOICE_BENCH_USB

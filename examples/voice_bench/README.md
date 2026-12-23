@@ -23,6 +23,7 @@ Options (each `-DNAME=value`, in `VOICE_BENCH_OPTS` or on an `idf.py` line of yo
 | `VOICE_BENCH_WB=0` | CVSD only, no mSBC offered |
 | `VOICE_BENCH_SCO=1` | an AG asks for SCO (HV3) for CVSD instead of eSCO (EV3) |
 | `VOICE_BENCH_HSP=1` | HSP only |
+| `VOICE_BENCH_RING_TONE=1` | an AG's ring tone comes over the audio connection |
 | `VOICE_BENCH_USB=1` | the received audio over USB too (`tools/sink_capture.py`, `tools/tone_check.py`) |
 | `VOICE_BENCH_MANUAL=1` | no call by itself: console commands only |
 | `VOICE_BENCH_DIAG=1` | on the ESP32-C6 the radio port's counters of the peripheral role every 5 s |
@@ -36,7 +37,10 @@ Options (each `-DNAME=value`, in `VOICE_BENCH_OPTS` or on an `idf.py` line of yo
 Without `VOICE_BENCH_MANUAL` it runs a call by itself: once the service level connection is up the AG rings
 (caller "5551234"), the HF answers, and the AG sets the audio up, again 2 s after it went down. The USB console takes
 one-letter commands too (`?` lists them): `c [address]` connect, `d` disconnect, `a`/`o` audio on and off, `r` ring,
-`y` answer, `h` hang up, `g S M` gains, `t HZ` the tone sent, `s` status.
+`y` answer, `h` hang up, `n [number]` dial, `g S M` gains, `t HZ` the tone sent, `s` status. With
+`SOFTBR_VOICE_CALL_OPTIONS`: `R number` ring from a number, `x 0` to `x 3` for two calls (end the other, end this one,
+swap, join), `k tones`, `v 0|1` voice recognition, `b percent` the headset's battery, `i which level` the phone's
+indicators.
 
 The tones, at -12 dBFS: the AG sends 1000 Hz, the HF 440 Hz with CVSD (8 kHz) and 5000 Hz with mSBC (16 kHz).
 

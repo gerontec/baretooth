@@ -290,6 +290,9 @@ static void start_hfp(voice_link_t *v, uint8_t dlci)
     v->retry_in = 0u;
     hfp_init(&v->hfp, (hfp_role_t)v->profile, &ops);
     hfp_set_codecs(&v->hfp, v->codecs);
+    if (v->ops.prepare) {
+        v->ops.prepare(v->ops.ctx, &v->hfp);
+    }
     hfp_connected(&v->hfp);
 }
 

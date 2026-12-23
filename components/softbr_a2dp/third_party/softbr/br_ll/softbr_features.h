@@ -73,6 +73,9 @@
 #ifndef SOFTBR_WITH_GATEWAY
 #define SOFTBR_WITH_GATEWAY SOFTBR_WITH_VOICE    /* be the phone (HFP and HSP audio gateway) */
 #endif
+#ifndef SOFTBR_WITH_CALL_OPTIONS
+#define SOFTBR_WITH_CALL_OPTIONS SOFTBR_WITH_VOICE /* a second call, DTMF, voice recognition, battery, in-band ring */
+#endif
 #ifndef SOFTBR_WITH_MSBC
 #define SOFTBR_WITH_MSBC SOFTBR_WITH_VOICE       /* wideband speech; off: CVSD only */
 #endif
@@ -97,8 +100,9 @@
 #if SOFTBR_WITH_VOICE && !SOFTBR_WITH_HANDS_FREE && !SOFTBR_WITH_GATEWAY
 #error "softbr_a2dp: voice needs the hands-free side, the gateway side or both"
 #endif
-#if !SOFTBR_WITH_VOICE && (SOFTBR_WITH_HANDS_FREE || SOFTBR_WITH_GATEWAY || SOFTBR_WITH_MSBC)
-#error "softbr_a2dp: SOFTBR_WITH_HANDS_FREE, _GATEWAY and _MSBC need SOFTBR_WITH_VOICE"
+#if !SOFTBR_WITH_VOICE && \
+    (SOFTBR_WITH_HANDS_FREE || SOFTBR_WITH_GATEWAY || SOFTBR_WITH_MSBC || SOFTBR_WITH_CALL_OPTIONS)
+#error "softbr_a2dp: SOFTBR_WITH_HANDS_FREE, _GATEWAY, _MSBC and _CALL_OPTIONS need SOFTBR_WITH_VOICE"
 #endif
 
 #include "softbr_memory.h"

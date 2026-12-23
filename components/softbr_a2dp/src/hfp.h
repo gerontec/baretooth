@@ -3,8 +3,10 @@
 /*
  * Hands-Free Profile 1.8 (Audio Gateway and Hands-Free unit) and Headset Profile 1.2 (Audio Gateway and Headset):
  * the AT commands and result codes over one RFCOMM channel. Service level connection, codec negotiation (CVSD and
- * mSBC), a minimal call model (one call: incoming, outgoing, active), volume, and the audio connection's start and
- * end, which the caller sets up (ops.audio). No heap, no locks: every call from one task.
+ * mSBC), a small call model (one call: incoming, outgoing, active), volume, and the audio connection's start and
+ * end, which the caller sets up (ops.audio). With SOFTBR_WITH_CALL_OPTIONS also a second call (waiting, held, joined:
+ * AT+CHLD), DTMF, voice recognition, the in-band ring tone, the headset's battery (HF indicators) and the phone's
+ * indicators. No heap, no locks: every call from one task.
  *
  * Unknown AT commands are answered with ERROR; an HF whose command is not answered gives it up after
  * HFP_CMD_TICKS and goes on, so neither side waits for ever.
@@ -14,6 +16,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "softbr_features.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,10 +57,18 @@ typedef enum {
 #define HFP_HFF_HF_IND      (1u << 8)
 #define HFP_HFF_ESCO_S4     (1u << 9)
 
-/* What this implementation does: no three-way calling, no echo cancelling, no voice recognition, no HF indicators,
- * no in-band ring tone, and no S4/T2 settings (they need EDR eSCO packets, which these radios cannot send). */
-#define HFP_AG_FEATURES (HFP_AGF_REJECT | HFP_AGF_ECS | HFP_AGF_EXT_ERR | HFP_AGF_CODEC_NEG)
-#define HFP_HF_FEATURES (HFP_HFF_CLI | HFP_HFF_VOLUME | HFP_HFF_ECS | HFP_HFF_CODEC_NEG)
+/* What this implementation does: no echo cancelling, and no S4/T2 settings (they need EDR eSCO packets, which these
+ * radios cannot send). The AG says voice recognition and in-band ring tone when the caller has them
+ * (hfp_ag_set_options). */
+#if SOFTBR_WITH_CALL_OPTIONS
+#define HFP_AG_OPTIONS (HFP_AGF_3WAY | HFP_AGF_HF_IND)
+#define HFP_HF_OPTIONS (HFP_HFF_3WAY | HFP_HFF_VR | HFP_HFF_HF_IND)
+#else
+#define HFP_AG_OPTIONS 0u
+#define HFP_HF_OPTIONS 0u
+#endif
+#define HFP_AG_FEATURES (HFP_AGF_REJECT | HFP_AGF_ECS | HFP_AGF_EXT_ERR | HFP_AGF_CODEC_NEG | HFP_AG_OPTIONS)
+#define HFP_HF_FEATURES (HFP_HFF_CLI | HFP_HFF_VOLUME | HFP_HFF_ECS | HFP_HFF_CODEC_NEG | HFP_HF_OPTIONS)
 
 /* Call states, as the AG's indicators have them. */
 typedef enum {
@@ -67,12 +79,31 @@ typedef enum {
     HFP_CALL_ACTIVE,    /* call 1 */
 } hfp_call_t;
 
+/* The other call, next to the one above. */
+typedef enum {
+    HFP_OTHER_NONE = 0,
+    HFP_OTHER_WAITING, /* it rings while the call is active: callsetup 1 */
+    HFP_OTHER_HELD,    /* callheld 1, or 2 when no call is active */
+    HFP_OTHER_JOINED,  /* AG only: both active (the HF sees one call) */
+} hfp_other_t;
+
+/* What to do with two calls: the numbers of AT+CHLD (HFP 1.8 4.22). */
+typedef enum {
+    HFP_CHLD_END_OTHER = 0, /* end the held call, or refuse the waiting one */
+    HFP_CHLD_END_CURRENT,   /* end the active call and take the other one */
+    HFP_CHLD_SWAP,          /* hold the active call and take the other one; with one call: hold it, or take it back */
+    HFP_CHLD_JOIN,          /* all of them together */
+} hfp_chld_t;
+
+/* The phone's indicators that the caller sets (AG) or hears of (HF); as in +CIND. */
+typedef enum { HFP_IND_SERVICE = 0, HFP_IND_SIGNAL, HFP_IND_ROAM, HFP_IND_BATTERY, HFP_INDS } hfp_ind_t;
+
 typedef enum {
     HFP_EV_CONNECTED = 1, /* service level connection up (HSP: the RFCOMM channel) */
     HFP_EV_CODEC,         /* value: the codec agreed for the next audio connection */
     HFP_EV_AUDIO_REQ,     /* AG: the HF asked for audio (AT+BCC, or HSP's button with no audio up) */
     HFP_EV_CALL,          /* value: hfp_call_t, the call's new state (both roles) */
-    HFP_EV_RING,          /* HF/HS: RING */
+    HFP_EV_RING,          /* HF/HS: RING; value 1: the AG plays its ring tone over the audio connection */
     HFP_EV_CLIP,          /* HF: the caller's number (text) */
     HFP_EV_ANSWER,        /* AG: the HF answered (ATA) */
     HFP_EV_HANGUP,        /* AG: the HF ended or refused the call (AT+CHUP) */
@@ -81,6 +112,13 @@ typedef enum {
     HFP_EV_SPK_GAIN,      /* value 0..15: AT+VGS / +VGS */
     HFP_EV_MIC_GAIN,      /* value 0..15: AT+VGM / +VGM */
     HFP_EV_RESULT,        /* HF/HS: the answer to an AT command of the caller's (value 0 OK, else 1) */
+    HFP_EV_OTHER,         /* value: hfp_other_t, the other call's new state; text: its number when known */
+    HFP_EV_CHLD,          /* AG: the HF asked for this (hfp_chld_t); the call states follow by themselves */
+    HFP_EV_DTMF,          /* AG: the HF sends this tone (value: '0'..'9', '*', '#', 'A'..'D') */
+    HFP_EV_VR,            /* voice recognition on or off (value), by the peer */
+    HFP_EV_BATTERY,       /* AG: the HF's battery (value 0..100) */
+    HFP_EV_IND,           /* HF: value hfp_ind_t << 8 | the indicator's value */
+    HFP_EV_COUNT
 } hfp_event_t;
 
 typedef struct {
@@ -100,6 +138,8 @@ typedef struct {
 #define HFP_LINE_MAX   256u
 #define HFP_QUEUE      8u
 #define HFP_NUMBER_MAX 24u
+/* Ticks an AG waits for AT+CHLD=? before the service level connection counts as up without it */
+#define HFP_CHLD_TICKS 4u
 
 /* The HF's view of the AG's indicators: their positions in +CIND (0: the AG has none of that name). */
 typedef struct {
@@ -140,7 +180,25 @@ typedef struct {
     uint16_t  line_len;
     bool      line_over;
     char      line[HFP_LINE_MAX];
+    uint8_t   i_call, i_setup, i_held; /* HF: the AG's indicators as they came */
     uint32_t  errors_sent, unknown, timeouts;
+#if SOFTBR_WITH_CALL_OPTIONS
+    uint8_t   other;         /* hfp_other_t */
+    char      other_number[HFP_NUMBER_MAX];
+    bool      in, other_in;  /* AG: the call (the other one) came in */
+    bool      idx2;          /* AG: the call is number 2 of +CLCC, the other one number 1 */
+    bool      ccwa;          /* AG: call waiting notices on (AT+CCWA) */
+    bool      in_band;       /* the AG plays its ring tone over the audio connection (+BSIR) */
+    bool      vr;            /* voice recognition runs */
+    uint8_t   slc_ticks;     /* AG: until the connection counts as up without AT+CHLD=? */
+    uint8_t   inds[HFP_INDS]; /* AG: what +CIND says */
+    uint8_t   ind_off;       /* AG: bit n, indicator n of +CIND switched off (AT+BIA) */
+    bool      waiting_call;  /* HF: the call that comes in does so next to an active one */
+    uint8_t   chld;          /* HF: what we asked for last (hfp_chld_t), 0xFF nothing: says which call is left */
+    uint8_t   settle;        /* HF: ticks until a state that is probably passing counts */
+    bool      batt_on;       /* HF: the AG takes the battery level (+BIND: 2,1) */
+    uint8_t   batt;          /* HF: our battery 0..100, 0xFF not told */
+#endif
 } hfp_t;
 
 void hfp_init(hfp_t *h, hfp_role_t role, const hfp_ops_t *ops);
@@ -178,6 +236,22 @@ bool hfp_hf_answer(hfp_t *h);
 bool hfp_hf_hangup(hfp_t *h);
 bool hfp_hf_dial(hfp_t *h, const char *number);
 bool hfp_hs_button(hfp_t *h);
+#if SOFTBR_WITH_CALL_OPTIONS
+/* AG: what the caller has, before hfp_connected: voice recognition, a ring tone of its own over the audio connection. */
+void hfp_ag_set_options(hfp_t *h, bool voice_recognition, bool in_band_ring);
+/* Two calls: AG: done and told to the HF; HF: asked for. False: not possible now. */
+bool hfp_chld(hfp_t *h, hfp_chld_t what);
+/* HF: a tone for the active call. */
+bool hfp_hf_dtmf(hfp_t *h, char tone);
+/* Voice recognition on or off, either role. */
+bool hfp_voice_recognition(hfp_t *h, bool on);
+/* HF: our battery, 0..100; told now and with every connection. */
+bool hfp_hf_battery(hfp_t *h, uint8_t percent);
+/* AG: service 0..1, signal 0..5, roaming 0..1, battery 0..5. */
+bool hfp_ag_indicator(hfp_t *h, hfp_ind_t which, uint8_t value);
+#endif
+/* HF: room for another command (hfp_hf_dtmf and the like return false without it). */
+bool hfp_hf_room(const hfp_t *h);
 /* HF/HS: any AT command of the caller's ("AT+..." without the CR); its answer comes as HFP_EV_RESULT. */
 bool hfp_send_command(hfp_t *h, const char *cmd);
 

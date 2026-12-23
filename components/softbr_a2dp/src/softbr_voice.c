@@ -63,7 +63,15 @@ enum {
     REQ_ANSWER    = 1u << 4,
     REQ_HANGUP    = 1u << 5,
     REQ_GAINS     = 1u << 6,
+    REQ_NUMBER    = 1u << 7, /* HF: dial v->number */
+    REQ_REDIAL    = 1u << 8,
+    REQ_STATE     = 1u << 9, /* battery and indicators */
 };
+
+/* What waits in voice_t.todo: a tone as it is, else one of these with a value */
+#define TODO_N         16u
+#define TODO_CALLS     0x80u
+#define TODO_ASSISTANT 0x90u
 
 typedef struct {
     uint8_t d[VOICE_PKT_BYTES];
@@ -81,6 +89,13 @@ typedef struct {
     atomic_uint req;
     char number[HFP_NUMBER_MAX];
     atomic_uchar gain_spk, gain_mic;
+#if SOFTBR_WITH_CALL_OPTIONS
+    portMUX_TYPE todo_mux;   /* todo: done in order, one AT command each */
+    uint8_t todo[TODO_N];
+    uint8_t todo_rd, todo_n;
+    atomic_uchar battery;    /* ours, 0xFF: not told */
+    atomic_uchar inds[HFP_INDS];
+#endif
     /* the synchronous link: written by the event task, read by the audio task */
     atomic_bool audio;
     atomic_uchar codec;
@@ -236,7 +251,7 @@ static void op_event(void *ctx, hfp_event_t ev, int value, const char *text)
         post(SOFTBR_VOICE_EVT_CALL, value, NULL);
         break;
     case HFP_EV_RING:
-        post(SOFTBR_VOICE_EVT_RING, 0, NULL);
+        post(SOFTBR_VOICE_EVT_RING, value, NULL);
         break;
     case HFP_EV_CLIP:
         post(SOFTBR_VOICE_EVT_CLIP, 0, text);
@@ -264,10 +279,92 @@ static void op_event(void *ctx, hfp_event_t ev, int value, const char *text)
     case HFP_EV_MIC_GAIN:
         post(SOFTBR_VOICE_EVT_MIC, value, NULL);
         break;
+#if SOFTBR_WITH_CALL_OPTIONS
+    case HFP_EV_OTHER:
+        post(SOFTBR_VOICE_EVT_OTHER_CALL, value, text);
+        break;
+    case HFP_EV_CHLD:
+        post(SOFTBR_VOICE_EVT_CALLS, value, NULL);
+        break;
+    case HFP_EV_DTMF:
+        post(SOFTBR_VOICE_EVT_TONE, value, NULL);
+        break;
+    case HFP_EV_VR:
+        post(SOFTBR_VOICE_EVT_ASSISTANT, value, NULL);
+        break;
+    case HFP_EV_BATTERY:
+        post(SOFTBR_VOICE_EVT_BATTERY, value, NULL);
+        break;
+    case HFP_EV_IND:
+        post(SOFTBR_VOICE_EVT_INDICATOR, value, NULL);
+        break;
+#endif
     default:
         break;
     }
 }
+
+#if SOFTBR_WITH_CALL_OPTIONS
+static void tell_state(voice_t *v, hfp_t *h)
+{
+    if (hfp_is_ag(h)) {
+        for (unsigned i = 0; i < HFP_INDS; i++) {
+            (void)hfp_ag_indicator(h, (hfp_ind_t)i, atomic_load(&v->inds[i]));
+        }
+    } else {
+        (void)hfp_hf_battery(h, atomic_load(&v->battery));
+    }
+}
+
+static void op_prepare(void *ctx, hfp_t *h)
+{
+    voice_t *v = ctx;
+    hfp_ag_set_options(h, v->cfg.assistant, v->cfg.in_band_ring);
+    tell_state(v, h);
+}
+
+/* What waits, as far as the profile takes it now: a hands-free unit has one command under way and a few queued. */
+static void do_todo(voice_t *v)
+{
+    hfp_t *h = &v->vl.hfp;
+    while (hfp_is_ag(h) || hfp_hf_room(h)) {
+        portENTER_CRITICAL(&v->todo_mux);
+        const bool any = v->todo_n != 0u;
+        const uint8_t t = v->todo[v->todo_rd];
+        if (any) {
+            v->todo_rd = (uint8_t)((v->todo_rd + 1u) % TODO_N);
+            v->todo_n--;
+        }
+        portEXIT_CRITICAL(&v->todo_mux);
+        if (!any) {
+            return;
+        }
+        if (t < TODO_CALLS) {
+            (void)hfp_hf_dtmf(h, (char)t);
+        } else if (t < TODO_ASSISTANT) {
+            (void)hfp_chld(h, (hfp_chld_t)(t - TODO_CALLS));
+        } else {
+            (void)hfp_voice_recognition(h, t != TODO_ASSISTANT);
+        }
+    }
+}
+
+static void drop_todo(voice_t *v)
+{
+    portENTER_CRITICAL(&v->todo_mux);
+    v->todo_n = 0u;
+    portEXIT_CRITICAL(&v->todo_mux);
+}
+#else
+static inline void do_todo(voice_t *v)
+{
+    (void)v;
+}
+static inline void drop_todo(voice_t *v)
+{
+    (void)v;
+}
+#endif
 
 /* ==== The host's voice role (event task, but on_sco) ==== */
 
@@ -293,6 +390,7 @@ static void h_link(void *ctx, bool up, bool ours)
         ESP_LOGI(TAG, "link down");
         voice_link_down(&v->vl);
         atomic_store(&v->audio, false);
+        drop_todo(v);
     }
     post(SOFTBR_VOICE_EVT_LINK, up ? 1 : 0, NULL);
 }
@@ -307,6 +405,7 @@ static void h_rfcomm_pdu(void *ctx, const uint8_t *p, uint16_t len)
 {
     voice_t *v = ctx;
     voice_link_on_pdu(&v->vl, p, len);
+    do_todo(v); /* it may have been the answer the next command waited for */
 }
 
 static void h_sdp(void *ctx, uint16_t uuid, const uint8_t *lists, uint16_t len)
@@ -365,7 +464,11 @@ static void h_work(void *ctx)
 {
     voice_t *v = ctx;
     const unsigned req = atomic_exchange(&v->req, 0u);
-    if (!req || !v->link) {
+    if (!v->link) {
+        return;
+    }
+    do_todo(v);
+    if (!req) {
         return;
     }
     hfp_t *h = &v->vl.hfp;
@@ -404,6 +507,14 @@ static void h_work(void *ctx)
         (void)hfp_set_speaker(h, atomic_load(&v->gain_spk));
         (void)hfp_set_mic(h, atomic_load(&v->gain_mic));
     }
+    if (SOFTBR_WITH_HANDS_FREE != 0 && (req & (REQ_NUMBER | REQ_REDIAL))) {
+        (void)hfp_hf_dial(h, (req & REQ_NUMBER) ? v->number : NULL);
+    }
+#if SOFTBR_WITH_CALL_OPTIONS
+    if (req & REQ_STATE) {
+        tell_state(v, h);
+    }
+#endif
 }
 
 static void h_tick(void *ctx)
@@ -414,6 +525,7 @@ static void h_tick(void *ctx)
         (void)voice_link_connect(&v->vl);
     }
     voice_link_tick(&v->vl);
+    do_todo(v);
 }
 
 /* Receive thread: copy and return. */
@@ -677,9 +789,10 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         cfg = &def;
     }
     if ((cfg->side == SOFTBR_VOICE_AG) != is_ag(cfg) ||
+        ((cfg->in_band_ring || cfg->assistant) && !SOFTBR_WITH_CALL_OPTIONS) ||
         ((cfg->outputs & SOFTBR_VOICE_OUT_I2S) && !SOFTBR_WITH_I2S) ||
         ((cfg->outputs & SOFTBR_VOICE_OUT_USB) && !SOFTBR_WITH_USB_PCM)) {
-        ESP_LOGE(TAG, "a side or an output that is not built in (softbr_features.h)");
+        ESP_LOGE(TAG, "a side, an output or a call option that is not built in (softbr_features.h)");
         return ESP_ERR_NOT_SUPPORTED;
     }
     bool bonds = false;
@@ -700,6 +813,13 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     v->q_mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
     atomic_store(&v->gain_spk, 8u);
     atomic_store(&v->gain_mic, 8u);
+#if SOFTBR_WITH_CALL_OPTIONS
+    v->todo_mux = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    atomic_store(&v->battery, 0xFFu);
+    atomic_store(&v->inds[HFP_IND_SERVICE], 1u);
+    atomic_store(&v->inds[HFP_IND_SIGNAL], 5u);
+    atomic_store(&v->inds[HFP_IND_BATTERY], 5u);
+#endif
     err = outputs_setup(v);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "outputs: %s", esp_err_to_name(err));
@@ -714,6 +834,9 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         .l2cap_close = op_l2cap_close,
         .audio = op_audio,
         .event = op_event,
+#if SOFTBR_WITH_CALL_OPTIONS
+        .prepare = op_prepare,
+#endif
     };
     const bool ag = is_ag(cfg);
     voice_link_init(&v->vl, ag ? VOICE_SIDE_AG : VOICE_SIDE_HF, &lo);
@@ -722,6 +845,8 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     uint8_t recs = ag ? BTC_VOICE_REC_HSP_AG : BTC_VOICE_REC_HSP_HS;
     if (!cfg->hsp_only) {
         recs |= ag ? BTC_VOICE_REC_HFP_AG : BTC_VOICE_REC_HFP_HF;
+        recs |= (ag && cfg->assistant) ? BTC_VOICE_AG_RECOGNITION : 0u;
+        recs |= (ag && cfg->in_band_ring) ? BTC_VOICE_AG_RING_TONE : 0u;
     }
     const btc_voice_ops_t ho = {
         .ctx = v,
@@ -875,6 +1000,108 @@ esp_err_t softbr_voice_hangup(void)
     return request(REQ_HANGUP);
 }
 
+#if SOFTBR_WITH_HANDS_FREE
+esp_err_t softbr_voice_dial_number(const char *number)
+{
+    voice_t *v = s_v;
+    if (!v || is_ag(&v->cfg)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!number) {
+        return request(REQ_REDIAL);
+    }
+    const size_t n = strlen(number);
+    if (n == 0u || n >= sizeof(v->number) || strspn(number, "0123456789*#+ABCDabcd") != n) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    snprintf(v->number, sizeof(v->number), "%s", number);
+    return request(REQ_NUMBER);
+}
+#endif
+
+#if SOFTBR_WITH_CALL_OPTIONS
+static esp_err_t todo(const uint8_t *what, size_t n)
+{
+    voice_t *v = s_v;
+    if (!v || !btc_host_voice_link_up()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&v->todo_mux);
+    const bool fits = n <= TODO_N - v->todo_n;
+    for (size_t i = 0; fits && i < n; i++) {
+        v->todo[(v->todo_rd + v->todo_n) % TODO_N] = what[i];
+        v->todo_n++;
+    }
+    portEXIT_CRITICAL(&v->todo_mux);
+    if (!fits) {
+        return ESP_ERR_NO_MEM;
+    }
+    btc_host_voice_wake();
+    return ESP_OK;
+}
+
+esp_err_t softbr_voice_calls(softbr_voice_calls_t what)
+{
+    if ((unsigned)what > SOFTBR_VOICE_CALLS_JOIN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const uint8_t t = (uint8_t)(TODO_CALLS + (unsigned)what);
+    return todo(&t, 1u);
+}
+
+esp_err_t softbr_voice_tones(const char *tones)
+{
+    const size_t n = tones ? strlen(tones) : 0u;
+    if (n == 0u || n > TODO_N || strspn(tones, "0123456789*#ABCDabcd") != n) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_v && is_ag(&s_v->cfg)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return todo((const uint8_t *)tones, n);
+}
+
+esp_err_t softbr_voice_assistant(bool on)
+{
+    if (s_v && is_ag(&s_v->cfg) && !s_v->cfg.assistant) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint8_t t = (uint8_t)(TODO_ASSISTANT + (on ? 1u : 0u));
+    return todo(&t, 1u);
+}
+
+esp_err_t softbr_voice_set_battery(uint8_t percent)
+{
+    voice_t *v = s_v;
+    if (!v || is_ag(&v->cfg)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (percent > 100u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    atomic_store(&v->battery, percent);
+    (void)request(REQ_STATE); /* no link: with the next one */
+    return ESP_OK;
+}
+
+esp_err_t softbr_voice_set_indicator(softbr_voice_indicator_t which, uint8_t level)
+{
+    static const uint8_t most[HFP_INDS] = { 1u, 5u, 1u, 5u };
+    voice_t *v = s_v;
+    if (!v || !is_ag(&v->cfg)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if ((unsigned)which >= HFP_INDS || level > most[which]) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    atomic_store(&v->inds[which], level);
+    (void)request(REQ_STATE);
+    return ESP_OK;
+}
+_Static_assert((int)SOFTBR_VOICE_IND_BATTERY == (int)HFP_IND_BATTERY && (int)SOFTBR_VOICE_IND_ROAMING == (int)HFP_IND_ROAM &&
+                   (int)SOFTBR_VOICE_CALLS_JOIN == (int)HFP_CHLD_JOIN, "the API's numbers are the profile's");
+#endif
+
 esp_err_t softbr_voice_set_gains(uint8_t speaker, uint8_t mic)
 {
     voice_t *v = s_v;
@@ -902,6 +1129,9 @@ void softbr_voice_get_status(softbr_voice_status_t *out)
     out->codec = out->audio ? atomic_load(&v->codec) : 0u;
     out->esco = atomic_load(&v->esco);
     out->call = v->vl.hfp.call;
+#if SOFTBR_WITH_CALL_OPTIONS
+    out->other_call = v->vl.hfp.other;
+#endif
     memcpy(out->peer_addr, v->peer, 6u);
     btc_host_voice_local_addr(out->local_addr);
     out->packets_rx = v->va->pkts_rx;

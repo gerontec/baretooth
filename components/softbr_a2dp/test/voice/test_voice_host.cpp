@@ -158,6 +158,7 @@ static void setup(VHost &a, voice_side_t sa, bool hsp_a, VHost &b, voice_side_t 
 }
 
 static int count_open(const VHost *h);
+static constexpr bool kOptions = SOFTBR_WITH_CALL_OPTIONS != 0;
 
 /* Our records as a peer's SDP client sees them. */
 static void test_records()
@@ -170,9 +171,9 @@ static void test_records()
         uint8_t  ch;
         uint16_t ver, feat;
     } qs[] = {
-        { &hf, VOICE_UUID_HFP_AG, VOICE_CH_HFP_AG, 0x0108, 0x0020 },
+        { &hf, VOICE_UUID_HFP_AG, VOICE_CH_HFP_AG, 0x0108, kOptions ? 0x0021 : 0x0020 },
         { &hf, VOICE_UUID_HSP_AG, VOICE_CH_HSP_AG, 0x0102, 0 },
-        { &ag, VOICE_UUID_HFP_HF, VOICE_CH_HFP_HF, 0x0108, 0x0034 },
+        { &ag, VOICE_UUID_HFP_HF, VOICE_CH_HFP_HF, 0x0108, kOptions ? 0x003E : 0x0034 },
         { &ag, VOICE_UUID_HSP_HS, VOICE_CH_HSP_HS, 0x0102, 0 },
     };
     for (uint16_t mtu : { (uint16_t)0, (uint16_t)48 }) {
@@ -203,6 +204,20 @@ static void test_records()
             CHECK(count_open(q.asker) == 0, "SDP channel closed");
         }
     }
+    /* the gateway's own: voice recognition, a ring tone */
+    if (kOptions) {
+        static uint16_t with;
+        g_wire.sdp_mtu = 0;
+        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG | BTC_VOICE_AG_RECOGNITION |
+                                        BTC_VOICE_AG_RING_TONE);
+        hf.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
+            with = 0;
+            (void)voice_sdp_find(l, n, VOICE_UUID_HFP_AG, nullptr, nullptr, &with);
+        };
+        CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
+        pump();
+        CHECK(with == 0x002D, "the AG's features %04X", with);
+    }
     /* a question for a class the side does not serve: an empty answer, nothing found */
     static bool empty;
     hf.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
@@ -212,7 +227,7 @@ static void test_records()
     CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_HF), "query");
     pump();
     CHECK(empty, "no HF record at the AG");
-    std::printf("SDP: the AG's HFP (channel 1, 1.8, wide band) and HSP (2, 1.2) records, the HF's (3, features 0x34) "
+    std::printf("SDP: the AG's HFP (channel 1, 1.8, wide band) and HSP (2, 1.2) records, the HF's (3) "
                 "and HSP headset's (4), whole and in 48-byte MTU parts\n");
 }
 

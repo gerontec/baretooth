@@ -69,6 +69,15 @@ def seeds_hfp():
     write_seed("hfp", "03_ag_incoming_answer.seed", bytes([(3 << 3) | 0]) + chunk_at(b"ATA\r"))
     write_seed("hfp", "04_hf_active_end.seed", bytes([(4 << 3) | 1]) + chunk_at(b"\r\n+CIEV: 1,0\r\n"))
     write_seed("hfp", "05_ag_codec_bcs.seed", bytes([(5 << 3) | 0]) + chunk_at(b"AT+BCS=2\r"))
+    # test_two_calls, test_call_options: a peer with the call options (0x80), an active call (4), a second one waits
+    second = bytes([8, 0, 1, 0x32])
+    write_seed("hfp", "06_ag_two_calls.seed", bytes([0x80 | (4 << 3) | 0]) + second + chunk_at(b"AT+CHLD=2\r") +
+               chunk_at(b"AT+CLCC\r") + chunk_at(b"AT+CHLD=3\r") + chunk_at(b"AT+CHUP\r"))
+    write_seed("hfp", "07_ag_options.seed", bytes([0xE0 | 0]) + chunk_at(b"AT+BIEV=2,75\r") + chunk_at(b"AT+BVRA=1\r") +
+               chunk_at(b"AT+BIA=1,0,0,0,0,,1\r") + chunk_at(b"AT+VTS=5\r"))
+    write_seed("hfp", "08_hf_two_calls.seed", bytes([0x80 | (4 << 3) | 1]) + chunk_at(b'\r\n+CCWA: "2",129,1\r\n') +
+               chunk_at(b"\r\n+CIEV: 3,1\r\n") + chunk_at(b"\r\n+CIEV: 4,1\r\n\r\n+CIEV: 3,0\r\n") +
+               chunk_at(b"\r\n+CIEV: 4,1\r\n") + chunk_at(b"\r\n+CIEV: 2,0\r\n\r\n+CIEV: 4,0\r\n"))
 
 
 # ==== voice_link (fuzz_voice_link.c: mode, then opcode steps) ====

@@ -19,6 +19,11 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **More from the source on a sink**: titles of up to 127 bytes (63 before), also from players that send them in parts,
   the genre, repeat and shuffle (`softbr_a2dp_sink_set_player_mode`), the source's battery and ours.
 - Keys: fast forward and rewind, which are held, and mute.
+- **Calls as phones have them**: a second call that waits, is held, swapped or joined (`softbr_voice_calls`), touch tones
+  (`softbr_voice_tones`), the phone's voice recognition (`softbr_voice_assistant`), a ring tone from the gateway, the
+  headset's battery at the phone and the phone's signal, battery and roaming at the headset. On by default,
+  `SOFTBR_VOICE_CALL_OPTIONS` leaves it out.
+- A hands-free unit can dial: `softbr_voice_dial_number`.
 
 ### Changed
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
@@ -27,6 +32,7 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   keeps to what it is told (it always gave up after 5 s before).
 
 ### Fixed
+- Asking for a call's audio while it was already up negotiated the codec again.
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent
   again and again until the link went back to 1-slot packets. In 0.2.0 as well.
 - **ESP32-C3 and S3: a crash ("Cache error") when a device that connected to the board was answered while a pairing was

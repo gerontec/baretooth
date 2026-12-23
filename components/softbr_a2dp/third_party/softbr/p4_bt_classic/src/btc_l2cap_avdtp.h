@@ -296,6 +296,9 @@ typedef struct {
 #define BTC_VOICE_REC_HSP_AG 0x02u
 #define BTC_VOICE_REC_HFP_HF 0x04u
 #define BTC_VOICE_REC_HSP_HS 0x08u
+/* In the gateway's HFP record: it has voice recognition, a ring tone of its own (as in its +BRSF) */
+#define BTC_VOICE_AG_RECOGNITION 0x10u
+#define BTC_VOICE_AG_RING_TONE   0x20u
 #define BTC_RFCOMM_CH_HFP_AG 1u
 #define BTC_RFCOMM_CH_HSP_AG 2u
 #define BTC_RFCOMM_CH_HFP_HF 3u

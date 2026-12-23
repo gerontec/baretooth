@@ -114,6 +114,16 @@ static const fn_t s_used[] = {
     F(softbr_voice_ring),
     F(softbr_voice_dial),
 #endif
+#if CONFIG_SOFTBR_VOICE_HANDS_FREE
+    F(softbr_voice_dial_number),
+#endif
+#if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
+    F(softbr_voice_calls),
+    F(softbr_voice_tones),
+    F(softbr_voice_assistant),
+    F(softbr_voice_set_battery),
+    F(softbr_voice_set_indicator),
+#endif
 #if CONFIG_SOFTBR_DIAG
     F(softbr_voice_set_test),
 #endif

@@ -10,10 +10,12 @@
  * - Local string arguments (number, cmd) are NUL-terminated C strings.
  * - Each peer chunk is copied into a heap buffer of exact length before hfp_input so ASan catches
  *   any read past the end.
+ * After every step the calls' states must fit together (invariants).
  */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,11 +77,33 @@ static void cb_send(void *ctx, const uint8_t *p, size_t len)
     c->tx_bytes += (uint32_t)len;
 }
 
+static void check(bool ok, const char *what)
+{
+    if (!ok) {
+        fprintf(stderr, "broken: %s\n", what);
+        abort();
+    }
+}
+
+static void invariants(const hfp_t *h)
+{
+    check(h->call <= HFP_CALL_ACTIVE, "the call's state");
+    check(h->q_n <= HFP_QUEUE && h->q_head < HFP_QUEUE, "the queue");
+    check(memchr(h->number, 0, sizeof(h->number)) != NULL, "the number's end");
+#if SOFTBR_WITH_CALL_OPTIONS
+    check(h->other <= HFP_OTHER_JOINED, "the other call's state");
+    check(h->other != HFP_OTHER_WAITING || h->call == HFP_CALL_ACTIVE, "a call waits only next to an active one");
+    check(h->other != HFP_OTHER_JOINED || h->call == HFP_CALL_ACTIVE, "joined to nothing");
+    check(memchr(h->other_number, 0, sizeof(h->other_number)) != NULL, "the other number's end");
+#endif
+}
+
 static void cb_event(void *ctx, hfp_event_t ev, int value, const char *text)
 {
     hfp_ctx_t *c = (hfp_ctx_t *)ctx;
-    (void)ev;
-    (void)value;
+    check(ev > 0 && ev < HFP_EV_COUNT, "an event that exists");
+    check(ev != HFP_EV_BATTERY || (value >= 0 && value <= 100), "a battery level");
+    check(ev != HFP_EV_CHLD || (value >= 0 && value <= HFP_CHLD_JOIN), "a request for two calls");
     if (text != NULL) {
         volatile size_t l = strlen(text);
         (void)l;
@@ -119,18 +143,27 @@ static void feed_str(hfp_t *h, const char *s)
     feed_exact(h, (const uint8_t *)s, strlen(s));
 }
 
-static void reach_slc(hfp_t *h)
+/* options: the peer has three-way calling, voice recognition and HF indicators */
+static void reach_slc(hfp_t *h, bool options)
 {
     hfp_connected(h);
     if (h->role == HFP_ROLE_AG) {
-        feed_str(h, "AT+BRSF=180\rAT+BAC=1,2\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
+        feed_str(h, options ? "AT+BRSF=446\r" : "AT+BRSF=180\r");
+        feed_str(h, "AT+BAC=1,2\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
+        if (options) {
+            feed_str(h, "AT+CHLD=?\rAT+BIND=2\rAT+BIND=?\rAT+BIND?\rAT+CLIP=1\rAT+CCWA=1\rAT+CMEE=1\r");
+        }
     } else if (h->role == HFP_ROLE_HF) {
-        feed_str(h, "\r\n+BRSF: 864\r\n\r\nOK\r\n");
+        feed_str(h, options ? "\r\n+BRSF: 1901\r\n\r\nOK\r\n" : "\r\n+BRSF: 864\r\n\r\nOK\r\n");
         feed_str(h, "\r\nOK\r\n");
         feed_str(h, "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),"
                     "(\"callheld\",(0-2)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5))\r\n\r\nOK\r\n");
         feed_str(h, "\r\n+CIND: 1,0,0,0,5,0,5\r\n\r\nOK\r\n");
         feed_str(h, "\r\nOK\r\n");
+        if (options) {
+            feed_str(h, "\r\n+CHLD: (0,1,2,3)\r\n\r\nOK\r\n\r\nOK\r\n\r\n+BIND: (1,2)\r\n\r\nOK\r\n");
+            feed_str(h, "\r\n+BIND: 2,1\r\n\r\nOK\r\n");
+        }
     }
 }
 
@@ -142,6 +175,10 @@ static void setup_state(hfp_t *h, hfp_ctx_t *ctx, uint8_t mode)
     if ((mode & 4u) != 0u) {
         hfp_set_codecs(h, (uint8_t)(1u << HFP_CODEC_CVSD));
     }
+#if SOFTBR_WITH_CALL_OPTIONS
+    hfp_ag_set_options(h, (mode & 0x40u) != 0u, (mode & 0x20u) != 0u);
+    (void)hfp_hf_battery(h, 50u);
+#endif
     const uint8_t st = (uint8_t)((mode >> 3) % 6u);
     if (st == 0u) {
         return; /* disconnected */
@@ -150,7 +187,7 @@ static void setup_state(hfp_t *h, hfp_ctx_t *ctx, uint8_t mode)
         hfp_connected(h);
         return; /* RFCOMM up, before SLC */
     }
-    reach_slc(h);
+    reach_slc(h, (mode & 0x80u) != 0u);
     if (st == 2u) {
         return; /* SLC up */
     }
@@ -178,6 +215,53 @@ static void setup_state(hfp_t *h, hfp_ctx_t *ctx, uint8_t mode)
     (void)hfp_audio_connect(h);
 }
 
+/* What a peer may say, with a number of the fuzzer's: gets further than noise. */
+static const char *const kLines[] = {
+    "AT+BRSF=%d", "AT+BAC=%d", "AT+CIND=?", "AT+CMER=3,0,0,1", "AT+CHLD=?", "AT+CHLD=%d", "AT+CCWA=%d", "AT+CLCC",
+    "ATA", "AT+CHUP", "ATD%d;", "AT+BLDN", "AT+BCC", "AT+BCS=%d", "AT+VTS=%d", "AT+BVRA=%d", "AT+BIND=1,2", "AT+BIND=?",
+    "AT+BIND?", "AT+BIEV=2,%d", "AT+BIA=0,0,0,,1,%d", "AT+VGS=%d", "AT+CKPD=200", "OK", "ERROR", "RING",
+    "+CME ERROR: %d", "+BRSF: %d", "+CIND: 1,%d,1,0,5", "+CIEV: 1,%d", "+CIEV: 2,%d", "+CIEV: 3,%d", "+CIEV: 4,%d",
+    "+CIEV: 5,%d", "+CLIP: \"%d\",129", "+CCWA: \"%d\",129,1", "+BCS: %d", "+BSIR: %d", "+BVRA: %d", "+BIND: (1,2)",
+    "+BIND: 2,%d", "+VGS: %d",
+};
+
+static void feed_line(hfp_t *h, uint8_t which, int arg)
+{
+    char b[64];
+    const int n = snprintf(b, sizeof(b) - 1u, kLines[which % (sizeof(kLines) / sizeof(kLines[0]))], arg);
+    b[n] = '\r';
+    feed_exact(h, (const uint8_t *)b, (size_t)n + 1u);
+}
+
+/* The caller's functions for two calls, tones and the like */
+static void option(hfp_t *h, uint8_t what, uint8_t arg)
+{
+#if SOFTBR_WITH_CALL_OPTIONS
+    switch (what % 6u) {
+    case 0u:
+    case 1u:
+        (void)hfp_chld(h, (hfp_chld_t)(arg % 5u));
+        break;
+    case 2u:
+        (void)hfp_hf_dtmf(h, (char)arg);
+        break;
+    case 3u:
+        (void)hfp_voice_recognition(h, (arg & 1u) != 0u);
+        break;
+    case 4u:
+        (void)hfp_hf_battery(h, arg);
+        break;
+    default:
+        (void)hfp_ag_indicator(h, (hfp_ind_t)(arg % 5u), (uint8_t)(arg >> 4));
+        break;
+    }
+#else
+    (void)h;
+    (void)what;
+    (void)arg;
+#endif
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (!data || size < 1u) {
@@ -197,7 +281,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (!rd_u8(&rd, &op)) {
             break;
         }
-        switch (op % 10u) {
+        invariants(&h);
+        switch (op % 12u) {
         case 0u: {
             /* Short peer chunk (0..255 bytes) for arbitrary AT line splitting. */
             uint8_t len = 0u;
@@ -396,9 +481,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
             break;
         }
+        case 10u: {
+            uint8_t which = 0u, arg = 0u;
+            if (!rd_u8(&rd, &which) || !rd_u8(&rd, &arg)) {
+                return 0;
+            }
+            feed_line(&h, which, (int8_t)arg);
+            break;
+        }
+        case 11u: {
+            uint8_t what = 0u, arg = 0u;
+            if (!rd_u8(&rd, &what) || !rd_u8(&rd, &arg)) {
+                return 0;
+            }
+            option(&h, what, arg);
+            break;
+        }
         default:
             break;
         }
     }
+    invariants(&h);
     return 0;
 }

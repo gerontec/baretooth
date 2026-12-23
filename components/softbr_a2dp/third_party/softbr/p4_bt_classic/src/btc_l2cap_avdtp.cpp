@@ -1219,15 +1219,19 @@ static const SdpRecord kSdpSinkRecords[] = {
 
 /* Local change, voice: HFP 1.8 and HSP 1.2 records, each on its RFCOMM server channel (btc_l2cap_avdtp.h), with
  * Generic Audio as the second class. The AG side (HFP Audio Gateway, HSP Audio Gateway) or the HF side (HFP
- * Hands-Free, HSP Headset). SupportedFeatures as SDP has them (HFP 1.8 5.3), not as AT+BRSF: AG wide band speech
- * (bit 5); HF CLI, remote volume and wide band speech (bits 2, 4, 5). The AG's Network 1: it can reject a call. */
+ * Hands-Free, HSP Headset). SupportedFeatures as SDP has them (HFP 1.8 5.3), not as AT+BRSF: AG three-way calling
+ * (bit 0), voice recognition and ring tone when the caller has them (bits 2 and 3, sdp_put_record), wide band speech
+ * (bit 5); HF three-way calling, CLI, voice recognition, remote volume and wide band speech (bits 1 to 5). The AG's
+ * Network 1: it can reject a call. */
 #define VOICE_PROTO(ch) { 0x35, 0x0C, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, (ch) }
 static const uint8_t kHfpAgHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x11 };
 static const uint8_t kHfpAgClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1F, 0x19, 0x12, 0x03 };
 static const uint8_t kHfpAgProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_AG);
 static const uint8_t kHfpProfile[]    = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x1E, 0x09, 0x01, 0x08 };
 static const uint8_t kHfpAgNetwork[]  = { 0x08, 0x01 };
-static const uint8_t kHfpAgFeatures[] = { 0x09, 0x00, SOFTBR_WITH_MSBC != 0 ? 0x20 : 0x00 };
+static const uint8_t kHfpAgFeatures[] = { 0x09, 0x00,
+                                          (SOFTBR_WITH_MSBC != 0 ? 0x20 : 0x00) |
+                                              (SOFTBR_WITH_CALL_OPTIONS != 0 ? 0x01 : 0x00) };
 static const SdpAttr kHfpAgAttrs[] = {
     { 0x0000u, kHfpAgHandle, sizeof(kHfpAgHandle) },
     { 0x0001u, kHfpAgClasses, sizeof(kHfpAgClasses) },
@@ -1255,7 +1259,9 @@ static const uint16_t kHspAgUuids[] = { 0x1112u, 0x1203u, 0x0100u, 0x0003u, 0x10
 static const uint8_t kHfpHfHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x13 };
 static const uint8_t kHfpHfClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1E, 0x19, 0x12, 0x03 };
 static const uint8_t kHfpHfProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_HF);
-static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00, SOFTBR_WITH_MSBC != 0 ? 0x34 : 0x14 };
+static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00,
+                                          (SOFTBR_WITH_MSBC != 0 ? 0x34 : 0x14) |
+                                              (SOFTBR_WITH_CALL_OPTIONS != 0 ? 0x0A : 0x00) };
 static const SdpAttr kHfpHfAttrs[] = {
     { 0x0000u, kHfpHfHandle, sizeof(kHfpHfHandle) },
     { 0x0001u, kHfpHfClasses, sizeof(kHfpHfClasses) },
@@ -1474,8 +1480,9 @@ static bool sdp_id_wanted(const uint8_t *ids, uint16_t len, uint16_t id)
 }
 
 /* The attribute list of one record, with the attributes the request names: a sequence of IDs and values. Returns
- * its length; SDP_ANSWER_MAX is room for all of it. */
-static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t ids_len, uint8_t *out)
+ * its length; SDP_ANSWER_MAX is room for all of it. voice_flags: BTC_VOICE_AG_*. */
+static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t ids_len, uint8_t voice_flags,
+                               uint8_t *out)
 {
     uint16_t at = 2u;
     for (uint8_t i = 0; i < r.n_attrs; i++) {
@@ -1486,6 +1493,10 @@ static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t 
         out[at] = 0x09u;
         wr_be16(&out[at + 1u], a.id);
         memcpy(&out[at + 3u], a.value, a.len);
+        if (SOFTBR_WITH_CALL_OPTIONS != 0 && a.value == kHfpAgFeatures) {
+            out[at + 5u] |= (uint8_t)(((voice_flags & BTC_VOICE_AG_RECOGNITION) ? 0x04u : 0u) |
+                                      ((voice_flags & BTC_VOICE_AG_RING_TONE) ? 0x08u : 0u));
+        }
         at = (uint16_t)(at + 3u + a.len);
     }
     out[0] = 0x35u;
@@ -1659,7 +1670,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
             return;
         }
         uint8_t answer[SDP_ANSWER_MAX];
-        const uint16_t total = sdp_put_record(*rec, ids, ids_len, answer);
+        const uint16_t total = sdp_put_record(*rec, ids, ids_len, voice_recs(u), answer);
         sdp_send_attr_part(u, c, SDP_SERVICE_ATTR_RSP, tx_id, answer, total, rd_be16(&body[4]), &body[6u + used],
                            (uint16_t)(plen - 6u - used));
     } else if (pdu_id == SDP_SERVICE_SEARCH_ATTR_REQ) {
@@ -1677,7 +1688,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
         uint16_t total = 2u;
         for (size_t i = 0; i < n_recs; i++) {
             if (sdp_record_matches(recs[i], pattern, pattern_len)) {
-                total = (uint16_t)(total + sdp_put_record(recs[i], ids, ids_len, &answer[total]));
+                total = (uint16_t)(total + sdp_put_record(recs[i], ids, ids_len, voice_recs(u), &answer[total]));
             }
         }
         answer[0] = 0x35u;
@@ -3431,7 +3442,7 @@ extern "C" bool btc_upper_send_delay_report(btc_upper_t *u, uint16_t delay_100us
 extern "C" void btc_upper_set_voice(btc_upper_t *u, uint8_t records)
 {
     if (u) {
-        u->voice_recs = (uint8_t)(records & 0x0Fu);
+        u->voice_recs = (uint8_t)(records & 0x3Fu);
     }
 }
 

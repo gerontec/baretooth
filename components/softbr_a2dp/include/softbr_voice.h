@@ -57,6 +57,11 @@ typedef struct {
         int bclk, ws, dout;   /* I2S pins (SOFTBR_VOICE_OUT_I2S) */
     } i2s;
     uint32_t class_of_device; /* shown when discoverable, 0: by side (0x200404 headset, 0x5A020C phone) */
+    /* AG, both need SOFTBR_VOICE_CALL_OPTIONS. in_band_ring: the ring tone comes from us over the audio connection,
+     * which then starts with the ringing: the microphone callback plays it until the call is answered. assistant: we
+     * have voice recognition, and a headset may start it (SOFTBR_VOICE_EVT_ASSISTANT). */
+    bool in_band_ring;
+    bool assistant;
 } softbr_voice_config_t;
 
 #define SOFTBR_VOICE_CONFIG_DEFAULT() { \
@@ -70,7 +75,27 @@ typedef struct {
     .outputs = SOFTBR_VOICE_OUT_CB,     \
     .i2s = { -1, -1, -1 },              \
     .class_of_device = 0,               \
+    .in_band_ring = false,              \
+    .assistant = false,                 \
 }
+
+/* Two calls at a time, as phones have them: the call of SOFTBR_VOICE_EVT_CALL and another one next to it. What to do
+ * with them (softbr_voice_calls): */
+typedef enum {
+    SOFTBR_VOICE_CALLS_END_OTHER = 0, /* end the held call, or refuse the waiting one */
+    SOFTBR_VOICE_CALLS_END_CURRENT,   /* end the current call and take the other one */
+    SOFTBR_VOICE_CALLS_SWAP,          /* hold the current call and take the other one; with one call: hold it, or
+                                       * take it back */
+    SOFTBR_VOICE_CALLS_JOIN,          /* all of them together */
+} softbr_voice_calls_t;
+
+/* The phone's indicators a headset may show, and their highest values (the lowest is 0) */
+typedef enum {
+    SOFTBR_VOICE_IND_SERVICE = 0, /* 1: a network */
+    SOFTBR_VOICE_IND_SIGNAL,      /* 5 */
+    SOFTBR_VOICE_IND_ROAMING,     /* 1 */
+    SOFTBR_VOICE_IND_BATTERY,     /* 5: the phone's battery */
+} softbr_voice_indicator_t;
 
 typedef enum {
     SOFTBR_VOICE_EVT_LINK = 0,   /* value 1: the link is up (encrypted), 0: gone */
@@ -78,12 +103,21 @@ typedef enum {
     SOFTBR_VOICE_EVT_CODEC,      /* value: 1 CVSD, 2 mSBC, agreed for the next audio connection */
     SOFTBR_VOICE_EVT_AUDIO,      /* value: the codec of the audio connection that is up (1 CVSD, 2 mSBC), 0: down */
     SOFTBR_VOICE_EVT_CALL,       /* value: 0 none, 1 incoming, 2 dialing, 3 alerting, 4 active */
-    SOFTBR_VOICE_EVT_RING,       /* HF: the AG rings */
+    SOFTBR_VOICE_EVT_RING,       /* HF: the AG rings; value 1: its ring tone comes over the audio connection */
     SOFTBR_VOICE_EVT_CLIP,       /* HF: the caller's number (text) */
     SOFTBR_VOICE_EVT_DIAL,       /* AG: the HF dials (text, empty: the last number again) */
     SOFTBR_VOICE_EVT_BUTTON,     /* AG: an HSP headset pressed its button */
     SOFTBR_VOICE_EVT_SPEAKER,    /* value 0..15: the speaker gain the peer set */
     SOFTBR_VOICE_EVT_MIC,        /* value 0..15: the microphone gain */
+    /* With SOFTBR_VOICE_CALL_OPTIONS: */
+    SOFTBR_VOICE_EVT_OTHER_CALL, /* the call next to the current one. value: 0 none, 1 waiting (it rings), 2 held,
+                                  * 3 joined (AG only: a headset sees one call); text: its number when known */
+    SOFTBR_VOICE_EVT_CALLS,      /* AG: the headset asked for this (value: softbr_voice_calls_t). It is done as far as
+                                  * the headset is concerned; events for the calls follow */
+    SOFTBR_VOICE_EVT_TONE,       /* AG: the headset sends a tone (value: '0'..'9', '*', '#', 'A'..'D') */
+    SOFTBR_VOICE_EVT_ASSISTANT,  /* voice recognition began (value 1) or ended (0), by either side */
+    SOFTBR_VOICE_EVT_BATTERY,    /* AG: the headset's battery, value 0..100 */
+    SOFTBR_VOICE_EVT_INDICATOR,  /* HF: value: softbr_voice_indicator_t << 8 | its level */
 } softbr_voice_event_t;
 
 /* From the library's tasks; keep them short. text may be NULL. Connect, disconnect and set_scan return
@@ -100,6 +134,7 @@ typedef struct {
     uint8_t codec;            /* of the audio connection, 0 none */
     bool esco;
     uint8_t call;             /* as SOFTBR_VOICE_EVT_CALL */
+    uint8_t other_call;       /* as SOFTBR_VOICE_EVT_OTHER_CALL */
     uint8_t peer_addr[6];
     uint8_t local_addr[6];    /* ours (little-endian: [5] is the most significant byte) */
     uint32_t packets_rx, packets_lost, packets_tx, tx_dropped;
@@ -165,13 +200,29 @@ esp_err_t softbr_voice_disconnect(void);
 esp_err_t softbr_voice_audio(bool on);
 /* AG: an incoming call that rings until answered (number may be NULL), an outgoing one, answered, ended. HF: answer,
  * hang up or refuse. HS: softbr_voice_answer presses the button. softbr_voice_ring and softbr_voice_dial need
- * SOFTBR_VOICE_GATEWAY. */
+ * SOFTBR_VOICE_GATEWAY. With SOFTBR_VOICE_CALL_OPTIONS a second call may come or be dialled while one is active: a
+ * ringing one waits, a dialled one puts the first on hold, and answering takes the waiting one. */
 esp_err_t softbr_voice_ring(const char *number);
 esp_err_t softbr_voice_dial(void);
 esp_err_t softbr_voice_answer(void);
 esp_err_t softbr_voice_hangup(void);
+/* HF: ask the phone to call this number, NULL: the last one again (SOFTBR_VOICE_EVT_CALL when it does). Needs
+ * SOFTBR_VOICE_HANDS_FREE. */
+esp_err_t softbr_voice_dial_number(const char *number);
 /* Gains 0..15 (AG: told to the HF; HF: told to the AG). */
 esp_err_t softbr_voice_set_gains(uint8_t speaker, uint8_t mic);
+
+/* These need SOFTBR_VOICE_CALL_OPTIONS. They return before anything went out: what cannot be done now (a swap without
+ * calls) or what the peer refuses brings no event. ESP_ERR_NO_MEM: too much waits to be sent, try again. */
+esp_err_t softbr_voice_calls(softbr_voice_calls_t what);
+/* HF: tones ("0123456789*#ABCD", up to 16 at once) for the active call, one after the other. */
+esp_err_t softbr_voice_tones(const char *tones);
+/* Voice recognition on or off. HF: asks the phone, whose audio connection comes with it. */
+esp_err_t softbr_voice_assistant(bool on);
+/* HF: our battery for the phone's display; at any time, told again with every connection. */
+esp_err_t softbr_voice_set_battery(uint8_t percent);
+/* AG: an indicator the headset may show; at any time (at the start: service, full signal, full battery). */
+esp_err_t softbr_voice_set_indicator(softbr_voice_indicator_t which, uint8_t level);
 
 void softbr_voice_get_status(softbr_voice_status_t *out);
 

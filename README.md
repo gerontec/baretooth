@@ -202,7 +202,7 @@ PCM ring, media queue and encoder task. The full API is in
 ### For calls
 
 [`softbr_voice.h`](components/softbr_a2dp/include/softbr_voice.h) has the API (answer, hang up, dial, volumes, PCM in
-and out by callbacks), [`docs/voice.md`](docs/voice.md) how it works and what was measured, and
+and out by callbacks; a second call, touch tones, voice recognition and battery levels), [`docs/voice.md`](docs/voice.md) how it works and what was measured, and
 [`examples/voice_bench`](examples/voice_bench) is a complete program for both sides of a call.
 
 ### PlatformIO

@@ -39,22 +39,22 @@ target_setup() {
     case "$name" in
     rfcomm)
         defs="-DSBC_ENC_FIXED=1"
-        inc="-I$W/src -I$BTC/src -I$BTC/include"
+        inc="-I$W/src -I$BTC/src -I$BTC/include -I$BR"
         libsrc="$W/src/rfcomm.c"
         ;;
     hfp)
         defs="-DSBC_ENC_FIXED=1"
-        inc="-I$W/src -I$BTC/src -I$BTC/include"
+        inc="-I$W/src -I$BTC/src -I$BTC/include -I$BR"
         libsrc="$W/src/hfp.c"
         ;;
     voice_link)
         defs="-DSBC_ENC_FIXED=1"
-        inc="-I$W/src -I$BTC/src -I$BTC/include"
+        inc="-I$W/src -I$BTC/src -I$BTC/include -I$BR"
         libsrc="$W/src/voice_link.c $W/src/rfcomm.c $W/src/hfp.c"
         ;;
     voice_codec)
         defs="-DSBC_ENC_FIXED=1"
-        inc="-I$W/src -I$BTC/src -I$BTC/include"
+        inc="-I$W/src -I$BTC/src -I$BTC/include -I$BR"
         libsrc="$W/src/voice_codec.c"
         ;;
     air)
