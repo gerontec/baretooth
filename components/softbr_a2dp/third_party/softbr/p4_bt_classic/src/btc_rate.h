@@ -19,6 +19,13 @@
  * BTC_RATE_UP_WINDOWS windows, and down a step at once when a packet was lost or the load passes
  * BTC_RATE_DOWN_PCT; after a step down it stays for BTC_RATE_HOLD_WINDOWS windows.
  *
+ * Local change: a window is too slow for a stream that starts well above what the link carries. One step every two
+ * seconds let the queue overflow for 15 s (2026-12-23, an ESP32-C6 to headphones: 162 packets lost), and the backlog
+ * then kept the link busy and took the bitpool further down than it had to go. So the caller also reports each packet
+ * that leaves (btc_rate_sent) and how many wait (btc_rate_queue). When more sound waits than one absence of the
+ * speaker explains, the bitpool goes at once to what the link has just been carrying, less a margin that empties the
+ * queue, and stays there until the queue has emptied.
+ *
  * Plain data and functions: the stream task owns one btc_rate_t.
  */
 #pragma once
@@ -37,6 +44,12 @@ extern "C" {
 #define BTC_RATE_DOWN_PCT       95u
 #define BTC_RATE_UP_WINDOWS     3u
 #define BTC_RATE_HOLD_WINDOWS   10u
+/* Local change (btc_rate_queue) */
+#define BTC_RATE_CROWD_US       200000u  /* sound waiting that one absence of the speaker (60 to 120 ms) does not explain */
+#define BTC_RATE_DRAINED_US     50000u   /* the queue counts as empty again below this */
+#define BTC_RATE_MEASURE_US     400000u  /* the shortest time the link is measured over */
+#define BTC_RATE_METER_US       2000000u /* and the longest: older packets say little about the link now */
+#define BTC_RATE_CARRY_PCT      90u      /* of what the link carried, what the stream may take: the rest empties the queue */
 
 /* Frames per media packet for SBC frames of `frame_bytes`, and the 3-slot packets of `dh3_cap` bytes such a
  * media packet takes; the L2CAP payload (RTP header and all) stays within `mtu`. False: not even one frame fits. */
@@ -85,6 +98,10 @@ typedef struct {
     uint8_t  hold_windows; /* windows left in which no step up is taken */
     uint8_t  up_pct;       /* the loads that move the bitpool (btc_rate_set_limits) */
     uint8_t  down_pct;
+    /* Local change (btc_rate_queue) */
+    int64_t  meter_us;     /* the measurement's start; 0: none yet */
+    uint32_t meter_dh3;    /* 3-slot packets handed over since */
+    uint16_t drain_mark;   /* packets that waited when the bitpool went down; 0: not emptying the queue */
 } btc_rate_t;
 
 /* 3-slot packets per 1000 SBC frames at a bitpool: what the link has to carry, up to a constant factor. */
@@ -151,15 +168,84 @@ static inline void btc_rate_init(btc_rate_t *r, uint8_t start_bitpool, uint8_t m
     r->hold_windows = 0u;
     r->up_pct       = BTC_RATE_UP_PCT;
     r->down_pct     = BTC_RATE_DOWN_PCT;
+    r->meter_us     = 0;
+    r->meter_dh3    = 0u;
+    r->drain_mark   = 0u;
     r->bitpool      = (start_bitpool < r->min_bitpool) ? r->min_bitpool
                     : (start_bitpool > r->max_bitpool) ? r->max_bitpool : start_bitpool;
     r->bitpool      = btc_rate_top_of_step(r, r->bitpool);
+}
+
+/* Local change: a media packet of `len` bytes of SBC frames was handed to the controller. */
+static inline void btc_rate_sent(btc_rate_t *r, uint16_t len)
+{
+    r->meter_dh3 += (len + BTC_RATE_MEDIA_OVERHEAD + r->dh3_cap - 1u) / r->dh3_cap;
+}
+
+static inline void btc_rate_meter_restart(btc_rate_t *r, int64_t now_us)
+{
+    r->meter_us  = now_us;
+    r->meter_dh3 = 0u;
+}
+
+/* Local change: `queued` of the queue's `depth` media packets wait, of `frames` SBC frames of `frame_us` each. Called
+ * for every packet the stream makes; returns the bitpool for the next one. */
+static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t queued, uint16_t depth, uint8_t frames,
+                                     uint32_t frame_us)
+{
+    if (r->meter_us == 0) {
+        btc_rate_meter_restart(r, now_us);
+        return r->bitpool;
+    }
+    const uint32_t waiting_us = (uint32_t)queued * frames * frame_us;
+    const uint64_t span_us    = (uint64_t)(now_us - r->meter_us);
+    /* A short queue is nearly full before that much sound waits in it. */
+    const bool crowded = (waiting_us >= BTC_RATE_CROWD_US && 2u * queued >= depth) || queued + 2u >= depth;
+
+    if (r->drain_mark != 0u && waiting_us <= BTC_RATE_DRAINED_US) {
+        r->drain_mark = 0u;
+        btc_rate_meter_restart(r, now_us);
+        return r->bitpool;
+    }
+    if (span_us < BTC_RATE_MEASURE_US) {
+        return r->bitpool;
+    }
+    if (!crowded || (r->drain_mark != 0u && queued < r->drain_mark)) {
+        /* The link keeps up, or the queue is getting shorter. */
+        if (r->drain_mark != 0u) {
+            r->drain_mark = queued;
+        }
+        if (span_us >= BTC_RATE_METER_US || r->drain_mark != 0u) {
+            btc_rate_meter_restart(r, now_us);
+        }
+        return r->bitpool;
+    }
+    /* What the link carried, in btc_rate_load's unit: 3-slot packets per 1000 frames of the stream's time. */
+    const uint32_t carried = (uint32_t)((uint64_t)r->meter_dh3 * 1000u * frame_us / span_us);
+    const uint32_t limit   = carried * BTC_RATE_CARRY_PCT / 100u;
+    uint8_t bp = btc_rate_step_down(r, r->bitpool);
+    while (btc_rate_load(r, bp) > limit) {
+        const uint8_t next = btc_rate_step_down(r, bp);
+        if (next == bp) {
+            break;
+        }
+        bp = next;
+    }
+    r->bitpool      = bp;
+    r->up_windows   = 0u;
+    r->hold_windows = BTC_RATE_HOLD_WINDOWS;
+    r->drain_mark   = queued;
+    btc_rate_meter_restart(r, now_us);
+    return r->bitpool;
 }
 
 /* End of a window: decides the bitpool for the next one and returns it. `busy_pct`: share of the window in which
  * data was waiting in the controller; `lost`: media packets given up in it. */
 static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint32_t lost)
 {
+    if (r->drain_mark != 0u) {
+        return r->bitpool; /* local change: the backlog keeps the link busy; btc_rate_queue watches it */
+    }
     if (lost > 0u || busy_pct > r->down_pct) {
         r->bitpool      = btc_rate_step_down(r, r->bitpool);
         r->up_windows   = 0u;

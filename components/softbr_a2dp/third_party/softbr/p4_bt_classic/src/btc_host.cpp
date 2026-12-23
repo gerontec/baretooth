@@ -1702,7 +1702,7 @@ extern "C" void bt_classic_get_profile(uint32_t *enc_us, uint32_t *send_us, uint
 constexpr TickType_t kStreamProtoWait = pdMS_TO_TICKS(20) > 0 ? pdMS_TO_TICKS(20) : 1;
 
 /* Hands the waiting media packets on for as long as there is room for them. */
-static void send_waiting_media(BtcRuntime *rt, uint16_t spf)
+static void send_waiting_media(BtcRuntime *rt, uint16_t spf, btc_rate_t *rate)
 {
     BTC_PROF_START();
     for (const btc_media_pkt_t *p = btc_media_queue_front(rt->media_q); p != nullptr;
@@ -1712,6 +1712,7 @@ static void send_waiting_media(BtcRuntime *rt, uint16_t spf)
             break;
         }
         rt->status.tx_frames++;
+        btc_rate_sent(rate, p->len); /* local change */
         btc_media_queue_pop(rt->media_q);
     }
     s_media_waiting.store(rt->media_q->count, std::memory_order_relaxed);
@@ -1924,7 +1925,7 @@ static void stream_worker_task(void *arg)
         }
         size_t needed_pcm_frames = (size_t)frames_per_pkt * (size_t)spf;
 
-        send_waiting_media(rt, spf);
+        send_waiting_media(rt, spf, &rate);
 
         int64_t now_us = esp_timer_get_time();
         if (next_deadline_us == 0 || now_us - next_deadline_us > 60000) {
@@ -2060,7 +2061,10 @@ static void stream_worker_task(void *arg)
             if (rt->media_q->count > s_media_most.load(std::memory_order_relaxed)) {
                 s_media_most.store(rt->media_q->count, std::memory_order_relaxed);
             }
-            send_waiting_media(rt, spf);
+            send_waiting_media(rt, spf, &rate);
+            /* Local change: a link that falls behind takes the bitpool down before the queue overflows. */
+            (void)btc_rate_queue(&rate, esp_timer_get_time(), rt->media_q->count, BTC_MEDIA_QUEUE_DEPTH,
+                                 frames_per_pkt, (uint32_t)spf * 1000000u / srate);
         }
     }
 }

@@ -694,6 +694,118 @@ static int test_rate_follows_the_link(void)
     return 0;
 }
 
+/* Local change: the stream task's loop against a link that carries `dh3_per_s` 3-slot packets a second and is away for
+ * 90 ms of every 300 ms, as headphones that keep scanning are. `react` false: the bitpool moves at the two-second windows
+ * only, as before. */
+struct RateRun {
+    uint32_t lost = 0u;
+    uint32_t lost_after_10s = 0u;
+    uint32_t most_waiting = 0u;
+    uint8_t  settled = 0u;   /* bitpool at the end */
+    uint32_t moves = 0u;     /* changes of the bitpool */
+};
+
+static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t depth, uint32_t seconds,
+                        uint32_t later_dh3_per_s = 0u)
+{
+    static btc_media_queue_t q;
+    static uint8_t pkt[BTC_MEDIA_PKT_MAX];
+    sbc_params_t sbc = { SBC_FREQ_44100, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
+    const uint32_t frame_us = 128u * 1000000u / 44100u;
+    btc_media_queue_reset(&q);
+    btc_rate_t r;
+    btc_rate_init(&r, start, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+
+    RateRun out;
+    int64_t  next_pkt_us = 0, window_us = 0;
+    uint32_t in_flight = 0u;       /* 3-slot packets the controller holds, at most 8 */
+    double   served = 0.0;
+    uint32_t busy_ms = 0u, lost_seen = 0u;
+    for (uint32_t ms = 1u; ms <= seconds * 1000u; ms++) {
+        const int64_t now_us = (int64_t)ms * 1000;
+        const uint32_t rate = (later_dh3_per_s != 0u && ms > seconds * 500u) ? later_dh3_per_s : dh3_per_s;
+        const bool here = ms % 300u >= 90u;
+        busy_ms += in_flight ? 1u : 0u;
+        if (here && in_flight) {
+            served += rate / 0.7 / 1000.0;
+            while (served >= 1.0 && in_flight) {
+                served -= 1.0;
+                in_flight--;
+            }
+        }
+        const auto hand_over = [&] {
+            for (const btc_media_pkt_t *p = btc_media_queue_front(&q); p; p = btc_media_queue_front(&q)) {
+                const uint32_t n = (p->len + BTC_RATE_MEDIA_OVERHEAD + 167u) / 168u;
+                if (in_flight + n > 8u) {
+                    break;
+                }
+                in_flight += n;
+                btc_rate_sent(&r, p->len);
+                btc_media_queue_pop(&q);
+            }
+        };
+        hand_over();
+        if (now_us - window_us >= 2000000) {
+            const uint8_t before = r.bitpool;
+            btc_rate_end_window(&r, busy_ms * 1000u / 20u / 1000u, out.lost - lost_seen);
+            out.moves += r.bitpool != before;
+            window_us = now_us;
+            busy_ms   = 0u;
+            lost_seen = out.lost;
+        }
+        if (now_us < next_pkt_us) {
+            continue;
+        }
+        uint8_t k = 1u, m = 1u;
+        const uint16_t fb = joint_stereo_frame_bytes(&sbc, r.bitpool);
+        btc_rate_packing(fb, 168u, 668u, &k, &m);
+        next_pkt_us += (int64_t)k * frame_us;
+        if (q.count == depth) { /* a queue shorter than the array: what btc_media_queue_push does when it is full */
+            btc_media_queue_pop(&q);
+            out.lost++;
+            out.lost_after_10s += ms > 10000u;
+        }
+        btc_media_queue_push(&q, pkt, (uint16_t)(k * fb), k);
+        hand_over();
+        out.most_waiting = q.count > out.most_waiting ? q.count : out.most_waiting;
+        if (react) {
+            const uint8_t before = r.bitpool;
+            btc_rate_queue(&r, now_us, q.count, depth, k, frame_us);
+            out.moves += r.bitpool != before;
+        }
+    }
+    out.settled = r.bitpool;
+    return out;
+}
+
+static int test_rate_on_a_link_that_falls_behind(void)
+{
+    sbc_params_t sbc = { SBC_FREQ_44100, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
+    btc_rate_t r;
+    btc_rate_init(&r, 10u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+
+    printf("  3-slot packets/s   windows only: lost, bitpool   with the queue watched: lost, bitpool, moves, most waiting\n");
+    for (uint32_t c = 90u; c <= 240u; c += 10u) {
+        const RateRun was = run_rate(c, 35u, false, 32u, 60u);
+        const RateRun now = run_rate(c, 35u, true, 32u, 60u);
+        printf("  %16u   %18u, %7u   %28u, %7u, %5u, %12u\n", (unsigned)c, (unsigned)was.lost, was.settled,
+               (unsigned)now.lost, now.settled, (unsigned)now.moves, (unsigned)now.most_waiting);
+        CHECK(now.lost <= was.lost, "watching the queue never loses more");
+        CHECK(now.lost_after_10s == 0u, "nothing is lost once the stream has settled");
+        CHECK(now.lost == 0u, "the bitpool comes down before the queue is full");
+        CHECK(now.settled >= btc_rate_step_down(&r, was.settled), "and the sound is at most one step below before");
+        CHECK(btc_rate_load(&r, now.settled) * 34453u / 100000u <= c, "the link carries what the bitpool asks for");
+    }
+    /* A short queue (the low memory setting) and a link that gets worse while playing. */
+    for (uint32_t c = 120u; c <= 240u; c += 20u) {
+        const RateRun low = run_rate(c, 35u, true, 12u, 60u);
+        CHECK(low.lost_after_10s == 0u, "a short queue settles too");
+        const RateRun worse = run_rate(230u, 35u, true, 32u, 60u, c);
+        CHECK(worse.lost == 0u, "a link that gets worse in the middle loses nothing");
+    }
+    return 0;
+}
+
 /* =========================================================================
  * 5. L2CAP + SDP + AVDTP 1.3 + RTP SBC Media + AVRCP Test
  * ========================================================================= */
@@ -3340,6 +3452,7 @@ int main(void)
     if (test_lmp_voice_review() != 0) return 1; /* local change, fix-voice */
     if (test_media_queue_bridges_a_gap() != 0) return 1;
     if (test_rate_follows_the_link() != 0) return 1;
+    if (test_rate_on_a_link_that_falls_behind() != 0) return 1;
     if (test_l2cap_avdtp_avrcp() != 0) return 1;
     if (test_upper_keeps_a_trace_of_the_l2cap_frames() != 0) return 1;
     if (test_upper_refused_audio_channel_is_asked_for_again() != 0) return 1;
