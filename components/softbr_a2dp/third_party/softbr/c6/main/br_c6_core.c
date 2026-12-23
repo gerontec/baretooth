@@ -1446,6 +1446,10 @@ static bool classify_h2c(const uint8_t *h4, uint16_t len, br_h2c_kind_t *out_kin
 	case BR_HCI_OP_CREATE_CONN_CANCEL:
 	case BR_HCI_OP_WRITE_SCAN_ENABLE:
 	case BR_HCI_OP_WRITE_COD: /* local change: the class of device a scanning board shows (br_slave.c) */
+#if SOFTBR_WITH_EIR
+	case BR_HCI_OP_WRITE_INQUIRY_MODE:
+	case BR_HCI_OP_WRITE_EIR:
+#endif
 		*out_kind = BR_H2C_TAKE;
 		return true;
 	default:
@@ -1850,11 +1854,12 @@ size_t br_c6_peripheral_text(char *out, size_t size)
 	}
 	br_c6_radio_get_stats(&r);
 	const int n = snprintf(out, size,
-			"inquiry heard %lu answered %lu | page heard %lu answered %lu late %lu fhs %lu links %lu | exchanges %lu "
+			"inquiry heard %lu answered %lu (names %lu, refused %lu) | page heard %lu answered %lu late %lu fhs %lu links %lu | exchanges %lu "
 			"heard %lu (3-slot %lu) replies %lu (3-slot %lu, data %lu, late %lu, skipped %lu) lost %lu dt %ld..%ld "
 			"switches %lu build %lu us | radio: armed %lu moved %lu early %lu late %lu refused %lu no end %lu long %lu "
 			"isr max %lu/%lu/%lu us | items refused %lu late %lu overrun %lu, no slot %lu, linked %lu",
-			(unsigned long)d.inq_heard, (unsigned long)d.inq_answered, (unsigned long)d.ids_heard,
+			(unsigned long)d.inq_heard, (unsigned long)d.inq_answered, (unsigned long)d.eir_sent,
+			(unsigned long)d.eir_refused, (unsigned long)d.ids_heard,
 			(unsigned long)d.ids_answered, (unsigned long)d.answers_late, (unsigned long)d.fhs_heard,
 			(unsigned long)d.links, (unsigned long)d.exchanges, (unsigned long)d.heard, (unsigned long)d.heard_3slot,
 			(unsigned long)d.replies, (unsigned long)d.replies_3slot, (unsigned long)d.replies_data,

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <deque>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "br_crypto.h"
 #include "br_proto.h"
 #include "btc_bonds.h"
+#include "btc_eir.h"
 #include "btc_l2cap_avdtp.h"
 #include "btc_lmp.h"
 #include "btc_media_queue.h"
@@ -1512,6 +1514,52 @@ static int test_sdp_server_answers_within_the_limits_of_the_request(void)
         rsp = sdp_ask(m, cid, 0x0070u, 0x06u, { 0x35, 0x09, 0x19 });
         CHECK(rsp == std::vector<uint8_t>({ 0x01, 0x00, 0x07, 0x00, 0x02, 0x00, 0x03 }), "a cut request: error 0x0003");
     }
+    return 0;
+}
+
+/* Local change: the extended inquiry response (btc_eir.h) */
+static int test_eir(void)
+{
+    uint8_t   e[BTC_EIR_MAX];
+    btc_eir_t r;
+    const uint16_t sink[] = {0x110B, 0x110E, 0x110C};
+    size_t n = btc_eir_build(e, "Box", sink, 3);
+    const uint8_t want[] = {0x07, 0x03, 0x0B, 0x11, 0x0E, 0x11, 0x0C, 0x11, 0x04, 0x09, 'B', 'o', 'x'};
+    CHECK(n == sizeof(want) && memcmp(e, want, sizeof(want)) == 0 && e[n] == 0u && e[BTC_EIR_MAX - 1u] == 0u,
+          "EIR: services, then the name, then zeros");
+    btc_eir_parse(e, sizeof(e), &r);
+    CHECK(strcmp(r.name, "Box") == 0 && r.name_full && r.services == BTC_EIR_SVC_AUDIO_SINK, "EIR: read back");
+
+    const uint16_t all[] = {0x110A, 0x1108, 0x111F, 0x1234};
+    std::string longname(80, 'x');
+    n = btc_eir_build(e, longname.c_str(), all, 4);
+    btc_eir_parse(e, sizeof(e), &r);
+    CHECK(n == 10u + 2u + 63u && strlen(r.name) == 63u && !r.name_full &&
+          r.services == (BTC_EIR_SVC_AUDIO_SOURCE | BTC_EIR_SVC_HEADSET | BTC_EIR_SVC_GATEWAY),
+          "EIR: a long name goes as a shortened one");
+    /* 62 bytes and a character of 3: cut before it, not in it */
+    std::string utf(62, 'a');
+    utf += "\xE2\x99\xAB";
+    (void)btc_eir_build(e, utf.c_str(), nullptr, 0);
+    btc_eir_parse(e, sizeof(e), &r);
+    CHECK(strlen(r.name) == 62u && !r.name_full, "EIR: no half characters");
+    CHECK(btc_eir_build(e, "", nullptr, 0) == 0u, "EIR: nothing to say");
+
+    /* from others: the whole name wins over the short one in either order; other types, odd lengths, an early end */
+    const uint8_t a[] = {0x03, 0x08, 'S', 'p', 0x02, 0x0A, 0x04, 0x04, 0x09, 'S', 'p', 'k', 0x03, 0x02, 0x0B, 0x11, 0x00, 0x03, 0x03, 0x0A, 0x11};
+    btc_eir_parse(a, sizeof(a), &r);
+    CHECK(strcmp(r.name, "Spk") == 0 && r.name_full && r.services == BTC_EIR_SVC_AUDIO_SINK, "EIR: a zero length ends it");
+    const uint8_t b[] = {0x04, 0x09, 'S', 'p', 'k', 0x03, 0x08, 'S', 'p'};
+    btc_eir_parse(b, sizeof(b), &r);
+    CHECK(strcmp(r.name, "Spk") == 0 && r.name_full, "EIR: the short name does not replace the whole one");
+    const uint8_t c[] = {0x04, 0x03, 0x0B, 0x11, 0x0A, 0x09, 0x09, 'S', 'p'};
+    btc_eir_parse(c, sizeof(c), &r);
+    CHECK(r.name[0] == '\0' && r.services == BTC_EIR_SVC_AUDIO_SINK, "EIR: half a UUID and a cut structure are left out");
+    btc_eir_parse(c, 0u, &r);
+    CHECK(r.name[0] == '\0' && r.services == 0u && !r.name_full, "EIR: empty");
+    const uint8_t d[] = {0x01, 0x09, 0x05, 0x09, 'A', 0x00, 'B', 'C'};
+    btc_eir_parse(d, sizeof(d), &r);
+    CHECK(strcmp(r.name, "A") == 0, "EIR: a name ends at a zero byte");
     return 0;
 }
 
@@ -3601,6 +3649,7 @@ int main(void)
     if (test_upper_refused_audio_channel_is_asked_for_again() != 0) return 1;
     if (test_sdp_server_answers_within_the_limits_of_the_request() != 0) return 1;
     if (test_bonds_remember_several_devices() != 0) return 1;
+    if (test_eir() != 0) return 1; /* local change */
     std::printf("ALL PASS\n");
     return 0;
 }

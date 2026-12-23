@@ -53,6 +53,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [36. Centred page subtrain ordering around CLKE[16:12]](#36-centred-page-subtrain-ordering-around-clke1612)
   - [37. C3/S3 multi-pair radio pool (CONFIG_SOFTBR_RW_POOL_PAIRS)](#37-c3s3-multi-pair-radio-pool-config_softbr_rw_pool_pairs)
   - [38. Peripheral ID-window early end at length byte and slot-grid fallback](#38-peripheral-id-window-early-end-at-length-byte-and-slot-grid-fallback)
+  - [60. A search that finds a device in a tenth of the time](#60-a-search-that-finds-a-device-in-a-tenth-of-the-time)
 - [Memory and build](#memory-and-build)
   - [39. Generated flash-resident lookup tables (BR_CONST_TABLES, gen_br_tables.c)](#39-generated-flash-resident-lookup-tables-br_const_tables-gen_br_tablesc)
   - [40. IRAM placement of hot radio code, interrupts, and earlier C3 linker-fragment trial](#40-iram-placement-of-hot-radio-code-interrupts-and-earlier-c3-linker-fragment-trial)
@@ -447,6 +448,20 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Status**: in use
 
 ---
+
+### 60. A search that finds a device in a tenth of the time
+- **Chips**: all
+- **Cost before**: A device was found after 1 s on average in the simulator, and some never (`docs/hardware-hacks.md` 108).
+  Then each device's name cost a connection of about a second.
+- **What was done**: The 32 inquiry frequencies in an order that suits radios with one ID in 2.5 ms; the first ID is
+  answered at once by the searched board (a random wait first, as Bluetooth 1.1 had it, doubled the time); names from the
+  extended inquiry response, so `softbr_a2dp_scan` connects only to devices that sent none.
+- **Effect**: found after 0.07 s (C6) and 0.33 s (C3 as the searched one) on average, with the name.
+- **Evidence**: **simulator** (`sim_duplex --search`), **hardware measured** for the names (`docs/hardware-hacks.md` 109).
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` (`inq_place`),
+  `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_scan_done`),
+  `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_eir.h`
+- **Status**: in use
 
 ## Memory and build
 

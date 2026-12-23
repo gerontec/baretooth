@@ -204,6 +204,13 @@ void br_engine_reset(br_engine_t *e)
 #if SOFTBR_WITH_INCOMING
 	e->sl.scan_enable = 0u;
 #endif
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	e->inq_mode = 0u; /* local change: the default after HCI_Reset, as no response of ours is */
+	e->eir_wait = false;
+#endif
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_INCOMING
+	e->eir_len = 0u;
+#endif
 	e->is_slave       = false;
 	e->shadow_active = false; /* local change */
 	e->ahead_active  = false;
@@ -386,6 +393,9 @@ void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_dis
 	e->state                = BR_STATE_IDLE;
 	e->is_slave             = false;
 	e->pair_in_flight       = false;
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	e->eir_wait             = false; /* local change */
+#endif
 	e->arq_waiting_ack      = false;
 	e->lmp_head = e->lmp_tail = e->lmp_count = 0;
 	e->acl_head = e->acl_tail = e->acl_count = 0;
@@ -1359,6 +1369,17 @@ static bool rs_due(const br_engine_t *e, uint32_t tx_clk)
 }
 #endif /* SOFTBR_WITH_ROLE_SWITCH */
 
+/* Local change 2026-12-24: which of the 32 inquiry frequencies the n-th ID of a search goes out on, 0..15 train A and
+ * 16..31 train B. All of them in turn, 80 ms a round, and one left out after every 38 IDs. The device that scans moves
+ * on by one every 1.28 s, as we do, so it stays at the same place of this list for the whole search and listens for
+ * 11.25 ms every 1.28 s (or 2.56 s) there: an order that repeats in step with that never reaches some places. The one
+ * before (8 frequencies for 0.64 s, then the next 8) reached 28 % of such devices however long the search was, and 50 %
+ * of those that scan interlaced; this one 92 % and 100 % in 10 s (docs/hardware-hacks.md). */
+static inline uint8_t inq_place(uint16_t n)
+{
+	return (uint8_t)((n + n / 38u) & 31u);
+}
+
 static void schedule_step(br_engine_t *e);
 
 bool br_i_acl_work(const br_engine_t *e)
@@ -1379,6 +1400,31 @@ void br_i_schedule_next_step(br_engine_t *e)
 		br_sco_fill_after_acl(e); /* local change, voice: the instance that waited for the ACL's turn */
 	}
 }
+
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+static void eir_end(br_engine_t *e, const uint8_t *data, uint8_t len);
+
+/* Local change: "the device should try to receive the extended inquiry response packet 1250 us after the start of the
+ * FHS packet" (Vol 2 Part B 8.4.2), on the channel of the FHS: the window for it at clk. Up to 3 slots long, on a radio
+ * that can take them with this access code (sync_word). */
+static bool eir_window(br_engine_t *e, uint32_t clk)
+{
+	if (e->ops.schedule_rx == NULL) {
+		return false;
+	}
+	br_radio_rx_req_t rx;
+	memset(&rx, 0, sizeof(rx));
+	rx.anchor_us       = clk_to_us(e, clk);
+	rx.rx_sync_win_us  = 80u;
+	rx.max_duration_us = BR_EIR_WIN_US;
+	rx.chan_1mhz       = br_hop_train_chan_rx(e->inq_ulap, e->inq_last_x);
+	rx.access_addr     = (uint32_t)(e->inq_sw & 0xFFFFFFFFULL);
+	rx.sync_word       = e->inq_sw;
+	rx.max_len         = BR_RX_LEN_3SLOT;
+	rx.slot_tag        = TAG_MAKE(PHASE_INQ_EIR, clk);
+	return e->ops.schedule_rx(e->ops.ctx, &rx) == 0;
+}
+#endif
 
 static void schedule_step(br_engine_t *e)
 {
@@ -1408,6 +1454,11 @@ static void schedule_step(br_engine_t *e)
 	sync_clk_to_now(e, now);
 	e->build_class = 0u;
 
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	if (e->eir_wait) {
+		eir_end(e, NULL, 0u); /* not heard, or not good */
+	}
+#endif
 	if (SOFTBR_WITH_SCAN != 0 && e->state == BR_STATE_INQUIRY) {
 		if ((int32_t)(now - e->inq_end_us) >= 0 ||
 		    (e->inq_max_rsp > 0u && e->inq_rsp_cnt >= e->inq_max_rsp)) {
@@ -1416,19 +1467,13 @@ static void schedule_step(br_engine_t *e)
 			br_i_send_hci_evt(e, BR_HCI_EVT_INQUIRY_COMPLETE, &status, 1u);
 			return;
 		}
-		if ((int32_t)(now - e->inq_subtrain_switch_us) >= 0) {
-			e->inq_subtrain = (uint8_t)((e->inq_subtrain + 1u) & 0x03u);
-			e->inq_idx8     = 0u;
-			e->inq_subtrain_switch_us = now + 640000u; /* 0.64 s per 8-ch subtrain */
-		}
-
 		uint32_t tx_clk = pick_next_master_clk(e, e->next_sched_clk);
 		uint32_t tx_us  = clk_to_us(e, tx_clk);
 		uint32_t rx_us  = tx_us + BR_SLOT_US;
 
-		br_train_t train = (e->inq_subtrain < 2u) ? BR_TRAIN_A : BR_TRAIN_B;
-		uint8_t idx16    = (uint8_t)(((e->inq_subtrain & 1u) * 8u) + (e->inq_idx8 & 7u));
-		e->inq_idx8      = (uint8_t)((e->inq_idx8 + 1u) & 7u);
+		const uint8_t place = inq_place(e->inq_ids++);
+		br_train_t train = (place < 16u) ? BR_TRAIN_A : BR_TRAIN_B;
+		uint8_t idx16    = (uint8_t)(place & 0x0Fu);
 
 		uint8_t x_tx = 0;
 		uint8_t ch_tx = br_hop_train_chan_tx(e->inq_ulap, tx_clk, train, idx16, &x_tx);
@@ -1451,6 +1496,12 @@ static void schedule_step(br_engine_t *e)
 
 		e->next_sched_clk = (tx_clk + 4u) & 0x0FFFFFFFu;
 		queue_pair(e, &tx, &rx);
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+		/* Local change: before anyone has answered, on a radio that could not queue it then. It ends before the next ID
+		 * when nothing comes, so nothing waits for it unless an FHS asks to (eir_listen). */
+		const uint32_t eir_clk = (tx_clk + 6u) & 0x0FFFFFFFu;
+		e->eir_queued = (e->eir_ahead && e->pair_in_flight && eir_window(e, eir_clk)) ? TAG_MAKE(PHASE_INQ_EIR, eir_clk) : 0u;
+#endif
 		return;
 	}
 
@@ -1933,29 +1984,52 @@ void br_engine_on_tx_done(br_engine_t *e, uint32_t slot_tag, bool skipped)
 	}
 }
 
-static void handle_inquiry_fhs(br_engine_t *e, uint32_t rx_clk, const br_fhs_t *fhs, int8_t rssi)
+static inq_seen_t *inq_seen_find(br_engine_t *e, const uint8_t bd[6])
 {
-	uint8_t bd[6];
-	br_parts_to_bdaddr(fhs->lap, fhs->uap, fhs->nap, bd);
-
-	/* Deduplicate within current Inquiry window unless EIR needed */
 	for (uint8_t i = 0; i < BR_MAX_INQ_CACHE; i++) {
 		if (e->inq_seen[i].used && memcmp(e->inq_seen[i].bd_addr, bd, 6) == 0) {
-			return;
+			return &e->inq_seen[i];
 		}
 	}
+	return NULL;
+}
+
+static inq_seen_t *inq_seen_add(br_engine_t *e, const uint8_t bd[6])
+{
 	for (uint8_t i = 0; i < BR_MAX_INQ_CACHE; i++) {
 		if (!e->inq_seen[i].used) {
 			e->inq_seen[i].used = true;
+			e->inq_seen[i].eir  = false;
 			memcpy(e->inq_seen[i].bd_addr, bd, 6);
-			break;
+			return &e->inq_seen[i];
 		}
 	}
+	return NULL;
+}
 
+/* Local change: ext: as an Extended_Inquiry_Result, with len bytes of the device's data (none: all zeros) */
+static void inq_report(br_engine_t *e, uint32_t rx_clk, const br_fhs_t *fhs, int8_t rssi, bool ext,
+		const uint8_t *data, uint8_t len)
+{
+	uint8_t bd[6];
+	br_parts_to_bdaddr(fhs->lap, fhs->uap, fhs->nap, bd);
 	uint16_t clk_off = (uint16_t)((fhs->clk27_2 - (rx_clk >> 2)) & 0x7FFFu);
 
 	/* Emit Inquiry_Result_with_RSSI (0x22, 15 bytes) */
+#if SOFTBR_WITH_EIR
+	uint8_t p[15u + BR_EIR_DATA];
+	if (ext) {
+		memset(&p[15], 0, BR_EIR_DATA);
+		if (len > 0u) {
+			memcpy(&p[15], data, len);
+		}
+	}
+#else
 	uint8_t p[15];
+	(void)ext;
+	(void)data;
+	(void)len;
+#endif
 	p[0] = 1u;
 	memcpy(&p[1], bd, 6);
 	p[7]  = fhs->sr;
@@ -1966,7 +2040,99 @@ static void handle_inquiry_fhs(br_engine_t *e, uint32_t rx_clk, const br_fhs_t *
 	p[12] = (uint8_t)(clk_off & 0xFFu);
 	p[13] = (uint8_t)((clk_off >> 8) & 0xFFu);
 	p[14] = (uint8_t)rssi;
-	br_i_send_hci_evt(e, BR_HCI_EVT_INQUIRY_RESULT_RSSI, p, sizeof(p));
+#if SOFTBR_WITH_EIR
+	if (ext) {
+		br_i_send_hci_evt(e, BR_HCI_EVT_EXT_INQUIRY_RESULT, p, (uint8_t)sizeof(p));
+		return;
+	}
+#endif
+	br_i_send_hci_evt(e, BR_HCI_EVT_INQUIRY_RESULT_RSSI, p, 15u);
+}
+
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+/* Local change: the response to the FHS of fhs_clk is waited for: in the window queued with the ID, or in one queued now.
+ * False: no window (too late, or the radio is busy). */
+static bool eir_listen(br_engine_t *e, uint32_t fhs_clk)
+{
+	const uint32_t clk = (fhs_clk + 4u) & 0x0FFFFFFFu, tag = TAG_MAKE(PHASE_INQ_EIR, clk);
+	if (e->eir_queued != tag && !eir_window(e, clk)) {
+		e->eir_ahead = true; /* it answers again, after its backoff */
+		return false;
+	}
+	e->pair_in_flight   = true;
+	e->pair_rx_tag      = tag;
+	e->pair_tx_skipped  = false;
+	e->pair_deadline_us = clk_to_us(e, clk) + BR_EIR_WIN_US + BR_PAIR_GUARD_US;
+	conn_timer(e, e->pair_deadline_us - br_i_now(e));
+	return true;
+}
+
+/* The wait for one is over. A device is reported once without its data at most, and again when they come after all. */
+static void eir_end(br_engine_t *e, const uint8_t *data, uint8_t len)
+{
+	e->eir_wait = false;
+	uint8_t bd[6];
+	br_parts_to_bdaddr(e->eir_fhs.lap, e->eir_fhs.uap, e->eir_fhs.nap, bd);
+	inq_seen_t *seen = inq_seen_find(e, bd);
+	if (seen != NULL && data == NULL) {
+		return;
+	}
+	if (seen == NULL) {
+		seen = inq_seen_add(e, bd);
+		e->inq_rsp_cnt++;
+	}
+	if (seen != NULL) {
+		seen->eir = data != NULL;
+	}
+	inq_report(e, e->eir_clk, &e->eir_fhs, e->eir_rssi, true, data, len);
+}
+
+static void eir_heard(br_engine_t *e, const br_radio_rx_ind_t *ind)
+{
+	br_rx_decoded_t dec;
+	if (!e->eir_wait || !ind->sync_matched ||
+	    !br_air_extract_rx(e->inq_sw, BR_DCI_UAP, e->eir_seed, false, NULL, NULL, ind, &dec) || !dec.crc_ok ||
+	    !br_pkt_has_crc(dec.hdr.type) || dec.hdr.type == BR_PKT_FHS || dec.hdr.lt_addr != 0u) {
+		return; /* schedule_step reports the device without it */
+	}
+	uint8_t llid = 0, flow = 0, hb = 0;
+	uint16_t plen = 0;
+	if (!br_acl_hdr_unpack(br_pkt_is_multislot(dec.hdr.type), dec.body, dec.body_len, &llid, &flow, &plen, &hb) ||
+	    llid != BR_LLID_L2CAP_START || plen > BR_EIR_DATA || (uint32_t)hb + plen > dec.body_len) {
+		return;
+	}
+	e->stats.rx_hec_ok++;
+	e->stats.rx_crc_ok++;
+	eir_end(e, &dec.body[hb], (uint8_t)plen);
+}
+#endif
+
+static void handle_inquiry_fhs(br_engine_t *e, uint32_t rx_clk, const br_fhs_t *fhs, int8_t rssi, uint8_t seed)
+{
+	uint8_t bd[6];
+	br_parts_to_bdaddr(fhs->lap, fhs->uap, fhs->nap, bd);
+	const inq_seen_t *seen = inq_seen_find(e, bd);
+	bool ext = false;
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	if (e->inq_mode == 2u && fhs->eir && (seen == NULL || !seen->eir)) {
+		ext = true;
+		if (eir_listen(e, rx_clk)) {
+			e->eir_wait = true;
+			e->eir_fhs  = *fhs;
+			e->eir_rssi = rssi;
+			e->eir_clk  = rx_clk;
+			e->eir_seed = seed;
+			return;
+		}
+	}
+#else
+	(void)seed;
+#endif
+	if (seen != NULL) {
+		return;
+	}
+	(void)inq_seen_add(e, bd);
+	inq_report(e, rx_clk, fhs, rssi, ext, NULL, 0u);
 	e->inq_rsp_cnt++;
 }
 
@@ -2386,8 +2552,12 @@ void br_engine_on_rx_done(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_i
 			e->stats.rx_crc_ok++;
 			br_fhs_t fhs;
 			br_fhs_unpack(dec.body, &fhs);
-			handle_inquiry_fhs(e, rx_clk, &fhs, ind->rssi_dbm);
+			handle_inquiry_fhs(e, rx_clk, &fhs, ind->rssi_dbm, dec.whiten_seed_used);
 		}
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	} else if (phase == PHASE_INQ_EIR && e->state == BR_STATE_INQUIRY) {
+		eir_heard(e, ind);
+#endif
 	} else if (phase == PHASE_PAGE && e->state == BR_STATE_PAGE && ind->sync_matched) {
 		(void)page_id_answer(e, rx_clk, e->page_last_xp, e->page_last_pos, ind);
 	} else if (phase == PHASE_PAGE_RSP && e->state == BR_STATE_PAGE_MASTER_RSP && ind->sync_matched) {
@@ -3066,11 +3236,19 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 		e->inq_end_us             = now + (uint32_t)inq_len * 1280000u;
 		e->inq_max_rsp            = param[4];
 		e->inq_rsp_cnt            = 0u;
-		e->inq_subtrain           = 0u;
-		e->inq_idx8               = 0u;
-		e->inq_subtrain_switch_us = now + 640000u;
+		e->inq_ids                = 0u;
 		e->next_sched_clk         = 0u;
 		memset(e->inq_seen, 0, sizeof(e->inq_seen));
+#if SOFTBR_WITH_EIR
+		br_radio_caps_t caps;
+		memset(&caps, 0, sizeof(caps));
+		if (e->ops.radio_caps) {
+			e->ops.radio_caps(e->ops.ctx, &caps);
+		}
+		e->eir_wait   = false;
+		e->eir_queued = 0u;
+		e->eir_ahead  = e->inq_mode == 2u && caps.sched_lead_us > BR_EIR_LEAD_US;
+#endif
 
 		e->state = BR_STATE_INQUIRY;
 		if (e->ops.set_gauss_bt05) {
@@ -3168,6 +3346,21 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 		send_cmd_complete(e, opcode, (plen >= 3u) ? 0x00u : 0x12u, NULL, 0u);
 		return true;
 	}
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	case BR_HCI_OP_WRITE_INQUIRY_MODE: {
+		const bool ok = plen >= 1u && param[0] <= 2u;
+		if (ok) {
+			e->inq_mode = param[0];
+		}
+		send_cmd_complete(e, opcode, ok ? 0x00u : 0x12u, NULL, 0u);
+		return true;
+	}
+#endif
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_INCOMING
+	case BR_HCI_OP_WRITE_EIR:
+		send_cmd_complete(e, opcode, br_slave_set_eir(e, param, plen), NULL, 0u);
+		return true;
+#endif
 	default:
 		return false;
 	}

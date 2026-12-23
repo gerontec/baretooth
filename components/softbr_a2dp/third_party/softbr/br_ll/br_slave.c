@@ -217,7 +217,6 @@ static void sl_inq_backoff(br_engine_t *e)
 	}
 	const uint32_t slots = ((uint32_t)r[0] | ((uint32_t)r[1] << 8)) % SL_INQ_BACKOFF;
 	s->inq_waiting = true;
-	s->inq_waited  = false;
 	s->inq_wait_us = br_i_now(e) + slots * BR_SLOT_US;
 }
 
@@ -228,7 +227,6 @@ static void sl_scan_arm(br_engine_t *e)
 	const uint32_t now = br_i_now(e);
 	if (s->inq_waiting && (int32_t)(now - s->inq_wait_us) >= 0) {
 		s->inq_waiting = false;
-		s->inq_waited  = true;
 	}
 	if (s->grid && (int32_t)(now - s->grid_end_us) >= 0) {
 		s->grid = false;
@@ -249,7 +247,13 @@ static void sl_scan_arm(br_engine_t *e)
 
 	uint32_t start = now + sl_lead(e, false);
 	const int32_t busy = (int32_t)(s->busy_until_us - start);
-	if (s->pend_tag != 0u && busy > 0 && busy < 20000) {
+#if SOFTBR_WITH_EIR
+	const bool answering = s->pend_tag != 0u || s->eir_out;
+	s->eir_out = s->eir_out && busy > 0 && busy < 20000;
+#else
+	const bool answering = s->pend_tag != 0u;
+#endif
+	if (answering && busy > 0 && busy < 20000) {
 		start = s->busy_until_us; /* our answer to the last ID is still on the air */
 	}
 	uint32_t win   = SL_SCAN_WIN_US;
@@ -285,6 +289,9 @@ static void sl_scan_arm(br_engine_t *e)
 		fhs.class_of_device = e->cod;
 		fhs.lt_addr         = 0u;
 		fhs.clk27_2         = (sl_clkn(start + SL_ANSWER_US) >> 2) & 0x03FFFFFFu;
+#if SOFTBR_WITH_EIR
+		fhs.eir             = e->eir_len != 0u && e->ops.schedule_tx != NULL;
+#endif
 		uint8_t fhs18[18];
 		br_fhs_pack(&fhs, fhs18);
 		br_pkt_hdr_t h = { .lt_addr = 0u, .type = BR_PKT_FHS, .flow = 1u, .arqn = 0u, .seqn = 0u };
@@ -329,6 +336,60 @@ static void sl_scan_arm(br_engine_t *e)
 	sl_timer(e, x->deadline_us - now);
 }
 
+#if SOFTBR_WITH_EIR
+/* Local change: our extended inquiry response behind the FHS that answers the ID of id_us: same channel, same
+ * whitening, 1250 us after the FHS's start. Queued when the ID is reported, so 1.8 ms ahead less the report's delay;
+ * a radio that refuses it leaves the searching device with the FHS. */
+static void sl_eir_send(br_engine_t *e, uint32_t id_us)
+{
+	br_slave_t *s = &e->sl;
+	if (e->eir_len == 0u || e->ops.schedule_tx == NULL) {
+		return;
+	}
+	uint8_t xir = 0;
+	const uint8_t ch = br_hop_inquiry_rsp(br_ulap(BR_LAP_GIAC, BR_DCI_UAP), (uint32_t)s->scan_x << 12, 0u, &xir);
+	uint8_t body[2u + BR_EIR_TX_MAX];
+	const uint16_t hb = br_acl_hdr_pack(br_pkt_is_multislot(e->eir_type), BR_LLID_L2CAP_START, 0u, e->eir_len, body);
+	memcpy(&body[hb], e->eir_data, e->eir_len);
+	const br_pkt_hdr_t h = { .lt_addr = 0u, .type = e->eir_type, .flow = 0u, .arqn = 0u, .seqn = 0u };
+	br_radio_tx_req_t tx;
+	(void)br_air_build_packet_tx(br_syncword_from_lap(BR_LAP_GIAC), BR_DCI_UAP, br_whiten_seed_x(xir), &h, body,
+			(uint16_t)(hb + e->eir_len), NULL, NULL, ch, id_us + SL_ANSWER_US + BR_EIR_AFTER_US, e->knobs.tx_mode, &tx);
+	tx.slot_tag = TAG_MAKE(PHASE_EIR, s->scan_seq);
+	if (e->ops.schedule_tx(e->ops.ctx, &tx) != 0) {
+		s->diag.eir_refused++;
+		return;
+	}
+	s->diag.eir_sent++;
+	s->eir_out       = true;
+	s->busy_until_us = tx.anchor_us + tx.duration_us;
+}
+
+/* HCI_Write_Extended_Inquiry_Response: FEC_Required, 240 bytes. The shortest packet that holds the significant part, a
+ * DM one when it is as short. */
+uint8_t br_slave_set_eir(br_engine_t *e, const uint8_t *p, uint8_t plen)
+{
+	if (plen < 1u + BR_EIR_DATA) {
+		return 0x12u;
+	}
+	const bool fec = p[0] != 0u;
+	uint32_t n = 0;
+	while (n < BR_EIR_DATA && p[1u + n] != 0u) {
+		n += (uint32_t)p[1u + n] + 1u;
+	}
+	if (n > BR_EIR_DATA) {
+		return 0x12u;
+	}
+	if (n > (fec ? 121u : BR_EIR_TX_MAX)) {
+		return 0x36u; /* Extended Inquiry Response Too Large */
+	}
+	e->eir_type = (n <= 17u) ? BR_PKT_DM1 : (n <= 27u && !fec) ? BR_PKT_DH1 : (n <= 121u) ? BR_PKT_DM3 : BR_PKT_DH3;
+	memcpy(e->eir_data, &p[1], n);
+	e->eir_len = (uint8_t)n;
+	return 0x00u;
+}
+#endif
+
 static void sl_scan_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 {
 	br_slave_t *s = &e->sl;
@@ -340,9 +401,11 @@ static void sl_scan_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	}
 	if (x->scan_inquiry) {
 		s->diag.inq_heard++;
-		if (!x->replied && !s->inq_waited) {
-			sl_inq_backoff(e); /* "a random backoff" before answering (Vol 2 Part B 8.4.3) */
+#if SOFTBR_WITH_EIR
+		if (x->replied) {
+			sl_eir_send(e, ind->rx_timestamp_us);
 		}
+#endif
 		/* an answer is counted when the radio reports it sent (br_slave_on_tx), whichever report comes first */
 		br_slave_step(e);
 		return;
@@ -1115,9 +1178,6 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 		if (!sl_sync_ok(ind, x->sw_hi) || ind->rx_timestamp_us == 0u) {
 			return NULL;
 		}
-		if (x->scan_inquiry && !s->inq_waited) {
-			return NULL; /* the first inquiry ID starts the backoff */
-		}
 		tx = &x->reply[0][0];
 		tx->anchor_us = ind->rx_timestamp_us + SL_ANSWER_US;
 		s->pend_kind  = x->scan_inquiry ? PK_INQ : PK_PAGE;
@@ -1235,7 +1295,6 @@ void br_slave_stop(br_engine_t *e)
 	s->st          = SL_OFF;
 	s->grid        = false;
 	s->inq_waiting = false;
-	s->inq_waited  = false;
 	s->pend_tag    = 0u;
 }
 
@@ -1300,7 +1359,9 @@ bool br_slave_on_tx(br_engine_t *e, uint32_t slot_tag, bool skipped)
 	if (!skipped) {
 		e->stats.slots_tx++;
 		if (s->pend_kind == PK_INQ && s->st == SL_SCAN) {
-			/* answered: N goes up by one and the next answer waits for another backoff */
+			/* answered: N goes up by one and the next answer waits a random time (Vol 2 Part B 8.4.3). The first
+			 * ID is answered at once since Bluetooth 1.2; the backoff before it, as in 1.1, doubled the time until
+			 * a search finds us (local change 2026-12-24) */
 			s->diag.inq_answered++;
 			s->inq_n = (uint8_t)((s->inq_n + 1u) & 0x1Fu);
 			s->grid  = false;
@@ -1318,8 +1379,7 @@ bool br_slave_on_tx(br_engine_t *e, uint32_t slot_tag, bool skipped)
 		break;
 	case PK_INQ:
 		if (s->st == SL_SCAN) {
-			s->inq_waiting = false;
-			s->inq_waited  = true; /* the backoff is over: the next ID on the grid is answered */
+			s->inq_waiting = false; /* the next ID on the grid is answered */
 			sl_answer_late(e, true, s->pend_id_us);
 		}
 		break;

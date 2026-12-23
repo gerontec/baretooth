@@ -13,6 +13,7 @@
 
 #include "sdkconfig.h"
 #include "bt_classic.h"
+#include "btc_eir.h"
 #include "btc_lowpass.h"
 #include "btc_player.h"
 #include "sbc_enc.h"
@@ -70,6 +71,7 @@ static void to_dev(const bt_classic_device_t *in, softbr_a2dp_device_t *out)
     out->page_scan_rep = in->page_scan_rep;
     out->rssi = in->rssi;
     out->is_audio_sink = in->is_audio_sink;
+    out->services = in->services;
     memcpy(out->name, in->name, sizeof(out->name));
     out->name[sizeof(out->name) - 1] = '\0';
 }
@@ -84,6 +86,7 @@ static void from_dev(const softbr_a2dp_device_t *in, bt_classic_device_t *out)
     out->page_scan_rep = in->page_scan_rep;
     out->rssi = in->rssi;
     out->is_audio_sink = in->is_audio_sink;
+    out->services = in->services;
     memcpy(out->name, in->name, sizeof(out->name));
 }
 
@@ -524,6 +527,9 @@ size_t softbr_a2dp_sbc_encode(softbr_a2dp_sbc_encoder_t *enc, const int16_t *pcm
 }
 
 _Static_assert(SOFTBR_A2DP_LOWPASS_TAPS == BTC_LOWPASS_TAPS, "one filter");
+_Static_assert(SOFTBR_A2DP_SERVICE_SINK == BTC_EIR_SVC_AUDIO_SINK && SOFTBR_A2DP_SERVICE_SOURCE == BTC_EIR_SVC_AUDIO_SOURCE &&
+               SOFTBR_A2DP_SERVICE_HEADSET == BTC_EIR_SVC_HEADSET && SOFTBR_A2DP_SERVICE_GATEWAY == BTC_EIR_SVC_GATEWAY,
+               "one set of services");
 
 void softbr_a2dp_lowpass_reset(softbr_a2dp_lowpass_t *lp)
 {

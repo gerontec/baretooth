@@ -224,8 +224,10 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_VOICE_HANDS_FREE` | `SOFTBR_WITH_HANDS_FREE` | the hands-free unit and headset | 5.5 KB |
 | `SOFTBR_VOICE_GATEWAY` | `SOFTBR_WITH_GATEWAY` | the audio gateway | 4.9 KB |
 | `SOFTBR_VOICE_MSBC` | `SOFTBR_WITH_MSBC` | wideband speech; calls use CVSD | 23.5 KB |
+| `SOFTBR_VOICE_CALL_OPTIONS` | `SOFTBR_WITH_CALL_OPTIONS` | a second call, touch tones, voice recognition, battery levels | 11.3 KB |
 | `SOFTBR_INCOMING` | `SOFTBR_WITH_INCOMING` | being found and connected to: headphones that connect back by themselves do not get through | 24.9 KB |
 | `SOFTBR_SCAN` | `SOFTBR_WITH_SCAN` | searching: connect by address or to the device used last | 6.6 KB |
+| `SOFTBR_EIR` | `SOFTBR_WITH_EIR` | names and services while searching: `softbr_a2dp_scan` then asks each audio device for its name, about a second each | 4.0 KB |
 | `SOFTBR_BONDS` | `SOFTBR_WITH_BONDS` | pairings kept over a restart | 4.5 KB, and 2.5 KB of RAM |
 | `SOFTBR_PIN` | `SOFTBR_WITH_PIN` | devices from before Bluetooth 2.1 | 1.1 KB |
 | `SOFTBR_HOP_MAP` | `SOFTBR_WITH_HOP_MAP` | leaving out channels a Wi-Fi network blocks | 1.2 KB |
@@ -239,7 +241,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_AAC` (off) | `SOFTBR_WITH_AAC` | on: `softbr_a2dp_write_aac` | costs 11.3 KB |
 | `SOFTBR_ROLE_SWITCH` (off) | `SOFTBR_WITH_ROLE_SWITCH` | on: swapping central and peripheral | costs 7.6 KB |
 
-A program that uses every feature takes 670,560 bytes on the C3, one with the least 489,344. `test/features` is that program; it must link with any selection.
+A program that uses every feature that is on by default takes 701,504 bytes on the C3, one with the least 490,576. `test/features` is that program; it must link with any selection.
 
 ### AAC
 

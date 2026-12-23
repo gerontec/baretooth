@@ -80,6 +80,15 @@ menu "Soft-BR A2DP"
             help
                 softbr_a2dp_scan and softbr_a2dp_connect_nearest. Off: connect by address or to the device used last.
 
+        config SOFTBR_EIR
+            bool "Names and services while searching"
+            default y
+            depends on SOFTBR_SCAN || SOFTBR_INCOMING
+            help
+                The extended inquiry response: a search learns the names of the devices it finds without connecting to
+                each, and phones that search see this board's name at once. Off: softbr_a2dp_scan asks each audio
+                device for its name afterwards, and phones ask this board.
+
         config SOFTBR_BONDS
             bool "Keep pairings in flash"
             default y

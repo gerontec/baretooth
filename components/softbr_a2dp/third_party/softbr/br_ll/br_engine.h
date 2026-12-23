@@ -108,6 +108,9 @@ typedef struct {
 	uint32_t gap_heard[8];
 	uint32_t gap_miss[8];
 	uint32_t gap_pkts[8];
+	/* local change: extended inquiry responses queued behind an FHS, and those the radio refused */
+	uint32_t eir_sent;
+	uint32_t eir_refused;
 } br_slave_diag_t;
 
 /* Allocate/initialize inside caller-provided storage (zero heap inside engine). */

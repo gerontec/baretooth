@@ -343,13 +343,23 @@ to repeat.
 - A central other than our C6 (a phone, a computer) has not been tried; the S3 has not been run.
 - Voice with the C3 as the peripheral: `br_engine_reply_guess` knows ACL and FHS windows only, so a voice window's answer
   is picked at the RX interrupt, too late to be queued (the EV3 window's reception runs to P + 493): the C3 sends no
-  SCO or eSCO packets as the peripheral yet. Inquiry answers carry no extended inquiry response (the engine has none).
+  SCO or eSCO packets as the peripheral yet.
+
+## The name in the answer to a search (2026-12-24)
+
+`softbr_a2dp_set_scan` and `softbr_a2dp_sink_set_scan` with `discoverable` also hand the controller an extended inquiry
+response (Core Spec Vol 3 Part C 8): the services as a list of 16-bit UUIDs (the A2DP sink or source and AVRCP, or the
+headset's or the phone's side of calls) and the device name. It goes out right behind the FHS, 1.25 ms after its start, in
+the shortest of DM1, DH1, DM3 and DH3 it fits into; a sink's name of up to 17 letters fits into one slot. A longer response than
+183 bytes is refused with 0x36, as the C6 and C3 send no 5-slot packets; ours is 73 bytes at most.
+
+The other way, a search asks for the responses (`HCI_Write_Inquiry_Mode` 2). A device is reported at its first FHS or with
+its response, whichever is there first, and once more when the response comes later. 25 of 25 searches of 2.56 s found the
+board with its name and services, with the C3 searching for the C6 and the C6 for the C3.
+
+`SOFTBR_EIR` off leaves out both ways.
 
 ## Open
-
-- About one simulated link in 75 (`sim_duplex --c3-periph`, any version so far) ends with an inquiry that finds nothing:
-  the peripheral hears one ID and no second one, also when the inquiry lasts 10.24 s. The cause is not known; seeds 21
-  and 84 show it with 0.2.0.
 
 - The C3 as peripheral hears at most every fourth slot of the central (one exchange armed at a time, through the
   arbiter): 1-slot packets from it top out near 86 kbit/s of DH1 payload ("The ESP32-C3 as peripheral").
@@ -358,7 +368,7 @@ to repeat.
 - The central's RX after it allowed 3-slot packets is long for every answer, short ones included, so it misses a
   central slot after each NULL. With the next packet prebuilt a streaming peripheral sends no NULLs, so this costs
   little while streaming; an idle link loses about 1.2 ms per POLL.
-- Extended inquiry response, sniff mode.
+- Sniff mode.
 - Role switch with a radio of another make (see "Role switch": done between our own engines only); with the C3 it
   went through once on hardware and the C3 then stalled its ROM ring as the new peripheral (run rs1).
 - A 3-slot receive window for the C6 as the central (the peripheral's shifted window and early look, after the

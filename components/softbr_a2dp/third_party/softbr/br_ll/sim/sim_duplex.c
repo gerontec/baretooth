@@ -34,6 +34,9 @@
  * as it does until its LMP_accepted is heard, with the central idle; at each offset an instance has. The link has to hold.
  * --afh-change (local change): with --voice, a phase without loss and without map changes, then one with six hop map
  *       changes (LMP_set_afh with an instant): no packet lost beyond the first phase's, nothing sent off the map
+ * --search N (local change): instead of the usual script, N searches (inquiries of 5.12 s, ended when the
+ *       device and its extended inquiry response are in) by node 0, at random times, for node 1, which is discoverable and connectable: how many find it, how
+ *       fast, and its extended inquiry response (each packet type in turn). One in 200 may find nothing
  * --acl-second (local change): with --voice, the central sends its ACL in the second free central slot of an instance
  *       only (BR_SCO_FLAG_ACL_SECOND, a test of how the peripheral hears a central of another make)
  */
@@ -101,6 +104,8 @@ typedef struct {
 	bool     inq_result;
 	uint8_t  found[6];
 	uint16_t clk_off;
+	uint8_t  inq_ext;     /* local change: the result was an extended one: 1 without data, 2 with */
+	uint8_t  eir[240];
 	bool     inq_done;
 	bool     conn;
 	uint8_t  conn_status;
@@ -678,6 +683,13 @@ static void host_event(void *ctx, const uint8_t *h4, uint16_t len)
 		h->inq_result = true;
 		memcpy(h->found, &p[1], 6);
 		h->clk_off = (uint16_t)(p[12] | (p[13] << 8));
+		break;
+	case BR_HCI_EVT_EXT_INQUIRY_RESULT: /* local change */
+		h->inq_result = true;
+		memcpy(h->found, &p[1], 6);
+		h->clk_off = (uint16_t)(p[12] | (p[13] << 8));
+		h->inq_ext = (p[15] != 0u) ? 2u : 1u;
+		memcpy(h->eir, &p[15], sizeof(h->eir));
 		break;
 	case BR_HCI_EVT_INQUIRY_COMPLETE:
 		h->inq_done = true;
@@ -1280,6 +1292,90 @@ static int guess_check(void)
 	return 0;
 }
 
+static uint32_t g_eir_turn; /* local change: from the seed, one on with each link */
+
+/* Local change: p gets an extended inquiry response, of a length that takes each packet type in turn (none, DM1, DH1,
+ * DM3, DH3), its last byte 0 as a real one may have. Returns the length; eir: the command. */
+static uint8_t eir_set(node_t *p, uint8_t eir[245])
+{
+	static const uint8_t eir_lens[] = { 90u, 0u, 14u, 26u, 180u };
+	const uint8_t len = eir_lens[g_eir_turn++ % sizeof(eir_lens)];
+	memset(eir, 0, 245u);
+	eir[0] = 0x01u;
+	eir[1] = 0x52u;
+	eir[2] = 0x0Cu;
+	eir[3] = 241u;
+	if (len > 0u) {
+		eir[5] = 4u; /* two structures */
+		eir[6] = 0x03u;
+		eir[7] = 0x0Bu;
+		eir[8] = 0x11u;
+		eir[10] = (uint8_t)(len - 6u);
+		for (uint8_t i = 6u; i + 1u < len; i++) {
+			eir[5u + i] = (uint8_t)(0x21u + i * 7u);
+		}
+	}
+	send_h4(p, eir, 245u);
+	return len;
+}
+
+static bool c_inq_eir(void) { return W.n[C].h.inq_ext == 2u || W.n[C].h.inq_done; }
+
+/* Local change (--search). */
+static int run_search(uint32_t rounds)
+{
+	node_t *c = &W.n[C];
+	node_t *p = &W.n[P];
+	const uint8_t scan[] = { 0x01u, 0x1Au, 0x0Cu, 0x01u, 0x03u };
+	send_h4(p, scan, sizeof(scan));
+	const uint8_t mode[] = { 0x01u, 0x45u, 0x0Cu, 0x01u, 0x02u };
+	send_h4(c, mode, sizeof(mode));
+	uint32_t found = 0, with_eir = 0, eir_ok = 0, eir_late = 0, slow = 0;
+	double sum = 0.0, worst = 0.0;
+	for (uint32_t i = 0; i < rounds; i++) {
+		uint8_t eir[245];
+		const uint8_t eir_len = eir_set(p, eir);
+		run_until(NULL, 100u + rnd() % 3000u);
+		c->h.inq_result = c->h.inq_done = false;
+		c->h.inq_ext = 0u;
+		const int64_t t = W.now;
+		const uint8_t inq[] = { 0x01u, 0x01u, 0x04u, 0x05u, 0x33u, 0x8Bu, 0x9Eu, 0x04u, 0x00u };
+		send_h4(c, inq, sizeof(inq));
+		run_until(c_inq, 7000u);
+		const double s = (double)(W.now - t) / 1e9;
+		if (c->h.inq_result && !c->h.inq_done && eir_len > 0u && c->h.inq_ext != 2u) {
+			run_until(c_inq_eir, 7000u);
+		}
+		eir_late += (c->h.inq_ext == 2u && (double)(W.now - t) / 1e9 > s + 0.01) ? 1u : 0u;
+		if (!c->h.inq_done) {
+			const uint8_t cancel[] = { 0x01u, 0x02u, 0x04u, 0x00u };
+			send_h4(c, cancel, sizeof(cancel));
+		}
+		if (!c->h.inq_result) {
+			continue;
+		}
+		found++;
+		sum += s;
+		worst = (s > worst) ? s : worst;
+		slow += (s > 2.0) ? 1u : 0u;
+		with_eir += (eir_len > 0u) ? 1u : 0u;
+		eir_ok += (c->h.inq_ext == 2u) ? 1u : 0u;
+		CHECK(c->h.inq_ext != 2u || memcmp(c->h.eir, &eir[5], sizeof(c->h.eir)) == 0, "a wrong response");
+		CHECK(eir_len > 0u || c->h.inq_ext == 0u, "an extended result of a device without the data");
+	}
+	br_slave_diag_t d;
+	br_engine_get_slave_diag(p->eng, &d);
+	printf("SEARCH: found in %u of %u, mean %.2f s, longest %.2f s, over 2 s %u; extended response in %u of %u, %u of them "
+			"later than the device (sent %u, refused %u); IDs heard %u, answered %u\n", (unsigned)found, (unsigned)rounds, found ? sum / found : 0.0, worst,
+			(unsigned)slow, (unsigned)eir_ok, (unsigned)with_eir, (unsigned)eir_late, (unsigned)d.eir_sent,
+			(unsigned)d.eir_refused,
+			(unsigned)d.inq_heard, (unsigned)d.inq_answered);
+	CHECK(found * 200u >= rounds * 199u, "searches that found nothing: %u of %u", (unsigned)(rounds - found), (unsigned)rounds);
+	CHECK(eir_ok * 20u >= with_eir * 19u, "searches without the extended response: %u of %u", (unsigned)(with_eir - eir_ok),
+		(unsigned)with_eir);
+	return 0;
+}
+
 /* Inquiry and page: node C connects to node P. */
 static int link_up(void)
 {
@@ -1293,6 +1389,13 @@ static int link_up(void)
 	send_h4(p, scan, sizeof(scan));
 	CHECK(p->h.last_status == 0u, "Write_Scan_Enable");
 
+	uint8_t eir[245]; /* local change */
+	const uint8_t eir_len = eir_set(p, eir);
+	CHECK(p->h.last_status == 0u, "Write_Extended_Inquiry_Response");
+	const uint8_t mode[] = { 0x01u, 0x45u, 0x0Cu, 0x01u, 0x02u };
+	send_h4(c, mode, sizeof(mode));
+	CHECK(c->h.last_status == 0u, "Write_Inquiry_Mode");
+
 	/* inquiry: 4 x 1.28 s, one answer */
 	const int64_t t_inq = W.now;
 	const uint8_t inq[] = { 0x01u, 0x01u, 0x04u, 0x05u, 0x33u, 0x8Bu, 0x9Eu, 0x04u, 0x01u };
@@ -1300,7 +1403,19 @@ static int link_up(void)
 	run_until(c_inq, 6000u);
 	CHECK(c->h.inq_result, "inquiry found nothing");
 	CHECK(memcmp(c->h.found, pbd, 6) == 0, "inquiry found another address");
-	printf("  inquiry                                      ok    %.2f s\n", (double)(W.now - t_inq) / 1e9);
+	if (eir_len == 0u) {
+		CHECK(c->h.inq_ext == 0u, "an extended result of a device without the data");
+	} else if (c->h.inq_ext == 2u) {
+		CHECK(memcmp(c->h.eir, &eir[5], sizeof(c->h.eir)) == 0, "extended inquiry response of %u bytes differs", eir_len);
+	} else {
+		br_slave_diag_t d;
+		br_engine_get_slave_diag(p->eng, &d);
+		CHECK(c->h.inq_ext == 1u && (W.loss_pct > 0u || d.eir_refused > 0u),
+				"no extended inquiry response (kind %u, sent %u, refused %u)", c->h.inq_ext, (unsigned)d.eir_sent,
+				(unsigned)d.eir_refused);
+	}
+	printf("  inquiry                                      ok    %.2f s, extended response of %u bytes: %s\n",
+			(double)(W.now - t_inq) / 1e9, eir_len, c->h.inq_ext == 2u ? "heard" : eir_len ? "missed" : "none");
 	run_until(c_inq_done, 6000u);
 
 	/* page, with the clock offset the inquiry gave */
@@ -2691,7 +2806,7 @@ static void reset_hosts(void)
 
 int main(int argc, char **argv)
 {
-	uint32_t seed = 0x2545F491u, stream_n = 400u;
+	uint32_t seed = 0x2545F491u, stream_n = 400u, search_n = 0u;
 	int64_t clock_start = 1000000;
 	int32_t drift = 20;
 	uint32_t foreign_seed = 0u;
@@ -2749,6 +2864,8 @@ int main(int argc, char **argv)
 			W.idle_ms = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--pool") && i + 1 < argc) {
 			g_pool = (uint8_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--search") && i + 1 < argc) {
+			search_n = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--acl-second")) {
 			g_acl_second = true;
 		} else if (!strcmp(argv[i], "--afh-change")) {
@@ -2812,6 +2929,7 @@ int main(int argc, char **argv)
 			       of.len_short, of.cut_short ? ", early look" : "");
 		}
 	}
+	g_eir_turn = seed;
 	printf("sim_duplex: loss %u%%, answer turnaround %u us, drift %d ppm, seed 0x%08X\n", (unsigned)W.loss_pct,
 			(unsigned)W.turn_us, (int)drift, (unsigned)seed);
 	const uint8_t s0[6] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u };
@@ -2862,6 +2980,15 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		printf("SIM PASS: voice, both roles on both nodes, %.1f s simulated\n", (double)W.now / 1e9);
+		return g_fail;
+	}
+	if (search_n != 0u) {
+		C = 0;
+		P = 1;
+		if (run_search(search_n) != 0) {
+			return 1;
+		}
+		printf("SIM PASS: search, %.1f s simulated\n", (double)W.now / 1e9);
 		return g_fail;
 	}
 	if (do_switch) {

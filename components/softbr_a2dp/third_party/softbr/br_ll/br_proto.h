@@ -82,6 +82,8 @@ extern "C" {
 #define BR_HCI_OP_REMOTE_NAME_REQ           0x0419u
 #define BR_HCI_OP_WRITE_SCAN_ENABLE         0x0C1Au
 #define BR_HCI_OP_WRITE_COD                 0x0C24u
+#define BR_HCI_OP_WRITE_INQUIRY_MODE        0x0C45u /* local change: 2 asks for extended inquiry responses */
+#define BR_HCI_OP_WRITE_EIR                 0x0C52u /* local change: ours */
 #define BR_HCI_OP_RESET                     0x0C03u
 
 /* Vendor-specific HCI opcode for Soft-BR control, LMP bridge, encryption, AFH, and diagnostics. */

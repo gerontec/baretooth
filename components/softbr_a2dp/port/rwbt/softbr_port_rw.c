@@ -256,10 +256,11 @@ size_t br_c3_peripheral_text(char *out, size_t size)
         br_engine_get_slave_diag(s_eng, &d);
     }
     const int n = snprintf(out, size,
-        "inquiry heard %lu answered %lu | page heard %lu answered %lu late %lu fhs %lu links %lu | exchanges %lu heard %lu "
+        "inquiry heard %lu answered %lu (names %lu, refused %lu) | page heard %lu answered %lu late %lu fhs %lu links %lu | exchanges %lu heard %lu "
         "(3-slot %lu) replies %lu (3-slot %lu, data %lu, late %lu, skipped %lu) lost %lu dt %ld..%ld switches %lu build "
         "%lu us | halves: windows %lu/%lu heard %lu/%lu, longest miss %lu, phase steps %lu | ",
-        (unsigned long)d.inq_heard, (unsigned long)d.inq_answered, (unsigned long)d.ids_heard,
+        (unsigned long)d.inq_heard, (unsigned long)d.inq_answered, (unsigned long)d.eir_sent,
+        (unsigned long)d.eir_refused, (unsigned long)d.ids_heard,
         (unsigned long)d.ids_answered, (unsigned long)d.answers_late, (unsigned long)d.fhs_heard, (unsigned long)d.links,
         (unsigned long)d.exchanges, (unsigned long)d.heard, (unsigned long)d.heard_3slot, (unsigned long)d.replies,
         (unsigned long)d.replies_3slot, (unsigned long)d.replies_data, (unsigned long)d.replies_late,

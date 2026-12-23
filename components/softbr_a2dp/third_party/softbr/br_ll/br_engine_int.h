@@ -36,8 +36,18 @@ enum {
 
 typedef struct {
 	bool    used;
+	bool    eir;        /* local change: its extended inquiry response is in */
 	uint8_t bd_addr[6];
 } inq_seen_t;
+
+/* Local change: extended inquiry response (Vol 2 Part B 8.4.3): one ACL packet 1250 us after the start of the FHS, on
+ * its channel. HCI has 240 bytes of data; ours go out in up to 3 slots, so a DH3's 183 at most (a DM3's 121). */
+#define BR_EIR_DATA     240u
+#define BR_EIR_TX_MAX   183u
+#define BR_EIR_AFTER_US 1250u
+#define BR_EIR_WIN_US   1800u
+#define BR_EIR_LEAD_US  600u /* from the report of an FHS to a window for the packet behind it, about; a radio that
+                              * needs more gets the window with each ID (eir_ahead) */
 
 typedef struct {
 	uint8_t len;
@@ -185,8 +195,7 @@ typedef struct {
 	uint32_t grid_end_us;
 	bool     grid_inquiry;
 	uint8_t  inq_n;           /* N of the inquiry scan and response hops */
-	bool     inq_waited;      /* the random wait after an inquiry ID is over: answer the next one */
-	bool     inq_waiting;
+	bool     inq_waiting;     /* a random time after our last answer to an inquiry */
 	uint32_t inq_wait_us;
 
 	uint8_t  resp_x;          /* X of the scan channel the answered ID came on */
@@ -213,6 +222,9 @@ typedef struct {
 	volatile uint8_t pend_kind;  /* PK_*: what it answered */
 	volatile uint32_t pend_id_us; /* scanning: when the ID it answered started */
 	volatile uint32_t busy_until_us; /* that answer is on the air until then: no window before */
+#if SOFTBR_WITH_EIR
+	bool     eir_out;         /* ... and our extended inquiry response behind it */
+#endif
 	uint32_t miss_run;        /* local change: exchanges since the last packet of the central heard */
 	uint32_t last_x_clk;      /* local change: the last exchange's clock, and whether it heard a packet */
 	bool     last_x_heard;
@@ -392,12 +404,24 @@ struct br_engine {
 	uint32_t   inq_end_us;
 	uint8_t    inq_max_rsp;
 	uint8_t    inq_rsp_cnt;
-	uint8_t    inq_subtrain;      /* 0..3 -> S0=A[0..7], S1=A[8..15], S2=B[0..7], S3=B[8..15] */
-	uint8_t    inq_idx8;          /* 0..7 within subtrain */
-	uint32_t   inq_subtrain_switch_us;
+	uint16_t   inq_ids;           /* IDs sent in this inquiry: the frequency of the next (inq_place) */
 	uint8_t    inq_last_x;
-	br_fhs_t   inq_pending_eir_fhs;
-	int8_t     inq_pending_eir_rssi;
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	/* Local change: extended inquiry responses; what the FHS before the one we wait for said */
+	uint8_t    inq_mode;          /* HCI_Write_Inquiry_Mode */
+	bool       eir_wait;
+	bool       eir_ahead;         /* the radio needs its window queued with the ID, before the FHS is heard */
+	uint32_t   eir_queued;        /* slot_tag of the window queued that way last, 0: none */
+	uint8_t    eir_seed;
+	int8_t     eir_rssi;
+	uint32_t   eir_clk;
+	br_fhs_t   eir_fhs;
+#endif
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_INCOMING
+	uint8_t    eir_len;           /* ours, HCI_Write_Extended_Inquiry_Response; 0: none */
+	uint8_t    eir_type;
+	uint8_t    eir_data[BR_EIR_TX_MAX];
+#endif
 	inq_seen_t inq_seen[BR_MAX_INQ_CACHE];
 
 	/* Page / Connection setup state */
@@ -617,6 +641,9 @@ bool br_slave_on_rx(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_ind_t *
 bool br_slave_on_tx(br_engine_t *e, uint32_t slot_tag, bool skipped);
 bool br_slave_on_timer(br_engine_t *e);
 uint8_t br_slave_set_scan(br_engine_t *e, uint8_t scan_enable); /* HCI status */
+#if SOFTBR_WITH_EIR
+uint8_t br_slave_set_eir(br_engine_t *e, const uint8_t *param, uint8_t plen); /* HCI status */
+#endif
 void br_slave_resume(br_engine_t *e);               /* back to scanning if it is on (the engine is idle) */
 /* local change, role switch: */
 uint32_t br_slave_central_clk_now(const br_engine_t *e); /* the central's clock now, as we follow it */

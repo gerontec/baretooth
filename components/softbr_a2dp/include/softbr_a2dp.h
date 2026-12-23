@@ -63,9 +63,16 @@ typedef struct {
     uint16_t clock_offset;     /* from the inquiry, speeds up the connect */
     uint8_t page_scan_rep;     /* page scan repetition mode R0/R1/R2 = 0/1/2 */
     int8_t rssi;               /* dBm */
-    bool is_audio_sink;        /* Class of Device says audio/rendering */
+    bool is_audio_sink;        /* Class of Device says audio/rendering, or it lists the A2DP sink as a service */
+    uint8_t services;          /* SOFTBR_A2DP_SERVICE_*: what it says it can do. 0: it said nothing (devices from
+                                * before Bluetooth 2.1, a weak signal, SOFTBR_EIR off) */
     char name[64];             /* remote name (UTF-8), or a fallback made of class and address */
 } softbr_a2dp_device_t;
+
+#define SOFTBR_A2DP_SERVICE_SINK    0x01u /* plays music (headphones, speakers) */
+#define SOFTBR_A2DP_SERVICE_SOURCE  0x02u /* sends music (phones, computers) */
+#define SOFTBR_A2DP_SERVICE_HEADSET 0x04u /* takes calls (hands-free units, headsets) */
+#define SOFTBR_A2DP_SERVICE_GATEWAY 0x08u /* has the calls (phones) */
 
 typedef enum {
     SOFTBR_A2DP_IDLE = 0,
@@ -150,8 +157,8 @@ const char *softbr_a2dp_backend(void);
 
 void softbr_a2dp_set_event_cb(softbr_a2dp_event_cb_t cb, void *ctx);
 
-/* Inquiry for duration_ms (5000..10000 is typical). resolve_names: also ask each audio device for its name
- * (adds about a second per device). Returns the number of devices written to out, or < 0 on error.
+/* Inquiry for duration_ms (5000..10000 is typical). Most devices say their name while they are found. resolve_names:
+ * also ask the audio devices that did not (adds about a second for each). Returns the number of devices written to out, or < 0 on error.
  * Needs SOFTBR_SCAN. */
 int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_ms, bool resolve_names);
 

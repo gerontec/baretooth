@@ -24,6 +24,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   headset's battery at the phone and the phone's signal, battery and roaming at the headset. On by default,
   `SOFTBR_VOICE_CALL_OPTIONS` leaves it out.
 - A hands-free unit can dial: `softbr_voice_dial_number`.
+- **Names and services while searching** (extended inquiry response), both ways: `softbr_a2dp_scan` knows most devices'
+  names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
+  search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.
 
 ### Changed
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
@@ -32,6 +35,11 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   keeps to what it is told (it always gave up after 5 s before).
 
 ### Fixed
+- **A search could miss a device however long it lasted.** The 32 frequencies went out in groups of 8, in step with the
+  1.28 s rhythm in which devices listen, so for some the right group was never there at the right time: in a model of
+  devices that listen for 11.25 ms every 1.28 s, 72 % were never found, now 8 % within 10 s and 1 % within 15 s. In the
+  simulator a board is found in 0.07 s to 0.3 s on average instead of 1 s. In 0.2.0 as well.
+- A board that is searched for answers the first time it is asked, not after a random wait first.
 - Asking for a call's audio while it was already up negotiated the codec again.
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent
   again and again until the link went back to 1-slot packets. In 0.2.0 as well.

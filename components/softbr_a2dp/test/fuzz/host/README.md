@@ -18,6 +18,7 @@ and the library has no per-link mutable statics (only one-time constant table se
   AVRCP and RFCOMM, as source, sink, streaming and voice.
 - `fuzz_avrcp` (`fuzz_avrcp.cpp`): `btc_avrcp.cpp` over an open AVCTP channel as a sink: capabilities,
   notifications, attributes, metadata continuation, keys and absolute volume.
+- `fuzz_eir` (`fuzz_eir.cpp`): `btc_eir.h`, the name and services in a device's answer to a search.
 - `fuzz_media` (`fuzz_media.cpp`): `btc_media_rx.cpp`, `src/sink_media.c`, `src/sink_jbuf.c`, `src/sbc_dec.c` and
   `third_party/oi_sbc`. RTP, SBC payload header, fragmented frames, SBC and mSBC decoding, jitter buffer.
 

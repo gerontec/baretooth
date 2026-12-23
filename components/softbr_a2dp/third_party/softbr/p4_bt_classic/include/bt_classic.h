@@ -91,7 +91,10 @@ typedef struct {
     uint16_t clock_offset;      /* 15-bit clock offset from Inquiry FHS */
     uint8_t page_scan_rep;      /* SR mode (R0=0, R1=1, R2=2) */
     int8_t rssi;                /* RSSI in dBm */
-    bool is_audio_sink;         /* True if CoD Major=Audio/Video (0x04) or Rendering bit (0x040000) */
+    bool is_audio_sink;         /* True if CoD Major=Audio/Video (0x04) or Rendering bit (0x040000), or (local change)
+                                 * its extended inquiry response lists the A2DP sink */
+    bool name_full;             /* local change: name is the device's own and whole, no need to ask for it */
+    uint8_t services;           /* local change: BTC_EIR_SVC_* its extended inquiry response lists (btc_eir.h) */
     char name[64];              /* Remote friendly name (UTF-8) or formatted CoD/BD_ADDR fallback */
 } bt_classic_device_t;
 

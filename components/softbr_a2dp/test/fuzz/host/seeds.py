@@ -255,6 +255,13 @@ def main():
     ]
     emit("fuzz_avrcp", avrcp)
 
+    # The answer to a search: headphones (services, whole name, transmit power), a short name after a cut-off list
+    emit("fuzz_eir", [
+        ("headphones", bytes.fromhex("0b030b110c110e111e110811") + bytes([12, 0x09]) + b"A headphone" + bytes([2, 0x0A, 4]) +
+         bytes(20)),
+        ("short_name", bytes.fromhex("04021f110a") + bytes([4, 0x08]) + b"Pho" + bytes(4)),
+    ])
+
     # Media: mode 0 is 44.1 kHz SBC through sink_media_feed (RTP, SBC payload header, 3 frames), mode 1 is the
     # same with SCMS-T, mode 4 feeds btc_media_rx_feed directly and fragments one frame, mode 5 is the mSBC decoder.
     rtp3 = rtp(100, 5000, 3, sbc3)

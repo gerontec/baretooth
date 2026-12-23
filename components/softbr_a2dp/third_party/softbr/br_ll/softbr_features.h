@@ -33,6 +33,9 @@
 #ifndef SOFTBR_WITH_SCAN
 #define SOFTBR_WITH_SCAN 1       /* search for devices; off: connect by address or to the device used last */
 #endif
+#ifndef SOFTBR_WITH_EIR
+#define SOFTBR_WITH_EIR (SOFTBR_WITH_SCAN || SOFTBR_WITH_INCOMING) /* names and services in a search (extended inquiry response) */
+#endif
 #ifndef SOFTBR_WITH_BONDS
 #define SOFTBR_WITH_BONDS 1      /* keep pairings in flash; off: they last until the restart */
 #endif
@@ -93,6 +96,9 @@
 #endif
 #if SOFTBR_WITH_TRACK_INFO && !SOFTBR_WITH_AVRCP
 #error "softbr_a2dp: SOFTBR_WITH_TRACK_INFO needs SOFTBR_WITH_AVRCP"
+#endif
+#if SOFTBR_WITH_EIR && !SOFTBR_WITH_SCAN && !SOFTBR_WITH_INCOMING
+#error "softbr_a2dp: SOFTBR_WITH_EIR needs SOFTBR_WITH_SCAN or SOFTBR_WITH_INCOMING"
 #endif
 #if SOFTBR_WITH_ROLE_SWITCH && !SOFTBR_WITH_INCOMING
 #error "softbr_a2dp: SOFTBR_WITH_ROLE_SWITCH needs SOFTBR_WITH_INCOMING"

@@ -25,6 +25,7 @@
 #include "br_engine.h"
 #include "br_proto.h"
 #include "btc_bonds.h"
+#include "btc_eir.h" /* local change */
 #include "btc_host_sink.h"
 #include "btc_host_voice.h"
 #include "btc_l2cap_avdtp.h"
@@ -1326,7 +1327,8 @@ static void aac_request_codec(BtcRuntime *rt)
 static bool classic_only_opcode(uint16_t op)
 {
     return op == BR_HCI_OP_VENDOR_BRC6 || op == BR_HCI_OP_INQUIRY || op == BR_HCI_OP_INQUIRY_CANCEL ||
-           op == BR_HCI_OP_CREATE_CONN || op == BR_HCI_OP_CREATE_CONN_CANCEL || op == BR_HCI_OP_REMOTE_NAME_REQ;
+           op == BR_HCI_OP_CREATE_CONN || op == BR_HCI_OP_CREATE_CONN_CANCEL || op == BR_HCI_OP_REMOTE_NAME_REQ ||
+           op == BR_HCI_OP_WRITE_INQUIRY_MODE || op == BR_HCI_OP_WRITE_EIR; /* local change */
 }
 
 /* ---- HCI receive: every packet from the controller, in the transport's receive thread (4 kB stack). True: the
@@ -1450,6 +1452,7 @@ static bool on_hci_rx(const uint8_t *data, uint32_t len)
             }
         } else if (evt != BR_HCI_EVT_INQUIRY_COMPLETE &&
                    evt != BR_HCI_EVT_INQUIRY_RESULT_RSSI &&
+                   evt != BR_HCI_EVT_EXT_INQUIRY_RESULT && /* local change */
                    evt != BR_HCI_EVT_CONN_COMPLETE &&
                    evt != BR_HCI_EVT_CONN_REQUEST &&
                    evt != BR_HCI_EVT_ROLE_CHANGE) { /* local change: role switch */
@@ -1644,7 +1647,8 @@ static void evt_worker_task(void *arg)
             uint8_t plen = item.data[2];
             const uint8_t *p = &item.data[3];
 
-            if (SOFTBR_WITH_SCAN != 0 && evt == BR_HCI_EVT_INQUIRY_RESULT_RSSI && plen >= 15u) {
+            if (SOFTBR_WITH_SCAN != 0 && plen >= 15u &&
+                (evt == BR_HCI_EVT_INQUIRY_RESULT_RSSI || evt == BR_HCI_EVT_EXT_INQUIRY_RESULT)) {
                 std::lock_guard<std::mutex> sl(rt->state_mtx);
                 if (!rt->scanning_active) continue;
                 const uint8_t *bd = &p[1];
@@ -1671,9 +1675,23 @@ static void evt_worker_task(void *arg)
                     d.clock_offset    = clk_off;
                     d.page_scan_rep   = sr;
                     d.rssi            = rssi;
-                    d.is_audio_sink   = is_cod_audio_sink(cod);
+#if SOFTBR_WITH_EIR
+                    /* Local change: the name and the services from the extended inquiry response (after the same first
+                     * 15 bytes; zeros when the device sent none). A device can be reported again: what is known of it
+                     * stays. */
+                    btc_eir_t eir;
+                    btc_eir_parse(&p[15], evt == BR_HCI_EVT_EXT_INQUIRY_RESULT ? plen - 15u : 0u, &eir);
+                    d.services |= eir.services;
+                    if (eir.name_full || (eir.name[0] != '\0' && !d.name_full)) {
+                        copy_name(d.name, sizeof(d.name), eir.name);
+                        d.name_full = eir.name_full;
+                    }
+#endif
+                    d.is_audio_sink   = is_cod_audio_sink(cod) || (d.services & BTC_EIR_SVC_AUDIO_SINK) != 0u;
                     const btc_bond_t *bond = bond_of(rt, bd);
-                    if (bond != nullptr && bond->name[0] != '\0') {
+                    if (d.name_full) {
+                        /* the name it has now, not the one it had when it was paired */
+                    } else if (bond != nullptr && bond->name[0] != '\0') {
                         copy_name(d.name, sizeof(d.name), bond->name);
                     } else if (d.name[0] == '\0') {
                         format_cod_fallback_name(bd, cod, d.name, sizeof(d.name));
@@ -2945,6 +2963,36 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
 }
 
 #if SOFTBR_WITH_INCOMING
+#if SOFTBR_WITH_EIR
+/* Local change: our name and what we are, for those that search (btc_eir.h) */
+static bool write_eir(BtcRuntime *rt)
+{
+    uint16_t uuids[4];
+    size_t   n = 0u;
+    if (is_voice()) {
+        static const struct { uint8_t rec; uint16_t uuid; } kRecs[] = {
+            { BTC_VOICE_REC_HFP_HF, 0x111Eu }, { BTC_VOICE_REC_HSP_HS, 0x1108u },
+            { BTC_VOICE_REC_HFP_AG, 0x111Fu }, { BTC_VOICE_REC_HSP_AG, 0x1112u },
+        };
+        for (const auto &r : kRecs) {
+            if ((s_voice_recs & r.rec) != 0u) {
+                uuids[n++] = r.uuid;
+            }
+        }
+    } else {
+        uuids[n++] = is_sink() ? 0x110Bu : 0x110Au;
+        if (SOFTBR_WITH_AVRCP != 0) {
+            uuids[n++] = 0x110Eu;
+            uuids[n++] = 0x110Cu;
+        }
+    }
+    uint8_t p[1u + BTC_EIR_MAX];
+    p[0] = 0u; /* FEC not required */
+    (void)btc_eir_build(&p[1], rt->dev_name, uuids, n);
+    return send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_EIR, p, sizeof(p), 500u);
+}
+#endif
+
 extern "C" esp_err_t bt_classic_set_scan(bool discoverable, bool connectable, uint32_t class_of_device)
 {
     BtcRuntime *rt = g_rt;
@@ -2962,6 +3010,11 @@ extern "C" esp_err_t bt_classic_set_scan(bool discoverable, bool connectable, ui
             return ESP_FAIL;
         }
     }
+#if SOFTBR_WITH_EIR
+    if (discoverable && !write_eir(rt)) {
+        ESP_LOGW(kTag, "Classic: no extended inquiry response"); /* found all the same, by its class */
+    }
+#endif
     const uint8_t se = (uint8_t)((discoverable ? 1u : 0u) | (connectable ? 2u : 0u));
     if (!send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &se, 1u, 500u)) {
         return ESP_FAIL;
@@ -3018,6 +3071,11 @@ extern "C" int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t d
         rt->status.phase    = BTC_PHASE_INQUIRY;
     }
 
+#if SOFTBR_WITH_EIR
+    /* Local change: with the extended inquiry responses. Refused, the search goes without names. */
+    const uint8_t mode = 2u;
+    (void)send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_INQUIRY_MODE, &mode, 1u, 500u);
+#endif
     xSemaphoreTake(rt->inq_sem, 0);
     uint8_t inq[5] = { 0x33u, 0x8Bu, 0x9Eu /* GIAC 0x9E8B33 */, (uint8_t)units, 0u };
     if (!send_hci_cmd_sync(rt, BR_HCI_OP_INQUIRY, inq, sizeof(inq), 1000u)) {
@@ -3055,7 +3113,7 @@ extern "C" int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t d
         int resolved = 0;
         for (int i = 0; i < count && resolved < 4; i++) {
             bt_classic_device_t dev = rt->scan_devs[i];
-            if (!dev.is_audio_sink) continue;
+            if (!dev.is_audio_sink || dev.name_full) continue; /* local change: name_full */
             {
                 std::lock_guard<std::mutex> sl(rt->state_mtx);
                 const btc_bond_t *bond = bond_of(rt, dev.addr);

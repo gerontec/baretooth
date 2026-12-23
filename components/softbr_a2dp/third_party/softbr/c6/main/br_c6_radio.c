@@ -696,6 +696,19 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 	s->recipe   = recipe;
 	s->slot_tag = req->slot_tag;
 	s->chan     = req->chan_1mhz;
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+	if (!SLOT_REPLY(s) && !req->id_only && req->sync_word != 0u && req->max_len > BR_EV3_RAW) {
+		/* Local change: a window of the inquiry for a packet of up to 3 slots with an access code that is not ours: the
+		 * access address at the offset whose length byte is long enough (br_pick_offsets). Nothing follows at a set
+		 * time, so the reception may last as long as that byte says. */
+		br_offsets_t of;
+		br_pick_offsets(req->sync_word, &of);
+		if (of.has_long) {
+			s->shift     = of.k_long;
+			s->sync_word = req->sync_word;
+		}
+	}
+#endif
 
 	prep_common_ls(s, s->shift ? (uint32_t)(req->sync_word >> s->shift) : req->access_addr, false, cap);
 	set_end_irq(s, end_irq);
@@ -845,6 +858,17 @@ static void IRAM_ATTR br_c6_recycle_cb(void *sch_ptr, void *ls_ptr, uint8_t sm_n
 			}
 			rx_ind.raw_payload = rx_copy;
 			rx_ind.raw_len     = cap_len;
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
+			if (s->shift != 0u) { /* local change: back into the framing of bits 0..31 */
+				const uint16_t q = (uint16_t)(2u + (cap_len < RXD_PAYLOAD_MAX ? cap_len : RXD_PAYLOAD_MAX));
+				const uint16_t n = br_frame_from_offset(s->sync_word, s->shift, &s->rx_buf[RXD_HDR], q, s->frame,
+						(uint16_t)sizeof(s->frame));
+				rx_ind.rx_hdr      = s->frame[0];
+				rx_ind.rx_len      = s->frame[1];
+				rx_ind.raw_payload = &s->frame[2];
+				rx_ind.raw_len     = (uint16_t)(n > 2u ? n - 2u : 0u);
+			}
+#endif
 			s_rstats.rx_captured++;
 			s_rstats.cap_seq++;
 			s_rstats.cap_rssi = rx_ind.rssi_dbm;

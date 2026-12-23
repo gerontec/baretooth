@@ -56,6 +56,8 @@ Evidence tags used throughout:
   - [37. Engine pair guard timeout and C3/S3 slot reaper for lost radio reports](#37-engine-pair-guard-timeout-and-c3s3-slot-reaper-for-lost-radio-reports)
 - [Paging and inquiry](#paging-and-inquiry)
   - [38. C6 self-test aborts active inquiry on first host command](#38-c6-self-test-aborts-active-inquiry-on-first-host-command)
+  - [108. The order of the inquiry frequencies](#108-the-order-of-the-inquiry-frequencies)
+  - [109. The window for an extended inquiry response queued with each ID (slow radios)](#109-the-window-for-an-extended-inquiry-response-queued-with-each-id-slow-radios)
 - [Connection and ARQ](#connection-and-arq)
   - [39. AFH keeps the same channel for the slave reply after a 3-slot packet](#39-afh-keeps-the-same-channel-for-the-slave-reply-after-a-3-slot-packet)
   - [40. Peer forced to 1-slot replies with rate-limited LMP_max_slot_req rejection](#40-peer-forced-to-1-slot-replies-with-rate-limited-lmp_max_slot_req-rejection)
@@ -527,6 +529,54 @@ Evidence tags used throughout:
 - **Evidence**: **hardware measured** (upstream C6 firmware).
 - **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_core.c` `st_tick()`, `st_host_takes_over()`
 - **Status**: in use (C6 self-test builds)
+
+### 108. The order of the inquiry frequencies
+- **Chips**: all (engine)
+- **Origin**: local change (2026-12-24)
+- **Problem**: These radios send one ID in 2.5 ms, a Bluetooth Classic radio four. So the specification's order (16
+  frequencies in 10 ms, for 2.56 s, then the other 16) cannot be sent, and upstream sent 8 frequencies in 20 ms, for
+  0.64 s, then the next 8. The other device moves on by one frequency every 1.28 s, and so does the searching one: seen
+  from it the device stays at the same place of the list, and only one group in four ever reaches it. That group came every
+  2.56 s, a whole number of the device's scan intervals: a device that listens for 11.25 ms every 1.28 s and did so at
+  the wrong moment did it at every other time too. A longer search did not help.
+- **What was done**: `inq_place`: all 32 in turn (80 ms), one left out after every 38 IDs, so that the pattern repeats in
+  step with neither 1.28 s nor 2.56 s nor 0.64 s. Picked from 8,448 orders of this form by the share of devices reached.
+- **Evidence**: **model** (every phase of the device's window, every frequency; share of devices reached in 5.12, 10.24 and
+  15.36 s):
+
+  | The device listens for 11.25 ms | before | now |
+  |---|---|---|
+  | every 1.28 s | 28, 28, 28 % | 55, 92, 99 % |
+  | every 1.28 s, interlaced | 50, 50, 50 % | 84, 100, 100 % |
+  | every 2.56 s | 14, 14, 14 % | 28, 56, 83 % |
+  | every 2.56 s, interlaced | 28, 28, 28 % | 56, 89, 97 % |
+  | every 0.64 s | 56, 56, 56 % | 85, 100, 100 % |
+
+  **simulator** (our own peripheral, which listens most of the time; 100 searches with each of three seeds): found after
+  0.07 s on average instead of 0.97 s with the C6's receiver, after 0.33 s instead of 1.0 s with the C3 as the searched
+  one; one full run in 50 to 75 ended with a search that found nothing, now none in 300. **hardware measured**
+  (2026-12-24, 25 searches of 2.56 s each way between a C3 and a C6): 25 and 25 found, with the old order 24 and 25. Our
+  boards listen most of the time, so this shows only that the new order does no harm; a device with short windows has not
+  been tried.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` (`inq_place`, `schedule_step`)
+- **Status**: in use
+
+### 109. The window for an extended inquiry response queued with each ID (slow radios)
+- **Chips**: all (engine); it matters on the C3 and S3
+- **Origin**: local change (2026-12-24)
+- **Problem**: A device's name and services come 1.25 ms after the start of its FHS. The FHS is 366 us long and reported
+  after it; the C3's arbiter wants its items 872 us ahead, so the window for the second packet came too late: 0 of 80
+  heard in the simulator, though all were sent.
+- **What was done**: When the radio's lead is over 600 us and names are asked for, a window for the response goes into the
+  queue with every ID, before anyone has answered (`eir_ahead`). It opens 1.875 ms after the ID and closes before the
+  next one when nothing comes; the engine waits for its result only after an FHS that announces a response. 3-slot
+  responses are received like 3-slot packets of a link: with the access address at an offset into the inquiry access code
+  whose length byte is long (207 for the general inquiry code); a 5-slot response cannot be.
+- **Evidence**: **simulator** (`sim_duplex --search`: 960 of 960 responses). **hardware measured** (2026-12-24): the C3
+  read the C6's name in 25 of 25 searches of 2.56 s, the C6 the C3's in 25 of 25.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` (`eir_window`, `eir_listen`),
+  `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` (receptions with a `sync_word`)
+- **Status**: in use
 
 ---
 
