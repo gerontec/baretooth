@@ -14,6 +14,52 @@ The library is the ESP-IDF component in [`components/softbr_a2dp`](components/so
 [README](components/softbr_a2dp/README.md) has the details (requirements, `sdkconfig` options, usage notes, build-time
 settings, how it works) and [`docs/api.md`](components/softbr_a2dp/docs/api.md) the full API.
 
+## How is this possible?
+
+Espressif's chip table lists no Bluetooth Classic for the ESP32-C3, S3 and C6 [[1]][idf-table], its audio guide says the
+S3 "supports Bluetooth LE only, and does not support Classic Bluetooth" [[2]][adf-audio], and an ESP-IDF maintainer
+says the same on the issue tracker [[3]][idf-7783]. The wiki of ESP32-A2DP, a library for the original ESP32, concludes
+that on the S3, the C3 and other variants "A2DP is not possible" [[4]][a2dp-wiki].
+
+They are right about what the chips support: there is no Classic controller in them, and Espressif has no software for
+one. What is missing is the link layer, though, not the radio, and a link layer can be written in software:
+
+- **The signal is nearly the same.** Classic's Basic Rate and LE's 1M mode both send one million GFSK symbols a second
+  in the 2.4 GHz band. LE shifts the frequency further (about 250 kHz, where Classic asks for 140 to 175 kHz); the
+  headphones and speakers tried so far accept that.
+- **The radio reaches Classic's channels.** LE uses 40 channels 2 MHz apart and Classic 79 channels 1 MHz apart, but the
+  radio also tunes to the ones in between.
+- **A Classic packet fits inside an LE packet.** With LE's own whitening switched off, the radio sends the payload bits
+  as they are. The library puts a complete Classic packet there and starts early, so that the Classic part begins on
+  its time slot. The other device ignores what comes before it. To receive, the radio is told to look for a piece of
+  Classic's sync word where it would look for an LE address.
+- **The CPU does the rest.** Paging, frequency hopping, the 625 us time slots, checksums, retransmission, pairing and
+  encryption all run as code on the chip, next to the audio codec.
+
+The limits come from the same place. The faster Classic modes (EDR) use a different modulation that this radio cannot
+send, so the link stays at 1 Mbit/s; the library takes over the LE controller; and none of it is supported by Espressif.
+
+The idea is not only ours. Researchers at the University of Michigan streamed to ordinary headphones from a BLE-only TI
+chip driven by a PC [[5]][bbc] ([comparison](docs/related-work.md)), and the engine used here began as
+esp32-p4-c6-le-audio, which did it on an ESP32-C6 [[6]][upstream]. The details are in
+[`docs/hardware-hacks.md`](docs/hardware-hacks.md).
+
+Sources (read on 2026-12-23):
+
+1. Espressif, ESP-IDF Programming Guide, [Bluetooth overview, "Chip Bluetooth Capability"][idf-table]
+2. Espressif, ESP-ADF guide, [Bluetooth Audio][adf-audio]
+3. Espressif, esp-idf issue 7783, ["The ESP32S3 doesn't support Classic Bluetooth"][idf-7783]
+4. ESP32-A2DP wiki, [Supported Hardware][a2dp-wiki]
+5. H.-W. Cho and K. G. Shin, [BBC: Enabling BLE to Support Bluetooth Classic][bbc], NSDI 2026
+6. E. Domaradzki, [esp32-p4-c6-le-audio][upstream]
+
+[idf-table]: https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c3/api-guides/bt-architecture/overview.html
+[adf-audio]: https://docs.espressif.com/projects/esp-adf/en/latest/solution-center/bluetooth-audio.html
+[idf-7783]: https://github.com/espressif/esp-idf/issues/7783#issuecomment-952838811
+[a2dp-wiki]: https://github.com/pschatzmann/ESP32-A2DP/wiki/Supported-Hardware
+[bbc]: https://www.usenix.org/conference/nsdi26/presentation/cho
+[upstream]: https://github.com/ernimen7/esp32-p4-c6-le-audio
+
 ## Status
 
 | Chip | Radio path | On hardware |
@@ -26,7 +72,7 @@ settings, how it works) and [`docs/api.md`](components/softbr_a2dp/docs/api.md) 
 
 - **Source features**: Secure Simple Pairing, bonds kept in NVS, reconnecting from the bond and the adaptive bitpool
   have run on hardware. The runs with headphones in the table used earlier versions; this version has run between a C3
-  and a C6 (below).
+  and a C6 (below) and on one pair of headphones ([Tested devices](#tested-devices)).
 - **Sink (board to board, decoded PCM checked over USB)**:
   - ESP32-C3 source to ESP32-C6 sink: 10 minutes, 231 kbit/s, bitpool 34, no packet lost.
   - ESP32-C6 source to ESP32-C3 sink: 5 minutes, bitpool 28, no packet lost.
@@ -52,8 +98,15 @@ settings, how it works) and [`docs/api.md`](components/softbr_a2dp/docs/api.md) 
 
 ### Tested devices
 
-None yet with this version. A phone, computer, headset or speaker is named here once it has been tried by hand with this
-version or a later one. The runs with headphones in these documents are from earlier versions, so they give no names.
+A phone, computer, headset or speaker is named here once it has been tried by hand with this version or a later one.
+
+| Device | Board and role | Version, date | Result |
+|---|---|---|---|
+| Baseus Bass BH1 Lite (headphones) | ESP32-C3, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 45 s and 24 s, no packet lost, bitpool 28 |
+| Baseus Bass BH1 Lite (headphones) | ESP32-C6, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 24 s and 46 s; crackles in the first 15 s (162 packets lost) while the bitpool came down from 35 to 16, clean after that |
+
+Both boards reconnected from a saved pairing. The other runs with headphones in these documents are from earlier
+versions, so they give no names.
 
 ### Not yet tested on hardware
 
