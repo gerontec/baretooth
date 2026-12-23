@@ -379,9 +379,15 @@ typedef struct btc_upper {
         uint8_t  idx;        /* the end point being asked, in sep_list */
         uint32_t noted;      /* the end points of sep_list that have told their codec, a bit each */
         bool     asked;      /* all of them were asked */
-        uint8_t  seid;       /* the first one with AAC, 0: none; its codec element, and whether it reports its delay */
-        uint8_t  caps[BTC_AAC_IE_LEN];
+        uint8_t  seid;       /* the one with AAC in use, or the first of `aac`; 0: none. Its codec element, and whether */
+        uint8_t  caps[BTC_AAC_IE_LEN]; /* it reports its delay */
         bool     delay;
+        struct {
+            uint8_t seid;
+            uint8_t caps[BTC_AAC_IE_LEN];
+            bool    delay;
+        } aac[BTC_AAC_SEPS]; /* the end points with AAC-LC: one may take a rate another does not */
+        uint8_t  aac_n;
         uint8_t  codec;      /* what the stream changes to: AAC-LC at rate, channels, bitrate, or SBC */
         uint8_t  channels;
         uint32_t rate;

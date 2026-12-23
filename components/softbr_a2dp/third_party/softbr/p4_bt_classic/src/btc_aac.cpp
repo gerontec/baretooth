@@ -231,16 +231,25 @@ extern "C" bool btc_aac_tx_init(btc_aac_tx_t *t, uint32_t sample_rate, uint8_t c
     if (pkt_max < room) {
         room = pkt_max;
     }
-    if (room < BTC_AAC_RTP_HDR + 32u) {
+    if (!btc_aac_mtu_ok(room) || !btc_latm_init(&t->latm, sample_rate, channels, BTC_AAC_MUX_VERSION)) {
         return false;
     }
     t->frag_max = (uint16_t)(room - BTC_AAC_RTP_HDR);
     t->ssrc     = 0x43594252u; /* as the SBC stream's (btc_upper_init) */
-    return btc_latm_init(&t->latm, sample_rate, channels, BTC_AAC_MUX_VERSION);
+    return true;
+}
+
+extern "C" bool btc_aac_mtu_ok(uint16_t media_mtu)
+{
+    return media_mtu > BTC_AAC_RTP_HDR &&
+           (uint32_t)(media_mtu - BTC_AAC_RTP_HDR) * BTC_MEDIA_QUEUE_DEPTH >= BTC_AAC_ELEMENT_MAX;
 }
 
 extern "C" uint8_t btc_aac_tx_packets(const btc_aac_tx_t *t, uint16_t unit_len)
 {
+    if (!t || t->frag_max == 0u) {
+        return 0u;
+    }
     const uint16_t el = btc_latm_len(&t->latm, unit_len);
     return (uint8_t)((el + t->frag_max - 1u) / t->frag_max);
 }
@@ -248,10 +257,11 @@ extern "C" uint8_t btc_aac_tx_packets(const btc_aac_tx_t *t, uint16_t unit_len)
 extern "C" bool btc_aac_tx_queue(btc_aac_tx_t *t, btc_media_queue_t *q, const uint8_t *a, uint16_t a_len,
                                  const uint8_t *b, uint16_t b_len)
 {
-    const uint16_t unit_len = (uint16_t)(a_len + b_len);
-    if (!t || !q || t->frag_max == 0u || unit_len == 0u || unit_len > BTC_AAC_UNIT_MAX) {
+    if (!t || !q || t->frag_max == 0u || a_len > BTC_AAC_UNIT_MAX || b_len > BTC_AAC_UNIT_MAX - a_len ||
+        a_len + b_len == 0) {
         return false;
     }
+    const uint16_t unit_len = (uint16_t)(a_len + b_len);
     const uint16_t el = btc_latm_len(&t->latm, unit_len);
     const uint8_t  np = btc_aac_tx_packets(t, unit_len);
     if (np > btc_media_queue_room(q)) {

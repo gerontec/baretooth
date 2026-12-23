@@ -74,12 +74,15 @@ struct Mp4 {
   uint8_t oti = 0x40;
   const char* entry = "mp4a";
   uint16_t soundVersion = 0;
+  bool isoVersion1 = false;  // AudioSampleEntryV1: an entry of version 1 without QuickTime's fields, in a stsd of version 1
   bool wave = false;
   bool co64 = false;
   bool moovFirst = true;
   bool fixedSize = false;
   bool moof = false;
   bool textTrackFirst = false;
+  bool badTrackFirst = false;  // an AAC track without sample sizes, 999 s long
+  bool noMdhd = false;
   uint32_t avg = 96000, max = 128000;
   uint32_t timescale = 44100;
 
@@ -132,11 +135,11 @@ struct Mp4 {
     se.u16(0);
     se.u16(0);
     se.u32(44100u << 16);
-    if (soundVersion == 1) se.add(Bytes(16, 0));
+    if (soundVersion == 1 && !isoVersion1) se.add(Bytes(16, 0));
     if (soundVersion == 2) se.add(Bytes(36, 0));
     se.add(wave ? box("wave", box("frma", {'m', 'p', '4', 'a'}) + esds()) : esds());
     Out stsd;
-    stsd.u32(0);
+    stsd.u32(isoVersion1 ? 0x01000000u : 0);
     stsd.u32(1);
     stsd.add(box(entry, se.b));
     Out stsz;
@@ -181,7 +184,21 @@ struct Mp4 {
     hdlr.u32(0);
     hdlr.str("soun");
     hdlr.add(Bytes(13, 0));
-    return box("trak", box("mdia", box("mdhd", mdhd.b) + box("hdlr", hdlr.b) + box("minf", stbl)));
+    return box("trak", box("mdia", (noMdhd ? Bytes() : box("mdhd", mdhd.b)) + box("hdlr", hdlr.b) + box("minf", stbl)));
+  }
+
+  Bytes badTrak() const {
+    Mp4 bad;
+    bad.sizes.clear();
+    bad.timescale = 1;
+    bad.avg = 320000;
+    Bytes t = bad.trak({0});
+    const char name[] = "mdhd";
+    const auto at = std::search(t.begin(), t.end(), name, name + 4);
+    at[4 + 12 + 3] = 1;    // timescale 1
+    at[4 + 16 + 2] = 999 >> 8;
+    at[4 + 16 + 3] = 999 & 0xFF;
+    return t;
   }
 
   Bytes textTrak() const {
@@ -207,7 +224,7 @@ struct Mp4 {
     auto moovFor = [&](const uint64_t base) {
       std::vector<uint64_t> abs;
       for (const auto r : rel) abs.push_back(base + r);
-      Bytes inner = textTrackFirst ? textTrak() : Bytes();
+      Bytes inner = textTrackFirst ? textTrak() : badTrackFirst ? badTrak() : Bytes();
       inner = inner + trak(abs);
       if (moof) inner = inner + box("mvex", {});
       return box("moov", inner);
@@ -377,9 +394,55 @@ TEST(Demux, Refusals) {
   m.oti = 0x6B;  // MP3 in MP4
   EXPECT_EQ(openWith(m), aacdemux::Error::NotAac);
 
+  m = Mp4();
+  BitWriter ps51;  // HE-AAC v2 with a 5.1 core
+  ps51.put(29, 5);
+  ps51.put(6, 4);
+  ps51.put(6, 4);
+  ps51.put(3, 4);
+  ps51.put(2, 5);
+  ps51.put(0, 3);
+  m.asc = ps51.out;
+  EXPECT_EQ(openWith(m), aacdemux::Error::Unsupported);
+  m = Mp4();
+  BitWriter cut;  // HE-AAC whose core's config ends a bit early
+  cut.put(5, 5);
+  cut.put(7, 4);
+  cut.put(2, 4);
+  cut.put(4, 4);
+  cut.put(2, 5);
+  cut.put(0, 2);
+  m.asc = cut.out;
+  EXPECT_EQ(openWith(m), aacdemux::Error::BadTable);
+
   MemReader junk(Bytes(64, 0x11));
   aacdemux::Demuxer d;
   EXPECT_EQ(d.open(junk), aacdemux::Error::NotAac);
+  MemReader tooShort(Bytes(3, 0));
+  EXPECT_EQ(d.open(tooShort), aacdemux::Error::Io);
+  EXPECT_EQ(d.error(), aacdemux::Error::Io);
+}
+
+TEST(Demux, NothingOfATrackThatDidNotDo) {
+  Mp4 m;
+  m.badTrackFirst = true;
+  m.noMdhd = true;
+  m.avg = 0;
+  MemReader r(m.build());
+  aacdemux::Demuxer d;
+  ASSERT_EQ(d.open(r), aacdemux::Error::None);
+  EXPECT_EQ(d.info().durationMs, 50u * 1024000u / 44100u);
+  expectAllUnits(m, d);
+}
+
+TEST(Demux, IsoVersion1Entry) {
+  Mp4 m;
+  m.soundVersion = 1;
+  m.isoVersion1 = true;
+  MemReader r(m.build());
+  aacdemux::Demuxer d;
+  ASSERT_EQ(d.open(r), aacdemux::Error::None);
+  expectAllUnits(m, d);
 }
 
 Bytes adtsFrame(const Bytes& unit, const bool crc, const uint32_t sfi = 4, const uint32_t ch = 2) {
@@ -426,6 +489,15 @@ TEST(Demux, Adts) {
       EXPECT_TRUE(std::equal(u.begin(), u.end(), buf));
     }
     EXPECT_EQ(d.next(buf, sizeof(buf)), 0);
+  }
+  for (uint32_t len = 0; len <= 9; ++len) {  // no longer than the header with its CRC
+    Bytes f = adtsFrame(unitOf(20, 1), true);
+    f[3] = static_cast<uint8_t>(f[3] & 0xFC);
+    f[4] = static_cast<uint8_t>(len >> 3);
+    f[5] = static_cast<uint8_t>((f[5] & 0x1F) | len << 5);
+    MemReader cut(f);
+    aacdemux::Demuxer e;
+    EXPECT_EQ(e.open(cut), aacdemux::Error::BadTable);
   }
   Bytes main = adtsFrame(unitOf(100, 1), false);
   main[2] = static_cast<uint8_t>(main[2] & 0x3F);  // profile 0: AAC Main

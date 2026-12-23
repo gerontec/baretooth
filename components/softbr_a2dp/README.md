@@ -25,7 +25,7 @@ What it is not:
 ## Status per chip
 
 Tested 2026-12-05 and 2026-12-09 on real boards with one pair of commercial Classic headphones, on earlier versions of
-this code. This version has not been tried with headphones yet.
+this code. What has been tried with version 0.2.0 and later is in the main README, under "Tested devices".
 
 - **ESP32-C6**: streams. Paired with the headphones, played the example tone at 44.1 kHz SBC (bitpool
   adapting 17..34, 76 000+ packets in one run, no drops after the first seconds), and after a reboot reconnected from
@@ -66,8 +66,7 @@ Built and host-tested, but not yet run on hardware in this version:
   (built only; the encoder behind it is host-tested).
 - The A2DP sink with a phone or computer as the source. Its I2S output has run on the C6, but the sound has only been
   checked from the PCM sent over USB.
-- Any chip with headphones, and the ESP32-S3 at all: the headphone runs above used earlier versions; this one has run
-  between a C3 and a C6 (above).
+- The ESP32-S3: its run above used an earlier version.
 - Role switch (`-DSOFTBR_ROLE_SWITCH=1`, off by default): runs both ways in the simulator; on hardware, one switch
   between a C3 and a C6 went through, after which the C3's ROM ring stalled and it restarted
   ([docs/peripheral-role.md](../../docs/peripheral-role.md), "Role switch").
@@ -258,13 +257,13 @@ This library has no AAC encoder. With `SOFTBR_AAC` on, AAC-LC from a file goes t
 | `BTC_PCM_RING_FRAMES` | `8192` (186 ms) | `3328` (75 ms) | the application may be away for a shorter time between two writes |
 | `BTC_MEDIA_QUEUE_DEPTH` | `32` | `12` | a shorter silence of the headphones is covered before sound is lost: at least 105 ms instead of 279 |
 | `BTC_RX_QUEUE_DEPTH` | `24` | `8`, or `16` with the sink or voice | a sink can lose packets while the host is busy |
-| `BR_CONST_TABLES` | `0` | `1` | CRC, whitening and cipher tables (5.9 KB) are read from flash instead of RAM |
+| `BR_CONST_TABLES` | `0` | `1`; `0` on a C3 or S3 with `SOFTBR_INCOMING` | CRC, whitening and cipher tables (5.9 KB) are read from flash instead of RAM. A C3 or S3 that others connect to is too slow then and loses sound |
 | `BTC_LMP_TRACE`, `BTC_UPPER_TRACE` | `64` | `4` | `softbr_a2dp_diag_text` shows less of what went before |
 | `BTC_MAX_SCAN_DEVICES` | `24` | `8` | a search keeps fewer devices |
 | `SOFTBR_C3_EVT_Q_LEN` | `16` | `10` | nothing with the two TX/RX pairs in use, which have at most 4 events in flight (C3/S3) |
 | `BTC_EVT_STACK`, `BTC_SBC_STACK` | `12288` | `8192` | less room for your callbacks, which run on these tasks |
 
-Static RAM with every feature on: 15.6 KB standard and 9.7 KB low on a C3, 17.3 KB and 11.4 KB on a C6. The ring, the queues and the stacks are on the heap and come on top of that. **The low setting builds for every chip but has not run on hardware yet.** The line "stack never used" of `softbr_a2dp_diag_text` shows what the tasks need in your application; the other stacks can be set as well (`SOFTBR_RW_ENG_STACK` 6144, `SOFTBR_A2DP_EVT_STACK` and `SBR_STORE_STACK` 3072, `SOFTBR_A2DP_SINK_OUT_STACK` 4096).
+Static RAM with every feature on: 15.6 KB standard and 9.7 KB low on a C3, 17.3 KB and 11.4 KB on a C6. The ring, the queues and the stacks are on the heap and come on top of that. The low setting has streamed for a minute each way between a C3 and a C6 without losing a packet; it has not been tried with headphones or on an S3. The line "stack never used" of `softbr_a2dp_diag_text` shows what the tasks need in your application; the other stacks can be set as well (`SOFTBR_RW_ENG_STACK` 6144, `SOFTBR_A2DP_EVT_STACK` and `SBR_STORE_STACK` 3072, `SOFTBR_A2DP_SINK_OUT_STACK` 4096).
 
 ## Limitations and coexistence
 

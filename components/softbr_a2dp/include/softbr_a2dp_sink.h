@@ -19,6 +19,9 @@
  * Devices are remembered in the same list as a source's: softbr_a2dp_bonds, softbr_a2dp_forget,
  * softbr_a2dp_forget_all and softbr_a2dp_diag_text (softbr_a2dp.h) work in both roles.
  *
+ * Needs the menuconfig option SOFTBR_A2DP_SINK; "Needs SOFTBR_..." at a function names a further one (README,
+ * "Features"). Without it an application that calls the function does not link.
+ *
  * Audio path: media packets -> SBC decoder -> jitter buffer (buffer_ms) -> drift correction -> volume -> the PCM
  * callback and the outputs. The output has the clock: the I2S DAC's, else the PCM callback's when it blocks
  * (pcm_cb_paces), else the system timer's. The source's clock differs from it, usually by less than 100 ppm and by up
@@ -211,7 +214,7 @@ void softbr_a2dp_sink_set_sbc_cb(softbr_a2dp_sink_sbc_cb_t cb, void *ctx);
  * so a product turns discoverable on for a while on a button press and then calls set_scan(false, true): known devices
  * still connect, strangers get no further than the service records.
  * Run on the ESP32-C6 and C3 between our own boards; the S3 shares the C3's port and has not been run as the peripheral
- * (docs/peripheral-role.md). */
+ * (docs/peripheral-role.md). Needs SOFTBR_INCOMING. */
 esp_err_t softbr_a2dp_sink_set_scan(bool discoverable, bool connectable);
 
 /* Page a source and open its stream; blocks until the stream is open or the attempt failed (up to about 30 s). Closes
@@ -224,7 +227,8 @@ esp_err_t softbr_a2dp_sink_connect_last(void);
 esp_err_t softbr_a2dp_sink_disconnect(void);
 
 /* A key for the source's player: PLAY, PAUSE, STOP, NEXT, PREV, VOL_UP, VOL_DOWN (AVRCP PASS THROUGH). At most four
- * wait to go out. ESP_ERR_INVALID_STATE: no remote control channel; ESP_ERR_NO_MEM: four wait already. */
+ * wait to go out. ESP_ERR_INVALID_STATE: no remote control channel; ESP_ERR_NO_MEM: four wait already. Needs
+ * SOFTBR_AVRCP. */
 esp_err_t softbr_a2dp_sink_key(softbr_a2dp_key_t key);
 
 /* Our volume, 0..127: scales the PCM (40 dB over the range, silence at 0, on top of volume_cap_db) and is told to a
@@ -239,6 +243,7 @@ esp_err_t softbr_a2dp_sink_set_output_delay(uint16_t delay_ms);
 esp_err_t softbr_a2dp_sink_start(void);
 esp_err_t softbr_a2dp_sink_suspend(void);
 
+/* Title, artist and the like, as far as the source tells them. Needs SOFTBR_AVRCP. */
 esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out);
 void      softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out);
 

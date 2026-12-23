@@ -705,18 +705,26 @@ struct RateRun {
     uint32_t moves = 0u;     /* changes of the bitpool */
 };
 
+struct RateLink {
+    uint32_t away_ms = 90u, every_ms = 300u;
+    uint16_t mtu     = 668u;
+    sbc_freq_t freq  = SBC_FREQ_44100;
+    bool     packets = false; /* the controller takes 8 media packets, as btc_host.cpp gives it, not 8 3-slot packets */
+};
+
 static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t depth, uint32_t seconds,
-                        uint32_t later_dh3_per_s = 0u)
+                        uint32_t later_dh3_per_s = 0u, const RateLink &link = RateLink())
 {
     static btc_media_queue_t q;
     static uint8_t pkt[BTC_MEDIA_PKT_MAX];
-    sbc_params_t sbc = { SBC_FREQ_44100, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
-    const uint32_t frame_us = 128u * 1000000u / 44100u;
+    sbc_params_t sbc = { link.freq, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
+    const uint32_t frame_us = 128u * 1000000u / sbc_sample_rate_hz(link.freq);
     btc_media_queue_reset(&q);
     btc_rate_t r;
-    btc_rate_init(&r, start, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    btc_rate_init(&r, start, 10u, 53u, 168u, link.mtu, joint_stereo_frame_bytes, &sbc);
 
     RateRun out;
+    std::deque<uint32_t> held;     /* link.packets: the 3-slot packets of each media packet in the controller */
     int64_t  next_pkt_us = 0, window_us = 0;
     uint32_t in_flight = 0u;       /* 3-slot packets the controller holds, at most 8 */
     double   served = 0.0;
@@ -724,20 +732,26 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
     for (uint32_t ms = 1u; ms <= seconds * 1000u; ms++) {
         const int64_t now_us = (int64_t)ms * 1000;
         const uint32_t rate = (later_dh3_per_s != 0u && ms > seconds * 500u) ? later_dh3_per_s : dh3_per_s;
-        const bool here = ms % 300u >= 90u;
+        const bool here = ms % link.every_ms >= link.away_ms;
         busy_ms += in_flight ? 1u : 0u;
         if (here && in_flight) {
-            served += rate / 0.7 / 1000.0;
+            served += (double)rate * link.every_ms / (link.every_ms - link.away_ms) / 1000.0;
             while (served >= 1.0 && in_flight) {
                 served -= 1.0;
                 in_flight--;
+                if (!held.empty() && --held.front() == 0u) {
+                    held.pop_front();
+                }
             }
         }
         const auto hand_over = [&] {
             for (const btc_media_pkt_t *p = btc_media_queue_front(&q); p; p = btc_media_queue_front(&q)) {
                 const uint32_t n = (p->len + BTC_RATE_MEDIA_OVERHEAD + 167u) / 168u;
-                if (in_flight + n > 8u) {
+                if (link.packets ? held.size() == 8u : in_flight + n > 8u) {
                     break;
+                }
+                if (link.packets) {
+                    held.push_back(n);
                 }
                 in_flight += n;
                 btc_rate_sent(&r, p->len);
@@ -758,7 +772,7 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
         }
         uint8_t k = 1u, m = 1u;
         const uint16_t fb = joint_stereo_frame_bytes(&sbc, r.bitpool);
-        btc_rate_packing(fb, 168u, 668u, &k, &m);
+        btc_rate_packing(fb, 168u, link.mtu, &k, &m);
         next_pkt_us += (int64_t)k * frame_us;
         if (q.count == depth) { /* a queue shorter than the array: what btc_media_queue_push does when it is full */
             btc_media_queue_pop(&q);
@@ -802,6 +816,23 @@ static int test_rate_on_a_link_that_falls_behind(void)
         CHECK(low.lost_after_10s == 0u, "a short queue settles too");
         const RateRun worse = run_rate(230u, 35u, true, 32u, 60u, c);
         CHECK(worse.lost == 0u, "a link that gets worse in the middle loses nothing");
+    }
+    /* A short queue, media packets counted when the controller takes them, and longer absences: the queue is over full
+     * in each of them and nearly empty in between, so the measurement can fall on the good moments every time. What the
+     * windows lose takes the bitpool down then (it stayed where it was, losing five packets a second for ever). */
+    const RateLink links[] = {
+        { 120u, 400u, 335u, SBC_FREQ_32000, true }, { 120u, 410u, 668u, SBC_FREQ_44100, true },
+        { 120u, 400u, 335u, SBC_FREQ_44100, true }, { 120u, 400u, 668u, SBC_FREQ_44100, true },
+        { 90u, 300u, 335u, SBC_FREQ_48000, true },
+    };
+    for (const RateLink &l : links) {
+        for (const uint16_t depth : { 8u, 12u, 32u }) {
+            for (uint32_t c = 90u; c <= 200u; c += 10u) {
+                const RateRun was = run_rate(c, 35u, false, depth, 60u, 0u, l);
+                const RateRun now = run_rate(c, 35u, true, depth, 60u, 0u, l);
+                CHECK(now.lost_after_10s <= was.lost_after_10s + 12u, "a loss that goes on takes the bitpool down");
+            }
+        }
     }
     return 0;
 }
@@ -2202,6 +2233,35 @@ static std::vector<uint8_t> vc_last(const VcHarness &h, int from)
     return {};
 }
 
+#if SOFTBR_WITH_MSBC == 0
+/* Built without wideband speech: not offered, and a request for it refused before the host hears of it; CVSD as ever. */
+static int test_lmp_voice_without_msbc(void)
+{
+    VcHarness h;
+    VcSide side[2];
+    vc_setup(h, side, true, true);
+    CHECK(h.ok[0] && h.ok[1], "no mSBC: setup done");
+    h.wire.clear();
+    const uint8_t ask[9] = { (uint8_t)(39u << 1) };
+    btc_lmp_on_pdu(&h.lmp[0], ask, 9u);
+    const std::vector<uint8_t> feat = vc_last(h, 0);
+    CHECK(feat.size() == 9u && (feat[0] >> 1) == 40u && (feat[3] & 0x01u) != 0u && (feat[3] & 0x08u) == 0u,
+          "no mSBC: the features have CVSD and no transparent data");
+    h.wire.clear();
+    uint8_t req[16] = { (uint8_t)(127u << 1), 12u, 1u, 2u, 0u, 2u, 6u, 0u, 7u, 7u, 30u, 0u, 30u, 0u, 3u, 0u };
+    btc_lmp_on_pdu(&h.lmp[0], req, 16u);
+    const std::vector<uint8_t> no = vc_last(h, 0);
+    CHECK(no.size() == 5u && no[0] == (uint8_t)(127u << 1) && no[1] == 2u && no[2] == 127u && no[3] == 12u &&
+          no[4] == 0x1Du, "no mSBC: transparent eSCO refused with SCO Air Mode Rejected");
+    CHECK(h.asked[0] == 0 && h.adds[0] == 0, "no mSBC: neither the host nor the controller hears of it");
+    h.wire.clear();
+    req[14] = 2u;
+    btc_lmp_on_pdu(&h.lmp[0], req, 16u);
+    CHECK(h.asked[0] == 1 && h.adds[0] == 1 && h.added[0].air_mode == 2u, "no mSBC: CVSD on eSCO taken");
+    return 0;
+}
+#endif
+
 static int test_lmp_voice_links(void)
 {
     /* A. The central asks for eSCO (transparent), both controllers get the same link, the central removes it. */
@@ -3431,6 +3491,11 @@ static int test_upper_review(void)
 int main(void)
 {
     std::printf("=== p4_bt_classic host tests ===\n");
+#if SOFTBR_WITH_MSBC == 0
+    if (test_lmp_voice_without_msbc() != 0) return 1; /* a build of its own: the others expect mSBC */
+    std::printf("ALL PASS\n");
+    return 0;
+#endif
     if (test_sbc_codec() != 0)         return 1;
     if (test_p192_ecdh() != 0)         return 1;
     if (test_p192_official_sample_data() != 0) return 1;

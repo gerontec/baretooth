@@ -34,6 +34,10 @@ extern "C" {
 #define BTC_AAC_UNIT_SAMPLES 1024u /* samples per channel in one AAC-LC access unit */
 /* The largest access unit: 6144 bits for each of two channels (ISO/IEC 14496-3, 4.5.3.2). */
 #define BTC_AAC_UNIT_MAX 1536u
+/* ... and its AudioMuxElement at most: ten bytes of head, seven of length. */
+#define BTC_AAC_ELEMENT_MAX (BTC_AAC_UNIT_MAX + 17u)
+/* How many end points with AAC-LC of a sink are remembered. */
+#define BTC_AAC_SEPS 3u
 /* The RTP header before the LATM bytes in a media packet. */
 #define BTC_AAC_RTP_HDR 12u
 /* audioMuxVersion of the elements btc_aac_tx_init sets up: 1 as Android sends, 0 for a sink that takes only that. */
@@ -103,10 +107,14 @@ typedef struct {
 } btc_aac_tx_t;
 
 /* `media_mtu`: the peer's MTU on the media channel; `pkt_max`: the most bytes the sending side takes in one L2CAP
- * payload (both RTP header included). */
+ * payload (both RTP header included). False: too short (btc_aac_mtu_ok), or a rate or channel count AAC does not have. */
 bool btc_aac_tx_init(btc_aac_tx_t *t, uint32_t sample_rate, uint8_t channels, uint16_t media_mtu, uint16_t pkt_max);
 
-/* Media packets an access unit of `unit_len` bytes takes. */
+/* Whether the media packets of the largest access unit all fit in the queue on a media channel of that MTU: 142 bytes
+ * and up with 12 packets, 61 with 32. A shorter one, which L2CAP allows, would never carry such a unit. */
+bool btc_aac_mtu_ok(uint16_t media_mtu);
+
+/* Media packets an access unit of `unit_len` bytes takes; 0 before a btc_aac_tx_init that worked. */
 uint8_t btc_aac_tx_packets(const btc_aac_tx_t *t, uint16_t unit_len);
 
 /* Puts the media packets of one access unit (in `a` then `b`) at the end of the queue, RTP header and all: each

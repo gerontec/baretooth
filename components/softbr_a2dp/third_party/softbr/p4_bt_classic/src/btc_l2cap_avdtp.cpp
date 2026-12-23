@@ -312,6 +312,7 @@ static void sdp_voice_result(btc_upper_t *u, bool ok);
 static void sw_on_idle(btc_upper_t *u);
 static void sw_on_suspended(btc_upper_t *u);
 static void sw_on_media_open(btc_upper_t *u);
+static bool sw_mtu_too_short(btc_upper_t *u, uint16_t media_mtu);
 static void sw_on_peer_config(btc_upper_t *u);
 static bool sw_accepted(btc_upper_t *u, uint8_t sig, const uint8_t *body, uint16_t blen);
 static bool sw_rejected(btc_upper_t *u, uint8_t sig, uint8_t err);
@@ -321,6 +322,7 @@ static void sw_note_caps(btc_upper_t *u, uint8_t idx, const uint8_t *caps, uint1
 static inline void sw_on_idle(btc_upper_t *) {}
 static inline void sw_on_suspended(btc_upper_t *) {}
 static inline void sw_on_media_open(btc_upper_t *) {}
+static inline bool sw_mtu_too_short(btc_upper_t *, uint16_t) { return false; }
 static inline void sw_on_peer_config(btc_upper_t *) {}
 static inline bool sw_accepted(btc_upper_t *, uint8_t, const uint8_t *, uint16_t) { return false; }
 static inline bool sw_rejected(btc_upper_t *, uint8_t, uint8_t) { return false; }
@@ -422,9 +424,11 @@ static void send_avdtp_cmd(btc_upper_t *u, uint8_t sig_id, const uint8_t *params
         return;
     }
     const bool allowed = psm_allowed(u, c->psm);
-    if (u->cmd_sig == 0u && !u->cmd_held && allowed) {
+    const bool queue   = u->cmd_n < BTC_AVDTP_CMD_QUEUE && plen <= BTC_AVDTP_CMD_PARAMS;
+    /* After an answer the ones that waited go first (avdtp_cmd_next). */
+    if (u->cmd_sig == 0u && !u->cmd_held && allowed && (u->cmd_n == 0u || !queue)) {
         avdtp_cmd_now(u, c, sig_id, params, plen);
-    } else if (u->cmd_n < BTC_AVDTP_CMD_QUEUE && plen <= BTC_AVDTP_CMD_PARAMS) {
+    } else if (queue) {
         u->cmd_held = u->cmd_held || !allowed;
         btc_avdtp_cmd_t *q = &u->cmd_q[u->cmd_n++];
         q->sig = sig_id;
@@ -434,6 +438,18 @@ static void send_avdtp_cmd(btc_upper_t *u, uint8_t sig_id, const uint8_t *params
         }
     }
 }
+
+#if SOFTBR_WITH_AAC
+/* Whether a command waits for its answer or for its turn. */
+static bool avdtp_cmd_waits(const btc_upper_t *u, uint8_t sig_id)
+{
+    bool waits = u->cmd_sig == sig_id;
+    for (uint8_t i = 0u; i < u->cmd_n; i++) {
+        waits = waits || u->cmd_q[i].sig == sig_id;
+    }
+    return waits;
+}
+#endif
 
 /* Local change: the waiting command was answered (or its time ran out): the next one goes out. With encryption off
  * they wait for it (btc_upper_on_tick). */
@@ -690,6 +706,9 @@ static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c)
     case BTC_CHAN_ROLE_AVDTP_MEDIA: {
         if (!kA2dp) {
             break;
+        }
+        if (sw_mtu_too_short(u, c->remote_mtu)) {
+            break; /* local change: back to SBC */
         }
         if (u->ops.on_avdtp_ready) {
             u->ops.on_avdtp_ready(u->ops.ctx, &u->negotiated_sbc, c->remote_mtu);
@@ -1137,7 +1156,7 @@ static const SdpAttr kAvrcpAttrs[] = {
 };
 static const uint16_t kAvrcpUuids[] = { 0x110Eu, 0x110Cu, 0x0100u, 0x0017u };
 
-static const SdpRecord kSdpRecords[] = {
+[[maybe_unused]] static const SdpRecord kSdpRecords[] = { /* a source's */
     { 0x00010001u, kA2dpAttrs, (uint8_t)(sizeof(kA2dpAttrs) / sizeof(kA2dpAttrs[0])), kA2dpUuids,
       (uint8_t)(sizeof(kA2dpUuids) / sizeof(kA2dpUuids[0])) },
     { 0x00010002u, kAvrcpAttrs, (uint8_t)(sizeof(kAvrcpAttrs) / sizeof(kAvrcpAttrs[0])), kAvrcpUuids,
@@ -1206,7 +1225,7 @@ static const uint8_t kHfpAgClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1F, 0x19, 0x
 static const uint8_t kHfpAgProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_AG);
 static const uint8_t kHfpProfile[]    = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x1E, 0x09, 0x01, 0x08 };
 static const uint8_t kHfpAgNetwork[]  = { 0x08, 0x01 };
-static const uint8_t kHfpAgFeatures[] = { 0x09, 0x00, 0x20 };
+static const uint8_t kHfpAgFeatures[] = { 0x09, 0x00, SOFTBR_WITH_MSBC != 0 ? 0x20 : 0x00 };
 static const SdpAttr kHfpAgAttrs[] = {
     { 0x0000u, kHfpAgHandle, sizeof(kHfpAgHandle) },
     { 0x0001u, kHfpAgClasses, sizeof(kHfpAgClasses) },
@@ -1234,7 +1253,7 @@ static const uint16_t kHspAgUuids[] = { 0x1112u, 0x1203u, 0x0100u, 0x0003u, 0x10
 static const uint8_t kHfpHfHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x13 };
 static const uint8_t kHfpHfClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1E, 0x19, 0x12, 0x03 };
 static const uint8_t kHfpHfProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_HF);
-static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00, 0x34 };
+static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00, SOFTBR_WITH_MSBC != 0 ? 0x34 : 0x14 };
 static const SdpAttr kHfpHfAttrs[] = {
     { 0x0000u, kHfpHfHandle, sizeof(kHfpHfHandle) },
     { 0x0001u, kHfpHfClasses, sizeof(kHfpHfClasses) },
@@ -2328,6 +2347,7 @@ static void avdtp_list_seps(btc_upper_t *u, const uint8_t *body, uint16_t blen, 
     u->sw.asked = false;
     u->sw.seid  = 0u;
     u->sw.delay = false;
+    u->sw.aac_n = 0u;
 #endif
 }
 
@@ -2524,11 +2544,20 @@ static void sw_close(btc_upper_t *u)
 static uint8_t sw_go(btc_upper_t *u)
 {
     if (u->sw.codec == BTC_CODEC_AAC) {
-        if (u->sw.seid == 0u ||
-            !btc_aac_pick(u->sw.caps, u->sw.rate, u->sw.channels, u->sw.bitrate, u->sw.ie)) {
+        uint8_t i = 0u;
+        while (i < u->sw.aac_n &&
+               !btc_aac_pick(u->sw.aac[i].caps, u->sw.rate, u->sw.channels, u->sw.bitrate, u->sw.ie)) {
+            i++;
+        }
+        if (i < u->sw.aac_n) {
+            u->sw.seid  = u->sw.aac[i].seid;
+            u->sw.delay = u->sw.aac[i].delay;
+            memcpy(u->sw.caps, u->sw.aac[i].caps, BTC_AAC_IE_LEN);
+        }
+        if (i == u->sw.aac_n) {
             u->sw.codec   = BTC_CODEC_SBC;
             u->sw.refused = true;
-        } else if (stream_is_aac(u) && memcmp(u->cfg.aac_ie, u->sw.ie, 3u) == 0) {
+        } else if (stream_is_aac(u) && u->cfg.remote_seid == u->sw.seid && memcmp(u->cfg.aac_ie, u->sw.ie, 3u) == 0) {
             return BTC_SWITCH_OK; /* same object type, rate and channels: AAC tracks follow on without a gap */
         }
     }
@@ -2540,7 +2569,9 @@ static uint8_t sw_go(btc_upper_t *u)
     if (u->sep_state == BTC_SEP_STREAMING) {
         u->sw.step         = SW_SUSPEND;
         const uint8_t p[1] = { (uint8_t)(u->cfg.remote_seid << 2) };
-        send_avdtp_cmd(u, AVDTP_SUSPEND, p, 1u);
+        if (!avdtp_cmd_waits(u, AVDTP_SUSPEND)) { /* the host may have just asked for one */
+            send_avdtp_cmd(u, AVDTP_SUSPEND, p, 1u);
+        }
     } else {
         sw_close(u);
     }
@@ -2574,14 +2605,15 @@ static void sw_ask_next(btc_upper_t *u)
     }
 }
 
-/* The codec of end point `idx` of sep_list, from its capabilities: told to the host, the first AAC one kept. */
+/* The codec of end point `idx` of sep_list, from its capabilities: told to the host, the AAC-LC ones kept. */
 static void sw_note_caps(btc_upper_t *u, uint8_t idx, const uint8_t *caps, uint16_t n)
 {
     if (local_is_sink(u) || (u->sw.noted & (1u << idx)) != 0u) {
         return;
     }
-    const uint8_t seid  = u->sep_list[idx];
-    bool          taken = false;
+    const uint8_t  seid  = u->sep_list[idx];
+    const uint8_t *aac   = nullptr;
+    bool           delay = false;
     u->sw.noted |= 1u << idx;
     u->sw.asked = u->sw.noted == (uint32_t)((1ull << u->sep_count) - 1u);
     for (uint16_t i = 0u; i + 2u <= n;) {
@@ -2589,21 +2621,32 @@ static void sw_note_caps(btc_upper_t *u, uint8_t idx, const uint8_t *caps, uint1
         if ((uint32_t)i + 2u + len > n) {
             break;
         }
-        if (cat == AVDTP_CAT_DELAY_REPORTING && taken) {
-            u->sw.delay = true;
+        if (cat == AVDTP_CAT_DELAY_REPORTING) {
+            delay = true;
         } else if (cat == AVDTP_CAT_MEDIA_CODEC && len >= 2u && (caps[i + 2u] >> 4) == 0x00u /* audio */) {
             const uint8_t *ie     = &caps[i + 4u];
             const uint8_t  ie_len = (uint8_t)(len - 2u);
             if (u->ops.on_peer_codec) {
                 u->ops.on_peer_codec(u->ops.ctx, seid, caps[i + 3u], ie, ie_len);
             }
-            if (caps[i + 3u] == BTC_CODEC_AAC && ie_len >= BTC_AAC_IE_LEN && u->sw.seid == 0u) {
-                u->sw.seid = seid;
-                memcpy(u->sw.caps, ie, BTC_AAC_IE_LEN);
-                taken = true;
+            if (caps[i + 3u] == BTC_CODEC_AAC && ie_len >= BTC_AAC_IE_LEN &&
+                (ie[0] & (BTC_AAC_OBJ_MPEG2_LC | BTC_AAC_OBJ_MPEG4_LC)) != 0u) {
+                aac = ie;
             }
         }
         i = (uint16_t)(i + 2u + len);
+    }
+    if (!aac || u->sw.aac_n == BTC_AAC_SEPS) {
+        return;
+    }
+    auto &e = u->sw.aac[u->sw.aac_n++];
+    e.seid  = seid;
+    e.delay = delay;
+    memcpy(e.caps, aac, BTC_AAC_IE_LEN);
+    if (u->sw.seid == 0u) {
+        u->sw.seid  = seid;
+        u->sw.delay = delay;
+        memcpy(u->sw.caps, aac, BTC_AAC_IE_LEN);
     }
 }
 
@@ -2730,6 +2773,19 @@ static void sw_on_peer_config(btc_upper_t *u)
     } else if (u->sw.step == SW_RESTORE) {
         u->sw.step = SW_NONE;
     }
+}
+
+/* A media channel too short for AAC (btc_aac_mtu_ok; its MTU is known only when it is open): the stream is closed
+ * again and comes back as SBC. */
+static bool sw_mtu_too_short(btc_upper_t *u, uint16_t media_mtu)
+{
+    if (!stream_is_aac(u) || media_mtu == 0u || btc_aac_mtu_ok(media_mtu)) {
+        return false;
+    }
+    u->sw.codec   = BTC_CODEC_SBC;
+    u->sw.refused = true;
+    sw_close(u);
+    return true;
 }
 
 static void sw_on_media_open(btc_upper_t *u)

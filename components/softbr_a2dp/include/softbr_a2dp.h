@@ -23,6 +23,10 @@
  * The other direction, a phone or a board that streams to this one, is softbr_a2dp_sink.h. The library is a source
  * (softbr_a2dp_init) or a sink (softbr_a2dp_sink_init) for a boot; the bonds and softbr_a2dp_diag_text below work in
  * both roles.
+ *
+ * "Needs SOFTBR_..." at a function names the menuconfig option it is built with (README, "Features"); without that
+ * option an application that calls it does not link. All but the bonds and softbr_a2dp_diag_text need
+ * SOFTBR_A2DP_SOURCE.
  */
 #pragma once
 
@@ -123,7 +127,8 @@ const char *softbr_a2dp_backend(void);
 void softbr_a2dp_set_event_cb(softbr_a2dp_event_cb_t cb, void *ctx);
 
 /* Inquiry for duration_ms (5000..10000 is typical). resolve_names: also ask each audio device for its name
- * (adds about a second per device). Returns the number of devices written to out, or < 0 on error. */
+ * (adds about a second per device). Returns the number of devices written to out, or < 0 on error.
+ * Needs SOFTBR_SCAN. */
 int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_ms, bool resolve_names);
 
 /* Connect and open the audio channel; blocks until it is open or failed (up to about 30 s).
@@ -134,7 +139,7 @@ esp_err_t softbr_a2dp_connect(const softbr_a2dp_device_t *dev);
 esp_err_t softbr_a2dp_connect_addr(const uint8_t addr[6]);
 /* The device used last (ESP_ERR_NOT_FOUND if none is remembered). */
 esp_err_t softbr_a2dp_connect_last(void);
-/* Scan for scan_ms and connect the audio device with the strongest signal. */
+/* Scan for scan_ms and connect the audio device with the strongest signal. Needs SOFTBR_SCAN. */
 esp_err_t softbr_a2dp_connect_nearest(uint32_t scan_ms);
 
 esp_err_t softbr_a2dp_start(void);       /* start streaming (AVDTP START) */
@@ -148,11 +153,11 @@ size_t softbr_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sample_rate
 
 /* SBC frames as stored in a file (8 subbands; 44.1 kHz and 16 blocks match the stream this library sets up),
  * re-encoded at the bitpool the link carries and at the volume. Takes whole frames and returns the bytes taken:
- * write the rest again with what follows. Waits as softbr_a2dp_write does. */
+ * write the rest again with what follows. Waits as softbr_a2dp_write does. Needs SOFTBR_SBC_INPUT. */
 size_t softbr_a2dp_write_sbc(const uint8_t *sbc, size_t len, int timeout_ms);
 
 /* The SBC frame header at `hdr` (its first 4 bytes are read): the frame's length in bytes, and its sample rate and
- * samples per channel when asked for; 0 if it is not a frame softbr_a2dp_write_sbc takes. */
+ * samples per channel when asked for; 0 if it is not a frame softbr_a2dp_write_sbc takes. Needs SOFTBR_SBC_INPUT. */
 size_t softbr_a2dp_sbc_frame_info(const uint8_t hdr[4], uint32_t *sample_rate, uint32_t *samples);
 
 /* An encoder for making SBC files on the device, apart from the stream (it works with the stack down):
@@ -226,10 +231,12 @@ esp_err_t softbr_a2dp_aac_info(softbr_a2dp_aac_info_t *out);
 uint32_t softbr_a2dp_aac_link_load(uint32_t avg_bitrate, uint32_t sample_rate);
 
 /* From the next connect on: 32000 asks for a 32 kHz stream when the device offers it (more SBC bitpool on the same
- * air time; sound up to 16 kHz); anything else the usual 44.1 kHz. softbr_a2dp_get_status() tells the rate it got. */
+ * air time; sound up to 16 kHz); anything else the usual 44.1 kHz. softbr_a2dp_get_status() tells the rate it got.
+ * Needs SOFTBR_32K. */
 void softbr_a2dp_set_sample_rate(uint32_t hz);
 
-esp_err_t softbr_a2dp_set_volume(uint8_t volume);   /* 0..127, sent to the device over AVRCP when it allows */
+/* 0..127, sent to the device over AVRCP when it allows; without SOFTBR_AVRCP it scales the sound here only */
+esp_err_t softbr_a2dp_set_volume(uint8_t volume);
 uint8_t softbr_a2dp_get_volume(void);
 
 void softbr_a2dp_get_status(softbr_a2dp_status_t *out);
@@ -238,10 +245,10 @@ void softbr_a2dp_get_status(softbr_a2dp_status_t *out);
  * peripheral of that link. Off after softbr_a2dp_init. As a source this is of use on the ESP32-C6: an ESP32-C3 or S3 as
  * the peripheral sends too little for audio to a central that takes 1-slot packets only (docs/peripheral-role.md).
  * A device we have no bond with can pair only while we are discoverable; set_scan(false, true) lets known devices back
- * in and nobody else. */
+ * in and nobody else. Needs SOFTBR_INCOMING. */
 esp_err_t softbr_a2dp_set_scan(bool discoverable, bool connectable);
 
-/* Remembered (paired) devices, most recent first (up to four). */
+/* Remembered (paired) devices, most recent first (up to four). Without SOFTBR_BONDS they last until the restart. */
 typedef struct {
     uint8_t addr[6];
     char name[64];
@@ -251,7 +258,7 @@ esp_err_t softbr_a2dp_forget(const uint8_t addr[6]);
 esp_err_t softbr_a2dp_forget_all(void);
 
 /* Link and stream counters plus the last link's LMP/L2CAP traces as text, for logs and bug reports.
- * Returns the characters written (without the final zero). */
+ * Returns the characters written (without the final zero). Needs SOFTBR_DIAG. */
 size_t softbr_a2dp_diag_text(char *out, size_t size);
 
 #ifdef __cplusplus

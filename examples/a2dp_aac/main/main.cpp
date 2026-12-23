@@ -159,6 +159,7 @@ extern "C" void app_main(void)
             vTaskDelay(pdMS_TO_TICKS(10000));
             continue;
         }
+        s_paused = false; /* a pause does not outlive the link */
         vTaskDelay(pdMS_TO_TICKS(2500)); /* headphones announce the connection first */
         softbr_a2dp_start();
         while (play(track) && track.open(file) == aacdemux::Error::None) {

@@ -144,7 +144,7 @@ struct BtcRuntime {
     int                  scan_count       = 0;
 
     uint8_t              conn_status      = 0xFFu;
-    bool                 acl_up           = false;
+    std::atomic<bool>    acl_up{false};
     bool                 incoming         = false; /* local change: the peer opened the link (we are its peripheral) */
     uint8_t              scan_enable      = 0u;
     bool                 setup_ok         = false;
@@ -153,7 +153,7 @@ struct BtcRuntime {
      * caller's stack nor in the internal RAM. */
     btc_lmp_rec_t        lmp_trace_copy[BTC_LMP_TRACE]     = {};
     btc_upper_rec_t      l2cap_trace_copy[BTC_UPPER_TRACE] = {};
-    bool                 avdtp_ready_flag = false;
+    std::atomic<bool>    avdtp_ready_flag{false};
 
     /* ACL TX flow-control credits for handle 0x0B00 */
     std::atomic<int>     acl_credits{kMaxFlightCreds};
@@ -687,13 +687,13 @@ static void cb_on_rx_slots(void *ctx, uint8_t slots)
     send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
 }
 
-/* Local change, role switch (btc_lmp.h; Core Spec Vol 2 Part B 8.6.5): BTC_ROLE_SWITCH 1 where the radio can take either
- * role of a switch (the port says so in port.cmake; else LMP_switch_req is refused as before). BTC_ROLE_SWITCH_ASK: 0
+/* Local change, role switch (btc_lmp.h; Core Spec Vol 2 Part B 8.6.5): with SOFTBR_WITH_ROLE_SWITCH; BTC_ROLE_SWITCH 0
+ * leaves it built in but refuses LMP_switch_req as before. BTC_ROLE_SWITCH_ASK: 0
  * never ask, 1 ask as the peripheral of a link the peer opened when our radio receives better as the central (it takes
  * 3-slot packets as the central, BTC_CENTRAL_RX_BY_LAP, and the central's sync word gives them only through the cut or
  * not at all, br_pick_offsets), 2 always ask. */
 #ifndef BTC_ROLE_SWITCH
-#define BTC_ROLE_SWITCH 0
+#define BTC_ROLE_SWITCH SOFTBR_WITH_ROLE_SWITCH
 #endif
 #if BTC_ROLE_SWITCH && !SOFTBR_WITH_ROLE_SWITCH
 #error "BTC_ROLE_SWITCH needs SOFTBR_WITH_ROLE_SWITCH"
@@ -1251,6 +1251,7 @@ static void cb_on_codec_switch(void *ctx, uint8_t result)
         rt->avdtp_ready_flag = false;
         rt->status.state     = BT_CLASSIC_CONFIGURING;
         rt->status.phase     = BTC_PHASE_AVDTP_CFG;
+        rt->aac_on.store(false, std::memory_order_release); /* no unit is taken for a stream that is gone */
     }
     rt->codec_result.store(result, std::memory_order_release);
     xSemaphoreGive(rt->setup_sem);
@@ -2020,6 +2021,7 @@ static void aac_stream_step(BtcRuntime *rt, AacClock *clk)
                 clk->next_us   = 0;
                 waiting        = true;
             } else if (btc_aac_tx_queue(&rt->aac_tx, rt->media_q, a, a_len, b, b_len)) {
+                s_media_waiting.store(rt->media_q->count, std::memory_order_relaxed); /* first: bt_classic_aac_drain */
                 aac_ring_pop(rt, len);
                 queued = true;
             } else if (now_us - clk->next_us > (int64_t)BTC_AAC_LAG_MAX_MS * 1000) {
@@ -2058,6 +2060,7 @@ static bool aac_on_ready(BtcRuntime *rt, uint16_t media_mtu)
         std::lock_guard<std::mutex> pl(rt->pcm_mtx);
         if (!aac) {
             rt->aac_on.store(false, std::memory_order_release);
+            rt->aac_tx = {};
             if (rt->src_aac) {
                 ring_clear(rt);
                 rt->src_aac = false;
@@ -2068,10 +2071,9 @@ static bool aac_on_ready(BtcRuntime *rt, uint16_t media_mtu)
         rt->src_aac  = true;
         rt->src_sbc  = false;
         rt->aac_rate = srate;
-        if (!btc_aac_tx_init(&rt->aac_tx, srate, ch, media_mtu ? media_mtu : (uint16_t)BTC_L2CAP_LOCAL_MTU,
-                             BTC_L2CAP_LOCAL_MTU)) {
-            ESP_LOGE(kTag, "Classic: the sink takes media packets of %u bytes: too short for AAC", (unsigned)media_mtu);
-        }
+        /* Never fails: the MTU was looked at before (sw_mtu_too_short), the rate and channels came from btc_aac_pick. */
+        (void)btc_aac_tx_init(&rt->aac_tx, srate, ch, media_mtu ? media_mtu : (uint16_t)BTC_L2CAP_LOCAL_MTU,
+                              BTC_L2CAP_LOCAL_MTU);
         rt->aac_on.store(true, std::memory_order_release);
     }
     {
@@ -3233,6 +3235,11 @@ static void wait_for_room(BtcRuntime *rt, int timeout_ms)
             if (rt->pcm_avail <= kPcmTargetFrames) {
                 break;
             }
+#if SOFTBR_WITH_AAC
+            if (rt->aac_on.load(std::memory_order_acquire)) {
+                break; /* the write is refused: aac_leave_ring */
+            }
+#endif
         }
         if (!rt->acl_up || rt->status.state != BT_CLASSIC_STREAMING) {
             break;
@@ -3484,6 +3491,7 @@ extern "C" size_t bt_classic_lmp_trace_text(char *out, size_t size)
     /* Read while the event task may be writing: a record can come out half new. Good enough for a diagnosis, and
      * a lock here would be held across the peer's messages. */
     btc_lmp_rec_t *rec = rt->lmp_trace_copy;
+    static_assert(BTC_LMP_TRACE <= 255u, "the count is a byte");
     const uint8_t  n   = btc_lmp_trace_read(&rt->lmp, rec, BTC_LMP_TRACE);
     size_t at = 0u;
     for (uint8_t i = 0; i < n && at + 20u < size; i++) {
@@ -3508,6 +3516,7 @@ extern "C" size_t bt_classic_l2cap_trace_text(char *out, size_t size)
     }
     /* Read while the event task may be writing, as in bt_classic_lmp_trace_text. */
     btc_upper_rec_t *rec = rt->l2cap_trace_copy;
+    static_assert(BTC_UPPER_TRACE <= 255u, "the count is a byte");
     const uint8_t    n   = btc_upper_trace_read(&rt->upper, rec, BTC_UPPER_TRACE);
     size_t at = 0u;
     for (uint8_t i = 0; i < n && at + 72u < size; i++) { /* an item is 65 characters at most */
@@ -3704,10 +3713,13 @@ extern "C" bool bt_classic_aac_drain(int timeout_ms)
             std::lock_guard<std::mutex> pl(rt->pcm_mtx);
             empty = !rt->src_aac || rt->sbc_bytes == 0u;
         }
+        if (!rt->acl_up) {
+            return false;
+        }
         if (empty && s_media_waiting.load(std::memory_order_relaxed) == 0u) {
             return true;
         }
-        if (esp_timer_get_time() >= until || !rt->acl_up || rt->status.state != BT_CLASSIC_STREAMING) {
+        if (esp_timer_get_time() >= until || rt->status.state != BT_CLASSIC_STREAMING) {
             return false;
         }
         sleep_ms(5u);

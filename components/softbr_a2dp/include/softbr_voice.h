@@ -14,6 +14,9 @@
  * then softbr_voice_answer, softbr_voice_hangup, softbr_voice_audio and the events. One link at a time. The library
  * is an A2DP source, an A2DP sink or a voice device for a boot (softbr_a2dp.h, softbr_a2dp_sink.h). docs/voice.md.
  *
+ * Needs the menuconfig option SOFTBR_VOICE; "Needs SOFTBR_..." at a function names a further one (README, "Features").
+ * Without it an application that calls the function does not link.
+ *
  * Voice on the ESP32-C3 and S3 needs them to be the central: they page (connect). When a phone or gateway connects to
  * them instead, the link comes up but no voice is sent (docs/peripheral-role.md). A C6 does both. As the central a C3
  * or S3 gives the ACL a voice instance now and then (a lost packet each, docs/hardware-hacks.md 88).
@@ -131,7 +134,7 @@ typedef struct {
  * ESP32-C3/S3 central then loses two instances for each ACL exchange instead of one). echo_bytes: L2CAP echo requests
  * of 1..120 bytes, echo_in_flight of them unanswered at most, a load for the ACL next to voice. hop_flip_s: as the
  * central, while audio is up, a new hop map every this many seconds (every channel; 20 to 58 left out; the even ones),
- * the adaptive map waiting meanwhile. NULL turns them off. */
+ * the adaptive map waiting meanwhile. NULL turns them off. Needs SOFTBR_DIAG. */
 typedef struct {
     bool acl_second;
     uint8_t echo_bytes;
@@ -149,7 +152,7 @@ void softbr_voice_set_speaker_cb(softbr_voice_speaker_cb_t cb, void *ctx);
 
 /* Found by other devices and taken from them (without voice on the ESP32-C3 and S3, see above). A new device can pair
  * only while discoverable is on, and pairing asks nobody: leave it off outside a pairing window, or anyone in range can
- * open the microphone. */
+ * open the microphone. Needs SOFTBR_INCOMING. */
 esp_err_t softbr_voice_set_scan(bool discoverable, bool connectable);
 /* Page the device and set the link up (blocks up to about 30 s); the service level connection follows by itself
  * (SOFTBR_VOICE_EVT_CONNECTED). ESP_ERR_INVALID_STATE: a device has connected to us before or during the attempt;
@@ -161,7 +164,8 @@ esp_err_t softbr_voice_disconnect(void);
 /* The audio connection: on (AG: codec negotiation, then the link; HF: asks the AG) or off. */
 esp_err_t softbr_voice_audio(bool on);
 /* AG: an incoming call that rings until answered (number may be NULL), an outgoing one, answered, ended. HF: answer,
- * hang up or refuse. HS: softbr_voice_answer presses the button. */
+ * hang up or refuse. HS: softbr_voice_answer presses the button. softbr_voice_ring and softbr_voice_dial need
+ * SOFTBR_VOICE_GATEWAY. */
 esp_err_t softbr_voice_ring(const char *number);
 esp_err_t softbr_voice_dial(void);
 esp_err_t softbr_voice_answer(void);

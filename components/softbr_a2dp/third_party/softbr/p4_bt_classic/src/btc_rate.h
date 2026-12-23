@@ -102,6 +102,7 @@ typedef struct {
     int64_t  meter_us;     /* the measurement's start; 0: none yet */
     uint32_t meter_dh3;    /* 3-slot packets handed over since */
     uint16_t drain_mark;   /* packets that waited when the bitpool went down; 0: not emptying the queue */
+    bool     drain_window; /* a whole window has gone by since */
 } btc_rate_t;
 
 /* 3-slot packets per 1000 SBC frames at a bitpool: what the link has to carry, up to a constant factor. */
@@ -171,6 +172,7 @@ static inline void btc_rate_init(btc_rate_t *r, uint8_t start_bitpool, uint8_t m
     r->meter_us     = 0;
     r->meter_dh3    = 0u;
     r->drain_mark   = 0u;
+    r->drain_window = false;
     r->bitpool      = (start_bitpool < r->min_bitpool) ? r->min_bitpool
                     : (start_bitpool > r->max_bitpool) ? r->max_bitpool : start_bitpool;
     r->bitpool      = btc_rate_top_of_step(r, r->bitpool);
@@ -179,7 +181,9 @@ static inline void btc_rate_init(btc_rate_t *r, uint8_t start_bitpool, uint8_t m
 /* Local change: a media packet of `len` bytes of SBC frames was handed to the controller. */
 static inline void btc_rate_sent(btc_rate_t *r, uint16_t len)
 {
-    r->meter_dh3 += (len + BTC_RATE_MEDIA_OVERHEAD + r->dh3_cap - 1u) / r->dh3_cap;
+    if (r->dh3_cap != 0u) {
+        r->meter_dh3 += (len + BTC_RATE_MEDIA_OVERHEAD + r->dh3_cap - 1u) / r->dh3_cap;
+    }
 }
 
 static inline void btc_rate_meter_restart(btc_rate_t *r, int64_t now_us)
@@ -235,6 +239,7 @@ static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t que
     r->up_windows   = 0u;
     r->hold_windows = BTC_RATE_HOLD_WINDOWS;
     r->drain_mark   = queued;
+    r->drain_window = false;
     btc_rate_meter_restart(r, now_us);
     return r->bitpool;
 }
@@ -244,7 +249,14 @@ static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t que
 static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint32_t lost)
 {
     if (r->drain_mark != 0u) {
-        return r->bitpool; /* local change: the backlog keeps the link busy; btc_rate_queue watches it */
+        /* Local change: the backlog keeps the link busy; btc_rate_queue watches it. What was lost by the end of this
+         * window may have been lost before the bitpool went down. Packets lost in a whole window after that say it did
+         * not go down far enough: the packets handed over in one burst made the link look faster than it is. */
+        const bool again = lost > 0u && r->drain_window;
+        r->drain_window  = !again;
+        if (!again) {
+            return r->bitpool;
+        }
     }
     if (lost > 0u || busy_pct > r->down_pct) {
         r->bitpool      = btc_rate_step_down(r, r->bitpool);

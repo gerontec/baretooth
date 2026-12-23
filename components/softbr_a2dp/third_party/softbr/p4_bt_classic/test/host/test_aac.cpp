@@ -256,6 +256,7 @@ TEST(AacPackets, NothingIsQueuedWithoutRoomForTheWholeUnit) {
   EXPECT_FALSE(btc_aac_tx_queue(&t, &q, small.data(), 0, nullptr, 0));
   const Bytes tooLong = unitOf(1537, 3);
   EXPECT_FALSE(btc_aac_tx_queue(&t, &q, tooLong.data(), 1537, nullptr, 0));
+  EXPECT_FALSE(btc_aac_tx_queue(&t, &q, tooLong.data(), 65500, tooLong.data(), 100));  // 64 in 16 bits
 }
 
 TEST(AacPackets, SmallMtuGivesSmallerPackets) {
@@ -263,6 +264,25 @@ TEST(AacPackets, SmallMtuGivesSmallerPackets) {
   ASSERT_TRUE(btc_aac_tx_init(&t, 44100, 2, 200, BTC_MEDIA_PKT_MAX));
   EXPECT_EQ(t.frag_max, 200 - BTC_AAC_RTP_HDR);
   EXPECT_FALSE(btc_aac_tx_init(&t, 44100, 2, 40, BTC_MEDIA_PKT_MAX));
+  EXPECT_EQ(btc_aac_tx_packets(&t, 100), 0);
+}
+
+TEST(AacPackets, AnyMtuThatIsTakenCarriesTheLargestUnit) {
+  const Bytes large = unitOf(BTC_AAC_UNIT_MAX, 1);
+  bool taken = false;
+  for (uint16_t mtu = 1; mtu <= 700; ++mtu) {
+    btc_aac_tx_t t;
+    if (!btc_aac_tx_init(&t, 44100, 2, mtu, BTC_MEDIA_PKT_MAX)) {
+      EXPECT_FALSE(taken);  // refused from some length down
+      continue;
+    }
+    taken = true;
+    btc_media_queue_t q;
+    btc_media_queue_reset(&q);
+    ASSERT_TRUE(btc_aac_tx_queue(&t, &q, large.data(), BTC_AAC_UNIT_MAX, nullptr, 0));
+  }
+  EXPECT_TRUE(taken);
+  EXPECT_TRUE(btc_aac_mtu_ok(335));
 }
 
 TEST(AacLinkLoad, Estimates) {
@@ -302,6 +322,12 @@ struct Sink {
   bool rejectAacConfig = false;
   bool silentClose = false;
   uint8_t aacCaps[6] = {0x80, 0x01, 0x8C, 0x83, 0xE8, 0x00};
+  Bytes aacCapsAnswer;             // the whole answer for the AAC end point, when not made of aacCaps
+  std::vector<Bytes> moreAac;      // codec elements of further AAC end points (AAC_SEID + 1 on)
+  uint16_t mediaMtu = 895;
+  bool holdSuspend = false;        // answers SUSPEND only at releaseSuspend()
+  Bytes heldAnswer;
+  uint16_t heldCid = 0;
   static constexpr uint8_t SBC_SEID = 1, AAC_SEID = 3;
 
   // What they saw.
@@ -357,9 +383,9 @@ struct Sink {
     return {static_cast<uint8_t>(a), static_cast<uint8_t>(a >> 8), static_cast<uint8_t>(b),
             static_cast<uint8_t>(b >> 8)};
   }
-  void configure(const uint16_t srcCid) {
+  void configure(const uint16_t srcCid, const uint16_t mtu = 895) {
     Bytes req = cids(srcCid, 0);
-    req.insert(req.end(), {0x01, 0x02, 0x7F, 0x03});  // MTU 895
+    req.insert(req.end(), {0x01, 0x02, static_cast<uint8_t>(mtu), static_cast<uint8_t>(mtu >> 8)});
     sig(0x04, ident++, req);
   }
 
@@ -403,7 +429,7 @@ struct Sink {
           Bytes rsp = cids(chans.back().snk, scid);
           rsp.insert(rsp.end(), {0, 0, 0, 0});
           sig(0x03, id, rsp);
-          configure(scid);
+          configure(scid, chans.back().media ? mediaMtu : 895);
         }
       } else if (code == 0x03) {  // CONN_RSP to ours
         const uint16_t dcid = le16(d), scid = le16(d + 2);
@@ -448,13 +474,22 @@ struct Sink {
         if (hasAac && aacFirst) seps.insert(seps.end(), aac.begin(), aac.end());
         seps.insert(seps.end(), sbc.begin(), sbc.end());
         if (hasAac && !aacFirst) seps.insert(seps.end(), aac.begin(), aac.end());
+        for (size_t i = 0; i < moreAac.size(); ++i) {
+          seps.push_back(static_cast<uint8_t>((AAC_SEID + 1 + i) << 2));
+          seps.push_back(0x08);
+        }
         answer(0x02, seps);
         break;
       }
-      case 0x02: {  // GET_CAPABILITIES
+      case 0x02:
+      case 0x0C: {  // GET_CAPABILITIES, GET_ALL_CAPABILITIES
         const uint8_t seid = body[0] >> 2;
         if (seid == SBC_SEID) {
           answer(0x02, {0x01, 0x00, 0x07, 0x06, 0x00, 0x00, 0xFF, 0xFF, 2, 53});
+        } else if (seid > AAC_SEID) {
+          answer(0x02, Bytes{0x01, 0x00, 0x07, 0x08, 0x00, 0x02} + moreAac[seid - AAC_SEID - 1]);
+        } else if (!aacCapsAnswer.empty()) {
+          answer(0x02, aacCapsAnswer);
         } else {
           Bytes caps = {0x01, 0x00, 0x07, 0x08, 0x00, 0x02};
           caps.insert(caps.end(), aacCaps, aacCaps + 6);
@@ -476,6 +511,11 @@ struct Sink {
         break;
       case 0x09:  // SUSPEND
         streaming = false;
+        if (holdSuspend) {
+          heldAnswer = {static_cast<uint8_t>(label << 4 | 0x02), sigId};
+          heldCid = c.src;
+          break;
+        }
         answer(0x02, {});
         break;
       case 0x08:  // CLOSE
@@ -485,6 +525,12 @@ struct Sink {
         answer(0x02, {});
         break;
     }
+  }
+
+  void releaseSuspend() {
+    holdSuspend = false;
+    toSource(heldCid, heldAnswer);
+    pump();
   }
 
   uint8_t request(const uint8_t codec, const uint32_t rate = 44100, const uint8_t ch = 2) {
@@ -600,6 +646,91 @@ TEST(CodecSwitch, AacConfigurationRefusedComesBackOnSbc) {
   EXPECT_EQ(codecOf(&s.up, nullptr), BTC_CODEC_SBC);
   EXPECT_EQ(s.lastConfig[0], Sink::SBC_SEID << 2);
   EXPECT_EQ(s.ready, 2);
+}
+
+TEST(CodecSwitch, StopJustBeforeTheChangeSuspendsOnce) {
+  Sink s;
+  s.aacFirst = true;
+  s.connect();
+  btc_upper_request_start(&s.up);
+  s.pump();
+  s.commands.clear();
+  s.holdSuspend = true;
+  btc_upper_request_suspend(&s.up);
+  s.pump();
+  EXPECT_EQ(s.request(BTC_CODEC_AAC), BTC_SWITCH_PENDING);  // SUSPEND is not answered yet
+  s.releaseSuspend();
+  EXPECT_EQ(s.commands, (std::vector<uint8_t>{0x09, 0x08, 0x03, 0x06}));  // not a second one after CLOSE
+  EXPECT_EQ(s.lastSwitch, BTC_SWITCH_OK);
+  EXPECT_EQ(codecOf(&s.up, nullptr), BTC_CODEC_AAC);
+}
+
+TEST(CodecSwitch, CommandsThatWaitedGoBeforeLaterOnes) {
+  Sink s;
+  s.connect();
+  btc_upper_request_start(&s.up);
+  s.pump();
+  s.commands.clear();
+  s.holdSuspend = true;
+  btc_upper_request_suspend(&s.up);
+  s.pump();
+  btc_upper_request_start(&s.up);  // still streaming: nothing to do, or START after the SUSPEND
+  EXPECT_EQ(btc_upper_request_codec(&s.up, BTC_CODEC_AAC, 44100, 2, 128000), BTC_SWITCH_PENDING);
+  s.pump();
+  s.releaseSuspend();
+  EXPECT_EQ(s.lastSwitch, BTC_SWITCH_OK);
+  size_t close = s.commands.size(), config = s.commands.size();
+  for (size_t i = 0; i < s.commands.size(); ++i) {
+    if (s.commands[i] == 0x08) close = i;
+    if (s.commands[i] == 0x03) config = i;
+  }
+  EXPECT_EQ(config, close + 1);  // nothing of the old stream between them
+}
+
+TEST(CodecSwitch, TheAacEndpointThatTakesTheTrackIsUsed) {
+  Sink s;
+  const Bytes only48k = {0xC0, 0x00, 0x84, 0x83, 0xE8, 0x00}, only44k = {0xC0, 0x01, 0x04, 0x83, 0xE8, 0x00};
+  std::copy(only48k.begin(), only48k.end(), s.aacCaps);
+  s.moreAac = {only44k};
+  s.connect();
+  EXPECT_EQ(s.request(BTC_CODEC_AAC, 44100), BTC_SWITCH_PENDING);
+  EXPECT_EQ(s.lastSwitch, BTC_SWITCH_OK);
+  EXPECT_EQ(s.lastConfig[0], (Sink::AAC_SEID + 1) << 2);
+  EXPECT_EQ(s.request(BTC_CODEC_AAC, 48000), BTC_SWITCH_PENDING);  // and the other one for another track
+  EXPECT_EQ(s.lastSwitch, BTC_SWITCH_OK);
+  EXPECT_EQ(s.lastConfig[0], Sink::AAC_SEID << 2);
+
+  // An end point without AAC-LC in front of one that has it.
+  Sink t;
+  std::fill(t.aacCaps, t.aacCaps + 6, uint8_t{0});
+  t.moreAac = {only44k};
+  t.connect();
+  EXPECT_EQ(t.request(BTC_CODEC_AAC), BTC_SWITCH_PENDING);
+  EXPECT_EQ(t.lastSwitch, BTC_SWITCH_OK);
+  EXPECT_EQ(t.lastConfig[0], (Sink::AAC_SEID + 1) << 2);
+}
+
+TEST(CodecSwitch, DelayReportingBeforeTheCodecIsSeen) {
+  Sink s;
+  btc_upper_set_delay_reporting(&s.up, true);
+  s.aacCapsAnswer = {0x01, 0x00, 0x08, 0x00, 0x07, 0x08, 0x00, 0x02, 0x80, 0x01, 0x8C, 0x83, 0xE8, 0x00};
+  s.connect();
+  EXPECT_EQ(s.request(BTC_CODEC_AAC), BTC_SWITCH_PENDING);
+  ASSERT_EQ(s.lastSwitch, BTC_SWITCH_OK);
+  btc_stream_cfg_t cfg{};
+  ASSERT_TRUE(btc_upper_stream_config(&s.up, &cfg));
+  EXPECT_TRUE(cfg.delay_reporting);
+}
+
+TEST(CodecSwitch, MediaChannelTooShortForAacComesBackOnSbc) {
+  Sink s;
+  s.mediaMtu = 48;  // the least L2CAP allows
+  s.connect();
+  ASSERT_EQ(s.ready, 1);
+  EXPECT_EQ(s.request(BTC_CODEC_AAC), BTC_SWITCH_PENDING);
+  EXPECT_EQ(s.lastSwitch, BTC_SWITCH_REFUSED);
+  EXPECT_EQ(codecOf(&s.up, nullptr), BTC_CODEC_SBC);
+  EXPECT_EQ(s.ready, 2);  // the host never heard of an AAC stream
 }
 
 TEST(CodecSwitch, UnansweredCloseFailsAfterTheTicks) {

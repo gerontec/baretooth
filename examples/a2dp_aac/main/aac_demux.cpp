@@ -152,7 +152,7 @@ Error Demuxer::open(Reader& reader) {
   reader_ = &reader;
   uint8_t head[10];
   const uint64_t size = reader.size();
-  if (size < 10 || !reader.readAt(0, head, sizeof(head))) return Error::Io;
+  if (size < 10 || !reader.readAt(0, head, sizeof(head))) return error_ = Error::Io;
   const uint32_t second = be32(head + 4);
   bool ok = false;
   if (second == fourcc("ftyp") || second == fourcc("moov") || second == fourcc("mdat") || second == fourcc("free") ||
@@ -205,6 +205,7 @@ bool Demuxer::openMp4() {
     Box trak;
     if (!findBox(r, pos, moov.end, fourcc("trak"), trak)) break;
     error_ = Error::None;
+    info_ = Info();  // nothing of a track that did not do
     found = parseTrak(trak.body, trak.end);
     if (!found && error_ != Error::None && error_ != Error::NotAac) why = error_;
     pos = trak.end;
@@ -281,8 +282,10 @@ bool Demuxer::parseStsd(const uint64_t pos, const uint64_t end) {
   Reader& r = *reader_;
   uint8_t b[36];
   // Version and flags, the entry count, then the first entry: an AudioSampleEntry (ISO/IEC 14496-12, 12.2.3), whose
-  // QuickTime sound description version 1 and 2 forms are 16 and 36 bytes longer.
-  if (end - pos < 8 + 36 || !r.readAt(pos + 8, b, 36)) return fail(Error::NotAac);
+  // QuickTime sound description version 1 and 2 forms are 16 and 36 bytes longer. In a box of version 1 the entry's
+  // version 1 is ISO's own (AudioSampleEntryV1), which is no longer than version 0.
+  uint8_t boxVersion = 0;
+  if (end - pos < 8 + 36 || !r.readAt(pos, &boxVersion, 1) || !r.readAt(pos + 8, b, 36)) return fail(Error::NotAac);
   const uint32_t type = be32(b + 4);
   if (type == fourcc("enca") || type == fourcc("drms")) return fail(Error::Encrypted);
   if (type != fourcc("mp4a")) return fail(Error::NotAac);
@@ -290,7 +293,7 @@ bool Demuxer::parseStsd(const uint64_t pos, const uint64_t end) {
   const uint64_t entryEnd = entry + be32(b);
   if (entryEnd > end) return fail(Error::BadTable);
   const uint16_t version = be16(b + 16);
-  const uint64_t children = entry + (version == 1 ? 52 : (version == 2 ? 72 : 36));
+  const uint64_t children = entry + (version == 1 && boxVersion == 0 ? 52 : (version == 2 ? 72 : 36));
   if (children > entryEnd) return fail(Error::BadTable);
 
   Box box;
@@ -359,15 +362,15 @@ bool Demuxer::parseAsc(const uint8_t* asc, const size_t len) {
   // GASpecificConfig: 1024-sample frames only, no core coder.
   if (bits.get(1) != 0 || bits.get(1) != 0) return fail(Error::Unsupported);
   bits.get(1);  // extensionFlag: 0 for AAC-LC
+  if (!bits.ok) return fail(Error::BadTable);
   // Backward-compatible explicit signalling after the core's config: sync 0x2B7, SBR (5), then sync 0x548 and PS.
   if (!sbr && bits.left() >= 16 && bits.get(11) == 0x2B7 && objectType(bits) == 5 && bits.get(1) == 1) {
     sbr = true;
     extRate = rateField(bits);
     if (bits.left() >= 12 && bits.get(11) == 0x548) ps = bits.get(1) == 1;
   }
-  if (!bits.ok && !sbr) return fail(Error::BadTable);
-  if (ps) channels = 1;  // parametric stereo carries a mono core
   if (channels < 1 || channels > 2 || rate == 0) return fail(Error::Unsupported);
+  if (ps) channels = 1;  // parametric stereo carries a mono core
   info_.sampleRate = rate;
   info_.outputRate = sbr ? (extRate ? extRate : 2 * rate) : rate;
   info_.channels = static_cast<uint8_t>(channels);
@@ -402,7 +405,7 @@ bool Demuxer::openAdts(const uint64_t start) {
     }
     if ((h[6] & 3) != 0) return fail(Error::Unsupported);  // several raw data blocks in a frame
     const uint32_t frameLen = static_cast<uint32_t>((h[3] & 3) << 11 | h[4] << 3 | h[5] >> 5);
-    if (frameLen < 7) return fail(Error::BadTable);
+    if (frameLen <= ((h[1] & 1) ? 7u : 9u)) return fail(Error::BadTable);  // the header, with its CRC
     if (frameLen > largest) largest = frameLen;
     bytes += frameLen;
     at += frameLen;

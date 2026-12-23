@@ -512,7 +512,7 @@ static void local_features0(const btc_lmp_t *lmp, uint8_t out[8])
         /* local change, voice: SCO link (byte 1 bit 3), HV3 (bit 5); CVSD (byte 2 bit 0), transparent synchronous
          * data (bit 3); EV3 (byte 3 bit 7). Not HV2, u-law, A-law, EV4, EV5 or any EDR eSCO. */
         out[1] = (uint8_t)(out[1] | 0x28u);
-        out[2] = (uint8_t)(out[2] | 0x09u);
+        out[2] = (uint8_t)(out[2] | (SOFTBR_WITH_MSBC != 0 ? 0x09u : 0x01u));
         out[3] = (uint8_t)(out[3] | 0x80u);
     }
 }
@@ -896,7 +896,7 @@ static bool sync_window_ok(const btc_lmp_t *lmp)
 static uint8_t sync_check(const btc_lmp_t *lmp, const btc_lmp_sync_t *p, uint8_t pkt_cp, uint8_t pkt_pc,
                           uint16_t len_cp, uint16_t len_pc, bool d_free)
 {
-    if (p->air_mode != 2u && p->air_mode != 3u) {
+    if (p->air_mode != 2u && (p->air_mode != 3u || SOFTBR_WITH_MSBC == 0)) {
         return 0x1Du; /* SCO Air Mode Rejected */
     }
     if (!p->esco && p->air_mode == 3u) {
@@ -1170,7 +1170,9 @@ static void sync_on_req(btc_lmp_t *lmp, const btc_lmp_sync_t *p, uint8_t tid, ui
         sync_refuse(lmp, p->esco, 0x0Eu /* Rejected due to Security Reasons */, tid);
         return;
     }
-    if (!step && lmp->ops.sync_request && !lmp->ops.sync_request(lmp->ops.ctx, p)) {
+    /* Without mSBC the answer to transparent data is the air mode's (sync_check), so that the peer goes on to CVSD. */
+    const bool ask = SOFTBR_WITH_MSBC != 0 || p->air_mode != 3u;
+    if (!step && ask && lmp->ops.sync_request && !lmp->ops.sync_request(lmp->ops.ctx, p)) {
         sync_refuse(lmp, p->esco, 0x0Du, tid);
         if (lmp->sync_host) {
             sync_outcome(lmp, 0x0Du);

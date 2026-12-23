@@ -199,7 +199,7 @@ menu "Soft-BR A2DP"
 
         config SOFTBR_MEM_BTC_LMP_TRACE
             int "Link messages kept for softbr_a2dp_diag_text"
-            range 1 256
+            range 1 255
             default 64
             depends on SOFTBR_DIAG
             help
@@ -207,7 +207,7 @@ menu "Soft-BR A2DP"
 
         config SOFTBR_MEM_BTC_UPPER_TRACE
             int "L2CAP messages kept for softbr_a2dp_diag_text"
-            range 1 256
+            range 1 255
             default 64
             depends on SOFTBR_DIAG
             help
@@ -278,9 +278,11 @@ menu "Soft-BR A2DP"
         config SOFTBR_MEM_CONST_TABLES
             bool "Keep the cipher and checksum tables in flash"
             default n
+            depends on IDF_TARGET_ESP32C6 || !SOFTBR_INCOMING
             help
                 Saves 5.9 KB of RAM and takes as much flash. The radio's preparation of a packet then depends on the
-                flash cache.
+                flash cache. An ESP32-C3 or S3 that others connect to is too slow for that: it would miss
+                much of what a busy central sends (docs/hardware-hacks.md 103).
 
         endif
     endmenu

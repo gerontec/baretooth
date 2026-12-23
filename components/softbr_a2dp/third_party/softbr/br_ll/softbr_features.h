@@ -28,7 +28,7 @@
 #define SOFTBR_WITH_INCOMING 1   /* be found and connected to (the peripheral role); off: only connect out */
 #endif
 #ifndef SOFTBR_WITH_ROLE_SWITCH
-#define SOFTBR_WITH_ROLE_SWITCH SOFTBR_WITH_INCOMING /* the engine's part of a role switch (BTC_ROLE_SWITCH uses it) */
+#define SOFTBR_WITH_ROLE_SWITCH 0 /* swap the central and the peripheral role with a device; off by default */
 #endif
 #ifndef SOFTBR_WITH_SCAN
 #define SOFTBR_WITH_SCAN 1       /* search for devices; off: connect by address or to the device used last */
