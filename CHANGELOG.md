@@ -56,6 +56,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   sends every second slot was the central: no channel opened, or the sound stopped. In 0.2.0 as well.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
   In 0.2.0 as well.
+- **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or
+  whose user takes another music app: the reason of the refusal was read as the number of the event. In 0.2.0 as well.
 - **Button presses, volume and track changes could be lost while music played**, as they competed with it for the same
   transmit slots. In 0.2.0 as well.
 - The bitrate answers a link that falls behind at once, from the packets that wait and the measured rate, and comes down

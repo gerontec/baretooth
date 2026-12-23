@@ -8,6 +8,7 @@
  */
 #include <algorithm>
 #include "sink_harness.h"
+#include "btc_avrcp.h"
 #include "btc_player.h"
 
 Wire *g_wire;
@@ -377,6 +378,54 @@ static int test_sink(void)
     r = take(kTheirs);
     CHECK(r.size() == 1 && r[0][9] == 0x31 && r[0][13] == 6, "one it does answer goes on");
     to_host(h, cid, vendor((uint8_t)(r[0][0] | 2), 0x0F, 0x31, { 0x06, 1 }));
+
+    /* a rejection has an error code in the place of the event: the label says which registration it is about */
+    btc_avrcp_opened(&h.up);
+    r = take(kTheirs);
+    to_host(h, cid, vendor((uint8_t)(r[0][0] | 2), 0x0C, 0x10, { 0x03, 0x05, 0x01, 0x02, 0x05, 0x06, 0x08 }));
+    r = take(kTheirs);
+    CHECK(r.size() == 6 && r[3][13] == 6, "registers for all five again");
+    for (int i = 0; i < 5; i++) {
+        const uint8_t  ev   = r[(size_t)i][13], l = (uint8_t)(r[(size_t)i][0] | 2);
+        const Bytes    data = ev == 6 ? Bytes{ 0x01 } : ev == 2 ? Bytes{ 2 } + be32(0) + be32(7)
+                                                    : ev == 5 ? Bytes{ 5 } + be32(3) : Bytes{ ev, 1, 2, 1 };
+        to_host(h, cid, vendor(l, ev == 6 ? 0x0A : 0x0F, 0x31, data));
+    }
+    CHECK(h.up.avrcp_regs == ((1u << 1) | (1u << 2) | (1u << 5) | (1u << 8)) && !(h.up.avrcp_events & (1u << 6)),
+          "error 1 to the battery: the play status (event 1) stays");
+    take(kTheirs);
+    to_host(h, cid, vendor(0x0A, 0x0A, 0x31, { 0x01 })); /* a label that no registration has */
+    CHECK(h.up.avrcp_regs == ((1u << 1) | (1u << 2) | (1u << 5) | (1u << 8)), "not one of ours");
+
+    /* 40 keys: none has the label of a registration that is still open */
+    for (int i = 0; i < 40; i++) {
+        CHECK(btc_upper_avrcp_key(&h.up, BTC_MEDIA_CMD_PLAY), "a key");
+        for (const Bytes &k : take(kTheirs)) {
+            for (size_t n = 0; n < 5; n++) {
+                CHECK(n == 3 || (k[0] >> 4) != (r[n][0] >> 4), "a label in use");
+            }
+        }
+    }
+
+    /* the user takes another player: all registrations end with error 0x16, and are made again */
+    for (int i = 0; i < 5; i++) {
+        if (i != 3) to_host(h, cid, vendor((uint8_t)(r[(size_t)i][0] | 2), 0x0A, 0x31, { 0x16 }));
+    }
+    CHECK(h.up.avrcp_regs == 0 && take(kTheirs).empty(), "ended");
+    btc_upper_on_tick(&h.up);
+    r = take(kTheirs);
+    r.erase(std::remove_if(r.begin(), r.end(), [](const Bytes &x) { return x[9] != 0x31; }), r.end());
+    CHECK(r.size() == 4 && r[0][13] == 1 && r[1][13] == 2 && r[2][13] == 5 && r[3][13] == 8, "and made again");
+    h.avrcp_evs.clear();
+    to_host(h, cid, vendor((uint8_t)(r[1][0] | 2), 0x0F, 0x31, Bytes{ 2 } + be32(0) + be32(9)));
+    CHECK(h.avrcp_evs.size() == 1 && h.avrcp_evs[0].id == BTC_AVRCP_EVT_TRACK && h.avrcp_evs[0].value == 9 &&
+              take(kTheirs).size() == 1, "its track, and its title asked for");
+    for (size_t i : { (size_t)0, (size_t)2, (size_t)3 }) {
+        to_host(h, cid, vendor((uint8_t)(r[i][0] | 2), 0x0F, 0x31, i == 1 ? Bytes{ 5 } + be32(3) : Bytes{ r[i][13], 1, 2, 1, 0 }));
+    }
+    to_host(h, cid, vendor(0x02, 0x0C, 0x20, Bytes{ 1 } + attr(1, "x")));
+    to_host(h, cid, vendor(0x02, 0x09, 0x18, {}));
+    take(kTheirs);
 
     /* held keys */
     CHECK(btc_upper_avrcp_key(&h.up, BTC_MEDIA_CMD_FAST_FORWARD), "fast forward");

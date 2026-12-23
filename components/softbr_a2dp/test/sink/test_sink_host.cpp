@@ -759,7 +759,7 @@ static int test_avrcp_sink(void)
     to_host(h, cid, vendor((uint8_t)(r[0][0] & 0xF0) | 0x02, 0x0C, 0x20, attrs, 1 /* start of several parts */));
     r = take(kTheirAvctp);
     CHECK(r.size() == 1 && r[0][9] == 0x41 && r[0][13] == 0x20, "a split answer: the rest is declined");
-    to_host(h, cid, vendor(l_pos | 0x02, 0x0A, 0x31, { 0x05 }));
+    to_host(h, cid, vendor(l_pos | 0x02, 0x0A, 0x31, { 0x01 })); /* the error code, not the event */
     CHECK((h.up.avrcp_regs & (1u << 5)) == 0, "a rejected registration is forgotten");
     CHECK(btc_upper_avrcp_get_track(&h.up) && take(kTheirAvctp).size() == 2, "the track and its position asked for");
     h.avrcp_evs.clear();

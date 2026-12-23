@@ -56,6 +56,7 @@ enum : uint8_t {
 
     ERR_INVALID_COMMAND   = 0x00u,
     ERR_INVALID_PARAMETER = 0x01u,
+    ERR_PLAYER_CHANGED    = 0x16u, /* another player is in charge: all registrations end */
 
     PLAY_PLAYING = 0x01u,
     PLAY_PAUSED  = 0x02u,
@@ -122,10 +123,15 @@ void wr32(uint8_t *p, uint32_t v)
     wr16(&p[2], (uint16_t)v);
 }
 
+/* The labels in turn, but for those of the open registrations, which are answered much later. */
 uint8_t next_label(btc_upper_t *u)
 {
-    const uint8_t l = (uint8_t)(u->avctp_tx_label & 0x0Fu);
-    u->avctp_tx_label = (uint8_t)((l + 1u) & 0x0Fu);
+    uint8_t l;
+    static_assert(sizeof(u->ct_label) < 16u, "some labels are free");
+    do {
+        l = (uint8_t)(u->avctp_tx_label & 0x0Fu);
+        u->avctp_tx_label = (uint8_t)((l + 1u) & 0x0Fu);
+    } while (memchr(u->ct_label, l, sizeof(u->ct_label)) != nullptr);
     return l;
 }
 
@@ -199,7 +205,9 @@ void ct_register(btc_upper_t *u, uint8_t event)
     /* The playback interval (seconds) counts for the position only. */
     const uint8_t p[5] = { event, 0u, 0u, 0u, (uint8_t)(event == EVT_PLAYBACK_POS ? 1u : 0u) };
     u->avrcp_regs = (uint16_t)(u->avrcp_regs & ~bit(event));
-    if (!send_vendor(u, next_label(u), false, CTYPE_NOTIFY, PDU_REGISTER_NOTIFICATION, p, sizeof(p))) {
+    const uint8_t label = next_label(u);
+    u->ct_label[event] = label;
+    if (!send_vendor(u, label, false, CTYPE_NOTIFY, PDU_REGISTER_NOTIFICATION, p, sizeof(p))) {
         u->ct_wait = kUnsent;
     }
 }
@@ -319,23 +327,41 @@ void ct_modes(btc_upper_t *u, const uint8_t *q, uint32_t n)
     }
 }
 
-/* The first answer to a registration (INTERIM), or a change. */
-void ct_notified(btc_upper_t *u, uint8_t ctype, const uint8_t *q, uint16_t n)
+/* A registration came to nothing, or ended. A rejection has an error code instead of the event: its label tells. */
+void ct_not_notified(btc_upper_t *u, uint8_t label, uint8_t ctype, const uint8_t *q, uint16_t n)
 {
-    if (n < 1u || q[0] >= 16u) {
+    const uint8_t *at = (const uint8_t *)memchr(u->ct_label, label, sizeof(u->ct_label));
+    if (at == nullptr) {
+        return;
+    }
+    const uint8_t ev = (uint8_t)(at - u->ct_label);
+    u->ct_label[ev]  = 0xFFu;
+    u->avrcp_regs    = (uint16_t)(u->avrcp_regs & ~bit(ev));
+    if (ctype == RSP_REJECTED && n >= 1u && q[0] == ERR_PLAYER_CHANGED) {
+        u->ct_wait = kUnsent; /* the new one is asked at the next tick */
+        return;
+    }
+    u->avrcp_events = (uint16_t)(u->avrcp_events & ~bit(ev));
+    if (ev == EVT_TRACK_CHANGED && u->ct_track_told) {
+        u->ct_track_told = false;
+        ct_ask(u, kAskTrack);
+    }
+}
+
+/* The first answer to a registration (INTERIM), or a change. */
+void ct_notified(btc_upper_t *u, uint8_t label, uint8_t ctype, const uint8_t *q, uint16_t n)
+{
+    if (ctype != RSP_INTERIM && ctype != RSP_CHANGED) {
+        ct_not_notified(u, label, ctype, q, n);
+        return;
+    }
+    if (n < 1u || q[0] >= BTC_AVRCP_EVENTS) {
         return;
     }
     const uint8_t ev = q[0];
-    if (ctype != RSP_INTERIM && ctype != RSP_CHANGED) { /* rejected or not implemented */
-        u->avrcp_events = (uint16_t)(u->avrcp_events & ~bit(ev));
-        u->avrcp_regs   = (uint16_t)(u->avrcp_regs & ~bit(ev));
-        if (ev == EVT_TRACK_CHANGED && u->ct_track_told) {
-            u->ct_track_told = false;
-            ct_ask(u, kAskTrack);
-        }
-        return;
-    }
-    if (ctype == RSP_INTERIM) {
+    if (ctype == RSP_CHANGED) {
+        u->ct_label[ev] = 0xFFu;
+    } else {
         u->avrcp_regs = (uint16_t)(u->avrcp_regs | bit(ev));
         u->ct_seen    = (uint16_t)(u->ct_seen | bit(ev));
     }
@@ -444,7 +470,7 @@ void ct_response(btc_upper_t *u, const uint8_t *p, uint16_t len)
                                 (u->ct_battery != 0xFFu ? kAskBattery : kAskNone)));
         }
     } else if (pdu == PDU_REGISTER_NOTIFICATION) {
-        ct_notified(u, ctype, q, n);
+        ct_notified(u, (uint8_t)(p[0] >> 4), ctype, q, n);
     } else if (kTrackInfo && pdu == PDU_GET_PLAY_STATUS && ctype == RSP_STABLE && n >= 9u) {
         if (rd32(q) != kNoPosition) {
             emit(u, BTC_AVRCP_EVT_DURATION, rd32(q));
@@ -926,6 +952,7 @@ void btc_avrcp_opened(btc_upper_t *u)
     u->ct_want = u->ct_wait = u->ct_tries = 0u;
     u->ct_track_told = false;
     memset(&u->ct_text, 0, sizeof(u->ct_text));
+    memset(u->ct_label, 0xFF, sizeof(u->ct_label));
     memset(&u->tg, 0, sizeof(u->tg));
     u->tg.told_ms = kNoPosition;
     ct_ask(u, kAskCaps);

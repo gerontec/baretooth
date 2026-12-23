@@ -170,6 +170,8 @@ typedef struct {
     char     genre[BTC_TRACK_GENRE];
 } btc_player_t;
 
+#define BTC_AVRCP_EVENTS 14u /* AVRCP's events have the numbers 1 to 13 */
+
 /* What the AVRCP controller of a sink learns from the target (btc_upper_ops_t.on_avrcp_event). */
 typedef enum {
     BTC_AVRCP_EVT_EVENTS = 1,   /* value: the events the target can notify, bit n for event n */
@@ -390,12 +392,13 @@ typedef struct btc_upper {
     uint16_t         frag_len;
     uint8_t          frag[BTC_AVDTP_REASSEMBLY];
     /* AVRCP (btc_avrcp.cpp). The controller: the events the target notifies (bit n: event n) and those registered
-     * for, now and ever; the questions without an answer yet, the ticks since they were asked and how often; a new
+     * for, now and ever, and the label each registration went out with (0xFF: none open); the questions without an answer yet, the ticks since they were asked and how often; a new
      * track whose registration is not renewed yet; the key held down; a source has set the volume; our battery (kept
      * by btc_upper_reset, 0xFF: not told); the track's attributes as they come, maybe in parts. */
     uint16_t         avrcp_events;
     uint16_t         avrcp_regs;
     uint16_t         ct_seen;
+    uint8_t          ct_label[BTC_AVRCP_EVENTS];
     uint8_t          ct_want, ct_wait, ct_tries;
     bool             ct_track_told;
     uint8_t          ct_held;
