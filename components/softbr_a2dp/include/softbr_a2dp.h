@@ -181,6 +181,50 @@ typedef struct {
 void softbr_a2dp_lowpass_reset(softbr_a2dp_lowpass_t *lp);
 void softbr_a2dp_lowpass(softbr_a2dp_lowpass_t *lp, int16_t *l, int16_t *r);
 
+/* ---- AAC files, with CONFIG_SOFTBR_AAC=y (PlatformIO: -DSOFTBR_WITH_AAC=1) ----
+ * AAC-LC frames from a file go to headphones that take AAC as they are: nothing is decoded or encoded, so the CPU does
+ * little and the sound is the file's. The stream is SBC after connecting; softbr_a2dp_use_aac sets it up for AAC,
+ * softbr_a2dp_use_sbc for SBC again, both before softbr_a2dp_start. While it is AAC only softbr_a2dp_write_aac feeds
+ * it, the level is set in the headphones (volume over AVRCP), and the bit rate is the file's: it cannot give way to a
+ * bad link as SBC does. softbr_a2dp_aac_link_load tells what a file asks of the link. examples/a2dp_aac reads .m4a, .m4b
+ * and .aac files. */
+
+/* Blocks while the stream is set up again (about a second, at most 14). ESP_OK: it is AAC-LC at `sample_rate` and
+ * `channels` (1 or 2; a stream that is so already stays, so tracks follow without a gap). `peak_bitrate` in bit/s, 0
+ * when not known. ESP_ERR_NOT_SUPPORTED: the headphones take no such AAC, the stream is SBC. ESP_ERR_INVALID_STATE: no
+ * stream is set up. ESP_FAIL, ESP_ERR_TIMEOUT: the headphones did not go along; a new SBC stream is tried, and
+ * softbr_a2dp_get_status shows whether it came about. */
+esp_err_t softbr_a2dp_use_aac(uint32_t sample_rate, uint8_t channels, uint32_t peak_bitrate);
+esp_err_t softbr_a2dp_use_sbc(void);
+
+/* One raw AAC-LC frame ("access unit": 1024 samples, at most 1536 bytes, no ADTS header), waiting up to `timeout_ms`
+ * for room. False: no room in time, or the stream is not AAC. About 13 KB of them wait at the low memory setting and
+ * 32 KB at the standard one: seconds of sound. */
+bool softbr_a2dp_write_aac(const uint8_t *unit, size_t len, int timeout_ms);
+/* What was written and not sent yet is dropped (another track; softbr_a2dp_stop keeps it for the resume), or waited
+ * for (the end of the last track: false if it did not go out in time). */
+void softbr_a2dp_aac_flush(void);
+bool softbr_a2dp_aac_drain(int timeout_ms);
+
+typedef struct {
+    bool     sink_aac;     /* the headphones take AAC: `caps` is their codec element (A2DP 1.4.1, 4.5.2) */
+    bool     asked;        /* they were asked: at the first softbr_a2dp_use_aac of a link */
+    uint8_t  caps[6];
+    bool     active;       /* the stream is AAC, with the configuration `cfg`, at `sample_rate` and `channels` */
+    uint8_t  cfg[6];
+    uint32_t sample_rate;
+    uint8_t  channels;
+    uint32_t units_sent, units_lost; /* since the stream was set up for AAC */
+    uint32_t units_split;            /* sent in more than one media packet */
+    uint16_t largest_unit;           /* bytes */
+    uint16_t fill_units;             /* written, not sent yet */
+} softbr_a2dp_aac_info_t;
+esp_err_t softbr_a2dp_aac_info(softbr_a2dp_aac_info_t *out);
+
+/* The 3-slot packets a second, in tenths, that AAC of `avg_bitrate` bit/s takes, headers included: about 730 for
+ * 64 kbit/s, 990 for 96 and 1210 for 128 at 44.1 kHz. The ESP32-C3 was measured to carry about 1480. */
+uint32_t softbr_a2dp_aac_link_load(uint32_t avg_bitrate, uint32_t sample_rate);
+
 /* From the next connect on: 32000 asks for a 32 kHz stream when the device offers it (more SBC bitpool on the same
  * air time; sound up to 16 kHz); anything else the usual 44.1 kHz. softbr_a2dp_get_status() tells the rate it got. */
 void softbr_a2dp_set_sample_rate(uint32_t hz);

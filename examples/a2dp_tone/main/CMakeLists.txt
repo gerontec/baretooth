@@ -27,6 +27,10 @@ endif()
 if(A2DP_TONE_SCAN)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE A2DP_TONE_SCAN=1)
 endif()
+# idf.py ... -DA2DP_TONE_DIAG=1: the diagnosis text (memory, stacks, link counters) every 5 s
+if(A2DP_TONE_DIAG)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE A2DP_TONE_DIAG=1)
+endif()
 # idf.py ... -DA2DP_TONE_DENSE=1: frequent POLLs on 20 neighbouring channels, for measuring a link with a sniffer
 if(A2DP_TONE_DENSE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE A2DP_TONE_DENSE=1)

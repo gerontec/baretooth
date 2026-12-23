@@ -259,6 +259,28 @@ void bt_classic_set_link_limits(uint8_t up_pct, uint8_t down_pct);
  * 16 kHz), else 44.1 or 48 kHz as before. 44.1 or 48 kHz PCM then passes a low-pass on its way down. */
 void bt_classic_set_prefer_32k(bool on);
 
+/* ---- Local change: AAC pass-through (btc_aac.h), with SOFTBR_WITH_AAC=1. What each does: softbr_a2dp.h ---- */
+#define BT_CLASSIC_CODEC_SBC 0u
+#define BT_CLASSIC_CODEC_AAC 2u
+typedef struct {
+    bool     sink_aac;  /* an end point of the sink has AAC: `caps` is its codec element (A2DP 1.4.1, 4.5.2) */
+    bool     asked;     /* every end point was asked (at the first request for AAC on a link) */
+    uint8_t  caps[6];
+    bool     active;    /* the stream is AAC: `cfg` is its configuration, at `sample_rate` and `channels` */
+    uint8_t  cfg[6];
+    uint32_t sample_rate;
+    uint8_t  channels;
+    uint32_t units_sent, units_lost, units_split; /* since the stream was set up for AAC */
+    uint16_t largest_unit;
+    uint16_t fill_units; /* written, not sent yet */
+} bt_classic_aac_info_t;
+void      bt_classic_aac_info(bt_classic_aac_info_t *out);
+esp_err_t bt_classic_set_codec(uint8_t codec, uint32_t sample_rate, uint8_t channels, uint32_t peak_bitrate);
+bool      bt_classic_write_aac(const uint8_t *unit, size_t len, int timeout_ms);
+void      bt_classic_aac_flush(void);
+bool      bt_classic_aac_drain(int timeout_ms);
+uint32_t  bt_classic_aac_link_load_x10(uint32_t avg_bitrate, uint32_t sample_rate);
+
 #ifdef __cplusplus
 }
 #endif

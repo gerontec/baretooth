@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "bt_classic.h"
+#include "btc_aac.h"
 #include "sbc_enc.h"
 #include "softbr_features.h"
 
@@ -136,6 +137,10 @@ typedef struct {
     uint8_t      bitpool_max;
     bool         delay_reporting;  /* the sink reports its delay (AVDTP 1.3 delay reporting) */
     bool         scms_t;           /* SCMS-T content protection: a byte before each media payload */
+#if SOFTBR_WITH_AAC
+    uint8_t      codec;            /* BTC_CODEC_SBC, or BTC_CODEC_AAC: then aac_ie, and the SBC fields are 0 */
+    uint8_t      aac_ie[BTC_AAC_IE_LEN];
+#endif
 } btc_stream_cfg_t;
 
 /* What the AVRCP controller of a sink learns from the target (btc_upper_ops_t.on_avrcp_event). */
@@ -192,7 +197,22 @@ typedef struct {
     /* Local change: encryption is off for a moment (a key refresh, a role switch) and comes back: a stream goes on, its
      * packets wait until then. NULL: never. */
     bool (*link_paused)(void *ctx);
+#if SOFTBR_WITH_AAC
+    /* AAC pass-through (btc_upper_request_codec): a codec one of the sink's end points has (`ie`: its codec
+     * information element), and the end of a change of codec (BTC_SWITCH_*). Either may be NULL. */
+    void (*on_peer_codec)(void *ctx, uint8_t seid, uint8_t codec_type, const uint8_t *ie, uint8_t ie_len);
+    void (*on_codec_switch)(void *ctx, uint8_t result);
+#endif
 } btc_upper_ops_t;
+
+/* A change of codec (btc_upper_request_codec): under way, done, refused by the sink (the stream is SBC), or failed
+ * (signalling refused or unanswered). */
+#define BTC_SWITCH_PENDING 0u
+#define BTC_SWITCH_OK      1u
+#define BTC_SWITCH_REFUSED 2u
+#define BTC_SWITCH_FAILED  3u
+/* btc_upper_on_tick calls (about two a second) that the questions before the change may take, and then the change. */
+#define BTC_SWITCH_TICKS 12u
 
 /* A sink that answers the request for the audio signalling channel with "no resources" is asked again after
  * BTC_UPPER_AUDIO_RETRY_TICKS calls of btc_upper_on_tick, at most BTC_UPPER_AUDIO_RETRIES times. */
@@ -214,9 +234,14 @@ typedef struct {
     uint8_t  d[24]; /* first payload bytes: enough for an SDP request or a set of AVDTP capabilities */
 } btc_upper_rec_t;
 
-/* Local change: AVDTP commands of ours wait here while one is answered; the largest is RECONFIGURE. */
+/* Local change: AVDTP commands of ours wait here while one is answered; the largest is RECONFIGURE, with AAC the
+ * SET_CONFIGURATION of a change of codec. */
 #define BTC_AVDTP_CMD_QUEUE   3u
+#if SOFTBR_WITH_AAC
+#define BTC_AVDTP_CMD_PARAMS  16u
+#else
 #define BTC_AVDTP_CMD_PARAMS  14u
+#endif
 /* A signalling message that came in fragments (start, continue and end packets) is put together here. */
 #ifndef BTC_AVDTP_REASSEMBLY
 #define BTC_AVDTP_REASSEMBLY  128u
@@ -346,6 +371,29 @@ typedef struct btc_upper {
     uint32_t         echo_rx;
     uint32_t         echo_rx_bytes;
 
+#if SOFTBR_WITH_AAC
+    /* AAC pass-through: a change of codec under way, and what the sink's end points offer (asked once a link). */
+    struct {
+        uint8_t  step;       /* SW_* (btc_l2cap_avdtp.cpp), 0: none */
+        uint8_t  ticks;
+        uint8_t  idx;        /* the end point being asked, in sep_list */
+        uint32_t noted;      /* the end points of sep_list that have told their codec, a bit each */
+        bool     asked;      /* all of them were asked */
+        uint8_t  seid;       /* the first one with AAC, 0: none; its codec element, and whether it reports its delay */
+        uint8_t  caps[BTC_AAC_IE_LEN];
+        bool     delay;
+        uint8_t  codec;      /* what the stream changes to: AAC-LC at rate, channels, bitrate, or SBC */
+        uint8_t  channels;
+        uint32_t rate;
+        uint32_t bitrate;
+        uint8_t  ie[BTC_AAC_IE_LEN]; /* the AAC configuration for it */
+        bool     refused;    /* the sink takes no such AAC: SBC stays or comes back */
+        uint8_t  sbc_seid;   /* the SBC stream to come back to */
+        uint8_t  sbc_ie[4];
+        bool     sbc_delay;
+    } sw;
+#endif
+
     /* The frames of the current or the last link, media packets left out. Kept last in the struct: btc_upper_reset
      * clears everything before them. */
     btc_upper_rec_t  trace[BTC_UPPER_TRACE];
@@ -433,6 +481,23 @@ bool btc_upper_request_get_configuration(btc_upper_t *u);
 bool btc_upper_request_security_control(btc_upper_t *u, const uint8_t *data, uint8_t len);
 /* Sink: report the delay (1/10 ms). It is also reported, with the last value, as soon as the stream is configured. */
 bool btc_upper_send_delay_report(btc_upper_t *u, uint16_t delay_100us);
+
+#if SOFTBR_WITH_AAC
+/* ---- AAC pass-through (btc_aac.h), source only ----
+ * Sets the stream up for `codec`: BTC_CODEC_AAC (AAC-LC at `sample_rate` and `channels`, `peak_bitrate` bit/s or 0) or
+ * BTC_CODEC_SBC. The first request for AAC on a link asks the sink's end points for their codecs. A running stream is
+ * suspended, closed and configured anew on the sink's end point for the codec, with a new media channel; one that has
+ * the configuration already stays. BTC_SWITCH_PENDING when ops.on_codec_switch tells the end, else the result at once
+ * (BTC_SWITCH_FAILED: no open stream, or a change under way). A sink that refuses AAC gets SBC back
+ * (BTC_SWITCH_REFUSED); after a failure that left no stream one is set up as at the connection. The stream does not
+ * start by itself. */
+uint8_t btc_upper_request_codec(btc_upper_t *u, uint8_t codec, uint32_t sample_rate, uint8_t channels,
+                                uint32_t peak_bitrate);
+/* The sink's AAC capabilities: false when no end point with AAC was found, or not every one asked yet (`asked`). */
+bool btc_upper_aac_caps(const btc_upper_t *u, uint8_t caps[BTC_AAC_IE_LEN], bool *asked);
+/* A media packet built whole (RTP header and payload: btc_aac_tx_queue). False as with btc_upper_send_media_packet. */
+bool btc_upper_send_rtp(btc_upper_t *u, const uint8_t *pkt, uint16_t len);
+#endif
 
 /* AVRCP controller (btc_avrcp.cpp): a key pressed and released (PLAY, PAUSE, STOP, NEXT, PREV, VOL_UP, VOL_DOWN), and
  * the title and the rest of the playing track (BTC_AVRCP_EVT_ATTRIBUTE). The sink also asks for the track by itself

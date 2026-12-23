@@ -61,7 +61,7 @@ idf_component_register(
         "src/softbr_a2dp.c" "src/sbr_store.c" "src/kv_cache.c"
         "${BR}/br_proto.c" "${BR}/br_hop.c" "${BR}/br_air.c" "${BR}/br_fast.c" "${BR}/br_crypto.c" "${BR}/br_engine.c" "${BR}/br_slave.c" "${BR}/br_sco.c"
         "${BTC}/src/sbc_enc.c" "${BTC}/src/btc_lmp.cpp" "${BTC}/src/btc_l2cap_avdtp.cpp" "${BTC}/src/btc_host.cpp"
-        "${BTC}/src/btc_avrcp.cpp" ${ROLE_SRCS} ${PORT_SRCS}
+        "${BTC}/src/btc_avrcp.cpp" "${BTC}/src/btc_aac.cpp" ${ROLE_SRCS} ${PORT_SRCS}
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "src" "port/common" "${BR}" "${BTC}/include" "${BTC}/src" "${OI}/shim" "${OI}/include"
         ${PORT_INC}
@@ -96,6 +96,7 @@ softbr_features(
     SOFTBR_WITH_MSBC=SOFTBR_VOICE_MSBC SOFTBR_WITH_INCOMING=SOFTBR_INCOMING SOFTBR_WITH_SCAN=SOFTBR_SCAN
     SOFTBR_WITH_BONDS=SOFTBR_BONDS SOFTBR_WITH_PIN=SOFTBR_PIN SOFTBR_WITH_HOP_MAP=SOFTBR_HOP_MAP
     SOFTBR_WITH_AVRCP=SOFTBR_AVRCP SOFTBR_WITH_SBC_INPUT=SOFTBR_SBC_INPUT SOFTBR_WITH_32K=SOFTBR_32K
+    SOFTBR_WITH_AAC=SOFTBR_AAC
     SOFTBR_WITH_I2S=SOFTBR_I2S SOFTBR_WITH_USB_PCM=SOFTBR_USB_PCM SOFTBR_WITH_DIAG=SOFTBR_DIAG)
 # The sizes of buffers and stacks (menu "Memory", softbr_memory.h): the standard ones without a definition
 if(CONFIG_SOFTBR_MEMORY_LOW)

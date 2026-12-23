@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * What is built in. Everything is, unless a switch here is set to 0: with ESP-IDF in menuconfig ("Soft-BR A2DP" >
+ * What is built in. Everything is but the role switch and AAC, unless a switch here says otherwise: with ESP-IDF in menuconfig ("Soft-BR A2DP" >
  * "Features"; the component's CMakeLists.txt turns CONFIG_SOFTBR_... into these), with PlatformIO as
- * -DSOFTBR_WITH_...=0 in build_flags. A function of the public API whose feature is off does not exist: a program
+ * -DSOFTBR_WITH_...=0 or 1 in build_flags. A function of the public API whose feature is off does not exist: a program
  * that calls it does not link. What each switch saves is in the component's README.
  */
 #pragma once
@@ -50,6 +50,9 @@
 #ifndef SOFTBR_WITH_SBC_INPUT
 #define SOFTBR_WITH_SBC_INPUT 1  /* softbr_a2dp_write_sbc: play stored SBC */
 #endif
+#ifndef SOFTBR_WITH_AAC
+#define SOFTBR_WITH_AAC 0        /* softbr_a2dp_write_aac: play AAC files as they are, to headphones that take AAC */
+#endif
 #ifndef SOFTBR_WITH_32K
 #define SOFTBR_WITH_32K 1        /* streams at 32 kHz (softbr_a2dp_set_sample_rate) and their low-pass filter */
 #endif
@@ -78,6 +81,9 @@
 
 #if !SOFTBR_WITH_SOURCE && !SOFTBR_WITH_SINK && !SOFTBR_WITH_VOICE
 #error "softbr_a2dp: turn on at least one of the source, the sink and voice"
+#endif
+#if SOFTBR_WITH_AAC && !SOFTBR_WITH_SOURCE
+#error "softbr_a2dp: SOFTBR_WITH_AAC needs SOFTBR_WITH_SOURCE"
 #endif
 #if SOFTBR_WITH_ROLE_SWITCH && !SOFTBR_WITH_INCOMING
 #error "softbr_a2dp: SOFTBR_WITH_ROLE_SWITCH needs SOFTBR_WITH_INCOMING"

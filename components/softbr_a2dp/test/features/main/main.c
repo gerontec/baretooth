@@ -43,6 +43,15 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_write_sbc),
     F(softbr_a2dp_sbc_frame_info),
 #endif
+#if CONFIG_SOFTBR_AAC
+    F(softbr_a2dp_use_aac),
+    F(softbr_a2dp_use_sbc),
+    F(softbr_a2dp_write_aac),
+    F(softbr_a2dp_aac_flush),
+    F(softbr_a2dp_aac_drain),
+    F(softbr_a2dp_aac_info),
+    F(softbr_a2dp_aac_link_load),
+#endif
 #if CONFIG_SOFTBR_32K
     F(softbr_a2dp_set_sample_rate),
 #endif

@@ -104,6 +104,15 @@ menu "Soft-BR A2DP"
             help
                 For applications that play audio encoded beforehand.
 
+        config SOFTBR_AAC
+            bool "Play AAC files as they are (softbr_a2dp_write_aac)"
+            default n
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                AAC-LC from .m4a, .m4b and .aac files goes to headphones that take AAC without being decoded and
+                encoded again. This library has no AAC encoder: other sound still goes out as SBC. Off by default: not
+                every pair of headphones takes AAC.
+
         config SOFTBR_32K
             bool "Streams at 32 kHz (softbr_a2dp_set_sample_rate)"
             default y

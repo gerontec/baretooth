@@ -254,6 +254,11 @@ void app_main(void)
                      (unsigned long)st.packets_sent, (unsigned long)st.packets_dropped,
                      (unsigned long)st.pcm_underruns, (unsigned long)(tone_us / 1000));
             tone_us = 0;
+#ifdef A2DP_TONE_DIAG
+            static char diag[2048];
+            softbr_a2dp_diag_text(diag, sizeof diag);
+            printf("%s\n", diag);
+#endif
 #ifdef A2DP_TONE_SCAN
             peripheral_text();
             if (st.state == SOFTBR_A2DP_CONNECTED) {

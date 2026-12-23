@@ -51,6 +51,27 @@ static inline void btc_media_queue_reset(btc_media_queue_t *q)
     q->dropped    = 0u;
 }
 
+/* Packets that fit before the queue is full. */
+static inline uint16_t btc_media_queue_room(const btc_media_queue_t *q)
+{
+    return (uint16_t)(BTC_MEDIA_QUEUE_DEPTH - q->count);
+}
+
+/* A packet built in place: the slot after the last packet, which btc_media_queue_commit then adds. Only with room in
+ * the queue. */
+static inline btc_media_pkt_t *btc_media_queue_tail(btc_media_queue_t *q)
+{
+    return &q->slot[(q->head + q->count) % BTC_MEDIA_QUEUE_DEPTH];
+}
+
+static inline void btc_media_queue_commit(btc_media_queue_t *q)
+{
+    q->count++;
+    if (q->count > q->high_water) {
+        q->high_water = q->count;
+    }
+}
+
 /* Puts a packet at the end. A full queue loses its oldest packet for it. False: the packet is empty or too long
  * and was not taken. */
 static inline bool btc_media_queue_push(btc_media_queue_t *q, const uint8_t *data, uint16_t len, uint8_t frames)
@@ -63,14 +84,11 @@ static inline bool btc_media_queue_push(btc_media_queue_t *q, const uint8_t *dat
         q->count--;
         q->dropped++;
     }
-    btc_media_pkt_t *p = &q->slot[(q->head + q->count) % BTC_MEDIA_QUEUE_DEPTH];
+    btc_media_pkt_t *p = btc_media_queue_tail(q);
     p->len    = len;
     p->frames = frames;
     memcpy(p->data, data, len);
-    q->count++;
-    if (q->count > q->high_water) {
-        q->high_water = q->count;
-    }
+    btc_media_queue_commit(q);
     return true;
 }
 

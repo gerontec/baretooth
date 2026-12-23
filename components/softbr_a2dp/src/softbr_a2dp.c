@@ -408,6 +408,72 @@ size_t softbr_a2dp_sbc_frame_info(const uint8_t hdr[4], uint32_t *sample_rate, u
 }
 #endif
 
+#if SOFTBR_WITH_AAC
+esp_err_t softbr_a2dp_use_aac(uint32_t sample_rate, uint8_t channels, uint32_t peak_bitrate)
+{
+    if (!s_up) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_err_t err = bt_classic_set_codec(BT_CLASSIC_CODEC_AAC, sample_rate, channels, peak_bitrate);
+    ESP_LOGI(TAG, "AAC at %lu Hz, %u channel(s): %s", (unsigned long)sample_rate, (unsigned)channels,
+             esp_err_to_name(err));
+    return err;
+}
+
+esp_err_t softbr_a2dp_use_sbc(void)
+{
+    return s_up ? bt_classic_set_codec(BT_CLASSIC_CODEC_SBC, 0, 0, 0) : ESP_ERR_INVALID_STATE;
+}
+
+bool softbr_a2dp_write_aac(const uint8_t *unit, size_t len, int timeout_ms)
+{
+    return s_up && bt_classic_write_aac(unit, len, timeout_ms);
+}
+
+void softbr_a2dp_aac_flush(void)
+{
+    if (s_up) {
+        bt_classic_aac_flush();
+    }
+}
+
+bool softbr_a2dp_aac_drain(int timeout_ms)
+{
+    return s_up && bt_classic_aac_drain(timeout_ms);
+}
+
+esp_err_t softbr_a2dp_aac_info(softbr_a2dp_aac_info_t *out)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!s_up) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    bt_classic_aac_info_t in;
+    bt_classic_aac_info(&in);
+    out->sink_aac = in.sink_aac;
+    out->asked = in.asked;
+    memcpy(out->caps, in.caps, sizeof(out->caps));
+    out->active = in.active;
+    memcpy(out->cfg, in.cfg, sizeof(out->cfg));
+    out->sample_rate = in.sample_rate;
+    out->channels = in.channels;
+    out->units_sent = in.units_sent;
+    out->units_lost = in.units_lost;
+    out->units_split = in.units_split;
+    out->largest_unit = in.largest_unit;
+    out->fill_units = in.fill_units;
+    return ESP_OK;
+}
+
+uint32_t softbr_a2dp_aac_link_load(uint32_t avg_bitrate, uint32_t sample_rate)
+{
+    return bt_classic_aac_link_load_x10(avg_bitrate, sample_rate);
+}
+#endif
+
 struct softbr_a2dp_sbc_encoder {
     sbc_enc_t enc;
 };
@@ -627,6 +693,18 @@ size_t softbr_a2dp_diag_text(char *out, size_t size)
             len += (size_t)n < size - len ? (size_t)n : size - len - 1;
         }
     }
+#if SOFTBR_WITH_AAC
+    softbr_a2dp_aac_info_t ai;
+    if (len + 1 < size && softbr_a2dp_aac_info(&ai) == ESP_OK && ai.asked) {
+        n = snprintf(out + len, size - len, "aac: sink %s, stream %s, sent %lu lost %lu split %lu largest %u waiting %u\n",
+                     ai.sink_aac ? "yes" : "no", ai.active ? "aac" : "sbc", (unsigned long)ai.units_sent,
+                     (unsigned long)ai.units_lost, (unsigned long)ai.units_split, (unsigned)ai.largest_unit,
+                     (unsigned)ai.fill_units);
+        if (n > 0) {
+            len += (size_t)n < size - len ? (size_t)n : size - len - 1;
+        }
+    }
+#endif
     if (len + 8 < size) {
         len += (size_t)snprintf(out + len, size - len, "lmp: ");
         len += bt_classic_lmp_trace_text(out + len, size - len);

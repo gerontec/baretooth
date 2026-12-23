@@ -104,6 +104,7 @@ constexpr uint8_t kReqVolume  = 1u << 2;
 constexpr uint8_t kReqSinkKey   = 1u << 3; /* local change: the sink role's (sink_work) */
 constexpr uint8_t kReqSinkTrack = 1u << 4;
 constexpr uint8_t kReqSinkDelay = 1u << 5;
+constexpr uint8_t kReqCodec     = 1u << 6; /* local change: AAC pass-through (BtcRuntime::codec_want) */
 
 struct BtcRuntime {
     /* Local change: `lmp` and `upper` are the event task's; what another task does to them (the stream task's media
@@ -212,6 +213,22 @@ struct BtcRuntime {
     /* Media packets waiting for room in the controller (btc_media_queue.h): the stream task's alone. Local change:
      * allocated apart, so that a sink, which sends none, does without its 16 KB. */
     btc_media_queue_t   *media_q          = nullptr;
+
+#if SOFTBR_WITH_AAC
+    /* Local change: AAC pass-through (btc_aac.h). With src_aac the ring holds access units as it holds stored SBC
+     * frames (sbc_r, sbc_w, sbc_bytes; pcm_avail counts their samples). aac_on while the stream is AAC; aac_tx numbers
+     * its packets (under pcm_mtx). A change of codec asked for, and its result: BTC_SWITCH_*, or kCodecAsked until the
+     * event task has taken the request. */
+    bool                 src_aac          = false;
+    std::atomic<bool>    aac_on{false};
+    uint32_t             aac_rate         = 0u;
+    btc_aac_tx_t         aac_tx           = {};
+    uint8_t              codec_want       = 0u;
+    uint8_t              codec_channels   = 0u;
+    uint32_t             codec_rate       = 0u;
+    uint32_t             codec_bitrate    = 0u;
+    std::atomic<uint8_t> codec_result{0u};
+#endif
 
     /* The controller's counters as it last reported them (bt_classic_get_diag); written in the receive thread. */
     portMUX_TYPE         diag_spin        = portMUX_INITIALIZER_UNLOCKED;
@@ -478,6 +495,9 @@ static std::atomic<bool>     s_prefer_32k{false}; /* bt_classic_set_prefer_32k; 
 static void upper_reset(BtcRuntime *rt)
 {
     btc_upper_reset(&rt->upper);
+#if SOFTBR_WITH_AAC
+    rt->aac_on.store(false, std::memory_order_release); /* the next link starts with SBC */
+#endif
     btc_upper_set_prefer_32k(&rt->upper, s_prefer_32k.load(std::memory_order_relaxed));
 }
 
@@ -882,10 +902,20 @@ static bool cb_send_l2cap_pdu(void *ctx, const uint8_t *l2cap_sdu, uint16_t sdu_
     return true;
 }
 
+#if SOFTBR_WITH_AAC
+static bool aac_on_ready(BtcRuntime *rt, uint16_t media_mtu);
+#endif
+
 static void cb_on_avdtp_ready(void *ctx, const sbc_params_t *negotiated_sbc, uint16_t media_mtu)
 {
     BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
     s_media_mtu.store(media_mtu, std::memory_order_relaxed);
+#if SOFTBR_WITH_AAC
+    if (aac_on_ready(rt, media_mtu)) { /* local change: the stream is AAC */
+        xSemaphoreGive(rt->setup_sem);
+        return;
+    }
+#endif
     {
         std::lock_guard<std::mutex> sl(rt->state_mtx);
         rt->sbc_cfg = *negotiated_sbc;
@@ -1191,6 +1221,54 @@ static void sink_work(BtcRuntime *rt, uint8_t req)
     }
 }
 
+#if SOFTBR_WITH_AAC
+/* ---- Local change: AAC pass-through (btc_aac.h): the sink's codecs, a change of codec ---- */
+constexpr uint8_t kCodecAsked = 0xFFu; /* BtcRuntime::codec_result before the event task has taken the request */
+
+static void cb_on_peer_codec(void *ctx, uint8_t seid, uint8_t codec_type, const uint8_t *ie, uint8_t ie_len)
+{
+    (void)ctx;
+    if (codec_type == BTC_CODEC_AAC && ie_len >= BTC_AAC_IE_LEN) {
+        ESP_LOGI(kTag, "Classic: sink end point %u has AAC: objects 0x%02X, rates 0x%03X, channels 0x%X, %s, %lu bit/s",
+                 (unsigned)seid, (unsigned)ie[0], (unsigned)btc_aac_ie_rates(ie), (unsigned)(ie[2] & 0x0Fu),
+                 (ie[3] & BTC_AAC_VBR) ? "VBR" : "no VBR", (unsigned long)btc_aac_ie_bitrate(ie));
+        return;
+    }
+    /* SBC, or another codec: its first bytes (a vendor codec's are its vendor and codec IDs). */
+    char hex[3u * 8u + 1u] = "";
+    for (uint8_t i = 0u; i < ie_len && i < 8u; i++) {
+        std::snprintf(&hex[3u * i], sizeof(hex) - 3u * i, " %02X", ie[i]);
+    }
+    ESP_LOGI(kTag, "Classic: sink end point %u has codec 0x%02X:%s", (unsigned)seid, (unsigned)codec_type, hex);
+}
+
+static void cb_on_codec_switch(void *ctx, uint8_t result)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    const btc_sep_state_t st = btc_upper_sep_state(&rt->upper);
+    if (result == BTC_SWITCH_FAILED && st != BTC_SEP_OPEN && st != BTC_SEP_STREAMING) {
+        std::lock_guard<std::mutex> sl(rt->state_mtx); /* until the next cb_on_avdtp_ready */
+        rt->avdtp_ready_flag = false;
+        rt->status.state     = BT_CLASSIC_CONFIGURING;
+        rt->status.phase     = BTC_PHASE_AVDTP_CFG;
+    }
+    rt->codec_result.store(result, std::memory_order_release);
+    xSemaphoreGive(rt->setup_sem);
+}
+
+/* In the event task: the change bt_classic_set_codec asked for. */
+static void aac_request_codec(BtcRuntime *rt)
+{
+    rt->codec_result.store(BTC_SWITCH_PENDING, std::memory_order_release);
+    const uint8_t res = btc_upper_request_codec(&rt->upper, rt->codec_want, rt->codec_rate, rt->codec_channels,
+                                                rt->codec_bitrate);
+    if (res != BTC_SWITCH_PENDING) {
+        rt->codec_result.store(res, std::memory_order_release);
+        xSemaphoreGive(rt->setup_sem);
+    }
+}
+#endif /* SOFTBR_WITH_AAC */
+
 /* Commands only Classic sends: their Command Complete and Command Status are not shown to the LE host. */
 static bool classic_only_opcode(uint16_t op)
 {
@@ -1422,6 +1500,11 @@ static void evt_worker_task(void *arg)
             if (req & kReqSuspend) {
                 btc_upper_request_suspend(&rt->upper);
             }
+#if SOFTBR_WITH_AAC
+            if (req & kReqCodec) {
+                aac_request_codec(rt);
+            }
+#endif
             if (req & kReqStart) {
                 btc_upper_request_start(&rt->upper);
             }
@@ -1828,6 +1911,185 @@ static uint32_t take_link_busy_pct(int64_t window_start_us, int64_t now_us)
     return pct > 100u ? 100u : (uint32_t)pct;
 }
 
+#if SOFTBR_WITH_AAC
+/* ---- Local change: AAC pass-through (btc_aac.h): access units from the ring into media packets ---- */
+
+/* Units the ring holds before it is read (about 370 ms at 44.1 kHz), or as many as fit: a pause of the link or of the
+ * file's storage is covered from the start. The writer then keeps the ring full: 13 KB are 1.6 s at 64 kbit/s. */
+#ifndef BTC_AAC_PRIME_UNITS
+#define BTC_AAC_PRIME_UNITS 16u
+#endif
+/* How late a unit may still go out while the queue has no room; a later one is dropped, so that the stream catches
+ * up. The sink's own buffer has to cover the lateness. */
+#ifndef BTC_AAC_LAG_MAX_MS
+#define BTC_AAC_LAG_MAX_MS 250
+#endif
+static_assert(kRingBytes >= 8u * (2u + BTC_AAC_UNIT_MAX), "the ring must hold 8 access units of the largest size");
+
+struct AacClock {
+    int64_t  next_us; /* when the next access unit is due; 0 while the ring is not read */
+    uint32_t frac;    /* what is left of 1024 samples' time, in 1/rate us */
+};
+
+/* Always a real sleep: at this priority a loop that only looks at the clock would keep everything else from running. */
+static void sleep_ms(uint32_t ms)
+{
+    const TickType_t t = pdMS_TO_TICKS(ms);
+    vTaskDelay(t > 0u ? t : 1u);
+}
+
+/* The oldest stored unit where it lies in the ring (one or two parts): its length, 0 if none (pcm_mtx held). */
+static uint16_t aac_ring_peek(BtcRuntime *rt, const uint8_t **a, uint16_t *a_len, const uint8_t **b, uint16_t *b_len)
+{
+    if (rt->sbc_bytes < 2u) {
+        return 0u;
+    }
+    const uint8_t *ring  = ring_bytes(rt);
+    const uint16_t len   = (uint16_t)(ring[rt->sbc_r] | (ring[(rt->sbc_r + 1u) % kRingBytes] << 8));
+    const size_t   at    = (rt->sbc_r + 2u) % kRingBytes;
+    const size_t   first = std::min((size_t)len, kRingBytes - at);
+    *a     = &ring[at];
+    *a_len = (uint16_t)first;
+    *b     = ring;
+    *b_len = (uint16_t)(len - first);
+    return len;
+}
+
+static void aac_ring_pop(BtcRuntime *rt, uint16_t len)
+{
+    rt->sbc_r = (rt->sbc_r + 2u + len) % kRingBytes;
+    rt->sbc_bytes -= 2u + (size_t)len;
+    rt->pcm_avail = rt->pcm_avail > BTC_AAC_UNIT_SAMPLES ? rt->pcm_avail - BTC_AAC_UNIT_SAMPLES : 0u;
+}
+
+static void send_waiting_aac(BtcRuntime *rt)
+{
+    for (const btc_media_pkt_t *p = btc_media_queue_front(rt->media_q); p != nullptr;
+         p = btc_media_queue_front(rt->media_q)) {
+        const ProtoLock pl(rt, kStreamProtoWait);
+        if (!pl.held() || !btc_upper_send_rtp(&rt->upper, p->data, p->len)) {
+            break;
+        }
+        rt->status.tx_frames++;
+        btc_media_queue_pop(rt->media_q);
+    }
+    s_media_waiting.store(rt->media_q->count, std::memory_order_relaxed);
+}
+
+/* One turn of the stream task while the stream is AAC: the waiting packets go out, then the unit that is due is cut
+ * into packets straight from the ring. While the queue has no room the unit waits, up to BTC_AAC_LAG_MAX_MS late. */
+static void aac_stream_step(BtcRuntime *rt, AacClock *clk)
+{
+    send_waiting_aac(rt);
+    const int64_t now_us = esp_timer_get_time();
+    if (clk->next_us != 0 && now_us < clk->next_us) {
+        const int64_t wait_us = clk->next_us - now_us;
+        sleep_ms(rt->media_q->count > 0u && wait_us > 2000 ? 2u : (uint32_t)(wait_us / 1000));
+        return;
+    }
+    bool     waiting = false, queued = false, dropped = false;
+    uint32_t srate   = 44100u;
+    {
+        std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+        if (rt->aac_rate != 0u) {
+            srate = rt->aac_rate;
+        }
+        const bool     writer_gone = now_us - rt->pcm_last_write_us > 60000;
+        const uint8_t *a = nullptr, *b = nullptr;
+        uint16_t       a_len = 0u, b_len = 0u;
+        const uint16_t len = rt->src_aac ? aac_ring_peek(rt, &a, &a_len, &b, &b_len) : 0u;
+        if (!rt->pcm_primed) {
+            const bool full = rt->sbc_bytes + 2u + BTC_AAC_UNIT_MAX > kRingBytes;
+            if (len != 0u && (rt->pcm_avail >= BTC_AAC_PRIME_UNITS * BTC_AAC_UNIT_SAMPLES || full || writer_gone)) {
+                rt->pcm_primed = true;
+                clk->next_us   = 0;
+            } else {
+                waiting = true;
+            }
+        }
+        if (rt->pcm_primed) {
+            if (clk->next_us == 0) { /* the ring starts to be read, or the stream after a pause on a ring that was kept */
+                clk->next_us = now_us;
+                clk->frac    = 0u;
+            }
+            if (len == 0u) {
+                if (!writer_gone) {
+                    s_pcm_underruns.fetch_add(1u, std::memory_order_relaxed);
+                }
+                rt->pcm_primed = false;
+                clk->next_us   = 0;
+                waiting        = true;
+            } else if (btc_aac_tx_queue(&rt->aac_tx, rt->media_q, a, a_len, b, b_len)) {
+                aac_ring_pop(rt, len);
+                queued = true;
+            } else if (now_us - clk->next_us > (int64_t)BTC_AAC_LAG_MAX_MS * 1000) {
+                aac_ring_pop(rt, len);
+                btc_aac_tx_skip(&rt->aac_tx);
+                dropped = true;
+            }
+        }
+    }
+    if (!queued && !dropped) {
+        sleep_ms(waiting ? 5u : 2u); /* for units, or for room in the queue */
+        return;
+    }
+    if (dropped) {
+        rt->status.tx_drops++;
+        s_media_lost.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (rt->media_q->count > s_media_most.load(std::memory_order_relaxed)) {
+        s_media_most.store(rt->media_q->count, std::memory_order_relaxed);
+    }
+    const uint64_t t = (uint64_t)BTC_AAC_UNIT_SAMPLES * 1000000u + clk->frac;
+    clk->next_us += (int64_t)(t / srate);
+    clk->frac = (uint32_t)(t % srate);
+    send_waiting_aac(rt);
+}
+
+/* The media channel is open on a new configuration. AAC (true): the sender is set up and the ring emptied for the
+ * units to come. SBC (false): a ring that held units is emptied. */
+static bool aac_on_ready(BtcRuntime *rt, uint16_t media_mtu)
+{
+    btc_stream_cfg_t cfg = {};
+    const bool     aac   = btc_upper_stream_config(&rt->upper, &cfg) && cfg.codec == BTC_CODEC_AAC;
+    const uint32_t srate = btc_aac_ie_rate(cfg.aac_ie);
+    const uint8_t  ch    = btc_aac_ie_channels(cfg.aac_ie);
+    {
+        std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+        if (!aac) {
+            rt->aac_on.store(false, std::memory_order_release);
+            if (rt->src_aac) {
+                ring_clear(rt);
+                rt->src_aac = false;
+            }
+            return false;
+        }
+        ring_clear(rt);
+        rt->src_aac  = true;
+        rt->src_sbc  = false;
+        rt->aac_rate = srate;
+        if (!btc_aac_tx_init(&rt->aac_tx, srate, ch, media_mtu ? media_mtu : (uint16_t)BTC_L2CAP_LOCAL_MTU,
+                             BTC_L2CAP_LOCAL_MTU)) {
+            ESP_LOGE(kTag, "Classic: the sink takes media packets of %u bytes: too short for AAC", (unsigned)media_mtu);
+        }
+        rt->aac_on.store(true, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.sample_rate     = srate;
+        rt->status.sbc_bitpool     = 0u;
+        rt->status.sbc_frame_bytes = 0u;
+        rt->status.state           = BT_CLASSIC_READY;
+        rt->status.phase           = BTC_PHASE_AVDTP_OPEN;
+        rt->avdtp_ready_flag       = true;
+    }
+    ESP_LOGI(kTag, "Classic: stream ready, AAC-LC %lu Hz, %u channel(s), %lu bit/s, %u B a packet", (unsigned long)srate,
+             (unsigned)ch, (unsigned long)btc_aac_ie_bitrate(cfg.aac_ie),
+             (unsigned)(rt->aac_tx.frag_max + BTC_AAC_RTP_HDR));
+    return true;
+}
+#endif /* SOFTBR_WITH_AAC */
+
 /* ---- Real-Time A2DP RTP+SBC Streamer Task (12 KB PSRAM stack) ---- */
 static void stream_worker_task(void *arg)
 {
@@ -1843,6 +2105,10 @@ static void stream_worker_task(void *arg)
     int64_t    rate_window_us = 0;
     uint32_t   rate_lost_seen = 0;
 
+#if SOFTBR_WITH_AAC
+    AacClock aac_clk     = {};
+    bool     aac_running = false; /* the waiting packets are AAC */
+#endif
     int64_t last_diag_us = 0;
     int64_t last_chan_us = 0;
     bool    was_streaming = false;
@@ -1893,11 +2159,30 @@ static void stream_worker_task(void *arg)
             rate_running = false;
             was_streaming = false;
             window_streamed = false;
+#if SOFTBR_WITH_AAC
+            aac_running = false;
+#endif
             btc_media_queue_reset(rt->media_q);
             s_media_waiting.store(0u, std::memory_order_relaxed);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+
+#if SOFTBR_WITH_AAC
+        const bool aac = rt->aac_on.load(std::memory_order_acquire);
+        if (aac != aac_running) { /* packets of the other codec do not go out on this stream */
+            aac_running      = aac;
+            aac_clk          = {};
+            next_deadline_us = 0;
+            rate_running     = false;
+            was_streaming    = false;
+            btc_media_queue_reset(rt->media_q);
+        }
+        if (aac) {
+            aac_stream_step(rt, &aac_clk); /* units, not samples */
+            continue;
+        }
+#endif
 
         if (!was_streaming) {
             /* What was written while the stream was being started is old by now: the newest target's worth
@@ -2530,6 +2815,10 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         .on_sdp_result    = nullptr,
         .link_encrypted   = cb_link_encrypted, /* local change */
         .link_paused      = cb_link_paused,    /* local change */
+#if SOFTBR_WITH_AAC
+        .on_peer_codec    = cb_on_peer_codec,
+        .on_codec_switch  = cb_on_codec_switch,
+#endif
     };
     if (is_sink()) { /* local change */
         up_ops.on_stream_config = cb_sink_stream_config;
@@ -2824,6 +3113,9 @@ extern "C" esp_err_t bt_classic_stop(void)
     }
     {
         std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+#if SOFTBR_WITH_AAC
+        if (!rt->src_aac) /* local change: seconds of AAC, kept for the resume (bt_classic_aac_flush drops them) */
+#endif
         ring_clear(rt);
     }
     if (rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING) {
@@ -2909,6 +3201,24 @@ extern "C" bool bt_classic_ready(void)
     return rt->acl_up && (rt->status.state == BT_CLASSIC_READY || rt->status.state == BT_CLASSIC_STREAMING);
 }
 
+/* Local change: PCM or SBC is written (pcm_mtx held). False while the stream is AAC: it takes only units
+ * (bt_classic_set_codec goes back). Units left from a stream that has ended make room. */
+static inline __attribute__((always_inline)) bool aac_leave_ring(BtcRuntime *rt)
+{
+#if SOFTBR_WITH_AAC
+    if (rt->aac_on.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (rt->src_aac) {
+        ring_clear(rt);
+        rt->src_aac = false;
+    }
+#else
+    (void)rt;
+#endif
+    return true;
+}
+
 /* A producer that can run ahead waits here until the stream task has read the ring down to its working level: the
  * ring then stays where the reader wants it and nothing is dropped. Only while a stream is reading. */
 static void wait_for_room(BtcRuntime *rt, int timeout_ms)
@@ -2941,6 +3251,9 @@ extern "C" size_t bt_classic_write_sbc(const uint8_t *sbc, size_t len, int timeo
     wait_for_room(rt, timeout_ms);
 
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    if (!aac_leave_ring(rt)) {
+        return 0u;
+    }
     rt->pcm_last_write_us = esp_timer_get_time();
     if (!rt->src_sbc) {
         ring_clear(rt);
@@ -3039,6 +3352,9 @@ extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32
     wait_for_room(rt, timeout_ms);
 
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    if (!aac_leave_ring(rt)) {
+        return 0u;
+    }
     rt->pcm_last_write_us = esp_timer_get_time();
     if (ring_is_sbc(rt)) {
         ring_clear(rt);
@@ -3239,7 +3555,7 @@ extern "C" void bt_classic_get_diag(bt_classic_diag_t *out)
     out->hop_channels       = s_hop_channels.load(std::memory_order_relaxed);
     out->hop_changes        = s_hop_changes.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-    out->pcm_fill_frames = (uint16_t)rt->pcm_avail;
+    out->pcm_fill_frames = (uint16_t)std::min(rt->pcm_avail, (size_t)UINT16_MAX);
 }
 
 extern "C" void bt_classic_set_prefer_32k(bool on)
@@ -3254,6 +3570,155 @@ extern "C" void bt_classic_set_link_limits(uint8_t up_pct, uint8_t down_pct)
     s_rate_up_pct.store(r.up_pct, std::memory_order_relaxed);
     s_rate_down_pct.store(r.down_pct, std::memory_order_relaxed);
 }
+
+#if SOFTBR_WITH_AAC
+/* ---- Local change: AAC pass-through (btc_aac.h) ---- */
+
+extern "C" void bt_classic_aac_info(bt_classic_aac_info_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || no_stream()) {
+        return;
+    }
+    {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+        btc_stream_cfg_t cfg;
+        if (pl.held()) {
+            out->sink_aac = btc_upper_aac_caps(&rt->upper, out->caps, &out->asked);
+            if (btc_upper_stream_config(&rt->upper, &cfg) && cfg.codec == BTC_CODEC_AAC) {
+                out->active      = true;
+                out->sample_rate = btc_aac_ie_rate(cfg.aac_ie);
+                out->channels    = btc_aac_ie_channels(cfg.aac_ie);
+                memcpy(out->cfg, cfg.aac_ie, sizeof(out->cfg));
+            }
+        }
+    }
+    std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    out->units_sent   = rt->aac_tx.units_sent;
+    out->units_lost   = rt->aac_tx.units_lost;
+    out->units_split  = rt->aac_tx.units_split;
+    out->largest_unit = rt->aac_tx.largest;
+    out->fill_units   = rt->src_aac ? (uint16_t)(rt->pcm_avail / BTC_AAC_UNIT_SAMPLES) : 0u;
+}
+
+extern "C" esp_err_t bt_classic_set_codec(uint8_t codec, uint32_t sample_rate, uint8_t channels, uint32_t peak_bitrate)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || no_stream() || on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> al(rt->api_mtx);
+    if (!rt->acl_up || !rt->avdtp_ready_flag) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    rt->codec_want     = codec;
+    rt->codec_rate     = sample_rate;
+    rt->codec_channels = channels;
+    rt->codec_bitrate  = peak_bitrate;
+    rt->codec_result.store(kCodecAsked, std::memory_order_release);
+    xSemaphoreTake(rt->setup_sem, 0);
+    rt->upper_req.fetch_or(kReqCodec, std::memory_order_acq_rel);
+    xSemaphoreGive(rt->rx_sem);
+    /* The upper layer gives up by itself: BTC_SWITCH_TICKS half seconds for its questions, and as many for the change. */
+    const int64_t deadline = esp_timer_get_time() + ((int64_t)BTC_SWITCH_TICKS * 2 * 500 + 2000) * 1000;
+    while (esp_timer_get_time() < deadline) {
+        switch (rt->codec_result.load(std::memory_order_acquire)) {
+        case BTC_SWITCH_OK:
+            return ESP_OK;
+        case BTC_SWITCH_REFUSED:
+            return ESP_ERR_NOT_SUPPORTED;
+        case BTC_SWITCH_FAILED:
+            return ESP_FAIL;
+        default:
+            break;
+        }
+        if (!rt->acl_up) {
+            return ESP_FAIL;
+        }
+        xSemaphoreTake(rt->setup_sem, pdMS_TO_TICKS(100));
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+extern "C" bool bt_classic_write_aac(const uint8_t *unit, size_t len, int timeout_ms)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !rt->pcm_ring || !unit || len == 0u || len > BTC_AAC_UNIT_MAX) {
+        return false;
+    }
+    const int64_t until = esp_timer_get_time() + (int64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+            if (!rt->aac_on.load(std::memory_order_acquire) || !rt->src_aac) {
+                return false;
+            }
+            rt->pcm_last_write_us = esp_timer_get_time();
+            if (rt->sbc_bytes + 2u + len <= kRingBytes) {
+                uint8_t *ring = ring_bytes(rt);
+                ring[rt->sbc_w] = (uint8_t)(len & 0xFFu);
+                ring[(rt->sbc_w + 1u) % kRingBytes] = (uint8_t)(len >> 8);
+                rt->sbc_w = (rt->sbc_w + 2u) % kRingBytes;
+                const size_t first = std::min(len, kRingBytes - rt->sbc_w);
+                memcpy(&ring[rt->sbc_w], unit, first);
+                memcpy(ring, &unit[first], len - first);
+                rt->sbc_w = (rt->sbc_w + len) % kRingBytes;
+                rt->sbc_bytes += 2u + len;
+                rt->pcm_avail += BTC_AAC_UNIT_SAMPLES;
+                return true;
+            }
+        }
+        if (esp_timer_get_time() >= until || !rt->acl_up) {
+            return false;
+        }
+        sleep_ms(2u);
+    }
+}
+
+extern "C" void bt_classic_aac_flush(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return;
+    }
+    std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    if (rt->src_aac) {
+        ring_clear(rt);
+    }
+}
+
+extern "C" bool bt_classic_aac_drain(int timeout_ms)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return false;
+    }
+    const int64_t until = esp_timer_get_time() + (int64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000;
+    for (;;) {
+        bool empty = false;
+        {
+            std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+            empty = !rt->src_aac || rt->sbc_bytes == 0u;
+        }
+        if (empty && s_media_waiting.load(std::memory_order_relaxed) == 0u) {
+            return true;
+        }
+        if (esp_timer_get_time() >= until || !rt->acl_up || rt->status.state != BT_CLASSIC_STREAMING) {
+            return false;
+        }
+        sleep_ms(5u);
+    }
+}
+
+extern "C" uint32_t bt_classic_aac_link_load_x10(uint32_t avg_bitrate, uint32_t sample_rate)
+{
+    return btc_aac_link_load_x10(avg_bitrate, sample_rate, BR_DEFAULT_DH3_CAP);
+}
+#endif /* SOFTBR_WITH_AAC */
 
 /* ---- Local change: the A2DP sink role (btc_host_sink.h) ---- */
 extern "C" esp_err_t btc_host_sink_setup(const btc_host_sink_cfg_t *cfg)

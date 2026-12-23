@@ -39,8 +39,16 @@ variant() { # name, options
 variant test_bt_classic > "$BUILD/test_bt_classic.log" 2>&1 & A=$!
 # Local change, voice: LMP as on a radio that holds the slot after a reception (port/rwbt: no eSCO window)
 variant test_bt_classic_hold -DBTC_RX_HOLDS_NEXT_SLOT=1 > "$BUILD/test_bt_classic_hold.log" 2>&1 & B=$!
+# Local change: the same tests with AAC built in, and AAC's own
+variant test_bt_classic_aac -DSOFTBR_WITH_AAC=1 -Wno-missing-field-initializers \
+    "$BTC/src/btc_aac.cpp" > "$BUILD/test_bt_classic_aac.log" 2>&1 & C=$!
+$CXX -std=c++17 -O1 -g -Wall -Wextra -Werror $SAN -DSOFTBR_WITH_AAC=1 -I"$BR" -I"$BTC/include" -I"$BTC/src" \
+    "$DIR/test_aac.cpp" "$BTC/src/btc_aac.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
+    "$BUILD/br_proto.o" "$BUILD/br_crypto.o" "$BUILD/sbc_enc.o" -lm -o "$BUILD/test_aac"
 FAILED=0
 wait $A || FAILED=1
 wait $B || FAILED=1
-cat "$BUILD/test_bt_classic.log" "$BUILD/test_bt_classic_hold.log"
+wait $C || FAILED=1
+cat "$BUILD/test_bt_classic.log" "$BUILD/test_bt_classic_hold.log" "$BUILD/test_bt_classic_aac.log"
+"$BUILD/test_aac" || FAILED=1
 exit $FAILED
