@@ -137,8 +137,21 @@ typedef enum {
 	BR_VS_GET_SCO_DIAG      = 0x16, /* returns br_sco_diag_t (see br_engine.h) */
 	BR_VS_SET_LSTO          = 0x17, /* [slots2]: link supervision timeout of this link (Core Spec Vol 2 Part B 3.1);
 	                                 * at least 400 slots, 0 (none): the longest. 5 s on a new link */
+	BR_VS_SNIFF             = 0x18, /* [handle2][what][tid][flags][D2][T2][attempt2][timeout2]: Sniff mode (Core Spec
+	                                 * Vol 2 Part B 8.7), what: BR_SNIFF_*. The parameters as in LMP_sniff_req; T 0: the
+	                                 * ones given last. The host negotiates with LMP; BR_SNIFF_ASK queues our
+	                                 * LMP_sniff_req, whose timing control flag needs the central's clock */
 	BR_VS_CRASH_TEST        = 0x7F, /* Intentional panic in test builds only (guarded) */
 } br_vendor_subcmd_t;
+
+/* Local change: BR_VS_SNIFF, what. The last two wait until everything in the LMP queue is acknowledged. */
+enum {
+	BR_SNIFF_ACTIVE = 0,      /* Active mode now */
+	BR_SNIFF_TRANSITION,      /* the central: poll as in Active mode and at each anchor point (8.7.1) */
+	BR_SNIFF_ASK,             /* queue LMP_sniff_req with TID `tid`; the central goes to BR_SNIFF_TRANSITION */
+	BR_SNIFF_ON_WHEN_SENT,    /* Sniff mode */
+	BR_SNIFF_ACTIVE_WHEN_SENT /* Active mode */
+};
 
 typedef enum {
 	BR_VSEVT_LMP_RX         = 0x01, /* [magic4][0x01][handle_lo][handle_hi][len][lmp_bytes...] */

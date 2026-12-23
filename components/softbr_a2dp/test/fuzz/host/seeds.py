@@ -84,6 +84,11 @@ AUTO_RATE = bytes([(35 << 1) | 1])
 PREFERRED_RATE = bytes([(36 << 1) | 1, 1])
 ESCO_REM = bytes([(127 << 1), 13, 1, 0x13])               # remove the active eSCO (handle 1)
 SCO_REM = bytes([(44 << 1), 1, 0x13])                     # remove the active SCO (handle 1)
+SNIFF_REQ = bytes([(23 << 1), 0, 0, 0, 0x20, 3, 4, 0, 1, 0])   # Sniff mode: every 800 slots, 4 attempts, timeout 1
+SNIFF_LONG = bytes([(23 << 1), 2, 0, 0, 0, 8, 4, 0, 1, 0])     # every 2048 slots: too long for 5 s of supervision
+SNIFF_ACC = bytes([(3 << 1), 23])
+UNSNIFF_REQ = bytes([(24 << 1)])
+UNSNIFF_ACC = bytes([(3 << 1), 24])
 
 # test_bt_classic.cpp feed_xm3_until_pairing_starts() and the two refusals after it.
 LATE_PAIRING_START = [
@@ -104,6 +109,10 @@ def u16le(n):
 def lmp_pdu(p):
     assert 1 <= len(p) <= 17
     return bytes([0, len(p)]) + p
+
+
+def periph(p):
+    return bytes([p[0] | 1]) + p[1:]  # the same PDU in a transaction that the peripheral began
 
 
 def lmp_seed(mode, actions):
@@ -190,6 +199,13 @@ def main():
         ("sco_removed", lmp_seed(9, [("op", 8, 0, 0), ("pdu", SCO_REM)])),
         ("esco_active", lmp_seed(8, [("op", 8, 0, 0), ("pdu", SW_REQ)])),
         ("esco_removed", lmp_seed(8, [("op", 8, 0, 0), ("pdu", ESCO_REM)])),
+        # Sniff mode: asked for by the peer (central, peripheral), left; a call and a role switch out of it; ours
+        ("sniff_peer_central", lmp_seed(7, [("pdu", SNIFF_REQ), ("op", 8, 0, 0), ("pdu", UNSNIFF_REQ)])),
+        ("sniff_peer_periph", lmp_seed(6, [("pdu", periph(SNIFF_REQ)), ("pdu", periph(UNSNIFF_REQ))])),
+        ("sniff_then_sco", lmp_seed(6, [("pdu", periph(SNIFF_REQ)), ("pdu", SCO_REQ), ("pdu", UNSNIFF_ACC)])),
+        ("sniff_ours", lmp_seed(6, [("op", 15, 8, 0x46), ("op", 8, 0, 0), ("op", 8, 0, 0), ("op", 8, 0, 0),
+                                    ("op", 8, 0, 0), ("pdu", SNIFF_ACC), ("op", 15, 9, 1), ("pdu", UNSNIFF_ACC)])),
+        ("sniff_counter", lmp_seed(7, [("pdu", SNIFF_LONG), ("pdu", SNIFF_LONG), ("pdu", SNIFF_LONG)])),
     ]
     emit("fuzz_lmp", lmp)
     emit("fuzz_lmp_hold", lmp)

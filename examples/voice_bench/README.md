@@ -37,7 +37,8 @@ Options (each `-DNAME=value`, in `VOICE_BENCH_OPTS` or on an `idf.py` line of yo
 Without `VOICE_BENCH_MANUAL` it runs a call by itself: once the service level connection is up the AG rings
 (caller "5551234"), the HF answers, and the AG sets the audio up, again 2 s after it went down. The USB console takes
 one-letter commands too (`?` lists them): `c [address]` connect, `d` disconnect, `a`/`o` audio on and off, `r` ring,
-`y` answer, `h` hang up, `n [number]` dial, `g S M` gains, `t HZ` the tone sent, `s` status. With
+`y` answer, `h` hang up, `n [number]` dial, `g S M` gains, `t HZ` the tone sent, `s` status,
+`z after interval` Sniff mode while no call is on (ms; `z 1500 500`). With
 `SOFTBR_VOICE_CALL_OPTIONS`: `R number` ring from a number, `x 0` to `x 3` for two calls (end the other, end this one,
 swap, join), `k tones`, `v 0|1` voice recognition, `b percent` the headset's battery, `i which level` the phone's
 indicators.

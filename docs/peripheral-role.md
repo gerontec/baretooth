@@ -386,6 +386,46 @@ one that nobody answers ends after 29 s. A phone's display has not been tried.
 
 `SOFTBR_PAIRING_CONFIRM` off leaves the questions out.
 
+## Sniff mode (2026-12-24)
+
+An idle link of 0.2.0 kept both radios busy: the peripheral listened in every slot of the central, and a phone or a pair
+of headphones that asked for Sniff mode was refused. In Sniff mode (Core Spec Vol 2 Part B 8.7, Part C 4.5.3) the two
+meet at anchor points only, one slot pair every 500 ms for example. Between them the C6 and the C3 have nothing to do.
+
+- **Asked by the other device**: taken, at any time but during music, a call and the setup of a link. The interval has to
+  leave room for six meetings within the supervision timeout; a longer or shorter one is answered with ours.
+- **Asked by us**: off until `softbr_a2dp_set_sniff(after_ms, interval_ms)`; then after that much time without a word.
+  A refusal is taken for 10 s, then 20, 40 and so on; one that says "unsupported" for good.
+- **Left** before music starts, before a call's slots are put on the link (a request for them waits until then), before a
+  role switch and a disconnection, and when more than two frames go out within half a second: a volume or a key waits for
+  the next meeting, a conversation does not.
+
+What a key or a volume costs in Sniff mode is up to one interval of delay each way.
+
+Between the C6 and the C3, each as the source and the central once (2026-12-24): 20 of 20 links went into Sniff mode when
+they should, asked for by the source in twelve and by the sink in eight, and stayed in it for 10 s. Then three things,
+each begun in Sniff mode at a random moment between two meetings:
+
+| Interval | Music, from the call to streaming | A volume, and a key pressed in answer | Disconnected after |
+|---|---|---|---|
+| 20 ms | 42 and 98 ms | 47 and 79 ms | 58 and 104 ms |
+| 100 ms | 86 and 117 ms | 170 and 222 ms | 56 and 104 ms |
+| 250 ms | 58 to 317 ms | 292 to 463 ms | 57 to 305 ms |
+| 500 ms | 78 to 441 ms | 601 to 977 ms | 207 to 355 ms |
+| 800 ms | 110 to 874 ms | 1.4 to 1.6 s | 508 to 809 ms |
+
+No media packet was dropped or lost in the 5 s of music in each. With `examples/voice_bench` (`z 1500 500`) calls began in
+Sniff mode as well, with either board as the gateway: the ring is heard after 0.3 to 0.4 s, sound is up 0.4 to 0.9 s after
+one side asks for voice recognition, and Sniff mode is back 1 to 2 s after the call.
+
+The simulator runs both sides through 1,200 links of 12 to 1344 slots with windows of 1 to 100 slots, up to 10 % loss and
+clocks that are 250 ppm apart (`sim_duplex --sniff`): every packet of the central begins in a slot in which the peripheral
+listens, by the rules of the specification written down a second time in the test, an idle link meets once an interval,
+and five lost meetings in a row do not end it.
+
+How much current this saves was not measured, and no phone or headphones have asked our boards for it yet.
+`SOFTBR_SNIFF` off leaves it out: requests are refused as before.
+
 ## Open
 
 - The C3 as peripheral hears at most every fourth slot of the central (one exchange armed at a time, through the
@@ -395,7 +435,7 @@ one that nobody answers ends after 29 s. A phone's display has not been tried.
 - The central's RX after it allowed 3-slot packets is long for every answer, short ones included, so it misses a
   central slot after each NULL. With the next packet prebuilt a streaming peripheral sends no NULLs, so this costs
   little while streaming; an idle link loses about 1.2 ms per POLL.
-- Sniff mode.
+- Sniff mode with a device of another make, and what it saves (see "Sniff mode"); sniff subrating.
 - Role switch with a radio of another make (see "Role switch": done between our own engines only); with the C3 it
   went through once on hardware and the C3 then stalled its ROM ring as the new peripheral (run rs1).
 - A 3-slot receive window for the C6 as the central (the peripheral's shifted window and early look, after the

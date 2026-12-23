@@ -737,6 +737,72 @@ static void cb_on_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
 }
 #endif
 
+#if SOFTBR_WITH_SNIFF
+/* Local change, Sniff mode: the application's setting (btc_lmp_set_sniff), the L2CAP frames since the event task's last
+ * look, and the interval in slots, 0 in Active mode */
+constexpr int64_t kSniffTickMs = 500; /* btc_lmp_on_tick */
+static std::atomic<uint16_t> s_sniff_after{0}, s_sniff_t{800}, s_sniff_now{0};
+static std::atomic<uint32_t> s_sniff_sent{0}, s_sniff_received{0};
+
+static void cb_sniff(void *ctx, uint8_t what, uint8_t tid, const btc_lmp_sniff_t *p)
+{
+    (void)ctx;
+    const btc_lmp_sniff_t none = {};
+    const btc_lmp_sniff_t &q = p ? *p : none; /* an interval of 0: the parameters the controller has */
+    const uint8_t a[18] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SNIFF,
+                            (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)(BR_ACL_HANDLE_BASE >> 8), what, tid, q.flags,
+                            (uint8_t)(q.d & 0xFFu), (uint8_t)(q.d >> 8), (uint8_t)(q.t & 0xFFu), (uint8_t)(q.t >> 8),
+                            (uint8_t)(q.attempt & 0xFFu), (uint8_t)(q.attempt >> 8),
+                            (uint8_t)(q.timeout & 0xFFu), (uint8_t)(q.timeout >> 8) };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, a, sizeof(a));
+}
+
+static void cb_on_sniff(void *ctx, uint16_t t_slots)
+{
+    (void)ctx;
+    s_sniff_now.store(t_slots, std::memory_order_relaxed);
+    if (t_slots != 0u) {
+        ESP_LOGI(kTag, "Classic: Sniff mode, every %u ms", (unsigned)(t_slots * 5u / 8u));
+    } else {
+        ESP_LOGI(kTag, "Classic: Active mode");
+    }
+}
+
+/* Event task, every time around (proto_mtx held). */
+static void sniff_work(BtcRuntime *rt, bool starting)
+{
+    const bool setting_up = rt->status.state == BT_CLASSIC_CONFIGURING && !came_in(rt) && !is_voice();
+    btc_lmp_sniff_work(&rt->lmp, starting || setting_up || rt->status.state == BT_CLASSIC_STREAMING,
+                       s_sniff_sent.exchange(0u, std::memory_order_relaxed),
+                       s_sniff_received.exchange(0u, std::memory_order_relaxed));
+}
+
+/* Before the link is ended: "if the link is in Sniff mode" it leaves that first (Core Spec Vol 2 Part C 4.5.3); without
+ * the peer's answer within three seconds the link ends anyway. Not on the event task. */
+static void sniff_end_sync(BtcRuntime *rt)
+{
+    for (int i = 0; i < 60 && rt->acl_up; i++) {
+        {
+            const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+            if (!pl.held() || !btc_lmp_sniff_leave(&rt->lmp)) {
+                return;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+#endif
+
+static inline void lmp_sniff_setting(BtcRuntime *rt)
+{
+#if SOFTBR_WITH_SNIFF
+    btc_lmp_set_sniff(&rt->lmp, true, s_sniff_after.load(std::memory_order_relaxed),
+                      s_sniff_t.load(std::memory_order_relaxed));
+#else
+    (void)rt;
+#endif
+}
+
 static inline void lmp_confirm_setting(BtcRuntime *rt)
 {
 #if SOFTBR_WITH_PAIRING_CONFIRM
@@ -935,7 +1001,12 @@ static bool cb_send_l2cap_pdu(void *ctx, const uint8_t *l2cap_sdu, uint16_t sdu_
     if (creds <= (media ? 0 : -kSignalCreds)) {
         int64_t now_us = esp_timer_get_time();
         int64_t prev_us = rt->last_credit_us.load(std::memory_order_acquire);
-        if (now_us - prev_us > 600000) {
+#if SOFTBR_WITH_SNIFF
+        const int64_t meetings_us = 4 * 625 * (int64_t)s_sniff_now.load(std::memory_order_relaxed); /* local change */
+#else
+        const int64_t meetings_us = 0;
+#endif
+        if (now_us - prev_us > 600000 + meetings_us) {
             rt->acl_credits.store(2, std::memory_order_release);
             rt->last_credit_us.store(now_us, std::memory_order_release);
         } else {
@@ -960,6 +1031,9 @@ static bool cb_send_l2cap_pdu(void *ctx, const uint8_t *l2cap_sdu, uint16_t sdu_
         rt->acl_credits.fetch_add(1, std::memory_order_acq_rel);
         return false;
     }
+#if SOFTBR_WITH_SNIFF
+    s_sniff_sent.fetch_add(1u, std::memory_order_relaxed); /* local change */
+#endif
     return true;
 }
 
@@ -1618,6 +1692,11 @@ static void evt_worker_task(void *arg)
                 btc_upper_request_start(&rt->upper);
             }
         }
+#if SOFTBR_WITH_SNIFF
+        if (rt->acl_up) {
+            sniff_work(rt, (req & kReqStart) != 0u);
+        }
+#endif
         if (is_sink()) { /* local change */
             sink_work(rt, req);
         }
@@ -1642,6 +1721,7 @@ static void evt_worker_task(void *arg)
         if (rt->acl_up && esp_timer_get_time() - last_lmp_tick_us >= 500000) {
             last_lmp_tick_us = esp_timer_get_time();
             lmp_confirm_setting(rt);
+            lmp_sniff_setting(rt);
             btc_lmp_on_tick(&rt->lmp);
             if (rt->setup_ok && !rt->lmp.encrypted) { /* local change: off, and not only for a moment */
                 std::lock_guard<std::mutex> sl(rt->state_mtx);
@@ -1686,6 +1766,9 @@ static void evt_worker_task(void *arg)
                 uint16_t dlen = (uint16_t)((uint16_t)item.data[3] | ((uint16_t)item.data[4] << 8));
                 if (5u + dlen <= item.len) {
                     s_l2cap_rx.fetch_add(1u, std::memory_order_relaxed);
+#if SOFTBR_WITH_SNIFF
+                    s_sniff_received.fetch_add(1u, std::memory_order_relaxed); /* local change */
+#endif
                     btc_upper_on_l2cap_pdu(&rt->upper, &item.data[5], dlen);
                 }
                 continue;
@@ -2565,6 +2648,9 @@ static void abort_and_disconnect_sync(BtcRuntime *rt)
             (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu),
             0x13u /* Remote User Terminated Connection */
         };
+#if SOFTBR_WITH_SNIFF
+        sniff_end_sync(rt); /* local change */
+#endif
         xSemaphoreTake(rt->conn_sem, 0);
         send_hci_cmd_sync(rt, BR_HCI_OP_DISCONNECT, disc, sizeof(disc), 500u);
         xSemaphoreTake(rt->conn_sem, pdMS_TO_TICKS(600));
@@ -2929,9 +3015,17 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
 #else
         .on_pairing       = nullptr,
 #endif
+#if SOFTBR_WITH_SNIFF
+        .sniff            = cb_sniff,
+        .on_sniff         = cb_on_sniff,
+#else
+        .sniff            = nullptr,
+        .on_sniff         = nullptr,
+#endif
     };
     btc_lmp_init(&rt->lmp, &lmp_ops, rt->local_bdaddr, rt->dev_name, rt->pin_str);
     btc_lmp_set_voice(&rt->lmp, is_voice()); /* local change */
+    lmp_sniff_setting(rt);
     btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, false); /* local change */
 
     btc_upper_ops_t up_ops = {
@@ -3078,6 +3172,24 @@ extern "C" esp_err_t bt_classic_answer_pairing(const uint8_t addr[6], bool yes)
     s_pairing.answer.store(yes ? BTC_ANSWER_YES : BTC_ANSWER_NO, std::memory_order_release);
     xSemaphoreGive(rt->rx_sem);
     return ESP_OK;
+}
+#endif
+
+#if SOFTBR_WITH_SNIFF
+extern "C" esp_err_t bt_classic_set_sniff(uint32_t after_ms, uint16_t interval_ms)
+{
+    const uint32_t slots = interval_ms * 8u / 5u, ticks = (after_ms + (uint32_t)kSniffTickMs - 1u) / (uint32_t)kSniffTickMs;
+    if (slots < BTC_SNIFF_T_MIN || slots > BTC_SNIFF_T_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_sniff_t.store((uint16_t)slots, std::memory_order_relaxed);
+    s_sniff_after.store((uint16_t)(ticks > 0xFFFFu ? 0xFFFFu : ticks), std::memory_order_relaxed);
+    return ESP_OK;
+}
+
+extern "C" uint16_t bt_classic_sniff_ms(void)
+{
+    return (uint16_t)(s_sniff_now.load(std::memory_order_relaxed) * 5u / 8u);
 }
 #endif
 

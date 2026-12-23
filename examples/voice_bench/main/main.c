@@ -347,7 +347,8 @@ static void help(void)
 {
     printf("commands: c [AA:BB:CC:DD:EE:FF] connect (the last device without an address), d disconnect,\n"
            "  a audio on, o audio off, r ring (AG), y answer, h hang up, g S M gains 0..15, t HZ tone sent (0 the\n"
-           "  default), s status, n [NUMBER] dial (HF: the number, or the last one again)\n");
+           "  default), s status, n [NUMBER] dial (HF: the number, or the last one again), z AFTER INTERVAL ms: ask for\n"
+           "  Sniff mode when nothing was said for that long (0: do not)\n");
 #if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
     printf("  R NUMBER ring from a number (AG), x 0..3 two calls: end the other, end this one, swap, join, k TONES (HF),\n"
            "  v 0|1 voice recognition, b PERCENT our battery (HF), i WHICH LEVEL the phone's indicator (AG)\n");
@@ -517,7 +518,11 @@ static void command(char *line)
             s_tx_hz_override = hz;
         }
         break;
+    case 'z':
+        err = sscanf(arg, "%u %u", &g1, &g2) == 2 ? softbr_a2dp_set_sniff(g1, (uint16_t)g2) : ESP_ERR_INVALID_ARG;
+        break;
     case 's':
+        printf("sniff %u ms\n", (unsigned)softbr_a2dp_sniff_interval());
         status_line();
         break;
     case '\0':

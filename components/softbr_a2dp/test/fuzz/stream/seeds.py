@@ -236,6 +236,9 @@ def seeds_engine():
     # Host L2CAP frames (op 6) on the connected and encrypted stages; the length byte gives 4..668 bytes.
     write_seed("engine", "09_conn_sdu.seed", bytes([2, 6, 0xFF, 0, 5]))
     write_seed("engine", "10_enc_sdu.seed", bytes([4, 6, 0x80, 0, 5]))
+    # Sniff mode on both sides (which node an opcode is for: its bit 7), with time and a frame, and out of it
+    write_seed("engine", "13_sniff.seed", bytes([2, 13, 1, 20, 13, 3, 20, 0x8D, 3, 20, 15, 200, 6, 0x20, 15, 200,
+                                                 13, 0, 0, 0x8D, 0, 0, 15, 50]))
     # Scan enable bytes from test_engine.c's inquiry/scan commands.
     write_seed("engine", "11_scan_enable.seed", bytes([0, 12, 3, 0, 2]))
     # A voice packet override (op 4) and a link add/remove (op 10) from the simulator's voice stages.

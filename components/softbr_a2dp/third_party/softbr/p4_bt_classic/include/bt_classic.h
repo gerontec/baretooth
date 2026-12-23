@@ -167,6 +167,12 @@ void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *c
 /* The answer, from any task, the callback included. ESP_ERR_INVALID_STATE: this device is not asking. */
 esp_err_t bt_classic_answer_pairing(const uint8_t addr[6], bool yes);
 
+/* Local change, Sniff mode (btc_lmp_set_sniff): ask for it after after_ms without traffic (0: only take the peer's
+ * requests), with interval_ms from one meeting to the next. May be set before bt_classic_init. bt_classic_sniff_ms: the
+ * interval in use, 0 in Active mode. Needs SOFTBR_WITH_SNIFF. */
+esp_err_t bt_classic_set_sniff(uint32_t after_ms, uint16_t interval_ms);
+uint16_t bt_classic_sniff_ms(void);
+
 /* Local change: discoverable (inquiry scan) and connectable (page scan), so a phone or another board can open the
  * link; we are then its peripheral. class_of_device: 0 leaves it as it is (default 0x2C041C). Needs a radio port
  * with the peripheral role (docs/peripheral-role.md); on one without it the setting is kept and does nothing. A device

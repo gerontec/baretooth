@@ -109,6 +109,14 @@ menu "Soft-BR A2DP"
                 when both have a display. Off: every pairing goes through by itself, as it does with this on until the
                 application calls that function.
 
+        config SOFTBR_SNIFF
+            bool "Sniff mode while nothing plays"
+            default y
+            help
+                The two devices meet only every so often (500 ms, for example) while the link is idle, when the other
+                device asks for it or after softbr_a2dp_set_sniff. Headphones and phones save power with it. Off: such
+                requests are refused and the link stays as it is.
+
         config SOFTBR_HOP_MAP
             bool "Avoid busy channels (adaptive frequency hopping)"
             default y

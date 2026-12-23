@@ -45,6 +45,9 @@
 #ifndef SOFTBR_WITH_PAIRING_CONFIRM
 #define SOFTBR_WITH_PAIRING_CONFIRM 1 /* the user's yes to a pairing, with a number to compare (softbr_a2dp_set_pairing) */
 #endif
+#ifndef SOFTBR_WITH_SNIFF
+#define SOFTBR_WITH_SNIFF 1      /* sniff mode: both devices meet only now and then while nothing plays */
+#endif
 #ifndef SOFTBR_WITH_HOP_MAP
 #define SOFTBR_WITH_HOP_MAP 1    /* leave out the channels a Wi-Fi network nearby disturbs */
 #endif

@@ -419,6 +419,16 @@ static void one_step(void)
 		send_h4(n, scan, sizeof(scan));
 		break;
 	}
+	case 13: { /* Sniff mode, with parameters that make sense for the most part */
+		const uint8_t v = u8(), t = u8();
+		const uint16_t slots = (uint16_t)(12u + 2u * (t & 0x7Fu) + ((t & 0x80u) ? 600u : 0u));
+		const uint16_t d     = (uint16_t)((v & 0x40u) ? (slots - 2u) : (v & 0x80u) ? 3u : 0u);
+		const uint8_t s[13]  = { 0x00u, 0x0Bu, (uint8_t)(v & 7u), n == &W.n[P] ? 1u : 0u, (uint8_t)((v >> 3) & 2u),
+		                         (uint8_t)d, (uint8_t)(d >> 8), (uint8_t)slots, (uint8_t)(slots >> 8),
+		                         (uint8_t)(1u + ((v >> 3) & 1u) * 3u), 0u, (uint8_t)((v >> 5) & 1u), 0u };
+		send_vendor(n, BR_VS_SNIFF, s, (v & 7u) == 7u ? 4u : sizeof(s));
+		break;
+	}
 	default: /* a longer time */
 		run_steps(8u * (1u + (uint32_t)u8()));
 		break;

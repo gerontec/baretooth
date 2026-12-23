@@ -54,6 +54,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [37. C3/S3 multi-pair radio pool (CONFIG_SOFTBR_RW_POOL_PAIRS)](#37-c3s3-multi-pair-radio-pool-config_softbr_rw_pool_pairs)
   - [38. Peripheral ID-window early end at length byte and slot-grid fallback](#38-peripheral-id-window-early-end-at-length-byte-and-slot-grid-fallback)
   - [60. A search that finds a device in a tenth of the time](#60-a-search-that-finds-a-device-in-a-tenth-of-the-time)
+- [Power](#power)
+  - [61. Sniff mode: an idle link meets twice a second](#61-sniff-mode-an-idle-link-meets-twice-a-second)
 - [Memory and build](#memory-and-build)
   - [39. Generated flash-resident lookup tables (BR_CONST_TABLES, gen_br_tables.c)](#39-generated-flash-resident-lookup-tables-br_const_tables-gen_br_tablesc)
   - [40. IRAM placement of hot radio code, interrupts, and earlier C3 linker-fragment trial](#40-iram-placement-of-hot-radio-code-interrupts-and-earlier-c3-linker-fragment-trial)
@@ -462,6 +464,24 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_scan_done`),
   `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_eir.h`
 - **Status**: in use
+
+## Power
+
+### 61. Sniff mode: an idle link meets twice a second
+- **Chips**: all
+- **Cost before**: Connected headphones or a phone kept the radio busy while nothing played: the peripheral opened a
+  window in every slot of the central, up to 800 a second, and the central sent a POLL every 25 ms.
+- **What was done**: Sniff mode (Core Spec Vol 2 Part B 8.7), asked for by either side. Between meetings the engine sets one
+  timer and queues nothing, so the controller's own sleep applies. A lost packet is tried again in the same meeting (4
+  slots); data that is answered with data goes on in it instead of waiting for the next one, for which we ask for 8 more
+  slots after data (phones ask for 1): a C3 as the peripheral hears every fourth slot only.
+- **Effect**: with 500 ms, 2 meetings of at most 4 windows a second. A volume and the key pressed in answer to it take
+  0.6 to 1 s then, music starts after 0.1 to 0.4 s.
+- **Evidence**: **simulator** for the windows (`sim_duplex --sniff`), **hardware measured** for the delays
+  (`docs/peripheral-role.md` "Sniff mode"). The current was not measured.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` (`sniff_pick`), `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c`,
+  `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lmp.cpp` (`sniff_tick`)
+- **Status**: in use when the other device asks; ours after `softbr_a2dp_set_sniff`
 
 ## Memory and build
 

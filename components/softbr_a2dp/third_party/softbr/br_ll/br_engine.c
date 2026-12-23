@@ -1382,6 +1382,127 @@ static inline uint8_t inq_place(uint16_t n)
 
 static void schedule_step(br_engine_t *e);
 
+#if SOFTBR_WITH_SNIFF
+/* ==== Local change: Sniff mode (Core Spec Vol 2 Part B 8.7) ==== */
+static int32_t clk_sub(uint32_t a, uint32_t b)
+{
+	return (int32_t)(((a - b) & 0x0FFFFFFFu) << 4) >> 4;
+}
+
+static uint32_t sniff_clk_now(br_engine_t *e)
+{
+#if SOFTBR_WITH_INCOMING
+	if (BR_PERIPH(e)) {
+		return br_slave_central_clk_now(e);
+	}
+#endif
+	sync_clk_to_now(e, br_i_now(e));
+	return e->clk_ref;
+}
+
+/* The parameters of an LMP_sniff_req. The first anchor point is the next slot whose number, with the clock's top bit
+ * turned over for initialization 2, leaves D when divided by T. The peripheral starts with the one before: the central
+ * may have passed it since it asked, and send on in that window. */
+static bool sniff_set(br_engine_t *e, uint8_t flags, uint16_t d, uint16_t t, uint16_t attempt, uint16_t timeout)
+{
+	if (t < 2u || (t & 1u) != 0u || (d & 1u) != 0u || d >= t || attempt == 0u) {
+		return false;
+	}
+	br_sniff_t *s = &e->sniff;
+	const uint32_t slot = sniff_clk_now(e) >> 1;
+	const uint32_t v    = (flags & 0x02u) ? slot ^ 0x04000000u : slot;
+	const uint32_t past = (v + t - d) % t;
+	s->t       = (uint32_t)t * 2u;
+	s->attempt = (uint32_t)(attempt > t / 2u ? t / 2u : attempt) * 4u;
+	s->timeout = (uint32_t)timeout * 4u;
+	s->anchor  = ((slot - past + (past != 0u && !BR_PERIPH(e) ? t : 0u)) << 1) & 0x0FFFFFFCu;
+	s->until   = (s->anchor + s->attempt) & 0x0FFFFFFFu;
+	s->met     = false;
+	return true;
+}
+
+void br_i_sniff_due(br_engine_t *e)
+{
+	br_sniff_t *s = &e->sniff;
+	if (s->due && e->lmp_count == 0u && !(e->arq_waiting_ack && !e->arq_is_l2cap_frag)) {
+		s->due  = false;
+		s->mode = s->next;
+	}
+}
+
+uint32_t br_i_sniff_slot(const br_engine_t *e, uint32_t clk)
+{
+	const br_sniff_t *s = &e->sniff;
+	const int32_t d = clk_sub(clk, s->anchor);
+	if (d < 0) {
+		return s->anchor;
+	}
+	const uint32_t k   = (uint32_t)d / s->t;
+	const uint32_t end = (k == 0u) ? (uint32_t)clk_sub(s->until, s->anchor) : s->attempt; /* nothing of a window goes */
+	return ((uint32_t)d - k * s->t < end) ? clk : (s->anchor + (k + 1u) * s->t) & 0x0FFFFFFFu; /* past the next anchor */
+}
+
+void br_i_sniff_at(br_engine_t *e, uint32_t clk)
+{
+	br_sniff_t *s = &e->sniff;
+	const int32_t d = clk_sub(clk, s->anchor);
+	if (d >= (int32_t)s->t) {
+		s->anchor = (s->anchor + (uint32_t)d / s->t * s->t) & 0x0FFFFFFFu;
+		s->until  = (s->anchor + s->attempt) & 0x0FFFFFFFu;
+		s->met    = false;
+	}
+}
+
+void br_i_sniff_data(br_engine_t *e, uint32_t clk)
+{
+	br_sniff_t *s = &e->sniff;
+	const uint32_t until = (clk + s->timeout + 4u) & 0x0FFFFFFFu;
+	if (clk_sub(until, s->until) > 0) {
+		s->until = until;
+	}
+}
+
+uint32_t br_i_sniff_anchor(const br_engine_t *e, uint32_t clk)
+{
+	const br_sniff_t *s = &e->sniff;
+	const int32_t d = clk_sub(clk, s->anchor);
+	return (d <= 0) ? s->anchor : (s->anchor + ((uint32_t)d + s->t - 1u) / s->t * s->t) & 0x0FFFFFFFu;
+}
+/* A pair of the longest packets and the time to put the next one together: one that begins closer to an anchor point
+ * than this could make us miss it. */
+#define SNIFF_PAIR_TICKS 28
+
+/* The central's clock for its next packet, from tx_clk on. False: later (the timer is set). */
+static bool sniff_pick(br_engine_t *e, uint32_t now, bool has_work, uint32_t *tx_clk)
+{
+	br_sniff_t *s = &e->sniff;
+	uint32_t clk = *tx_clk;
+	if (s->mode == SNIFF_TRANSITION) {
+		/* "poll the Peripheral at least once in the sniff attempt transmit slots starting at each sniff anchor point" */
+		uint32_t a = br_i_sniff_anchor(e, (e->last_poll_clk + 4u) & 0x0FFFFFFFu);
+		if (clk_sub(a, clk) < 0) {
+			a = br_i_sniff_anchor(e, clk);
+		}
+		if (clk_sub(a, clk) < SNIFF_PAIR_TICKS) {
+			clk = a;
+		}
+	} else {
+		if (!has_work && s->met && clk_sub(clk, s->anchor) < (int32_t)s->t) {
+			clk = (s->anchor + s->t) & 0x0FFFFFFFu; /* they have met in this window: nothing more to say */
+		}
+		clk = br_i_sniff_slot(e, clk);
+	}
+	const int32_t wait = (int32_t)(clk_to_us(e, clk) - now);
+	if (wait > 6000) {
+		const uint32_t nap = (uint32_t)wait - 4500u;
+		conn_timer(e, nap > BR_SNIFF_NAP_US ? BR_SNIFF_NAP_US : nap);
+		return false;
+	}
+	*tx_clk = clk;
+	return true;
+}
+#endif
+
 bool br_i_acl_work(const br_engine_t *e)
 {
 	return e->arq_waiting_ack || (e->lmp_count > 0u) ||
@@ -1762,12 +1883,22 @@ static void schedule_step(br_engine_t *e)
 
 		e->build_class = has_work ? 1u : 0u;
 		uint32_t target_min_clk = e->next_sched_clk;
-		if (!has_work) {
+#if SOFTBR_WITH_SNIFF
+		br_i_sniff_due(e);
+#endif
+		const bool sniffing = BR_SNIFF_MODE(e) == SNIFF_ON; /* local change: then sniff_pick says when, not Tpoll */
+		if (!has_work && !sniffing) {
 			uint32_t poll_step = (uint32_t)(e->knobs.poll_interval_slots & ~1u) * 2u;
 			if (poll_step < 8u) {
 				poll_step = 8u;
 			}
 			uint32_t poll_clk = (e->last_poll_clk + poll_step) & 0x0FFFFFFFu;
+#if SOFTBR_WITH_SNIFF
+			if (e->sniff.mode == SNIFF_TRANSITION) {
+				const uint32_t a = br_i_sniff_anchor(e, (e->last_poll_clk + 4u) & 0x0FFFFFFFu);
+				poll_clk = (clk_sub(poll_clk, a) > 0) ? a : poll_clk;
+			}
+#endif
 			int32_t wait_us = (int32_t)(clk_to_us(e, poll_clk) - now);
 			if (wait_us > 3500) {
 				/* Sleep between idle POLLs so BLE/Wi-Fi gets 100% uncontested radio time! */
@@ -1786,7 +1917,8 @@ static void schedule_step(br_engine_t *e)
 		uint32_t fast_clk   = 0u;
 		bool     fast_tried = false;
 		bool     fast       = false;
-		if (has_work && e->knobs.fast_pick && e->knobs.ks_ahead && e->enc_tx_on && !BR_SCO_ON(e)) {
+		if (has_work && e->knobs.fast_pick && e->knobs.ks_ahead && e->enc_tx_on && !BR_SCO_ON(e) &&
+		    BR_SNIFF_MODE(e) == SNIFF_OFF) {
 			fast_tried     = true;
 			e->build_class = 2u;
 			if (e->build_allow_us[2] == 0u) {
@@ -1808,6 +1940,14 @@ static void schedule_step(br_engine_t *e)
 		} else {
 			tx_clk = pick_next_master_clk(e, target_min_clk);
 		}
+#if SOFTBR_WITH_SNIFF
+		if (e->sniff.mode != SNIFF_OFF && !BR_SCO_ON(e)) {
+			if (!sniff_pick(e, now, has_work, &tx_clk)) {
+				return;
+			}
+			br_i_sniff_at(e, tx_clk);
+		}
+#endif
 		int32_t room = 0x7FFF; /* local change, voice: clock ticks before the next voice slot not queued yet */
 #if SOFTBR_WITH_VOICE
 		if (e->sco.on) {
@@ -2217,6 +2357,22 @@ void br_i_link_fields_init(br_engine_t *e)
 	e->rx_reasm_active    = false;
 	e->detach             = BR_DETACH_NONE; /* local change */
 	br_sco_reset(e);      /* local change, voice */
+#if SOFTBR_WITH_SNIFF
+	memset(&e->sniff, 0, sizeof(e->sniff));
+#endif
+}
+
+/* Local change: what a wait for the peer's acknowledgement takes longer in Sniff mode, `meetings` with one that may be
+ * lost */
+static uint32_t sniff_extra_us(const br_engine_t *e, uint32_t meetings)
+{
+#if SOFTBR_WITH_SNIFF
+	return (e->sniff.mode != SNIFF_OFF) ? meetings * (e->sniff.t / 2u) * BR_SLOT_US : 0u;
+#else
+	(void)e;
+	(void)meetings;
+	return 0u;
+#endif
 }
 
 /* Local change: our host ends the link. The peer is told (LMP_detach) and the link goes when it has acknowledged that,
@@ -2234,7 +2390,7 @@ static void start_detach(br_engine_t *e, uint8_t reason)
 	}
 	e->detach        = BR_DETACH_SENT;
 	e->detach_reason = 0x16u; /* Connection Terminated by Local Host */
-	e->detach_end_us = br_i_now(e) + BR_DETACH_ACK_US;
+	e->detach_end_us = br_i_now(e) + BR_DETACH_ACK_US + sniff_extra_us(e, 4u); /* the packet in flight goes first */
 }
 
 bool br_i_detach_step(br_engine_t *e, uint32_t now)
@@ -2281,7 +2437,8 @@ void br_i_accept_payload(br_engine_t *e, bool multislot, const uint8_t *body, ui
 			/* Local change: the peer ends the link: up until it has our acknowledgement, no new data from us */
 			e->detach        = BR_DETACH_ENDING;
 			e->detach_reason = (plen >= 2u && pay[1] != 0u) ? pay[1] : 0x13u;
-			e->detach_end_us = br_i_now(e) + (BR_PERIPH(e) ? BR_DETACH_PERIPH_US : BR_DETACH_CENTRAL_US);
+			e->detach_end_us = br_i_now(e) + (BR_PERIPH(e) ? BR_DETACH_PERIPH_US : BR_DETACH_CENTRAL_US) +
+			                   sniff_extra_us(e, 2u);
 		}
 		send_vendor_lmp_rx(e, pay, (uint8_t)plen);
 		return;
@@ -2427,6 +2584,10 @@ static void acl_pair_done(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind
 	const uint8_t  cls      = data_out ? arq_size_class(e) : 2u;
 	const uint32_t heard0   = e->stats.rx_hec_ok;
 	const uint32_t heard_at = e->last_peer_rx_us;
+#if SOFTBR_WITH_SNIFF
+	const bool     waits    = e->arq_waiting_ack;
+	const uint32_t crcs     = e->stats.rx_crc_ok + e->stats.rx_crc_err;
+#endif
 
 	if (ind->sync_matched) {
 		handle_connected_rx(e, rx_clk, ind);
@@ -2438,6 +2599,16 @@ static void acl_pair_done(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind
 	const bool heard = (e->stats.rx_hec_ok != heard0);
 
 	br_i_chan_count(e, e->pair_chan, heard);
+#if SOFTBR_WITH_SNIFF
+	if (heard && e->sniff.mode != SNIFF_OFF) {
+		const bool data = e->stats.rx_crc_ok + e->stats.rx_crc_err != crcs;
+		e->sniff.met = !data; /* it may have more: asked again in this window */
+		/* data that the peripheral has acknowledged, or sent: it listens on */
+		if ((waits && !e->arq_waiting_ack) || data) {
+			br_i_sniff_data(e, e->last_poll_clk);
+		}
+	}
+#endif
 	if (BR_SCO_ON(e)) {
 		br_sco_acl_count(e, e->last_poll_clk, heard); /* local change, voice2: where next to voice */
 	}
@@ -2862,6 +3033,11 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		/* 320 slots (200 ms) ahead: past 6 Tpoll at the default Tpoll of 40 slots and past 96 slots, with room for
 		 * the PDU's retransmissions on a link bad enough to want a new map. */
 		uint32_t inst_clk = (e->clk_ref + 640u) & 0x0FFFFFFCu;
+#if SOFTBR_WITH_SNIFF
+		if (e->sniff.mode != SNIFF_OFF) { /* local change: time for six meetings before it */
+			inst_clk = (inst_clk + 5u * e->sniff.t) & 0x0FFFFFFCu;
+		}
+#endif
 		uint32_t inst27   = (inst_clk >> 1) & 0x07FFFFFFu;
 
 		uint8_t pdu[16];
@@ -2894,6 +3070,51 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		break;
 	}
+#if SOFTBR_WITH_SNIFF
+	case BR_VS_SNIFF: {
+		/* Local change: [magic4][0x18][handle2][what][tid][flags][D2][T2][attempt2][timeout2] */
+		if (e->state != BR_STATE_CONNECTED || plen < 18u) {
+			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
+			break;
+		}
+		br_sniff_t *s = &e->sniff;
+		const uint8_t what = param[7];
+		uint8_t flags = param[9];
+		if (what == BR_SNIFF_ASK) { /* "initialization 1 when the MSB of the Central's current clock is 0" */
+			flags = (sniff_clk_now(e) & 0x08000000u) != 0u ? 0x02u : 0u;
+		}
+		const uint16_t t = (uint16_t)(param[12] | ((uint16_t)param[13] << 8));
+		uint8_t st = 0u;
+		if (what > BR_SNIFF_ACTIVE_WHEN_SENT) {
+			st = 0x12u;
+		} else if (what != BR_SNIFF_ACTIVE && what != BR_SNIFF_ACTIVE_WHEN_SENT &&
+		           (t != 0u || s->t == 0u) &&
+		           !sniff_set(e, flags, (uint16_t)(param[10] | ((uint16_t)param[11] << 8)), t,
+		                      (uint16_t)(param[14] | ((uint16_t)param[15] << 8)),
+		                      (uint16_t)(param[16] | ((uint16_t)param[17] << 8)))) {
+			st = 0x12u;
+		} else if (what == BR_SNIFF_ASK) {
+			uint8_t pdu[10];
+			pdu[0] = (uint8_t)((23u << 1) | (param[8] & 1u)); /* LMP_sniff_req */
+			pdu[1] = flags;
+			memcpy(&pdu[2], &param[10], 8u);
+			st = enqueue_lmp_tx(e, pdu, sizeof(pdu)) ? 0u : 0x07u;
+		}
+		if (st == 0u) {
+			s->due = what == BR_SNIFF_ON_WHEN_SENT || what == BR_SNIFF_ACTIVE_WHEN_SENT;
+			if (what == BR_SNIFF_ACTIVE) {
+				s->mode = SNIFF_OFF;
+			} else if (s->due) {
+				s->next = (what == BR_SNIFF_ON_WHEN_SENT) ? SNIFF_ON : SNIFF_OFF;
+			} else if (!BR_PERIPH(e)) {
+				s->mode = SNIFF_TRANSITION;
+			}
+		}
+		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, st, NULL, 0u);
+		br_i_schedule_next_step(e);
+		break;
+	}
+#endif
 	case BR_VS_SET_LSTO: {
 		/* Local change: [magic4][0x17][slots2]. Under 250 ms a few lost packets would end the link; a link without a
 		 * timeout would keep a peer that is gone for ever, and us from the next one. */

@@ -49,6 +49,10 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_set_pairing),
     F(softbr_a2dp_answer_pairing),
 #endif
+#if CONFIG_SOFTBR_SNIFF
+    F(softbr_a2dp_set_sniff),
+    F(softbr_a2dp_sniff_interval),
+#endif
 #if CONFIG_SOFTBR_SBC_INPUT
     F(softbr_a2dp_write_sbc),
     F(softbr_a2dp_sbc_frame_info),

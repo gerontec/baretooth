@@ -232,6 +232,24 @@ void cb_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
     static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(what ^ number ^ (ok ? 0x80u : 0u));
 }
 
+/* The parameters go to the controller as they are: always ones that LMP_sniff_req may have. */
+void cb_sniff(void *ctx, uint8_t what, uint8_t tid, const btc_lmp_sniff_t *p)
+{
+    if (p && (p->t < BTC_SNIFF_T_MIN || p->t > BTC_SNIFF_T_MAX || (p->t & 1u) != 0u || (p->d & 1u) != 0u ||
+              p->d >= p->t || p->attempt == 0u)) {
+        std::abort();
+    }
+    if (what > BTC_SNIFF_ACTIVE_WHEN_SENT || (what == BTC_SNIFF_ASK && !p)) {
+        std::abort();
+    }
+    static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(what ^ tid);
+}
+
+void cb_on_sniff(void *ctx, uint16_t t_slots)
+{
+    static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(t_slots);
+}
+
 btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
 {
     btc_lmp_ops_t ops         = {};
@@ -256,6 +274,8 @@ btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
     ops.on_sync_removed       = cb_on_sync_removed;
     ops.on_supervision_timeout = cb_supervision;
     ops.on_pairing            = cb_pairing;
+    ops.sniff                 = cb_sniff;
+    ops.on_sniff              = cb_on_sniff;
     return ops;
 }
 
@@ -440,6 +460,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     fctx.prng ^= static_cast<uint32_t>(mode) * 0x01010101u;
     btc_lmp_t lmp = {};
     init_state(&lmp, &fctx, mode);
+    btc_lmp_set_sniff(&lmp, true, 0u, 800u); /* after the setup's features: nothing asks for it before a step below does */
 
     for (size_t step = 0u; step < kMaxSteps && r.has(1u); step++) {
         const uint8_t op = static_cast<uint8_t>(r.u8() & 0x0Fu);
@@ -492,9 +513,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             btc_lmp_sync_add_failed(&lmp, r.u8());
             break;
         default: {
-            const uint8_t sub = static_cast<uint8_t>(r.u8() & 0x07u);
+            const uint8_t sub = static_cast<uint8_t>(r.u8() & 0x0Fu);
             const uint8_t arg = r.u8();
             switch (sub) {
+            case 8u:
+                btc_lmp_set_sniff(&lmp, (arg & 1u) == 0u, static_cast<uint16_t>((arg >> 1) & 7u),
+                                  static_cast<uint16_t>(arg * 8u));
+                lmp.peer_sniff = lmp.peer_sniff || (arg & 0x40u) != 0u;
+                break;
+            case 9u:
+                btc_lmp_sniff_work(&lmp, (arg & 1u) != 0u, (arg >> 1) & 7u, (arg >> 4) & 3u);
+                fctx.sink ^= static_cast<uint8_t>(btc_lmp_sniff_slots(&lmp));
+                break;
+            case 10u:
+                (void)btc_lmp_sniff_leave(&lmp);
+                break;
+            case 11u:
+                btc_lmp_link_ended(&lmp);
+                break;
             case 0u:
                 fctx.take_sync_req = (arg & 1u) != 0u;
                 fctx.take_sync_add = (arg & 2u) != 0u;

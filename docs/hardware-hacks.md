@@ -106,6 +106,7 @@ Evidence tags used throughout:
   - [103. C3/S3 peripheral: the per-packet tables stay in RAM](#103-c3s3-peripheral-the-per-packet-tables-stay-in-ram)
   - [104. C3/S3 no constant of an interrupt in flash, checked in the image](#104-c3s3-no-constant-of-an-interrupt-in-flash-checked-in-the-image)
   - [105. C3/S3 peripheral: a NULL alone in the window after our data](#105-c3s3-peripheral-a-null-alone-in-the-window-after-our-data)
+  - [110. Peripheral in Sniff mode: the central's clock is learned between meetings](#110-peripheral-in-sniff-mode-the-centrals-clock-is-learned-between-meetings)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -652,7 +653,7 @@ Evidence tags used throughout:
 - **Chips**: all
 - **Origin**: upstream (`esp32-p4-c6-le-audio` v0.2.1, MIT)
 - **Problem**: BLE-only hardware cannot modulate Classic EDR (pi/4-DQPSK, 8DPSK), the central engine does not implement live role switch or sniff mode, and the adapter does not support dynamic per-link Classic power control.
-- **What was done**: `btc_lmp.cpp` rejects `LMP_EXT_PACKET_TYPE_TABLE_REQ` (non-zero table), rejects `LMP_switch_req` (`0x21` Role Change Not Allowed), rejects `LMP_sniff_req` (`0x1A` Unsupported Remote Feature), and replies `LMP_max_power` / `LMP_min_power` to power-adjust requests.
+- **What was done**: `btc_lmp.cpp` rejects `LMP_EXT_PACKET_TYPE_TABLE_REQ` (non-zero table), rejects `LMP_switch_req` (`0x21` Role Change Not Allowed) unless role switches are built in, rejects `LMP_sniff_req` (`0x1A` Unsupported Remote Feature) when built without `SOFTBR_SNIFF`, and replies `LMP_max_power` / `LMP_min_power` to power-adjust requests.
 - **Evidence**: **hardware measured** across all connected headsets.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lmp.cpp` `btc_lmp_on_pdu()`
 - **Status**: in use
@@ -1220,6 +1221,25 @@ Evidence tags used throughout:
   none to 128 packets lost in a minute, and with the tables in flash no channel at all; after, 1,195, 2,251 (low memory
   setting) and 2,323 packets without a loss.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_arm`, `sl_built`, `sl_which`)
+- **Status**: in use
+
+### 110. Peripheral in Sniff mode: the central's clock is learned between meetings
+- **Chips**: all
+- **Origin**: local change (2026-12-24)
+- **Problem**: In Active mode a packet every few milliseconds keeps the peripheral on the central's clock. In Sniff mode
+  there is one every 500 ms or so, each side's clock may be off by 250 ppm then (Vol 2 Part B 1.1), and a few meetings in
+  a row can be lost: after two of a second apart the central can be 1 ms away from where it was expected. A window that
+  is wide enough for that would be longer than the slot it is for.
+- **What was done**: Where each packet arrives against where it was expected gives the difference of the two clocks
+  (`sl_rate`, up to 600 ppm, three quarters of each error), and the next windows move with it. Until it is known, and for
+  what is left of it, the window grows with the time since the last packet by 270 us a second, up to 750 us (40 us and
+  300 us in Active mode). While a mode change waits for its acknowledgement the peripheral counts with both: the central may be in Sniff
+  mode already, with the acknowledgement at the anchor points only, so a window that would begin shortly before one is
+  moved onto it (`SL_SNIFF_NEAR`).
+- **Evidence**: **simulator**: after five lost meetings in a row all of 1,200 links go on (clocks up to 250 ppm apart, up
+  to 10 % loss, 12 to 1344 slots between meetings); without the learned difference 71 never meet again. **Hardware measured** between the C3
+  and the C6 (`docs/peripheral-role.md` "Sniff mode"), whose crystals are a few ppm apart.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_rate`, `sl_us_of`, `sl_win`, `sl_link_arm`)
 - **Status**: in use
 
 ## Voice

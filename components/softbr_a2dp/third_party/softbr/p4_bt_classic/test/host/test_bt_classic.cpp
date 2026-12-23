@@ -308,9 +308,9 @@ static int test_lmp_ssp_and_legacy(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_init(&h.slave, &s_ops, slave_bd, spk_name, "0000");
@@ -409,8 +409,8 @@ static int test_lmp_keeps_a_trace_of_the_link(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_init(&h.slave, &s_ops, slave_bd, "Speaker", "0000");
     h.slave.is_slave_sim = true;
@@ -496,7 +496,7 @@ static int test_lmp_pairing_request_refused_at_first_is_sent_again(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_start(&h.master, peer_bd, BTC_LMP_GOAL_CONNECT);
     feed_xm3_until_pairing_starts(h);
@@ -521,7 +521,7 @@ static int test_lmp_pairing_request_refused_at_first_is_sent_again(void)
     /* Any other refusal ends the setup at once: 0x18, the peer does not allow pairing (not in pairing mode). */
     LmpTestHarness h2;
     btc_lmp_ops_t m2_ops = { &h2, harness_send_master, harness_start_enc_master, harness_rand,
-                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h2.master, &m2_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_start(&h2.master, peer_bd, BTC_LMP_GOAL_CONNECT);
     feed_xm3_until_pairing_starts(h2);
@@ -538,7 +538,7 @@ static int test_lmp_peer_stays_on_one_slot_without_a_loop(void)
     const uint8_t master_bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
 
     const uint8_t tid_peer = 1u; /* the Peripheral started the transaction */
@@ -1673,9 +1673,9 @@ static int test_lmp_as_peripheral(void)
     LmpTestHarness h;
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Sink", "0000");
 
@@ -1709,9 +1709,9 @@ static int test_lmp_peripheral_refuses_three_slots(void)
     LmpTestHarness h;
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Sink", "0000");
     CHECK(h.slave.peripheral_rx_slots == 3u, "three slots by default");
@@ -1769,9 +1769,9 @@ static int test_lmp_central_lets_the_peripheral_send_three_slots(void)
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr,
-                            central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Source", "0000");
     CHECK(h.master.central_rx_slots < 3u, "one slot by default");
@@ -1808,9 +1808,9 @@ static int test_lmp_central_lets_the_peripheral_send_three_slots(void)
     g_per_slots = 1u;
     btc_lmp_ops_t m1_ops = { &h1, harness_send_master, harness_start_enc_master, harness_rand,
                              harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr,
-                             central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p1_ops = { &h1, harness_send_slave, nullptr, harness_rand,
-                             nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h1.master, &m1_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h1.slave, &p1_ops, periph_bd, "Source", "0000");
     const int calls1 = g_rx_slots_calls;
@@ -2994,8 +2994,8 @@ static int enc_key_size_case(uint8_t size, bool *ok, uint8_t *err, int *starts, 
     const uint8_t periph_bd[6]  = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &s_ops, periph_bd, "Peripheral", "0000");
     h.slave.is_slave_sim = true;
@@ -3056,7 +3056,7 @@ static int test_lmp_encryption_key_size(void)
     const uint8_t central_bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
     const uint8_t periph_bd[6]  = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
     LmpTestHarness h;
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.slave, &s_ops, periph_bd, "Peripheral", "0000");
     btc_lmp_start_peripheral(&h.slave, central_bd);
     h.wire.clear();
@@ -3614,6 +3614,416 @@ static int test_lmp_supervision_and_qos(void)
     return 0;
 }
 
+/* Local change: Sniff mode (Core Spec Vol 2 Part C 4.5.3, Part B 8.7). The controllers here do what BR_VS_SNIFF says and
+ * watch the order that the specification asks of the central: Sniff Transition mode before any PDU that changes the mode. */
+struct SnBench;
+struct SnSide {
+    SnBench *b;
+    int      id;
+};
+struct SnBench {
+    VcHarness h;
+    VcSide    side[2];
+    SnSide    ctx[2];
+    int       mode[2] = {}, due[2] = { -1, -1 }; /* 0 active, 1 transition, 2 sniff */
+    btc_lmp_sniff_t par[2] = {};
+    std::vector<uint16_t> told[2];
+    int       wrong = 0;
+    bool      deaf[2] = {}; /* its answers to sniff PDUs are lost */
+    btc_lmp_ops_t voice_ops[2] = {};
+
+    static void send(void *ctx, const uint8_t *pdu, uint8_t len)
+    {
+        SnSide *s = static_cast<SnSide *>(ctx);
+        SnBench &b = *s->b;
+        const uint8_t op = (uint8_t)(pdu[0] >> 1);
+        const bool sniffs = op == 23u || op == 24u || (op == 3u && (pdu[1] == 23u || pdu[1] == 24u));
+        if (sniffs && !b.h.lmp[s->id].is_slave_sim && b.mode[s->id] != 1 &&
+            !(op == 3u && pdu[1] == 24u && b.mode[s->id] == 0)) { /* LMP_unsniff_req in Active mode */
+            b.wrong++;
+        }
+        if (sniffs && b.deaf[s->id]) {
+            return;
+        }
+        vc_send(&b.side[s->id], pdu, len);
+    }
+    static void sniff(void *ctx, uint8_t what, uint8_t tid, const btc_lmp_sniff_t *p)
+    {
+        SnSide *s = static_cast<SnSide *>(ctx);
+        SnBench &b = *s->b;
+        const int k = s->id;
+        if (p) {
+            b.par[k] = *p;
+        }
+        b.due[k] = -1;
+        if (what == BTC_SNIFF_ACTIVE) {
+            b.mode[k] = 0;
+        } else if (what == BTC_SNIFF_ON_WHEN_SENT || what == BTC_SNIFF_ACTIVE_WHEN_SENT) {
+            b.due[k] = what == BTC_SNIFF_ON_WHEN_SENT ? 2 : 0;
+        } else if (!b.h.lmp[k].is_slave_sim) {
+            b.mode[k] = 1;
+        }
+        if (what == BTC_SNIFF_ASK) {
+            const btc_lmp_sniff_t &q = b.par[k];
+            const uint8_t pdu[10] = { (uint8_t)((23u << 1) | tid), 0x02u, (uint8_t)q.d, (uint8_t)(q.d >> 8), (uint8_t)q.t,
+                                      (uint8_t)(q.t >> 8), (uint8_t)q.attempt, (uint8_t)(q.attempt >> 8),
+                                      (uint8_t)q.timeout, (uint8_t)(q.timeout >> 8) };
+            b.par[k].flags = 0x02u;
+            send(ctx, pdu, sizeof(pdu));
+        }
+    }
+    void pump()
+    {
+        vc_pump(h);
+        for (int k = 0; k < 2; k++) { /* all acknowledged */
+            mode[k] = due[k] >= 0 ? due[k] : mode[k];
+            due[k]  = -1;
+        }
+    }
+    void tick(int n)
+    {
+        for (int i = 0; i < n; i++) {
+            btc_lmp_on_tick(&h.lmp[0]);
+            btc_lmp_on_tick(&h.lmp[1]);
+            pump();
+        }
+    }
+    void in(int to, const std::vector<uint8_t> &p) { btc_lmp_on_pdu(&h.lmp[to], p.data(), (uint8_t)p.size()); }
+    /* node 0 is the peripheral, node 1 the central */
+    explicit SnBench(bool can0 = true, bool can1 = true, uint16_t after0 = 0u, uint16_t after1 = 0u)
+    {
+        static const uint8_t bd[2][6] = { {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD}, {0x99, 0x88, 0x77, 0x66, 0x55, 0x44} };
+        vc_setup(h, side, true, true); /* its callbacks, and a link that is set up again below with Sniff mode */
+        for (int k = 0; k < 2; k++) {
+            ctx[k] = { this, k };
+            voice_ops[k] = h.lmp[k].ops;
+        }
+        h.wire.clear();
+        const bool can[2] = { can0, can1 };
+        const uint16_t after[2] = { after0, after1 };
+        for (int k = 0; k < 2; k++) {
+            btc_lmp_ops_t ops = {};
+            ops.ctx = &ctx[k];
+            ops.send_lmp = send;
+            ops.start_encryption = [](void *c, const uint8_t r[16], const uint8_t kc[16]) { vc_start_enc(vs(c), r, kc); };
+            ops.random_bytes = [](void *c, uint8_t *o, size_t n) { vc_rand(vs(c), o, n); };
+            ops.on_setup_done = [](void *c, bool ok, uint8_t e) { vc_done(vs(c), ok, e); };
+            ops.peripheral_encryption = [](void *c, bool on, const uint8_t kc[16]) { vc_per_enc(vs(c), on, kc); };
+            ops.sync_request = [](void *c, const btc_lmp_sync_t *p) { return vc_request(vs(c), p); };
+            ops.sync_add = [](void *c, const btc_lmp_sync_t *p) {
+                SnSide *s = static_cast<SnSide *>(c);
+                s->b->wrong += s->id == 1 && s->b->mode[1] == 2; /* the central: they may be the anchor points' slots */
+                return vc_add(vs(c), p);
+            };
+            ops.sync_remove = [](void *c) { vc_remove(vs(c)); };
+            ops.on_sync = [](void *c, uint8_t st, const btc_lmp_sync_t *p) { vc_outcome(vs(c), st, p); };
+            ops.on_sync_removed = [](void *c, uint8_t r) { vc_removed(vs(c), r); };
+            ops.request_switch = [](void *c, uint8_t tid) {
+                const uint8_t p[5] = { (uint8_t)((19u << 1) | tid), 1u, 2u, 3u, 0u };
+                send(c, p, sizeof(p));
+            };
+            ops.role_switch = [](void *c, uint32_t, uint16_t) {
+                SnSide *s = static_cast<SnSide *>(c);
+                s->b->wrong += s->b->mode[s->id] == 2;
+                s->b->switches++;
+            };
+            ops.sniff = sniff;
+            ops.on_sniff = [](void *c, uint16_t t) {
+                SnSide *s = static_cast<SnSide *>(c);
+                s->b->told[s->id].push_back(t);
+            };
+            btc_lmp_init(&h.lmp[k], &ops, bd[k], k ? "Phone" : "Board", "0000");
+            btc_lmp_set_voice(&h.lmp[k], true);
+            btc_lmp_set_sniff(&h.lmp[k], can[k], after[k], 800u);
+        }
+        h.done[0] = h.done[1] = h.ok[0] = h.ok[1] = false;
+        btc_lmp_start_peripheral(&h.lmp[0], bd[1]);
+        btc_lmp_set_peripheral(&h.lmp[1], false);
+        btc_lmp_start(&h.lmp[1], bd[0], BTC_LMP_GOAL_CONNECT);
+        pump();
+    }
+    int switches = 0;
+    static VcSide *vs(void *c) { SnSide *s = static_cast<SnSide *>(c); return &s->b->side[s->id]; }
+    bool both(int m) const { return mode[0] == m && mode[1] == m; }
+    bool same() const
+    {
+        return par[0].t == par[1].t && par[0].d == par[1].d && par[0].attempt == par[1].attempt &&
+               par[0].timeout == par[1].timeout && par[0].flags == par[1].flags;
+    }
+};
+static std::vector<uint8_t> sn_req(uint8_t tid, uint16_t d, uint16_t t, uint16_t attempt, uint16_t timeout, uint8_t flags = 0u)
+{
+    return { (uint8_t)((23u << 1) | tid), flags, (uint8_t)d, (uint8_t)(d >> 8), (uint8_t)t, (uint8_t)(t >> 8),
+             (uint8_t)attempt, (uint8_t)(attempt >> 8), (uint8_t)timeout, (uint8_t)(timeout >> 8) };
+}
+
+static int test_lmp_sniff_mode(void)
+{
+    using V = std::vector<uint8_t>;
+    using T = std::vector<uint16_t>;
+    { /* the features, and a peer without it */
+        SnBench b(true, false, 4u, 0u);
+        CHECK(b.h.ok[0] && b.h.ok[1] && b.h.lmp[1].peer_sniff && !b.h.lmp[0].peer_sniff, "the feature bit says who can");
+        b.tick(30);
+        CHECK(b.both(0) && b.told[0].empty() && b.par[0].t == 0u, "nothing is asked of a peer that cannot");
+        b.in(1, sn_req(1u, 0u, 800u, 4u, 1u));
+        CHECK(vc_last(b.h, 1) == (V{ 4u << 1 | 1u, 23u, 0x1Au }), "refused as unsupported");
+        b.in(1, { (24u << 1) | 1u });
+        CHECK(vc_last(b.h, 1) == (V{ 4u << 1 | 1u, 24u, 0x1Au }), "so is LMP_unsniff_req");
+    }
+    for (int k = 0; k < 2; k++) { /* asked by the peripheral (0), by the central (1) */
+        SnBench b(true, true, k == 0 ? 10u : 0u, k == 1 ? 10u : 0u);
+        b.tick(9);
+        btc_lmp_sniff_work(&b.h.lmp[k], false, 0u, 1u);
+        b.tick(9);
+        CHECK(b.both(0), "not before the link has been quiet for that long");
+        b.tick(1);
+        CHECK(b.both(2) && b.same() && b.par[0].t == 800u && b.par[0].attempt == 4u && b.par[0].timeout == BTC_SNIFF_TIMEOUT &&
+              b.told[0] == T{ 800u } && b.told[1] == T{ 800u }, "Sniff mode on both sides with the same parameters");
+        CHECK(btc_lmp_sniff_slots(&b.h.lmp[k]) == 800u, "the interval can be asked for");
+        b.in(k, sn_req(k == 0 ? 0u : 1u, 0u, 400u, 4u, 1u));
+        CHECK(vc_last(b.h, k) == (V{ (uint8_t)(4u << 1 | (k == 0 ? 0u : 1u)), 23u, 0x24u }), "no new parameters meanwhile");
+        b.h.wire.clear();
+        b.in(k, { (uint8_t)(3u << 1 | (k == 0 ? 1u : 0u)), 24u });
+        b.pump();
+        CHECK(b.both(2) && btc_lmp_sniff_slots(&b.h.lmp[k]) == 800u, "an answer to an LMP_unsniff_req that was not sent");
+
+        /* a word or two waits for the next meeting, a talk ends it */
+        btc_lmp_sniff_work(&b.h.lmp[k], false, 2u, 9u);
+        b.tick(2);
+        btc_lmp_sniff_work(&b.h.lmp[k], false, 2u, 9u);
+        b.pump();
+        CHECK(b.both(2), "two frames in a second stay");
+        btc_lmp_sniff_work(&b.h.lmp[k], false, 1u, 0u);
+        CHECK(b.mode[k] == (k == 1 ? 1 : 2), "the central is in Sniff Transition mode until the answer");
+        b.pump();
+        CHECK(b.both(0) && b.told[k].back() == 0u && b.told[1 - k].back() == 0u, "three end it");
+
+        /* music */
+        b.tick(9);
+        CHECK(b.both(0), "quiet time counts from the end of Sniff mode");
+        b.tick(1);
+        CHECK(b.both(2), "and again");
+        btc_lmp_sniff_work(&b.h.lmp[1 - k], true, 0u, 0u);
+        b.pump();
+        CHECK(b.both(0), "the other side leaves it when it has something to play");
+        b.tick(12);
+        CHECK(b.both(0) && vc_last(b.h, 1 - k).empty(), "and refuses it while that goes on");
+        btc_lmp_sniff_work(&b.h.lmp[1 - k], false, 0u, 0u);
+        b.tick(15);
+        CHECK(b.both(0), "after a refusal ten seconds pass");
+        b.tick(8);
+        CHECK(b.both(2), "before it is asked again");
+        CHECK(btc_lmp_sniff_leave(&b.h.lmp[0]) && btc_lmp_sniff_leave(&b.h.lmp[1]), "both leave at once");
+        b.pump();
+        CHECK(b.both(0) && !btc_lmp_sniff_leave(&b.h.lmp[0]) && b.wrong == 0, "that ends in Active mode as well");
+        b.par[k].t = 0u;
+        btc_lmp_sniff_work(&b.h.lmp[k], true, 0u, 0u);
+        b.tick(30);
+        CHECK(b.both(0) && b.par[k].t == 0u, "not asked for while we play");
+        btc_lmp_sniff_work(&b.h.lmp[k], false, 0u, 0u);
+        btc_lmp_on_tick(&b.h.lmp[k]);
+        CHECK(b.par[k].t == 800u, "asked for after it");
+        btc_lmp_sniff_work(&b.h.lmp[k], true, 0u, 0u);
+        b.pump();
+        CHECK(b.both(0) && b.told[k].back() == 0u, "music that begins before the answer ends it at once");
+        btc_lmp_sniff_work(&b.h.lmp[k], false, 0u, 0u);
+        btc_lmp_set_sniff(&b.h.lmp[k], true, 0u, 800u);
+        b.tick(100);
+        CHECK(b.both(0), "not asked for any more");
+    }
+    { /* both ask at the same time: the central's request goes on */
+        SnBench b;
+        b.par[0].t = 0u;
+        btc_lmp_set_sniff(&b.h.lmp[0], true, 1u, 400u);
+        btc_lmp_set_sniff(&b.h.lmp[1], true, 1u, 600u);
+        btc_lmp_on_tick(&b.h.lmp[0]);
+        btc_lmp_on_tick(&b.h.lmp[1]);
+        b.pump();
+        CHECK(b.both(2) && b.same() && b.par[0].t == 600u && b.told[0] == T{ 600u } && b.told[1] == T{ 600u } && b.wrong == 0,
+              "a collision ends with the central's parameters on both sides");
+    }
+    for (int k = 0; k < 2; k++) { /* a peer written from the specification */
+        const uint8_t tid = k == 0 ? 0u : 1u; /* of what it begins */
+        SnBench b;
+        auto ans = [&](const V &p) { b.h.wire.clear(); b.in(k, p); return vc_last(b.h, k); };
+        const uint8_t no = (uint8_t)(4u << 1 | tid), yes = (uint8_t)(3u << 1 | tid);
+        for (const V &bad : { sn_req(tid, 0u, 0u, 4u, 1u), sn_req(tid, 0u, 401u, 4u, 1u), sn_req(tid, 3u, 400u, 4u, 1u),
+                              sn_req(tid, 400u, 400u, 4u, 1u), sn_req(tid, 0u, 400u, 0u, 1u) }) {
+            CHECK(ans(bad) == (V{ no, 23u, 0x1Eu }), "parameters that make no sense");
+        }
+        V cut = sn_req(tid, 0u, 400u, 4u, 1u);
+        cut.pop_back();
+        CHECK(ans(cut) == (V{ no, 23u, 0x1Eu }) && b.told[k].empty(), "a request without its last byte");
+        CHECK(ans({ (uint8_t)(24u << 1 | tid) }) == (V{ yes, 24u }) && b.told[k].empty(), "Active mode already: nothing to do");
+        /* 5 s of supervision: 1332 slots are six meetings */
+        CHECK(ans(sn_req(tid, 1400u, 2048u, 4u, 1u)) == sn_req(tid, 1400u % 1332u, 1332u, 4u, 1u, 2u), "too long: shorter?");
+        CHECK(ans(sn_req(tid, 0u, 2048u, 4u, 1u)) == sn_req(tid, 0u, 1332u, 4u, 1u, 2u), "still too long: asked once more");
+        CHECK(ans(sn_req(tid, 0u, 2048u, 4u, 1u)) == (V{ no, 23u, 0x20u }) && b.mode[k] == 0, "then refused");
+        CHECK(ans(sn_req(tid, 0u, 4u, 2u, 0u)) == sn_req(tid, 0u, 12u, 2u, 0u, 2u), "too short: longer?");
+        CHECK(ans({ yes, 23u }).empty(), "taken");
+        b.pump();
+        CHECK(b.mode[k] == 2 && b.told[k] == T{ 12u } && b.par[k].t == 12u, "with our parameters");
+        CHECK(ans({ (uint8_t)(24u << 1 | tid) }) == (V{ yes, 24u }), "left on request");
+        CHECK(k == 1 ? b.mode[k] == 1 && b.due[k] == 0 : b.mode[k] == 0, "the peripheral at once, the central when that is heard");
+        b.pump();
+        CHECK(b.mode[k] == 0 && b.told[k].back() == 0u, "Active mode");
+        CHECK(ans(sn_req(tid, 6u, 400u, 4u, 1u, 0x02u)) == (V{ yes, 23u }), "a request as it should be");
+        CHECK(b.due[k] == 2 && b.par[k].d == 6u && b.par[k].t == 400u && b.par[k].flags == 2u && b.par[k].attempt == 4u &&
+              b.par[k].timeout == 1u, "taken as it is");
+        CHECK(b.wrong == 0, "the central's order");
+        btc_lmp_link_ended(&b.h.lmp[k]);
+        CHECK(b.told[k].back() == 0u && btc_lmp_sniff_slots(&b.h.lmp[k]) == 0u, "the link ends in Sniff mode");
+    }
+    { /* a peer that says no, says nothing, or never answers LMP_unsniff_req */
+        SnBench b(true, true, 1u, 0u);
+        int asked = 0;
+        std::vector<int> at;
+        auto run = [&](int ticks, const V &answer) {
+            for (int i = 0; i < ticks; i++) {
+                b.h.wire.clear();
+                btc_lmp_on_tick(&b.h.lmp[0]);
+                if (!b.h.wire.empty() && b.h.wire.back().second[0] == (23u << 1 | 1u)) {
+                    asked++;
+                    at.push_back(i);
+                    if (!answer.empty()) {
+                        b.in(0, answer);
+                    }
+                }
+            }
+        };
+        run(150, { 4u << 1 | 1u, 23u, 0x0Cu });
+        CHECK(at == (std::vector<int>{ 0, 20, 60, 140 }), "asked again after 10, 20 and 40 s");
+        asked = 0;
+        run(3000, { 4u << 1 | 1u, 23u, 0x1Au });
+        CHECK(asked == 1 && b.told[0].empty(), "never again after \"unsupported\"");
+        SnBench e(true, true, 1u, 0u);
+        const V no = { 4u << 1 | 1u, 23u, 0x0Cu }, yes = { 3u << 1 | 1u, 23u };
+        for (int i = 0; i < 3; i++) {
+            btc_lmp_on_tick(&e.h.lmp[0]);
+            e.in(0, { 3u << 1, 23u });
+            e.in(0, { 4u << 1, 23u, 0x0Cu });
+            CHECK(e.h.lmp[0].sn_state == BTC_SN_ASKED && e.told[0].empty(), "an answer with the central's TID is not ours");
+            e.in(0, i == 1 ? yes : no);
+            if (i == 1) {
+                CHECK(e.told[0] == T{ 800u }, "taken at the second try");
+                e.in(0, { 24u << 1 });
+                e.told[0].clear();
+            } else {
+                CHECK(e.h.lmp[0].sn_pause == 20u, "a refusal after that counts as the first again");
+                e.h.lmp[0].sn_pause = 0u;
+            }
+        }
+        SnBench c(true, true, 0u, 1u);
+        c.deaf[0] = true;
+        c.tick(1);
+        CHECK(c.mode[1] == 1 && c.mode[0] == 2, "the central waits for the answer");
+        c.tick(58);
+        CHECK(c.mode[1] == 1, "for 30 s");
+        c.tick(2);
+        CHECK(c.mode[1] == 0 && c.told[1].empty(), "and goes on in Active mode");
+        SnBench d(true, true, 0u, 1u);
+        d.tick(1);
+        d.deaf[0] = true;
+        CHECK(d.both(2) && btc_lmp_sniff_leave(&d.h.lmp[1]), "leaving");
+        d.pump();
+        btc_lmp_set_sniff(&d.h.lmp[1], true, 0u, 800u);
+        d.tick(61);
+        CHECK(d.mode[1] == 0 && d.told[1] == (T{ 800u, 0u }), "is over after 30 s, answered or not");
+    }
+    for (int k = 0; k < 2; k++) { /* a call begins in Sniff mode: Active mode first, then its slots */
+        for (int types = 1; types <= 2; types++) {
+            SnBench b(true, true, k == 0 ? 1u : 0u, k == 1 ? 1u : 0u);
+            b.tick(1);
+            btc_lmp_set_sniff(&b.h.lmp[k], true, 0u, 800u);
+            CHECK(b.both(2), "idle");
+            CHECK(btc_lmp_sync_open2(&b.h.lmp[k], (uint8_t)types, 2u), "a call");
+            b.pump();
+            CHECK(b.h.adds[0] == 1 && b.h.adds[1] == 1 && b.h.outcomes[k] == 1 && b.h.status[k] == 0u, "it is up");
+            b.tick(2);
+            CHECK(b.both(0) && b.wrong == 0 && b.told[0] == (T{ 800u, 0u }) && b.told[1] == (T{ 800u, 0u }), "in Active mode");
+            b.in(k, sn_req(k == 0 ? 0u : 1u, 0u, 400u, 4u, 1u));
+            CHECK(vc_last(b.h, k) == (V{ (uint8_t)(4u << 1 | (k == 0 ? 0u : 1u)), 23u, 0x0Cu }), "no Sniff mode during a call");
+            b.h.wire.clear();
+            b.par[k].t = 0u;
+            btc_lmp_set_sniff(&b.h.lmp[k], true, 1u, 800u);
+            b.tick(30);
+            CHECK(b.both(0) && b.par[k].t == 0u, "nor asked for");
+        }
+    }
+    { /* a central that opens a call in Sniff mode: its slots are its own business, but the ACL needs Active mode */
+        SnBench b(true, true, 0u, 1u);
+        b.tick(1);
+        b.h.wire.clear();
+        b.in(0, { 43u << 1, 1u, 0u, 0u, 6u, 2u, 2u }); /* SCO, HV3, CVSD */
+        CHECK(b.both(2) && b.h.adds[0] == 1 && vc_last(b.h, 0) == (V{ 3u << 1, 43u }), "the call");
+        b.h.wire.clear();
+        btc_lmp_on_tick(&b.h.lmp[0]);
+        CHECK(vc_last(b.h, 0) == (V{ 24u << 1 | 1u }), "then LMP_unsniff_req");
+    }
+    { /* a call asked for while our own request is out, and one that cannot be had after all */
+        SnBench b(true, true, 0u, 1u);
+        btc_lmp_on_tick(&b.h.lmp[1]);
+        CHECK(btc_lmp_sync_open2(&b.h.lmp[1], BTC_SYNC_EV3, 2u), "a call");
+        btc_lmp_set_sniff(&b.h.lmp[1], true, 0u, 800u);
+        b.pump();
+        CHECK(b.both(0) && b.h.outcomes[1] == 1 && b.h.status[1] == 0u && b.wrong == 0, "in Sniff mode for a moment only");
+        SnBench c(true, true, 0u, 1u);
+        c.tick(1);
+        CHECK(c.both(2) && btc_lmp_sync_open2(&c.h.lmp[1], BTC_SYNC_EV3, 2u), "a call");
+        btc_lmp_set_voice(&c.h.lmp[1], false);
+        c.pump();
+        CHECK(c.both(0) && c.h.outcomes[1] == 1 && c.h.status[1] != 0u, "the host hears that it did not work");
+    }
+    if (SOFTBR_WITH_ROLE_SWITCH != 0) { /* a role switch */
+        SnBench b(true, true, 1u, 0u);
+        b.tick(1);
+        btc_lmp_set_sniff(&b.h.lmp[0], true, 0u, 800u);
+        for (int k = 0; k < 2; k++) {
+            btc_lmp_set_role_switch(&b.h.lmp[k], true, false);
+            b.h.lmp[k].peer_role_switch = true;
+            b.h.lmp[k].encrypted = false;
+        }
+        CHECK(b.both(2) && !btc_lmp_request_switch(&b.h.lmp[0]), "ours not in Sniff mode");
+        b.in(1, { 19u << 1 | 1u, 1u, 2u, 3u, 0u });
+        CHECK(b.switches == 0 && b.mode[1] == 1, "the peer's waits");
+        b.pump();
+        CHECK(b.switches >= 1 && b.both(0) && b.wrong == 0, "until Sniff mode is over");
+    }
+    { /* a shorter supervision timeout: as asked for by us, by the peer, and in Sniff mode */
+        SnBench b(true, true, 1u, 0u);
+        b.in(0, { 55u << 1, 0x80u, 0x0Cu }); /* 3200 slots */
+        b.tick(1);
+        CHECK(b.both(2) && b.par[1].t == 532u, "six meetings fit into it");
+        btc_lmp_set_sniff(&b.h.lmp[0], true, 0u, 800u);
+        b.in(0, { 55u << 1, 0xE8u, 0x03u }); /* 1000 */
+        b.tick(1);
+        CHECK(b.both(0), "Sniff mode ends when two do not");
+        b.in(0, { 55u << 1, 0x20u, 0x00u }); /* 32: 5 slots an interval */
+        btc_lmp_set_sniff(&b.h.lmp[0], true, 1u, 800u);
+        b.par[0].t = 1u;
+        b.tick(30);
+        CHECK(b.both(0) && b.par[0].t == 1u, "none that is too short");
+        b.in(0, sn_req(0u, 0u, 400u, 4u, 1u));
+        CHECK(vc_last(b.h, 0) == (V{ 4u << 1, 23u, 0x20u }), "and no counter proposal of 0 slots");
+    }
+    { /* the next link */
+        const uint8_t bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
+        SnBench b(true, true, 0u, 1u);
+        b.tick(1);
+        btc_lmp_start(&b.h.lmp[1], bd, BTC_LMP_GOAL_CONNECT);
+        CHECK(btc_lmp_sniff_slots(&b.h.lmp[1]) == 0u && b.h.lmp[1].sniff_ok && b.h.lmp[1].sniff_after == 1u &&
+              b.h.lmp[1].sniff_t == 800u, "starts in Active mode, with the settings");
+        btc_lmp_set_sniff(&b.h.lmp[1], true, 1u, 4u);
+        CHECK(b.h.lmp[1].sniff_t == BTC_SNIFF_T_MIN, "an interval that is too short");
+        btc_lmp_set_sniff(&b.h.lmp[1], true, 1u, 4001u);
+        CHECK(b.h.lmp[1].sniff_t == BTC_SNIFF_T_MAX, "and one that is too long");
+    }
+    std::printf("PASS: LMP Sniff mode (either side, counter proposals, a collision, refusals, silence, music, calls, a role "
+                "switch, a short supervision timeout)\n");
+    return 0;
+}
+
 /* Local change: pairing with the user (btc_lmp_set_confirm): numeric comparison, a plain yes, passkey entry against a
  * peer with keys only (written here from the specification, not with the module), and peers that break the order. */
 struct PairUser {
@@ -4117,6 +4527,7 @@ int main(void)
     if (test_lmp_central_lets_the_peripheral_send_three_slots() != 0) return 1;
     if (test_lmp_role_switch() != 0) return 1;
     if (test_lmp_supervision_and_qos() != 0) return 1; /* local change */
+    if (test_lmp_sniff_mode() != 0) return 1; /* local change */
     if (test_lmp_encryption_key_size() != 0) return 1; /* local change */
     if (test_pairing_with_the_user() != 0) return 1; /* local change */
     if (test_pairing_with_a_keyboard() != 0) return 1; /* local change */

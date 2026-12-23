@@ -422,6 +422,7 @@ enum {
     LMP_STOP_ENCRYPTION_REQ     = 18,
     LMP_SWITCH_REQ              = 19,
     LMP_SNIFF_REQ               = 23,
+    LMP_UNSNIFF_REQ             = 24, /* local change */
     LMP_INCR_POWER_REQ          = 31,
     LMP_DECR_POWER_REQ          = 32,
     LMP_MAX_POWER               = 33,
@@ -502,6 +503,14 @@ static inline uint8_t sync_st(const btc_lmp_t *lmp)
 {
     return SOFTBR_WITH_VOICE != 0 ? (uint8_t)lmp->sync_state : (uint8_t)BTC_SYNC_IDLE;
 }
+static inline bool sniff_on(const btc_lmp_t *lmp)
+{
+    return SOFTBR_WITH_SNIFF != 0 && lmp->sniff_ok && lmp->ops.sniff != nullptr;
+}
+static inline uint8_t sn_st(const btc_lmp_t *lmp)
+{
+    return SOFTBR_WITH_SNIFF != 0 ? (uint8_t)lmp->sn_state : (uint8_t)BTC_SN_OFF;
+}
 static inline uint8_t sw_st(const btc_lmp_t *lmp)
 {
     return SOFTBR_WITH_ROLE_SWITCH != 0 ? (uint8_t)lmp->sw_state : (uint8_t)BTC_SW_IDLE;
@@ -514,6 +523,9 @@ static void local_features0(const btc_lmp_t *lmp, uint8_t out[8])
     memcpy(out, kLocalFeaturesPage0, 8u);
     if (switch_ok(lmp)) {
         out[0] = (uint8_t)(out[0] | 0x28u);
+    }
+    if (sniff_on(lmp)) {
+        out[0] = (uint8_t)(out[0] | 0x80u); /* local change: Sniff mode */
     }
     if (voice_on(lmp)) {
         /* local change, voice: SCO link (byte 1 bit 3), HV3 (bit 5); CVSD (byte 2 bit 0), transparent synchronous
@@ -529,6 +541,7 @@ static void peer_voice_features(btc_lmp_t *lmp, const uint8_t f[8])
 {
     lmp->peer_feat_sco  = (f[1] & 0x28u) == 0x28u;
     lmp->peer_feat_esco = (f[3] & 0x80u) != 0u;
+    lmp->peer_sniff     = (f[0] & 0x80u) != 0u;
 }
 
 static uint8_t my_init_tid(const btc_lmp_t *lmp)
@@ -682,6 +695,7 @@ static void ask_name(btc_lmp_t *lmp, uint8_t offset)
 
 static void supervision(btc_lmp_t *lmp, uint16_t slots)
 {
+    lmp->lsto_slots = slots;
     if (lmp->ops.on_supervision_timeout) {
         lmp->ops.on_supervision_timeout(lmp->ops.ctx, slots);
     }
@@ -1634,6 +1648,286 @@ static void sw_encryption_again(btc_lmp_t *lmp)
     }
 }
 
+/* ==== Sniff mode (local change; Core Spec Vol 2 Part C 4.5.3) ==== */
+#define BTC_LMP_SNIFF_COUNTERS 2u
+#define BTC_LMP_SNIFF_TICKS    60u /* the LMP response timeout, 30 s: an answer that has not come by then will not */
+#define BTC_LMP_SNIFF_PAUSE    20u /* ticks until we ask again after a refusal, twice as many after each further one */
+
+/* The longest interval for this link, even; 0 when its supervision timeout leaves room for none. */
+static uint16_t sniff_limit(const btc_lmp_t *lmp)
+{
+    uint32_t m = BTC_SNIFF_T_MAX;
+    if (lmp->lsto_slots != 0u && lmp->lsto_slots / BTC_SNIFF_MEETINGS < m) {
+        m = lmp->lsto_slots / BTC_SNIFF_MEETINGS;
+    }
+    return m >= BTC_SNIFF_T_MIN ? (uint16_t)(m & ~1u) : 0u;
+}
+
+static void sniff_send_leave(btc_lmp_t *lmp)
+{
+    lmp->sn_state = BTC_SN_LEAVING;
+    lmp->sn_ticks = 0u;
+    if (!is_periph(lmp)) {
+        lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_TRANSITION, 0u, nullptr); /* "the Central shall enter Sniff Transition mode" */
+    }
+    tx_simple(lmp, LMP_UNSNIFF_REQ, my_init_tid(lmp));
+}
+
+/* Agreed: what waited for Active mode meanwhile, or began, ends it again at once. */
+static void sniff_entered(btc_lmp_t *lmp)
+{
+    lmp->sn_state = BTC_SN_ON;
+    lmp->sn_ticks = 0u;
+    lmp->sn_sent  = 0u;
+    if (lmp->ops.on_sniff) {
+        lmp->ops.on_sniff(lmp->ops.ctx, lmp->sn.t);
+    }
+    if (lmp->sn_busy || lmp->sn_held_len != 0u || lmp->sn_sync_types != 0u) {
+        sniff_send_leave(lmp);
+    }
+}
+
+/* Active mode: what waited for it goes on. */
+static void sniff_over(btc_lmp_t *lmp)
+{
+    const bool was = sn_st(lmp) == BTC_SN_ON || sn_st(lmp) == BTC_SN_LEAVING;
+    lmp->sn_state = BTC_SN_OFF;
+    lmp->sn_idle  = 0u;
+    if (was && lmp->ops.on_sniff) {
+        lmp->ops.on_sniff(lmp->ops.ctx, 0u);
+    }
+    if (lmp->sn_held_len != 0u) {
+        uint8_t p[sizeof(lmp->sn_held)];
+        const uint8_t n = lmp->sn_held_len;
+        memcpy(p, lmp->sn_held, n);
+        lmp->sn_held_len = 0u;
+        btc_lmp_on_pdu(lmp, p, n);
+    }
+    if (lmp->sn_sync_types != 0u) {
+        const uint8_t types = lmp->sn_sync_types;
+        lmp->sn_sync_types = 0u;
+        if (!btc_lmp_sync_open2(lmp, types, lmp->sn_sync_air) && sync_st(lmp) == BTC_SYNC_IDLE && lmp->ops.on_sync) {
+            lmp->ops.on_sync(lmp->ops.ctx, 0x1Fu, &lmp->sync); /* else the outcome of what is under way counts */
+        }
+    }
+}
+
+/* A request of the peer that needs Active mode, or that the reserved slots of voice could keep from us at the anchor
+ * points: it waits until Sniff mode has been left. */
+static bool sniff_holds(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
+{
+    if (sn_st(lmp) == BTC_SN_OFF || lmp->sn_held_len != 0u || len > sizeof(lmp->sn_held)) {
+        return false;
+    }
+    memcpy(lmp->sn_held, pdu, len);
+    lmp->sn_held_len = len;
+    if (sn_st(lmp) == BTC_SN_ON) {
+        sniff_send_leave(lmp);
+    }
+    return true;
+}
+
+static void sniff_ask(btc_lmp_t *lmp, const btc_lmp_sniff_t *p, uint8_t tid)
+{
+    lmp->sn       = *p;
+    lmp->sn_state = BTC_SN_ASKED;
+    lmp->sn_tid   = tid;
+    lmp->sn_ticks = 0u;
+    lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_ASK, tid, p); /* the controller builds the PDU: it needs the clock */
+}
+
+/* Our request, or our counter proposal, came to nothing. */
+static void sniff_failed(btc_lmp_t *lmp, uint8_t err)
+{
+    if (err == 0x1Au) {
+        lmp->sn_refusals = 0xFFu; /* Unsupported Remote Feature */
+    } else {
+        lmp->sn_pause = (uint16_t)(BTC_LMP_SNIFF_PAUSE << (lmp->sn_refusals < 6u ? lmp->sn_refusals : 6u));
+        lmp->sn_refusals = (uint8_t)(lmp->sn_refusals + (lmp->sn_refusals < 0xFEu ? 1u : 0u));
+    }
+    if (!is_periph(lmp)) {
+        lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_ACTIVE, 0u, nullptr);
+    }
+    sniff_over(lmp);
+}
+
+/* LMP_sniff_req: a request of the peer, or its counter proposal to ours. */
+static void sniff_on_req(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len, uint8_t tid)
+{
+    const bool central = !is_periph(lmp);
+    const bool step    = sn_st(lmp) == BTC_SN_ASKED && lmp->sn_tid == tid; /* in the transaction under way */
+    btc_lmp_sniff_t p = {};
+    if (len >= 10u) {
+        p.flags   = (uint8_t)(pdu[1] & 0x02u);
+        p.d       = (uint16_t)(pdu[2] | (pdu[3] << 8));
+        p.t       = (uint16_t)(pdu[4] | (pdu[5] << 8));
+        p.attempt = (uint16_t)(pdu[6] | (pdu[7] << 8));
+        p.timeout = (uint16_t)(pdu[8] | (pdu[9] << 8));
+    }
+    uint8_t err = 0u;
+    if (p.t < 2u || (p.t & 1u) != 0u || (p.d & 1u) != 0u || p.d >= p.t || p.attempt == 0u) {
+        err = 0x1Eu; /* Invalid LMP Parameters */
+    } else if (sn_st(lmp) == BTC_SN_ON || sn_st(lmp) == BTC_SN_LEAVING) {
+        err = 0x24u; /* LMP PDU Not Allowed: "shall not be modified while the link is in Sniff mode" */
+    } else if (sn_st(lmp) == BTC_SN_ASKED && !step && central) {
+        err = 0x23u; /* LMP Error Transaction Collision: ours goes on */
+    } else if (sync_st(lmp) == BTC_SYNC_ASKED || lmp->sync_host || sw_st(lmp) != BTC_SW_IDLE) {
+        err = 0x2Au; /* Different Transaction Collision */
+    } else if (lmp->sn_busy || sync_st(lmp) != BTC_SYNC_IDLE || !lmp->setup_ok || lmp->ssp_active || pin_active(lmp)) {
+        err = 0x0Cu; /* Command Disallowed: not now */
+    }
+    const uint16_t limit = sniff_limit(lmp);
+    if (err == 0u && (p.t < BTC_SNIFF_T_MIN || p.t > limit)) {
+        if (limit != 0u && (step ? lmp->sn_counters : 0u) < BTC_LMP_SNIFF_COUNTERS) {
+            lmp->sn_counters = (uint8_t)((step ? lmp->sn_counters : 0u) + 1u);
+            p.t       = p.t > limit ? limit : (uint16_t)BTC_SNIFF_T_MIN;
+            p.d       = (uint16_t)(p.d % p.t);
+            p.attempt = p.attempt > p.t / 2u ? (uint16_t)(p.t / 2u) : p.attempt;
+            sniff_ask(lmp, &p, tid);
+            return;
+        }
+        err = 0x20u; /* Unsupported LMP Parameter Value */
+    }
+    if (err != 0u) {
+        tx_not_accepted(lmp, LMP_SNIFF_REQ, err, tid);
+        if (step) {
+            sniff_failed(lmp, err);
+        }
+        return;
+    }
+    lmp->sn = p; /* as the peripheral, ours that is under way gives way: the central refuses it with 0x23 */
+    if (central) {
+        lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_TRANSITION, 0u, &p);
+    }
+    tx_accepted(lmp, LMP_SNIFF_REQ, tid);
+    lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_ON_WHEN_SENT, 0u, &p);
+    sniff_entered(lmp);
+}
+
+static void sniff_on_unsniff(btc_lmp_t *lmp, uint8_t tid)
+{
+    const bool central = !is_periph(lmp), was = sn_st(lmp) == BTC_SN_ON || sn_st(lmp) == BTC_SN_LEAVING;
+    if (was) { /* "the Peripheral shall exit sniff mode ... and send LMP_accepted"; the central when that has arrived */
+        lmp->ops.sniff(lmp->ops.ctx, central ? BTC_SNIFF_TRANSITION : BTC_SNIFF_ACTIVE, 0u, nullptr);
+    }
+    tx_accepted(lmp, LMP_UNSNIFF_REQ, tid);
+    if (was) {
+        if (central) {
+            lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_ACTIVE_WHEN_SENT, 0u, nullptr);
+        }
+        sniff_over(lmp);
+    }
+}
+
+/* The answer to our LMP_sniff_req (err 0: LMP_accepted). */
+static void sniff_answered(btc_lmp_t *lmp, uint8_t err, uint8_t tid)
+{
+    if (sn_st(lmp) != BTC_SN_ASKED || lmp->sn_tid != tid) {
+        return;
+    }
+    if (err != 0u) {
+        sniff_failed(lmp, err);
+        return;
+    }
+    lmp->sn_refusals = 0u;
+    lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_ON_WHEN_SENT, 0u, nullptr);
+    sniff_entered(lmp);
+}
+
+/* ... to our LMP_unsniff_req. It cannot be refused; a peer that does is treated as if it had not: we are there for it at
+ * any time from now on, and at the anchor points as well. */
+static void sniff_left(btc_lmp_t *lmp)
+{
+    if (sn_st(lmp) == BTC_SN_LEAVING) {
+        lmp->ops.sniff(lmp->ops.ctx, BTC_SNIFF_ACTIVE, 0u, nullptr);
+        sniff_over(lmp);
+    }
+}
+
+static void sniff_tick(btc_lmp_t *lmp)
+{
+    lmp->sn_pause = (uint16_t)(lmp->sn_pause - (lmp->sn_pause != 0u ? 1u : 0u));
+    lmp->sn_idle  = (uint16_t)(lmp->sn_idle + (lmp->sn_idle != 0xFFFFu ? 1u : 0u));
+    lmp->sn_ticks = (uint8_t)(lmp->sn_ticks + (lmp->sn_ticks != 0xFFu ? 1u : 0u));
+    switch (sn_st(lmp)) {
+    case BTC_SN_ASKED:
+        if (lmp->sn_ticks >= BTC_LMP_SNIFF_TICKS) {
+            sniff_failed(lmp, 0x22u /* LMP Response Timeout */);
+        }
+        break;
+    case BTC_SN_LEAVING:
+        if (lmp->sn_ticks >= BTC_LMP_SNIFF_TICKS) {
+            sniff_left(lmp);
+        }
+        break;
+    case BTC_SN_ON:
+        if ((lmp->sn_ticks & 1u) != 0u) {
+            lmp->sn_sent = 0u;
+        }
+        if (sync_st(lmp) != BTC_SYNC_IDLE || (lmp->lsto_slots != 0u && lmp->sn.t > lmp->lsto_slots / 2u)) {
+            sniff_send_leave(lmp); /* the timeout was made shorter; or the peer opened a synchronous link */
+        }
+        break;
+    default: {
+        const uint16_t limit = sniff_limit(lmp);
+        if (lmp->sniff_after != 0u && lmp->sn_idle >= lmp->sniff_after && lmp->sn_pause == 0u &&
+            lmp->sn_refusals != 0xFFu && lmp->peer_sniff && lmp->setup_ok && lmp->goal == BTC_LMP_GOAL_CONNECT &&
+            !lmp->sn_busy && limit != 0u && sync_st(lmp) == BTC_SYNC_IDLE && !lmp->sync_host &&
+            sw_st(lmp) == BTC_SW_IDLE && !lmp->ssp_active && !pin_active(lmp)) {
+            btc_lmp_sniff_t p = {};
+            p.t       = lmp->sniff_t > limit ? limit : lmp->sniff_t;
+            p.attempt = 4u; /* as phones have it: three more tries after a lost packet */
+            p.timeout = BTC_SNIFF_TIMEOUT;
+            lmp->sn_counters = 0u;
+            sniff_ask(lmp, &p, my_init_tid(lmp));
+        }
+        break;
+    }
+    }
+}
+
+extern "C" void btc_lmp_set_sniff(btc_lmp_t *lmp, bool can, uint16_t after_ticks, uint16_t t_slots)
+{
+    if (lmp) {
+        t_slots          = (uint16_t)(t_slots & ~1u);
+        lmp->sniff_ok    = can;
+        lmp->sniff_after = after_ticks;
+        lmp->sniff_t     = t_slots < BTC_SNIFF_T_MIN ? (uint16_t)BTC_SNIFF_T_MIN
+                         : t_slots > BTC_SNIFF_T_MAX ? (uint16_t)BTC_SNIFF_T_MAX : t_slots;
+    }
+}
+
+extern "C" bool btc_lmp_sniff_leave(btc_lmp_t *lmp)
+{
+    if (!lmp || !sniff_on(lmp) || sn_st(lmp) == BTC_SN_OFF) {
+        return false;
+    }
+    if (sn_st(lmp) == BTC_SN_ON) {
+        sniff_send_leave(lmp);
+    }
+    return true;
+}
+
+extern "C" void btc_lmp_sniff_work(btc_lmp_t *lmp, bool busy, uint32_t sent, uint32_t received)
+{
+    if (!lmp || !sniff_on(lmp)) {
+        return;
+    }
+    lmp->sn_busy = busy;
+    if (sent != 0u || received != 0u) {
+        lmp->sn_idle = 0u;
+    }
+    lmp->sn_sent = (uint8_t)(sent > 100u - (lmp->sn_sent > 100u ? 100u : lmp->sn_sent) ? 100u : lmp->sn_sent + sent);
+    if (sn_st(lmp) == BTC_SN_ON && (busy || lmp->sn_sent > 2u)) {
+        sniff_send_leave(lmp);
+    }
+}
+
+extern "C" uint16_t btc_lmp_sniff_slots(const btc_lmp_t *lmp)
+{
+    return lmp && (sn_st(lmp) == BTC_SN_ON || sn_st(lmp) == BTC_SN_LEAVING) ? lmp->sn.t : 0u;
+}
+
 extern "C" bool btc_lmp_link_useless(const btc_lmp_t *lmp)
 {
     return lmp && ((lmp->setup_finished && !lmp->setup_ok) || lmp->clear_ticks >= BTC_LMP_CLEAR_TICKS);
@@ -1647,6 +1941,11 @@ extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
         pair_done(lmp, false);
         lmp->encrypted         = false;
         lmp->enc_before_switch = false;
+        lmp->sn_held_len       = 0u; /* local change */
+        lmp->sn_sync_types     = 0u;
+        if (sn_st(lmp) != BTC_SN_OFF) {
+            sniff_over(lmp);
+        }
     }
 }
 
@@ -1694,6 +1993,14 @@ extern "C" bool btc_lmp_sync_open2(btc_lmp_t *lmp, uint8_t types, uint8_t air_mo
     if (!esco && !sco) {
         return false;
     }
+    if (sn_st(lmp) != BTC_SN_OFF) { /* local change: Active mode first */
+        lmp->sn_sync_types = types;
+        lmp->sn_sync_air   = air_mode;
+        if (sn_st(lmp) == BTC_SN_ON) {
+            sniff_send_leave(lmp);
+        }
+        return true;
+    }
     lmp->sync_host     = true;
     lmp->sync_then_sco = esco && sco;
     lmp->sync_retry_in = 0u;
@@ -1733,7 +2040,8 @@ extern "C" void btc_lmp_sync_add_failed(btc_lmp_t *lmp, uint8_t status)
 extern "C" bool btc_lmp_request_switch(btc_lmp_t *lmp)
 {
     if (!lmp || !switch_ok(lmp) || !lmp->peer_role_switch || sw_st(lmp) != BTC_SW_IDLE ||
-        !lmp->ops.request_switch || !lmp->ops.role_switch || sync_st(lmp) != BTC_SYNC_IDLE) {
+        !lmp->ops.request_switch || !lmp->ops.role_switch || sync_st(lmp) != BTC_SYNC_IDLE ||
+        sn_st(lmp) != BTC_SN_OFF) {
         return false;
     }
     sw_start(lmp);
@@ -1847,6 +2155,8 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     const bool no_pairing = lmp->no_pairing;
     const uint8_t confirm = lmp->confirm;
     const bool voice_hold = lmp->voice_hold;
+    const bool sniff_ok = lmp->sniff_ok;
+    const uint16_t sniff_after = lmp->sniff_after, sniff_t = lmp->sniff_t;
 
     memset(lmp, 0, sizeof(*lmp));
     lmp->ops = saved_ops;
@@ -1868,6 +2178,10 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     lmp->no_pairing = no_pairing;
     lmp->confirm = confirm;
     lmp->voice_hold = voice_hold;
+    lmp->sniff_ok = sniff_ok;
+    lmp->sniff_after = sniff_after;
+    lmp->sniff_t = sniff_t;
+    lmp->lsto_slots = BTC_LMP_SUPERVISION_SLOTS; /* what the controller has on a new link */
     lmp->sw_last_status = 0xFFu;
     lmp->goal = goal;
     lmp->enc_key_size = 16u;
@@ -1993,6 +2307,9 @@ extern "C" void btc_lmp_on_tick(btc_lmp_t *lmp)
     }
     lmp->clear_ticks = lmp->encrypted ? 0u : (uint8_t)(lmp->clear_ticks + (lmp->clear_ticks < 0xFFu ? 1u : 0u));
     pair_tick(lmp);
+    if (sniff_on(lmp)) {
+        sniff_tick(lmp); /* local change */
+    }
     if (lmp->iocap_retry_in != 0u && --lmp->iocap_retry_in == 0u && !lmp->setup_finished) {
         start_ssp_pairing(lmp);
     }
@@ -2165,6 +2482,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (len < 16u) {
                 tx_not_accepted_ext(lmp, LMP_ESCAPE_4, ext_op, 0x1Eu, tid);
                 break;
+            }
+            if (!is_periph(lmp) && sniff_holds(lmp, pdu, len)) {
+                break; /* local change: Active mode first */
             }
             btc_lmp_sync_t p = {};
             p.esco     = true;
@@ -2362,6 +2682,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_SWITCH_REQ, sync_st(lmp) == BTC_SYNC_ON ? 0x21u : 0x2Au, tid);
             break;
         }
+        if (sniff_holds(lmp, pdu, len)) {
+            break; /* local change */
+        }
         const uint32_t inst27 = (uint32_t)pdu[1] | ((uint32_t)pdu[2] << 8) | ((uint32_t)pdu[3] << 16) |
                                 ((uint32_t)pdu[4] << 24);
         if (is_periph(lmp) && lmp->ops.send_slot_offset) {
@@ -2374,7 +2697,18 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     }
 
     case LMP_SNIFF_REQ:
-        tx_not_accepted(lmp, LMP_SNIFF_REQ, 0x1Au, tid);
+        if (!sniff_on(lmp)) { /* as upstream always did */
+            tx_not_accepted(lmp, LMP_SNIFF_REQ, 0x1Au, tid);
+        } else {
+            sniff_on_req(lmp, pdu, len, tid); /* local change */
+        }
+        break;
+    case LMP_UNSNIFF_REQ:
+        if (!sniff_on(lmp)) {
+            tx_not_accepted(lmp, LMP_UNSNIFF_REQ, 0x1Au, tid);
+        } else {
+            sniff_on_unsniff(lmp, tid); /* local change */
+        }
         break;
 
     case LMP_MAX_SLOT:
@@ -2491,6 +2825,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         if (len < 7u) {
             tx_not_accepted(lmp, opcode, 0x1Eu, tid);
             break;
+        }
+        if (!is_periph(lmp) && sniff_holds(lmp, pdu, len)) {
+            break; /* local change: Active mode first */
         }
         btc_lmp_sync_t p = {};
         p.handle   = pdu[1];
@@ -2938,6 +3275,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
                 sync_gone(lmp, 0x16u); /* local change, voice */
             }
             break;
+        case LMP_SNIFF_REQ:
+            sniff_answered(lmp, 0u, tid); /* local change */
+            break;
+        case LMP_UNSNIFF_REQ:
+            sniff_left(lmp);
+            break;
         default:
             break;
         }
@@ -3014,6 +3357,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (sync_st(lmp) == BTC_SYNC_REMOVING) {
                 sync_gone(lmp, 0x16u); /* local change, voice: removed all the same */
             }
+            break;
+        case LMP_SNIFF_REQ:
+            sniff_answered(lmp, err != 0u ? err : 0x1Fu, tid); /* local change */
+            break;
+        case LMP_UNSNIFF_REQ:
+            sniff_left(lmp);
             break;
         case LMP_ENCAPSULATED_HEADER:
         case LMP_ENCAPSULATED_PAYLOAD:

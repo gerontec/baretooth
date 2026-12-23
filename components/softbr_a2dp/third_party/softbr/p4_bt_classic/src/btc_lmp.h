@@ -45,6 +45,18 @@ typedef struct {
     uint8_t air_mode; /* 0 u-law, 1 A-law, 2 CVSD, 3 transparent */
 } btc_lmp_sync_t;
 
+/* Local change, Sniff mode (Core Spec Vol 2 Part B 8.7, Part C 4.5.3): the parameters of LMP_sniff_req, in slots: the
+ * devices meet every `t`, `d` after the slots that `t` divides, for `attempt` slots of the central and `timeout` more
+ * after each packet with data. what: the values of BR_VS_SNIFF (br_proto.h). */
+typedef struct {
+    uint8_t  flags;
+    uint16_t d;
+    uint16_t t;
+    uint16_t attempt;
+    uint16_t timeout;
+} btc_lmp_sniff_t;
+enum { BTC_SNIFF_ACTIVE = 0, BTC_SNIFF_TRANSITION, BTC_SNIFF_ASK, BTC_SNIFF_ON_WHEN_SENT, BTC_SNIFF_ACTIVE_WHEN_SENT };
+
 typedef struct {
     void *ctx;
     void (*send_lmp)(void *ctx, const uint8_t *pdu, uint8_t len);
@@ -91,6 +103,10 @@ typedef struct {
      * the other device) or BTC_PAIR_DONE (what was asked last is settled, `ok`: paired). The answer comes with
      * btc_lmp_confirm. May be NULL. */
     void (*on_pairing)(void *ctx, uint8_t what, uint32_t number, bool ok);
+    /* Local change, Sniff mode (btc_lmp_set_sniff). sniff: BR_VS_SNIFF for the controller; p NULL: with the parameters
+     * it has. on_sniff: the devices meet every t_slots from now on; 0: Active mode again. Both may be NULL. */
+    void (*sniff)(void *ctx, uint8_t what, uint8_t tid, const btc_lmp_sniff_t *p);
+    void (*on_sniff)(void *ctx, uint16_t t_slots);
 } btc_lmp_ops_t;
 
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
@@ -257,6 +273,26 @@ typedef struct btc_lmp {
     uint8_t sync_retries;         /* ... this many times so far in our host's request */
     bool    sync_retry_esco;      /* ... with this type and air mode */
     uint8_t sync_retry_air;
+    /* Local change, Sniff mode. The first three are kept from one start to the next. */
+    bool     sniff_ok;            /* the controller can: the features say so */
+    uint16_t sniff_after;         /* ask for it after this many ticks without traffic; 0: only take the peer's */
+    uint16_t sniff_t;             /* ... with this interval, slots */
+    bool     peer_sniff;          /* the peer's features: Sniff mode */
+    uint8_t  sn_state;            /* BTC_SN_* */
+    uint8_t  sn_tid;              /* the TID of the transaction under way */
+    uint8_t  sn_counters;         /* our counter proposals in it */
+    uint8_t  sn_ticks;            /* btc_lmp_on_tick calls in this state */
+    uint8_t  sn_refusals;         /* of our requests on this link; 0xFF: never again */
+    bool     sn_busy;             /* btc_lmp_sniff_work */
+    uint8_t  sn_sent;             /* L2CAP frames of ours in the last second */
+    uint16_t sn_idle;             /* ticks since the last L2CAP frame */
+    uint16_t sn_pause;            /* ticks until we may ask again */
+    btc_lmp_sniff_t sn;           /* the last proposal sent, or what is agreed */
+    uint16_t lsto_slots;          /* the link's supervision timeout, 0 for none */
+    uint8_t  sn_held[17];         /* a request of the peer that waits for Active mode */
+    uint8_t  sn_held_len;
+    uint8_t  sn_sync_types;       /* ... and our host's own for a synchronous link (btc_lmp_sync_open2) */
+    uint8_t  sn_sync_air;
     btc_lmp_rec_t trace[BTC_LMP_TRACE]; /* a ring: record i is trace[i % BTC_LMP_TRACE] */
     uint16_t      trace_n;              /* PDUs since btc_lmp_start */
     uint8_t       trace_tick;
@@ -331,6 +367,27 @@ bool btc_lmp_sync_close(btc_lmp_t *lmp, uint8_t reason);
 /* The controller refused the link LMP agreed on (BR_VS_SCO_ADD answered with `status` after sync_add returned true):
  * removed at LMP level at once (reason 0x0D) and on_sync_removed(0x0D). Nothing when no link is up. */
 void btc_lmp_sync_add_failed(btc_lmp_t *lmp, uint8_t status);
+
+/* Local change, Sniff mode: both devices meet only every so often while nothing goes on; the radio is off in between, and
+ * what is sent waits for the next meeting. can: the controller has it (the feature bit; else LMP_sniff_req is refused with
+ * 0x1A as before). A request of the peer is taken if it fits the supervision timeout (six meetings at least) and nothing
+ * plays. after_ticks: ask for it ourselves after so many btc_lmp_on_tick calls without an L2CAP frame, with an interval
+ * of t_slots; 0: do not ask. Kept from one start to the next; off after init. */
+enum { BTC_SN_OFF = 0, BTC_SN_ASKED, BTC_SN_ON, BTC_SN_LEAVING };
+#define BTC_SNIFF_T_MIN    12u
+#define BTC_SNIFF_T_MAX    1600u
+#define BTC_SNIFF_MEETINGS 6u
+/* Slots of the central in which the peripheral listens on after data, when we ask: time for an answer in the same meeting
+ * with a peripheral that hears every fourth slot, as ours on the C3 */
+#define BTC_SNIFF_TIMEOUT  8u
+void btc_lmp_set_sniff(btc_lmp_t *lmp, bool can, uint16_t after_ticks, uint16_t t_slots);
+/* What goes on, called often: busy: something plays or is about to (no Sniff mode); the L2CAP frames sent and received
+ * since the last call. More than two of ours in about a second end Sniff mode too. */
+void btc_lmp_sniff_work(btc_lmp_t *lmp, bool busy, uint32_t sent, uint32_t received);
+/* Back to Active mode (LMP_unsniff_req): before the link is ended, for example. False when it is there already. */
+bool btc_lmp_sniff_leave(btc_lmp_t *lmp);
+/* The interval in slots; 0 in Active mode. */
+uint16_t btc_lmp_sniff_slots(const btc_lmp_t *lmp);
 
 /* Processes an incoming LMP PDU (`BR_VSEVT_LMP_RX`). */
 void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len);

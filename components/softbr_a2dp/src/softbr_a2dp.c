@@ -672,6 +672,18 @@ esp_err_t softbr_a2dp_answer_pairing(const uint8_t addr[6], bool yes)
 }
 #endif
 
+#if SOFTBR_WITH_SNIFF
+esp_err_t softbr_a2dp_set_sniff(uint32_t after_ms, uint16_t interval_ms)
+{
+    return bt_classic_set_sniff(after_ms, interval_ms);
+}
+
+uint16_t softbr_a2dp_sniff_interval(void)
+{
+    return bt_classic_sniff_ms();
+}
+#endif
+
 int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out)
 {
     if (!host_up() || !out || max_out <= 0) {

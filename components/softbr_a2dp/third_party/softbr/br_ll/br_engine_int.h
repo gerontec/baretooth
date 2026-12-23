@@ -204,6 +204,9 @@ typedef struct {
 
 	uint32_t pclk;            /* central clock at pclk_us, kept in step with what is received */
 	uint32_t pclk_us;
+#if SOFTBR_WITH_SNIFF
+	int32_t  rate;            /* local change: how much slower the central's clock runs, 2^-24 (sl_rate) */
+#endif
 	uint32_t sync_us;         /* last packet of the central heard */
 	uint32_t next_clk;
 	uint32_t new_conn_end_us;
@@ -368,6 +371,23 @@ typedef struct {
 	br_afh_state_t old_afh;
 	br_switch_diag_t diag;
 } br_rs_t;
+
+/* Local change: Sniff mode (Core Spec Vol 2 Part B 8.7). The two devices meet at anchor points; from there the
+ * peripheral listens to `attempt` slots of the central, and to `timeout` more after each packet with data. */
+enum { SNIFF_OFF = 0, SNIFF_TRANSITION, SNIFF_ON };
+#if SOFTBR_WITH_SNIFF
+typedef struct {
+	uint8_t  mode;       /* SNIFF_* */
+	uint8_t  next;       /* due: the mode once everything in the LMP queue is acknowledged */
+	bool     due;
+	bool     met;        /* this window's packet was answered, without data */
+	uint32_t t;          /* clock ticks from one anchor point to the next */
+	uint32_t attempt;    /* clock ticks, 4 for a slot of the central */
+	uint32_t timeout;
+	uint32_t anchor;     /* where the window in hand began, or the first one will */
+	uint32_t until;      /* where it ends */
+} br_sniff_t;
+#endif
 
 struct br_engine {
 	br_platform_ops_t ops;
@@ -584,6 +604,9 @@ struct br_engine {
 	uint8_t    detach_reason;  /* local change: for our host's HCI_Disconnection_Complete */
 	uint32_t   detach_end_us;  /* local change: at the latest */
 	uint32_t   acl_end_clk;    /* local change, voice: the central clock at the end of the ACL pair (or exchange) queued */
+#if SOFTBR_WITH_SNIFF
+	br_sniff_t sniff;          /* local change */
+#endif
 #if SOFTBR_WITH_VOICE
 	uint8_t    acl_slot_cap;   /* local change, voice: the longest ACL packet that fits before the next voice slot */
 	br_sco_t   sco;            /* local change, voice */
@@ -610,6 +633,20 @@ struct br_engine {
 #define BR_SCO_ON(e) false
 #define BR_ACL_SLOT_CAP(e) 3u
 #endif
+
+#if SOFTBR_WITH_SNIFF
+#define BR_SNIFF_MODE(e) ((e)->sniff.mode)
+#else
+#define BR_SNIFF_MODE(e) SNIFF_OFF
+#endif
+
+/* Local change: Sniff mode (br_engine.c). Clocks are the central's. */
+void br_i_sniff_due(br_engine_t *e);                                /* a change that waited for the LMP queue */
+uint32_t br_i_sniff_slot(const br_engine_t *e, uint32_t clk);       /* the first slot from clk on that is listened in */
+uint32_t br_i_sniff_anchor(const br_engine_t *e, uint32_t clk);     /* the first anchor point from clk on */
+void br_i_sniff_at(br_engine_t *e, uint32_t clk);                   /* a packet of the central at clk */
+void br_i_sniff_data(br_engine_t *e, uint32_t clk);                 /* ACL data went over; clk: its last central slot */
+#define BR_SNIFF_NAP_US 50000u /* the longest sleep, so that timeouts are looked at in time */
 
 void br_i_schedule_next_step(br_engine_t *e);
 void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_disconn);

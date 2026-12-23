@@ -18,6 +18,8 @@
  *       runs also its schedule: a reception that took a packet keeps the radio until 84 us after the length byte's
  *       bytes, and an item whose pre-fetch (150 us before it starts) falls in that time never starts (on the chip the
  *       schedule then stalls for good), so the runs check that none does
+ * --clk (local change): where the Bluetooth clocks start: 0x07FF0000 for CLK27 to turn over after 20 s, 0x0FFF0000 for the
+ *       whole clock
  * --clock-start: where the nodes' microsecond clocks start (e.g. 0x7FFF0000 to cross 2^31, 0xFFFF0000 for 2^32)
  * --voice MODE (local change): instead of the usual script, a voice link both ways on each node as the central:
  *       sco (HV3, Tsco 6), esco (EV3, Tesco 6, no window) or esco-w (EV3 with a 2-slot retransmission window),
@@ -37,6 +39,10 @@
  * --search N (local change): instead of the usual script, N searches (inquiries of 5.12 s, ended when the
  *       device and its extended inquiry response are in) by node 0, at random times, for node 1, which is discoverable and connectable: how many find it, how
  *       fast, and its extended inquiry response (each packet type in turn). One in 200 may find nothing
+ * --sniff T A O (local change): instead of the usual script, a link in Sniff mode with Tsniff T, Sniff_Attempt A and
+ *       Sniff_Timeout O (slots), entered and left from either side: every packet of the central begins in a slot that
+ *       the rules of the specification (written down here a second time) say the peripheral listens in, an idle link
+ *       meets once per interval, frames both ways and a new hop map get through, and either side can end the link
  * --acl-second (local change): with --voice, the central sends its ACL in the second free central slot of an instance
  *       only (BR_SCO_FLAG_ACL_SECOND, a test of how the peripheral hears a central of another make)
  */
@@ -124,6 +130,9 @@ typedef struct {
 	uint8_t  enc_due;     /* local change: the central's LMP_start or stop_encryption_req to answer (step) */
 	uint32_t enc_wait_us; /* ... after this time: how long the host's task takes to get to it */
 	int64_t  enc_at;
+	bool     sniff;       /* local change, --sniff: LMP_sniff_req and LMP_unsniff_req are answered as a host does */
+	uint32_t sniffs;      /* ... and how often it changed the mode */
+	uint8_t  sniff_flags; /* ... "timing control flags" of the last LMP_sniff_req */
 	bool     enc_next;    /* local change: encryption was reported, our next LMP is due (step) */
 	uint8_t  kc[16];
 	bool     answer_enc;  /* as the peripheral, answer LMP_start_encryption_req */
@@ -639,6 +648,25 @@ static void host_voice(node_t *n, const uint8_t *h4, uint16_t len)
 	send_voice(n); /* paced by what comes */
 }
 
+/* Local change, --sniff: the rules of Core Spec Vol 2 Part B 8.7, from what is on the air alone, in slots of the central's
+ * clock (CLK[27:1]) */
+static struct {
+	bool     on;          /* both sides are in Sniff mode: checked */
+	bool     trans;       /* the central is in Sniff Transition mode: at least one packet at each anchor point */
+	bool     answered;    /* ... in the window in hand */
+	uint32_t flip;        /* initialization 2: the clock's top bit turned over */
+	uint32_t met;         /* windows in which the peripheral answered */
+	uint32_t t, a, o, d;
+	uint32_t start;       /* the anchor point of the window in hand */
+	uint32_t until;       /* the last slot in which the peripheral listens for a packet to begin, so far */
+	uint32_t c_slot;      /* the last slot of the central in its last packet */
+	bool     c_data;
+	uint32_t sent;        /* packets of the central */
+	uint32_t windows;     /* anchor points after which it sent */
+	uint32_t late;        /* ... of them, not in the slot of the anchor point */
+	uint32_t bad;
+} g_sn;
+
 static void lmp_rx(node_t *n, const uint8_t *pdu, uint8_t len); /* local change, --lmp-peer */
 
 static void host_event(void *ctx, const uint8_t *h4, uint16_t len)
@@ -754,6 +782,29 @@ static void host_event(void *ctx, const uint8_t *h4, uint16_t len)
 				uint8_t rs[8] = { 0x00u, 0x0Bu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, (uint8_t)h->peer_offset,
 				                  (uint8_t)(h->peer_offset >> 8) };
 				send_vendor(n, BR_VS_ROLE_SWITCH, rs, 8u);
+			} else if (h->sniff && (op == 23u || op == 24u || (op == 3u && p[7] >= 2u && (p[9] == 23u || p[9] == 24u)))) {
+				/* local change: Sniff mode, as btc_lmp.cpp does it (Vol 2 Part C 4.5.3) */
+				uint8_t s[13] = { 0x00u, 0x0Bu };
+				if (op == 23u) {
+					memcpy(&s[4], &p[9], 9u); /* flags, D, T, attempt, timeout */
+					h->sniff_flags = p[9];
+					g_sn.flip      = (p[9] & 2u) ? 0x04000000u : 0u;
+					if (!h->periph) {
+						s[2] = BR_SNIFF_TRANSITION;
+						send_vendor(n, BR_VS_SNIFF, s, sizeof(s));
+					}
+				} else if (op == 24u) {
+					s[2] = h->periph ? BR_SNIFF_ACTIVE : BR_SNIFF_TRANSITION;
+					send_vendor(n, BR_VS_SNIFF, s, sizeof(s));
+				}
+				if (op != 3u) {
+					const uint8_t acc[2] = { (uint8_t)((3u << 1) | tid), op };
+					send_lmp(n, acc, 2u);
+				}
+				s[2] = (op == 23u || (op == 3u && p[9] == 23u)) ? BR_SNIFF_ON_WHEN_SENT : (op == 24u && !h->periph) ?
+				       BR_SNIFF_ACTIVE_WHEN_SENT : BR_SNIFF_ACTIVE;
+				send_vendor(n, BR_VS_SNIFF, s, sizeof(s));
+				h->sniffs++;
 			}
 		} else if (h4[2] >= 9u && p[0] == 'B' && p[4] == BR_VSEVT_ENC_STATE) {
 			h->enc_on = (p[7] == 0u && p[8] == 1u);
@@ -1051,6 +1102,38 @@ static void rx_settle(node_t *n, item_t *it)
 	}
 }
 
+/* Local change, --sniff: one packet on the air */
+static void sniff_check(const node_t *n, const item_t *it, size_t bits)
+{
+	const uint32_t slot = (TAG_CLK(it->tx.slot_tag) >> 1) ^ g_sn.flip;
+	const bool     data = bits > 150u; /* more than an access code and a header */
+	if (n->id != C) {
+		/* it answers: it has received the last packet; that one or this one with data: O slots more */
+		if ((data || g_sn.c_data) && g_sn.c_slot + 2u * g_sn.o > g_sn.until) {
+			g_sn.until = g_sn.c_slot + 2u * g_sn.o;
+		}
+		g_sn.met += (g_sn.on && !g_sn.answered) ? 1u : 0u;
+		g_sn.answered = true;
+		return;
+	}
+	const uint32_t start = slot - (slot + g_sn.t - g_sn.d) % g_sn.t;
+	if (start != g_sn.start) {
+		g_sn.start = start;
+		g_sn.until = start + 2u * (g_sn.a - 1u);
+		g_sn.answered = false;
+		if (g_sn.on || g_sn.trans) {
+			g_sn.windows++;
+			g_sn.late += (slot != start) ? 1u : 0u;
+		}
+	}
+	if (g_sn.on) {
+		g_sn.sent++;
+		g_sn.bad += (slot > g_sn.until) ? 1u : 0u;
+	}
+	g_sn.c_slot = slot + (bits > 625u ? 2u : 0u);
+	g_sn.c_data = data;
+}
+
 static void tx_start(node_t *n, item_t *it)
 {
 	if (W.c3 && g_strict_pool && n->id == C && it->t_put < n->busy_until && it->t_start - 150 * NS < n->busy_until) {
@@ -1083,6 +1166,9 @@ static void tx_start(node_t *n, item_t *it)
 		slot->chan  = it->tx.chan_1mhz;
 		slot->from  = n->id;
 		(void)br_air_tx_to_bitstream(&it->tx, slot->air, sizeof(slot->air), &slot->bits);
+		if (g_sn.t != 0u) {
+			sniff_check(n, it, slot->bits);
+		}
 		for (int k = 0; k < NODES; k++) {
 			slot->lost[k] = W.loss_pct > 0u && (rnd() % 100u) < W.loss_pct;
 		}
@@ -2804,10 +2890,212 @@ static void reset_hosts(void)
 	memset(W.d, 0, sizeof(W.d));
 }
 
+/* Local change: --sniff */
+static uint32_t g_sniff[3];
+static uint32_t g_sniff_n;
+static bool sniff_changed(void) { return W.n[C].h.sniffs >= g_sniff_n && W.n[P].h.sniffs >= g_sniff_n; }
+/* nothing left that waits for an acknowledgement, on either side */
+static bool sniff_quiet(void)
+{
+	for (int k = 0; k < NODES; k++) {
+		const br_engine_t *e = W.n[k].eng;
+		if (e->lmp_count != 0u || e->arq_waiting_ack || e->acl_count != 0u || e->sniff.due) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* What the hosts do on a new link: 20 s of supervision, the default of the specification. With the 5 s of a new link an
+ * interval of 840 ms ends after six lost meetings in a row. */
+static void sniff_host(void)
+{
+	static const uint8_t lsto[2] = { 0x00u, 0x7Du }; /* slots */
+	for (int k = 0; k < NODES; k++) {
+		W.n[k].h.sniff = true;
+		send_vendor(&W.n[k], BR_VS_SET_LSTO, lsto, sizeof(lsto));
+	}
+}
+
+static int sniff_enter(node_t *by, uint16_t d, uint32_t ms)
+{
+	g_sniff_n = W.n[C].h.sniffs + 1u;
+	const uint8_t s[13] = { 0x00u, 0x0Bu, BR_SNIFF_ASK, by->h.periph ? 1u : 0u, 0u, (uint8_t)d, (uint8_t)(d >> 8),
+	                        (uint8_t)g_sniff[0], (uint8_t)(g_sniff[0] >> 8), (uint8_t)g_sniff[1], 0u,
+	                        (uint8_t)g_sniff[2], 0u };
+	g_sn.d = d;
+	send_vendor(by, BR_VS_SNIFF, s, sizeof(s));
+	CHECK(by->h.last_status == 0u, "BR_VS_SNIFF refused (0x%02X)", by->h.last_status);
+	CHECK(run_until(sniff_changed, ms) && run_until(sniff_quiet, ms), "no Sniff mode in %u ms", ms);
+	CHECK(W.n[C].eng->sniff.mode == SNIFF_ON && W.n[P].eng->sniff.mode == SNIFF_ON, "modes %u and %u",
+			W.n[C].eng->sniff.mode, W.n[P].eng->sniff.mode);
+	const uint8_t flags = (by == &W.n[C] ? &W.n[P] : &W.n[C])->h.sniff_flags;
+	const bool    top   = (W.n[C].eng->clk_ref & 0x08000000u) != 0u;
+	CHECK((W.n[C].eng->clk_ref & 0x07FFFFFFu) < 0x8000u || ((flags & 2u) != 0u) == top,
+			"initialization %u with CLK27 %u", (unsigned)(flags >> 1), top); /* it may have turned over meanwhile */
+	g_sn.on = true;
+	return 0;
+}
+
+/* The central asks, and the answer takes 20 intervals: "poll the Peripheral at least once in the sniff attempt transmit
+ * slots starting at each sniff anchor point" */
+static int sniff_transition(node_t *c, uint16_t d)
+{
+	const uint8_t s[13] = { 0x00u, 0x0Bu, BR_SNIFF_TRANSITION, 0u, 0u, (uint8_t)d, (uint8_t)(d >> 8),
+	                        (uint8_t)g_sniff[0], (uint8_t)(g_sniff[0] >> 8), (uint8_t)g_sniff[1], 0u,
+	                        (uint8_t)g_sniff[2], 0u };
+	g_sn.d = d;
+	send_vendor(c, BR_VS_SNIFF, s, sizeof(s));
+	CHECK(c->h.last_status == 0u, "BR_VS_SNIFF refused (0x%02X)", c->h.last_status);
+	run_until(NULL, 2u * g_sniff[0]); /* over two intervals */
+	g_sn.trans = true;
+	const uint32_t w0 = g_sn.windows, l0 = g_sn.late;
+	run_until(NULL, (20u * g_sniff[0] * 5u + 7u) / 8u);
+	const uint32_t idle = g_sn.windows - w0;
+	if (stream(40u, 300u, 40u, 300u, 20000u, "in Sniff Transition mode, both ways") != 0) {
+		return 1;
+	}
+	g_sn.trans = false;
+	printf("  Sniff Transition mode: %u of %u anchor points with a packet\n", (unsigned)(g_sn.windows - w0 - (g_sn.late - l0)),
+			(unsigned)(g_sn.windows - w0));
+	CHECK(g_sn.late == l0 && idle >= 19u, "%u anchor points in Sniff Transition mode, %u without a packet",
+			(unsigned)(g_sn.windows - w0), (unsigned)(g_sn.late - l0));
+	const uint8_t off[13] = { 0x00u, 0x0Bu, BR_SNIFF_ACTIVE };
+	send_vendor(c, BR_VS_SNIFF, off, sizeof(off));
+	return 0;
+}
+
+static int sniff_leave(node_t *by, uint32_t ms)
+{
+	g_sniff_n = W.n[C].h.sniffs + 1u;
+	g_sn.on   = false;
+	if (!by->h.periph) {
+		const uint8_t s[13] = { 0x00u, 0x0Bu, BR_SNIFF_TRANSITION };
+		send_vendor(by, BR_VS_SNIFF, s, sizeof(s));
+	}
+	const uint8_t un[1] = { (uint8_t)((24u << 1) | (by->h.periph ? 1u : 0u)) };
+	send_lmp(by, un, 1u);
+	const int64_t t0 = W.now;
+	CHECK(run_until(sniff_changed, ms) && run_until(sniff_quiet, ms), "still in Sniff mode after %u ms", ms);
+	CHECK(W.n[C].eng->sniff.mode == SNIFF_OFF && W.n[P].eng->sniff.mode == SNIFF_OFF, "modes %u and %u",
+			W.n[C].eng->sniff.mode, W.n[P].eng->sniff.mode);
+	printf("  LMP_unsniff_req by the %-10s            ok    %.0f ms\n", by->h.periph ? "peripheral" : "central",
+			(double)(W.now - t0) / 1e6);
+	return 0;
+}
+
+static int run_sniff(int central, int periph)
+{
+	C = central;
+	P = periph;
+	const uint32_t t_ms = g_sniff[0] * 5u / 8u; /* one interval */
+	const uint32_t tries = 1u + W.loss_pct / 5u; /* meetings that an exchange may take */
+	printf("run: node %d central, node %d peripheral, Sniff mode: T %u, attempt %u, timeout %u slots\n", C, P,
+			(unsigned)g_sniff[0], (unsigned)g_sniff[1], (unsigned)g_sniff[2]);
+	reset_hosts();
+	run_until(NULL, 100u);
+	if (link_up() != 0) {
+		return 1;
+	}
+	node_t *c = &W.n[C], *p = &W.n[P];
+	sniff_host();
+	memset(&g_sn, 0, sizeof(g_sn));
+	g_sn.t = g_sniff[0], g_sn.a = g_sniff[1], g_sn.o = g_sniff[2];
+	if ((c->eng->clk_ref & 0x08000000u) == 0u && sniff_transition(c, (uint16_t)((g_sniff[0] / 4u) * 2u)) != 0) {
+		return 1; /* with initialization 1 */
+	}
+	for (int k = 0; k < 4; k++) {
+		node_t *by = (k & 1) ? p : c;
+		if (sniff_enter(by, (uint16_t)((rnd() % (g_sniff[0] / 2u)) * 2u), 6u * t_ms * tries + 500u) != 0) {
+			return 1;
+		}
+		br_slave_diag_t d0, d1;
+		br_engine_get_slave_diag(p->eng, &d0);
+		const uint32_t s0 = g_sn.sent, w0 = g_sn.windows, m0 = g_sn.met, idle = 40u * t_ms;
+		run_until(p_disc, idle);
+		br_engine_get_slave_diag(p->eng, &d1);
+		const uint32_t sent = g_sn.sent - s0, wins = g_sn.windows - w0;
+		printf("  asked by the %-10s, idle for %5.1f s    %u meetings, %u packets of the central, %u of %u windows heard\n",
+				(k & 1) ? "peripheral" : "central", (double)idle / 1e3, (unsigned)wins, (unsigned)sent,
+				(unsigned)(d1.heard - d0.heard), (unsigned)(d1.exchanges - d0.exchanges));
+		CHECK(!p->h.disconn && !c->h.disconn, "the link ended");
+		CHECK(wins >= (g_sniff[0] < 40u ? 35u : 38u) && wins <= 41u, "%u meetings in 40 intervals", (unsigned)wins);
+		CHECK(sent <= wins * (W.loss_pct == 0u ? 1u : 3u) + 2u, "%u packets for %u meetings", (unsigned)sent, (unsigned)wins);
+		CHECK(g_sniff[1] < 4u || g_sniff[0] < 100u || W.p_lead_us != 0u || (g_sn.met - m0) * 100u >= wins * 95u,
+				"%u of %u windows with an answer", (unsigned)(g_sn.met - m0), (unsigned)wins);
+		CHECK(W.loss_pct > 0u || d1.exchanges - d0.exchanges <= wins * g_sniff[1] + 2u, "the peripheral listened %u times",
+				(unsigned)(d1.exchanges - d0.exchanges));
+		if (k < 2) { /* five meetings in a row lost, up to 4.2 s: found again, with clocks 250 ppm apart as well */
+			p->deaf = true;
+			run_until(NULL, 5u * t_ms);
+			p->deaf = false;
+			run_until(NULL, 2u * t_ms);
+			const uint32_t m1 = g_sn.met, w1 = g_sn.windows;
+			run_until(NULL, 10u * t_ms);
+			CHECK((g_sn.met - m1) * 2u >= g_sn.windows - w1 && g_sn.windows - w1 >= 8u,
+					"after five lost meetings %u of %u windows with an answer", (unsigned)(g_sn.met - m1),
+					(unsigned)(g_sn.windows - w1));
+		}
+		/* with a timeout of 0 a packet of 27 bytes at a time, one per interval; with 8 slots one goes after the other */
+		const uint32_t most = (g_sniff[2] >= 8u && W.loss_pct <= 1u) ? 6u * t_ms + 100u : 100u * t_ms * tries + 500u;
+		if (stream(6u, 300u, 0u, 0u, most, "in Sniff mode, central -> peripheral") ||
+		    stream(0u, 0u, 6u, 300u, most, "in Sniff mode, peripheral -> central") ||
+		    stream(6u, 200u, 6u, 200u, most, "in Sniff mode, both ways")) {
+			print_diag("sniff");
+			return 1;
+		}
+		if (k < 2) {
+			uint8_t afh[13] = { 0x00u, 0x0Bu, 1u };
+			for (int ch = k; ch < 79; ch += 2) {
+				afh[3 + ch / 8] = (uint8_t)(afh[3 + ch / 8] | (1u << (ch % 8)));
+			}
+			send_vendor(c, BR_VS_SET_AFH, afh, sizeof(afh));
+			CHECK(c->h.last_status == 0u, "BR_VS_SET_AFH refused (0x%02X)", c->h.last_status);
+			run_until(NULL, 7u * t_ms + 300u);
+			if (stream(6u, 200u, 6u, 200u, most, "... after a new hop map")) {
+				return 1;
+			}
+		}
+		CHECK(g_sn.bad == 0u, "%u packets of the central when the peripheral did not listen", (unsigned)g_sn.bad);
+		if (k < 2) {
+			if (sniff_leave(by, 6u * t_ms * tries + 500u) != 0 ||
+			    stream(40u, 300u, 40u, 300u, 8000u, "Active mode again, both ways")) {
+				return 1;
+			}
+			continue;
+		}
+		static const uint8_t off[] = { 0x01u, 0x06u, 0x04u, 0x03u, 0x00u, 0x0Bu, 0x13u };
+		const int64_t t0 = W.now;
+		g_sn.on = false;
+		send_h4(by, off, sizeof(off));
+		/* four meetings, then it is over without an acknowledgement: at a loss of 10 % in 1 of 200 cases, and the other
+		 * side finds out by its supervision timeout */
+		CHECK(run_until(x_gone, 6u * t_ms * tries + 400u + (W.loss_pct >= 10u ? 21000u : 0u)), "ended by the %s in Sniff mode: not heard", by == p ? "peripheral" : "central");
+		CHECK(by->h.disc_reason == 0x16u, "own disconnection: reason 0x%02X", by->h.disc_reason);
+		printf("  HCI_Disconnect in Sniff mode, by the %-10s ok %.0f ms\n", by == p ? "peripheral" : "central",
+				(double)(W.now - t0) / 1e6);
+		reset_hosts();
+		run_until(NULL, 100u);
+		if (k == 2) {
+			if (link_up() != 0) {
+				return 1;
+			}
+			sniff_host();
+		}
+	}
+	printf("  packets of the central in Sniff mode: %u, all in slots that are listened in; %u of %u windows not begun in"
+	       " their first slot\n", (unsigned)g_sn.sent, (unsigned)g_sn.late, (unsigned)g_sn.windows);
+	/* with windows as long as the interval a pair may lie across the anchor point */
+	CHECK(g_sn.late * 20u <= g_sn.windows || (g_sniff[1] + g_sniff[2]) * 4u >= g_sniff[0], "too many windows begun late");
+	memset(&g_sn, 0, sizeof(g_sn));
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t seed = 0x2545F491u, stream_n = 400u, search_n = 0u;
 	int64_t clock_start = 1000000;
+	uint32_t clk = 0u;
 	int32_t drift = 20;
 	uint32_t foreign_seed = 0u;
 	bool do_switch = false;
@@ -2834,6 +3122,8 @@ int main(int argc, char **argv)
 			stream_n = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--seed") && i + 1 < argc) {
 			seed = (uint32_t)strtoul(argv[++i], NULL, 0);
+		} else if (!strcmp(argv[i], "--clk") && i + 1 < argc) {
+			clk = (uint32_t)strtoul(argv[++i], NULL, 0) & 0x0FFFFFFCu;
 		} else if (!strcmp(argv[i], "--clock-start") && i + 1 < argc) {
 			clock_start = (int64_t)strtoull(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--quiet")) {
@@ -2866,6 +3156,10 @@ int main(int argc, char **argv)
 			g_pool = (uint8_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--search") && i + 1 < argc) {
 			search_n = (uint32_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--sniff") && i + 3 < argc) {
+			g_sniff[0] = (uint32_t)atoi(argv[++i]);
+			g_sniff[1] = (uint32_t)atoi(argv[++i]);
+			g_sniff[2] = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--acl-second")) {
 			g_acl_second = true;
 		} else if (!strcmp(argv[i], "--afh-change")) {
@@ -2936,6 +3230,9 @@ int main(int argc, char **argv)
 	const uint8_t s1[6] = { 0x9Au, 0x8Bu, 0x7Cu, 0x6Du, 0x5Eu, 0x4Fu };
 	node_init(&W.n[0], 0, s0, clock_start, 0);
 	node_init(&W.n[1], 1, s1, clock_start + (int64_t)(rnd() % 1000000u) + 4000000, drift * 1000);
+	if (clk != 0u) {
+		W.n[0].eng->clk_ref = W.n[1].eng->clk_ref = clk;
+	}
 	if (!W.n[0].eng || !W.n[1].eng) {
 		fprintf(stderr, "SIM FAIL: br_engine_init\n");
 		return 1;
@@ -3001,6 +3298,17 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		printf("SIM PASS: role switch, %.1f s simulated\n", (double)W.now / 1e9);
+		return g_fail;
+	}
+	if (g_sniff[0] != 0u) {
+		if (run_sniff(0, 1) != 0 || (!W.c3p && run_sniff(1, 0) != 0)) {
+			print_diag("fail");
+			return 1;
+		}
+		if (guess_check() != 0) {
+			return 1;
+		}
+		printf("SIM PASS: Sniff mode, %.1f s simulated\n", (double)W.now / 1e9);
 		return g_fail;
 	}
 	if (run_roles(0, 1, stream_n) != 0) {

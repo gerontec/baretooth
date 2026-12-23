@@ -340,6 +340,16 @@ esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_p
 /* No answer within 25 s is a no. ESP_ERR_INVALID_STATE: this device is not asking (any more). */
 esp_err_t softbr_a2dp_answer_pairing(const uint8_t addr[6], bool yes);
 
+/* ---- Sniff mode, for sources, sinks and calls alike ----
+ * While nothing plays the two devices can agree to meet only every so often: both radios are off in between, and what is
+ * sent waits for the next meeting. Music or a call ends it by itself. A request of the other device is taken unless
+ * something plays. Ours: after after_ms without anything said (0, the default: we do not ask), every interval_ms
+ * (8..1000; 500 is common). A shorter supervision timeout shortens it, and the other device may refuse. May be called
+ * before the init functions. ESP_ERR_INVALID_ARG: the interval. Needs SOFTBR_SNIFF. */
+esp_err_t softbr_a2dp_set_sniff(uint32_t after_ms, uint16_t interval_ms);
+/* The interval of the link now, in ms; 0: not in Sniff mode. */
+uint16_t softbr_a2dp_sniff_interval(void);
+
 /* Remembered (paired) devices, most recent first (up to four). Without SOFTBR_BONDS they last until the restart. */
 typedef struct {
     uint8_t addr[6];

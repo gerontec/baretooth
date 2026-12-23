@@ -31,6 +31,12 @@
                                          * own early margin) */
 #define SL_DRIFT_DIV     25000u         /* both clocks at 20 ppm: 1 us of uncertainty per 25 ms without a packet */
 #define SL_DRIFT_MAX_US  300u
+#define SL_SNIFF_DRIFT_DIV    3700u   /* local change: in Sniff mode the central's clock may be off by 250 ppm (Vol 2 */
+#define SL_SNIFF_DRIFT_MAX_US 750u    /* Part B 1.1): room for two lost meetings a second apart before sl_rate knows it */
+#define SL_RATE_ONE           (1 << 24)
+#define SL_RATE_MAX           (SL_RATE_ONE / 1000 * 6 / 10) /* 600 ppm: 250 on both sides and the crystals */
+#define SL_RATE_MIN_US        100000u
+#define SL_SNIFF_NEAR         12u     /* clock ticks: how much later the window after an empty one may be */
 #define SL_GUARD_US      3000u          /* a report this long after the slot's end is taken as lost */
 #define SL_MARGIN_US     110u           /* on top of the radio's lead, as for the central (pick_next_master_clk) */
 #define SL_LIGHT_US      300u           /* local change: time to build a window without data, until it is known */
@@ -50,9 +56,29 @@ static uint32_t sl_clkn(uint32_t us)
 /* The local time of central clock clk (even). */
 static uint32_t sl_us_of(const br_slave_t *s, uint32_t clk)
 {
-	const int32_t d = (int32_t)(((clk - s->pclk) & CLK_MASK) << 4) >> 4;
-	return s->pclk_us + (uint32_t)((int64_t)d * 625 / 2); /* modulo 2^32, no signed overflow */
+	const int32_t d  = (int32_t)(((clk - s->pclk) & CLK_MASK) << 4) >> 4;
+	int64_t       us = (int64_t)d * 625 / 2;
+#if SOFTBR_WITH_SNIFF
+	us += us * s->rate / SL_RATE_ONE; /* local change: 0 but in Sniff mode */
+#endif
+	return s->pclk_us + (uint32_t)us; /* modulo 2^32, no signed overflow */
 }
+
+#if SOFTBR_WITH_SNIFF
+/* Local change: a packet came dt us from where it was expected, `since` after the last one. In Sniff mode both clocks may
+ * be off by 250 ppm (Vol 2 Part B 1.1), 200 us from one meeting to the next: followed, so that some lost meetings in a
+ * row do not put the central outside the window. */
+static void sl_rate(br_engine_t *e, int32_t dt, uint32_t since)
+{
+	br_slave_t *s = &e->sl;
+	if (e->sniff.mode == SNIFF_OFF && !e->sniff.due) {
+		s->rate = 0;
+	} else if (since >= SL_RATE_MIN_US && since < 0x40000000u) {
+		const int32_t r = s->rate + (int32_t)((int64_t)dt * SL_RATE_ONE / (int64_t)since) * 3 / 4;
+		s->rate = (r > SL_RATE_MAX) ? SL_RATE_MAX : (r < -SL_RATE_MAX) ? -SL_RATE_MAX : r;
+	}
+}
+#endif
 
 /* Local change, role switch: the central's clock now, its local time, and whether a window would reach the instant. */
 uint32_t br_slave_central_clk_now(const br_engine_t *e)
@@ -81,11 +107,17 @@ static uint32_t sl_lead(br_engine_t *e, bool light);
 
 /* The search window of a connection slot: how far before the expected time it opens and how far past it it looks,
  * from the drift since the last packet heard. */
-static void sl_win(const br_slave_t *s, uint32_t now, uint32_t *early, uint32_t *m)
+static void sl_win(const br_engine_t *e, uint32_t now, uint32_t *early, uint32_t *m)
 {
-	uint32_t w = SL_SYNC_WIN_US + (now - s->sync_us) / SL_DRIFT_DIV;
-	if (w > SL_DRIFT_MAX_US) {
-		w = SL_DRIFT_MAX_US;
+#if SOFTBR_WITH_SNIFF
+	const bool     sniff = e->sniff.mode != SNIFF_OFF || e->sniff.due; /* local change: the central may be there first */
+#else
+	const bool     sniff = false;
+#endif
+	const uint32_t most  = sniff ? SL_SNIFF_DRIFT_MAX_US : SL_DRIFT_MAX_US;
+	uint32_t w = SL_SYNC_WIN_US + (now - e->sl.sync_us) / (sniff ? SL_SNIFF_DRIFT_DIV : SL_DRIFT_DIV);
+	if (w > most) {
+		w = most;
 	}
 	*m     = w;
 	*early = (w > 60u) ? w - 60u : 0u; /* the radio opens about 80 us early by itself */
@@ -96,7 +128,7 @@ uint32_t br_slave_voice_window(br_engine_t *e, uint32_t *early, uint32_t *m)
 {
 	const br_slave_t *s = &e->sl;
 	const uint32_t now = br_i_now(e);
-	sl_win(s, now, early, m);
+	sl_win(e, now, early, m);
 	const uint32_t lead = sl_lead(e, false);
 	e->sco.diag.lead_us = lead; /* local change, voice */
 	const uint32_t earliest = now + lead;
@@ -735,8 +767,12 @@ static void sl_link_arm(br_engine_t *e)
 	if (s->st == SL_LINK && br_i_detach_step(e, now)) {
 		return; /* local change */
 	}
+#if SOFTBR_WITH_SNIFF
+	br_i_sniff_due(e);
+	const bool sniffing = s->st == SL_LINK && e->sniff.mode == SNIFF_ON && !BR_SCO_ON(e); /* local change */
+#endif
 	uint32_t m = 0, early = 0;
-	sl_win(s, now, &early, &m);
+	sl_win(e, now, &early, &m);
 	const uint32_t first = (s->next_clk + 3u) & 0x0FFFFFFCu; /* central slots are at multiples of 4 */
 	/* local change: the acknowledgement of our packet comes once, in the central's next packet, which a central that
 	 * sends every second slot has in the slot after `first`. A radio that builds its answers before it listens (the C3)
@@ -745,7 +781,7 @@ static void sl_link_arm(br_engine_t *e)
 	 * --p-build). Where that is so the window after our packet has a NULL alone for its answer, built in a third of the
 	 * time; the packet goes again in the window after it if it has to. */
 	const int32_t ack_at = (int32_t)(sl_us_of(s, (first + 4u) & CLK_MASK) - early - now);
-	const bool light = s->st == SL_LINK && s->last_x_data && s->data_sent && e->arq_waiting_ack && !BR_SCO_ON(e) &&
+	bool light = s->st == SL_LINK && s->last_x_data && s->data_sent && e->arq_waiting_ack && !BR_SCO_ON(e) &&
 	                   ack_at < (int32_t)sl_lead(e, false) && ack_at >= (int32_t)sl_lead(e, true);
 	const uint32_t earliest = now + sl_lead(e, light);
 	uint32_t clk = first;
@@ -765,10 +801,46 @@ static void sl_link_arm(br_engine_t *e)
 	 * windows moves the grid onto either half and onto any poll period: after three in a row on a link (a streaming
 	 * central's own rhythm leaves single gaps, and stepping on those lost a third of the packets heard), after one
 	 * while a new connection waits for the central's first POLL (newconnectionTO is 32 slots). */
-	if (s->miss_run >= (s->st == SL_NEW_CONN ? 1u : SL_STEP_AFTER) && clk != first && !BR_SCO_ON(e) && sl_coin(e)) {
+	bool fixed = false; /* local change: at an anchor point of Sniff mode, where the central is sure to be */
+#if SOFTBR_WITH_SNIFF
+	if (sniffing) {
+		fixed = br_i_sniff_slot(e, clk) != clk || br_i_sniff_anchor(e, clk) == clk;
+	} else if (e->sniff.due && e->sniff.next == SNIFF_ON && s->st == SL_LINK && !BR_SCO_ON(e)) {
+		/* our LMP_accepted is out: the central may be in Sniff mode already, with its acknowledgement at the anchor
+		 * points only: not past one with a window that begins shortly before it */
+		const uint32_t a = br_i_sniff_anchor(e, clk);
+		if (((a - clk) & CLK_MASK) <= SL_SNIFF_NEAR) {
+			fixed = true;
+			light = light && a == clk;
+			clk   = a;
+		}
+	}
+#endif
+	if (s->miss_run >= (s->st == SL_NEW_CONN ? 1u : SL_STEP_AFTER) && clk != first && !BR_SCO_ON(e) && !fixed &&
+	    sl_coin(e)) {
 		clk = (clk + 4u) & CLK_MASK;
 		s->diag.phase_steps++;
 	}
+#if SOFTBR_WITH_SNIFF
+	/* local change: in Sniff mode only the slots in which the central may send; asleep until shortly before them */
+	while (sniffing) {
+		const uint32_t w = br_i_sniff_slot(e, clk);
+		if (w == clk) {
+			br_i_sniff_at(e, clk);
+			break;
+		}
+		clk   = w;
+		light = false;
+		const int32_t spare = (int32_t)(sl_us_of(s, clk) - early - now - sl_lead(e, false));
+		if (spare > 3000) {
+			sl_timer(e, (uint32_t)spare - 1500u > BR_SNIFF_NAP_US ? BR_SNIFF_NAP_US : (uint32_t)spare - 1500u);
+			return;
+		}
+		if (spare < 0) {
+			clk = (clk + 4u) & CLK_MASK;
+		}
+	}
+#endif
 	/* local change, voice: the exchange goes after the voice slots queued and ends before the next reserved slot
 	 * not queued yet; it takes the central's 3-slot packets only where they fit; ours stay at one slot */
 	bool expect_long = s->expect_long;
@@ -986,6 +1058,9 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 			if (s->diag.heard == 1u || dt > s->diag.t_max_us) {
 				s->diag.t_max_us = dt;
 			}
+#if SOFTBR_WITH_SNIFF
+			sl_rate(e, dt, ind->rx_timestamp_us - s->pclk_us);
+#endif
 			s->pclk    = x->clk; /* follow the central's clock */
 			s->pclk_us = ind->rx_timestamp_us;
 		}
@@ -1054,6 +1129,13 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 			used += 2u; /* the answer slot of a 1-slot packet is not a central slot */
 		}
 		next = (x->clk + used + 3u) & 0x0FFFFFFCu; /* the next central slot */
+#if SOFTBR_WITH_SNIFF
+		/* local change: data one way or the other: listen on. Also when Sniff mode only begins with this packet. */
+		if (e->sniff.t != 0u && (br_pkt_has_crc(r->hdr.type) || (x->replied && x->replied_data))) {
+			br_i_sniff_at(e, (next - 4u) & CLK_MASK);
+			br_i_sniff_data(e, (next - 4u) & CLK_MASK);
+		}
+#endif
 	} else if (!ind->skipped && ind->sync_matched) {
 		e->stats.rx_hec_err++;
 	}

@@ -27,9 +27,11 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Names and services while searching** (extended inquiry response), both ways: `softbr_a2dp_scan` knows most devices'
   names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
   search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.
-
 - **Pairing with a person's yes** (`softbr_a2dp_set_pairing`): a button on the board, or a display on which the same six
   digits appear as on the phone. For sources, sinks and calls; without a call to it a device pairs by itself, as before.
+- **Sniff mode**: while nothing plays the two devices meet every half a second or so instead of all the time, when a phone
+  or headphones ask for it, or after `softbr_a2dp_set_sniff`. Left by itself for music and calls. On by default,
+  `SOFTBR_SNIFF` leaves it out.
 
 ### Changed
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
