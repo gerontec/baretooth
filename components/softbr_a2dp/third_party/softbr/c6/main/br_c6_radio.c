@@ -20,6 +20,8 @@
 #include "freertos/task.h"
 
 #include "br_c6.h"
+#include "br_c6_timing.h"
+#include "softbr_features.h"
 #include "br_fast.h"
 
 static const char *TAG = "br_c6_radio";
@@ -331,7 +333,6 @@ static bool controller_links(const br_hw_slot_t *s)
  * item that links to itself or to an item seen before, the last operations and the queue are printed and the chip
  * stops, before the radio interrupt would walk the queue for ever. */
 #include "esp_rom_sys.h"
-#include "softbr_features.h"
 #define QC_RING 48u
 static struct { uint32_t t; uint8_t op, slot; int16_t rc; uint32_t head, cur, st, a, b; } s_qc[QC_RING];
 static uint32_t s_qc_n;
@@ -728,6 +729,9 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 		/* Local change: with word 0 bit 22 the item listens as soon as it is loaded, whatever its word 2 says, and
 		 * counts the search from there (probe 2026-12-16: empty windows ended 112 us + search after the insert) */
 		search = end_tick - r_ble_lll_timer_current_tick_get();
+	}
+	if (min_start_tick != 0u && !end_irq && !req->id_only) {
+		search = br_c6_search_us(search, min_start_tick, req->anchor_us); /* local change: a short 3-slot packet before it */
 	}
 	if (SLOT_REPLY(s)) {
 		/* Local change (peripheral role): the search and the item end with the last packet start the engine waits
