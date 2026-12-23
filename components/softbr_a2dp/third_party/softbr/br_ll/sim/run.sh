@@ -17,6 +17,13 @@ gcc $CFLAGS -o "$OUT/sim_br" $SRC
 "$OUT/sim_br" slices
 "$OUT/sim_br" 3-slot-fade
 "$OUT/sim_br" no-3-slot-long
+# Local change: the same stream with parts left out (softbr_features.h), each at the full rate
+for f in SOFTBR_WITH_VOICE SOFTBR_WITH_INCOMING SOFTBR_WITH_HOP_MAP SOFTBR_WITH_DIAG; do
+    gcc $CFLAGS "-D$f=0" -o "$OUT/sim_br_$f" $SRC
+    echo "$f=0:"
+    "$OUT/sim_br_$f"
+    "$OUT/sim_br_$f" 3-slot-fade
+done
 gcc $CFLAGS -o "$OUT/sim_duplex" $BR_DIR/br_proto.c $BR_DIR/br_hop.c $BR_DIR/br_air.c $BR_DIR/br_fast.c $BR_DIR/br_crypto.c $BR_DIR/br_engine.c $BR_DIR/br_slave.c $BR_DIR/br_sco.c $SIM_DIR/sim_duplex.c
 "$OUT/sim_duplex" --quiet
 "$OUT/sim_duplex" --quiet --loss 5 --drift 40 --seed 7

@@ -554,9 +554,9 @@ struct br_engine {
 	uint8_t    detach;         /* local change: BR_DETACH_*, the link is ending in an orderly way */
 	uint8_t    detach_reason;  /* local change: for our host's HCI_Disconnection_Complete */
 	uint32_t   detach_end_us;  /* local change: at the latest */
-	uint8_t    acl_slot_cap;   /* local change, voice: the longest ACL packet that fits before the next voice slot */
 	uint32_t   acl_end_clk;    /* local change, voice: the central clock at the end of the ACL pair (or exchange) queued */
 #if SOFTBR_WITH_VOICE
+	uint8_t    acl_slot_cap;   /* local change, voice: the longest ACL packet that fits before the next voice slot */
 	br_sco_t   sco;            /* local change, voice */
 #endif
 };
@@ -576,8 +576,10 @@ struct br_engine {
 #endif
 #if SOFTBR_WITH_VOICE
 #define BR_SCO_ON(e) ((e)->sco.on)
+#define BR_ACL_SLOT_CAP(e) ((e)->acl_slot_cap)
 #else
 #define BR_SCO_ON(e) false
+#define BR_ACL_SLOT_CAP(e) 3u
 #endif
 
 void br_i_schedule_next_step(br_engine_t *e);

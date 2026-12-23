@@ -600,7 +600,7 @@ static void size_evidence(br_engine_t *e, uint8_t kind, uint8_t cls, bool heard)
 static void flush_if_too_long(br_engine_t *e)
 {
 	/* local change, voice: a multi-slot packet that no longer fits between the voice slots goes the same way */
-	const uint8_t level = (e->acl_slot_cap < 3u && e->tx_size_level == 0u) ? 1u : e->tx_size_level;
+	const uint8_t level = (BR_ACL_SLOT_CAP(e) < 3u && e->tx_size_level == 0u) ? 1u : e->tx_size_level;
 	if (!e->arq_is_l2cap_frag || e->acl_count == 0u || arq_size_class(e) >= level) {
 		return;
 	}
@@ -637,7 +637,7 @@ static uint16_t l2cap_body(const br_engine_t *e, const acl_sdu_slot_t *sdu, uint
 	const uint16_t rem  = (uint16_t)(sdu->len - offset);
 	const uint8_t  llid = (offset == 0u) ? BR_LLID_L2CAP_START : BR_LLID_L2CAP_CONT;
 	/* local change, voice: acl_slot_cap, what fits before the next voice slot */
-	uint16_t max_dh3 = (e->tx_max_slots >= 3u && e->tx_size_level == 0u && e->acl_slot_cap >= 3u) ?
+	uint16_t max_dh3 = (e->tx_max_slots >= 3u && e->tx_size_level == 0u && BR_ACL_SLOT_CAP(e) >= 3u) ?
 	                   e->knobs.dh3_max_bytes : BR_MAX_DH1_BYTES;
 	if (max_dh3 > BR_MAX_DH3_BYTES) {
 		max_dh3 = BR_MAX_DH3_BYTES;

@@ -704,7 +704,9 @@ static void sl_link_arm(br_engine_t *e)
 			return;
 		}
 		expect_long     = expect_long && room >= 8;
+#if SOFTBR_WITH_VOICE
 		e->acl_slot_cap = 1u;
+#endif
 	}
 	if (br_slave_rs_due(e, clk)) {
 		br_rs_begin(e); /* local change: the instant of an agreed role switch; we become the central */
