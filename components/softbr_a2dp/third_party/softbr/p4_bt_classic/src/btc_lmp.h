@@ -82,6 +82,10 @@ typedef struct {
     void (*sync_remove)(void *ctx);
     void (*on_sync)(void *ctx, uint8_t status, const btc_lmp_sync_t *p);
     void (*on_sync_removed)(void *ctx, uint8_t reason);
+    /* Local change: the link's supervision timeout in slots, 0 for none: how long the controller waits for a silent peer
+     * (BR_VS_SET_LSTO). As the peripheral what the central said, or the default of 20 s once the setup is done; as the
+     * central our own after a role switch. May be NULL. */
+    void (*on_supervision_timeout)(void *ctx, uint16_t slots);
 } btc_lmp_ops_t;
 
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
@@ -216,6 +220,7 @@ typedef struct btc_lmp {
     uint16_t peer_slot_offset;
     uint8_t sw_last_status;       /* of the last HCI_Role_Change: 0 done, else the error (0xFF none yet) */
     bool    no_pairing;           /* local change: btc_lmp_set_pairable(false); kept from one start to the next */
+    bool    lsto_told;            /* local change: the central has said its supervision timeout */
     bool    peer_opened;          /* local change: the peer opened this link, whichever role it has now */
     uint8_t clear_ticks;          /* local change: btc_lmp_on_tick calls in a row without encryption */
     /* Local change, voice: one synchronous link at a time. voice_ok is kept from one start to the next. */

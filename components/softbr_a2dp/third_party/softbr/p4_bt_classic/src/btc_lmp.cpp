@@ -432,6 +432,8 @@ enum {
     LMP_VERSION_RES             = 38,
     LMP_FEATURES_REQ            = 39,
     LMP_FEATURES_RES            = 40,
+    LMP_QUALITY_OF_SERVICE      = 41, /* local change */
+    LMP_QUALITY_OF_SERVICE_REQ  = 42, /* local change */
     LMP_SCO_LINK_REQ            = 43, /* local change, voice */
     LMP_REMOVE_SCO_LINK_REQ     = 44, /* local change, voice */
     LMP_MAX_SLOT                = 45,
@@ -444,6 +446,8 @@ enum {
     LMP_PAGE_MODE_REQ           = 53,
     LMP_PAGE_SCAN_MODE_REQ      = 54,
     LMP_SUPERVISION_TIMEOUT     = 55,
+    LMP_TEST_ACTIVATE           = 56, /* local change */
+    LMP_TEST_CONTROL            = 57, /* local change */
     LMP_SET_AFH                 = 60,
     LMP_ENCAPSULATED_HEADER     = 61,
     LMP_ENCAPSULATED_PAYLOAD    = 62,
@@ -665,6 +669,28 @@ static void ask_name(btc_lmp_t *lmp, uint8_t offset)
     tx_pdu(lmp, p, 2u);
 }
 
+/* Local change: how long either side waits for the other before the link counts as lost. A peripheral that is told nothing
+ * waits 20 s (Core Spec Vol 2 Part B, supervisionTO), and a headset that still holds the link of a board that was reset
+ * takes no page until then: so the central says 5 s, which is what the engine uses. */
+#define BTC_LMP_SUPERVISION_SLOTS         8000u
+#define BTC_LMP_SUPERVISION_DEFAULT_SLOTS 0x7D00u
+/* Local change: how often the engine polls an idle peripheral (br_engine.h, poll_interval_slots) */
+#define BTC_LMP_POLL_SLOTS 24u
+
+static void supervision(btc_lmp_t *lmp, uint16_t slots)
+{
+    if (lmp->ops.on_supervision_timeout) {
+        lmp->ops.on_supervision_timeout(lmp->ops.ctx, slots);
+    }
+}
+
+static void tx_supervision(btc_lmp_t *lmp)
+{
+    const uint8_t p[3] = { (uint8_t)((LMP_SUPERVISION_TIMEOUT << 1) | my_init_tid(lmp)),
+                           (uint8_t)(BTC_LMP_SUPERVISION_SLOTS & 0xFFu), (uint8_t)(BTC_LMP_SUPERVISION_SLOTS >> 8) };
+    tx_pdu(lmp, p, 3u);
+}
+
 static void finish_setup(btc_lmp_t *lmp, bool ok, uint8_t err_reason)
 {
     if (lmp->setup_finished) {
@@ -684,6 +710,13 @@ static void finish_setup(btc_lmp_t *lmp, bool ok, uint8_t err_reason)
     }
     if (ok && lmp->goal == BTC_LMP_GOAL_CONNECT && central_takes_3(lmp)) {
         tx_max_slot_1(lmp); /* local change: the peripheral may send 3-slot packets from now on */
+    }
+    if (ok && lmp->goal == BTC_LMP_GOAL_CONNECT) { /* local change */
+        if (!is_periph(lmp)) {
+            tx_supervision(lmp);
+        } else if (!lmp->lsto_told) {
+            supervision(lmp, BTC_LMP_SUPERVISION_DEFAULT_SLOTS);
+        }
     }
     if (lmp->ops.on_setup_done) {
         lmp->ops.on_setup_done(lmp->ops.ctx, ok, err_reason);
@@ -1456,7 +1489,11 @@ extern "C" void btc_lmp_on_role_change(btc_lmp_t *lmp, uint8_t status, bool cent
             if (central_takes_3(lmp)) {
                 tx_max_slot_1(lmp);
             }
+            tx_supervision(lmp);
         }
+        /* the timeout is the central's to say: ours, or the default until the new one has */
+        lmp->lsto_told = false;
+        supervision(lmp, central ? BTC_LMP_SUPERVISION_SLOTS : BTC_LMP_SUPERVISION_DEFAULT_SLOTS);
     }
     sw_encryption_again(lmp);
 }
@@ -1723,6 +1760,16 @@ extern "C" uint8_t btc_lmp_trace_read(const btc_lmp_t *lmp, btc_lmp_rec_t *out, 
     return n;
 }
 
+/* Local change: the opcodes that the Core Specification assigns (Vol 2 Part C, 5.1) */
+static bool op_known(uint8_t op)
+{
+    return op >= 1u && op <= 66u && op != 22u && op != 26u;
+}
+static bool ext_known(uint8_t op)
+{
+    return (op >= 1u && op <= 4u) || (op >= 11u && op <= 13u) || op == 16u || op == 17u || (op >= 21u && op <= 34u);
+}
+
 extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
 {
     if (!lmp || !pdu || len == 0u) {
@@ -1902,7 +1949,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             break;
         }
         default:
-            tx_not_accepted_ext(lmp, LMP_ESCAPE_4, ext_op, 0x1Au, tid);
+            tx_not_accepted_ext(lmp, LMP_ESCAPE_4, ext_op, ext_known(ext_op) ? 0x1Au : 0x19u, tid); /* local change */
             break;
         }
         return;
@@ -2125,7 +2172,32 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         break;
 
     case LMP_SUPERVISION_TIMEOUT:
+        /* local change: only the central says it */
+        if (len >= 3u && is_periph(lmp)) {
+            lmp->lsto_told = true;
+            supervision(lmp, (uint16_t)(pdu[1] | (pdu[2] << 8)));
+        }
+        break;
     case LMP_SET_AFH:
+        break;
+
+    case LMP_QUALITY_OF_SERVICE:
+        break; /* local change: the central's poll interval; we listen in every slot of the central anyway */
+    case LMP_QUALITY_OF_SERVICE_REQ:
+        /* local change: [poll interval 2][broadcast repetitions]. As the peripheral any interval is right; as the central
+         * one that the engine keeps (it polls an idle link every BTC_LMP_POLL_SLOTS). We send no broadcasts. */
+        if (len < 4u) {
+            tx_not_accepted(lmp, opcode, 0x1Eu /* Invalid LMP Parameters */, tid);
+        } else if (is_periph(lmp) || (uint16_t)(pdu[1] | (pdu[2] << 8)) >= BTC_LMP_POLL_SLOTS) {
+            tx_accepted(lmp, opcode, tid);
+        } else {
+            tx_not_accepted(lmp, opcode, 0x2Cu /* QoS Unacceptable Parameter */, tid);
+        }
+        break;
+
+    case LMP_TEST_ACTIVATE: /* local change: test mode is never enabled here */
+    case LMP_TEST_CONTROL:
+        tx_not_accepted(lmp, opcode, 0x24u /* LMP PDU Not Allowed */, tid);
         break;
 
     case LMP_PAGE_MODE_REQ:
@@ -2651,7 +2723,8 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     }
 
     default:
-        tx_not_accepted(lmp, opcode, 0x1Au /* Unsupported Remote Feature / LMP PDU */, tid);
+        /* local change: a feature we do not have, or an opcode that nobody has (Unknown LMP PDU) */
+        tx_not_accepted(lmp, opcode, op_known(opcode) ? 0x1Au : 0x19u, tid);
         break;
     }
 }

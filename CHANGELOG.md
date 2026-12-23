@@ -22,6 +22,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 
 ### Changed
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
+- **How long a silent link is kept** follows the specification: the side that connected says 5 s to the other one, which
+  would else hold a link that is gone for 20 s and take no new connection until then. The side that was connected to
+  keeps to what it is told (it always gave up after 5 s before).
 
 ### Fixed
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent

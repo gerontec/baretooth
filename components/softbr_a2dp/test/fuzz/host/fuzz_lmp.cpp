@@ -222,6 +222,11 @@ void cb_on_sync_removed(void *ctx, uint8_t reason)
     static_cast<FuzzCtx *>(ctx)->sink ^= reason;
 }
 
+void cb_supervision(void *ctx, uint16_t slots)
+{
+    static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(slots ^ (slots >> 8));
+}
+
 btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
 {
     btc_lmp_ops_t ops         = {};
@@ -244,6 +249,7 @@ btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
     ops.sync_remove           = cb_sync_remove;
     ops.on_sync               = cb_on_sync;
     ops.on_sync_removed       = cb_on_sync_removed;
+    ops.on_supervision_timeout = cb_supervision;
     return ops;
 }
 

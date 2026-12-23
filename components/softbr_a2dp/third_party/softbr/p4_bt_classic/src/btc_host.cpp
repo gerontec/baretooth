@@ -691,6 +691,16 @@ static void cb_on_rx_slots(void *ctx, uint8_t slots)
     send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
 }
 
+/* Local change: BR_VS_SET_LSTO */
+static void cb_on_supervision_timeout(void *ctx, uint16_t slots)
+{
+    (void)ctx;
+    ESP_LOGD(kTag, "Supervision timeout: %u slots", (unsigned)slots);
+    const uint8_t p[7] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                           BR_VS_SET_LSTO, (uint8_t)(slots & 0xFFu), (uint8_t)(slots >> 8) };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
 /* Local change, role switch (btc_lmp.h; Core Spec Vol 2 Part B 8.6.5): with SOFTBR_WITH_ROLE_SWITCH; BTC_ROLE_SWITCH 0
  * leaves it built in but refuses LMP_switch_req as before. BTC_ROLE_SWITCH_ASK: 0
  * never ask, 1 ask as the peripheral of a link the peer opened when our radio receives better as the central (it takes
@@ -2837,6 +2847,7 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         .sync_remove      = SOFTBR_WITH_VOICE != 0 ? cb_sync_remove : nullptr,
         .on_sync          = SOFTBR_WITH_VOICE != 0 ? cb_on_sync : nullptr,
         .on_sync_removed  = SOFTBR_WITH_VOICE != 0 ? cb_on_sync_removed : nullptr,
+        .on_supervision_timeout = cb_on_supervision_timeout,
     };
     btc_lmp_init(&rt->lmp, &lmp_ops, rt->local_bdaddr, rt->dev_name, rt->pin_str);
     btc_lmp_set_voice(&rt->lmp, is_voice()); /* local change */

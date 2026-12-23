@@ -182,7 +182,7 @@ br_engine_t *br_engine_init(void *storage, size_t storage_bytes,
 	e->knobs.page_ahead          = true;
 	e->knobs.ks_ahead            = true;
 	e->knobs.fast_pick           = true;
-	e->lsto_us                   = 5000000u;
+	e->lsto_us                   = BR_LSTO_DEFAULT_US;
 	e->cod                       = 0x2C041Cu; /* Audio/Video, rendering and capturing */
 	e->rx_slots_allowed          = 1u;
 
@@ -2017,6 +2017,7 @@ void br_i_process_acl_ack(br_engine_t *e)
 void br_i_link_fields_init(br_engine_t *e)
 {
 	e->state              = BR_STATE_CONNECTED;
+	e->lsto_us            = BR_LSTO_DEFAULT_US; /* local change */
 	e->tx_max_slots       = 1u;
 	e->tx_size_level      = 0u;
 	e->size_hold_exp      = 0u;
@@ -2720,6 +2721,19 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		}
 		e->rx_slots_allowed = (param[5] >= 3u) ? 3u : 1u;
 		e->rx_long_us       = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us; /* Local change */
+		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
+		break;
+	}
+	case BR_VS_SET_LSTO: {
+		/* Local change: [magic4][0x17][slots2]. Under 250 ms a few lost packets would end the link; a link without a
+		 * timeout would keep a peer that is gone for ever, and us from the next one. */
+		if (e->state != BR_STATE_CONNECTED || plen < 7u) {
+			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
+			break;
+		}
+		uint32_t slots = (uint32_t)param[5] | ((uint32_t)param[6] << 8);
+		slots = (slots == 0u) ? 0xFFFFu : (slots < 400u) ? 400u : slots;
+		e->lsto_us = slots * 625u;
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		break;
 	}

@@ -133,6 +133,8 @@ typedef enum {
 	                                 * in H4 type 0x03 both ways. Returns [magic4][0x14] after the status */
 	BR_VS_SCO_REMOVE        = 0x15, /* [handle2]: the reserved slots end */
 	BR_VS_GET_SCO_DIAG      = 0x16, /* returns br_sco_diag_t (see br_engine.h) */
+	BR_VS_SET_LSTO          = 0x17, /* [slots2]: link supervision timeout of this link (Core Spec Vol 2 Part B 3.1);
+	                                 * at least 400 slots, 0 (none): the longest. 5 s on a new link */
 	BR_VS_CRASH_TEST        = 0x7F, /* Intentional panic in test builds only (guarded) */
 } br_vendor_subcmd_t;
 

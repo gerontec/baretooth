@@ -1439,11 +1439,17 @@ static int run_roles(int central, int periph, uint32_t stream_n)
 	}
 	print_diag("end");
 
-	/* the central goes away: the peripheral's supervision timeout, then it scans again */
+	/* the central goes away: the peripheral's supervision timeout, here 2 s as if the central had said so (local change;
+	 * run_page_then_scan has the 5 s of a new link), then it scans again */
+	const uint8_t lsto[2] = { (uint8_t)(3200u & 0xFFu), (uint8_t)(3200u >> 8) };
+	send_vendor(p, BR_VS_SET_LSTO, lsto, sizeof(lsto));
+	run_until(NULL, 20u);
 	c->deaf = true;
 	const int64_t t_gone = W.now;
 	CHECK(run_until(p_disc, 8000u), "no supervision timeout on the peripheral");
 	CHECK(p->h.disc_reason == 0x08u, "disconnect reason 0x%02X, not Connection Timeout", p->h.disc_reason);
+	CHECK(W.now - t_gone > 1900000000 && W.now - t_gone < 2100000000, "a timeout of 2 s took %.2f s",
+			(double)(W.now - t_gone) / 1e9);
 	printf("  supervision timeout                          ok    %.2f s\n", (double)(W.now - t_gone) / 1e9);
 	const uint8_t disc[] = { 0x01u, 0x06u, 0x04u, 0x03u, 0x00u, 0x0Bu, 0x13u };
 	send_h4(c, disc, sizeof(disc));

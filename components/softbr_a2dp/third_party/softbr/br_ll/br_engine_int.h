@@ -168,6 +168,7 @@ typedef struct {
 #define BR_DETACH_NONE        0u
 #define BR_DETACH_SENT        1u
 #define BR_DETACH_ENDING      2u /* ours is acknowledged, or the peer's is in */
+#define BR_LSTO_DEFAULT_US    5000000u /* local change: of a new link, until BR_VS_SET_LSTO */
 #define BR_DETACH_ACK_US      200000u
 #define BR_DETACH_CENTRAL_US  150000u
 #define BR_DETACH_PERIPH_US   75000u
@@ -470,7 +471,7 @@ struct br_engine {
 	uint32_t   last_peer_rx_us;
 	uint32_t   peer_data_us;      /* the peer's last packet with a payload: poll it at once for a while after */
 	bool       peer_data_recent;
-	uint32_t   lsto_us;           /* Supervision timeout (default 5,000,000 us) */
+	uint32_t   lsto_us;           /* Supervision timeout: 5 s on a new link, then BR_VS_SET_LSTO */
 	uint32_t   last_poll_clk;
 
 	/* Current unacknowledged baseband packet for ARQ retransmission */

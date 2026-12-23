@@ -305,9 +305,9 @@ static int test_lmp_ssp_and_legacy(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_init(&h.slave, &s_ops, slave_bd, spk_name, "0000");
@@ -406,8 +406,8 @@ static int test_lmp_keeps_a_trace_of_the_link(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_init(&h.slave, &s_ops, slave_bd, "Speaker", "0000");
     h.slave.is_slave_sim = true;
@@ -493,7 +493,7 @@ static int test_lmp_pairing_request_refused_at_first_is_sent_again(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_start(&h.master, peer_bd, BTC_LMP_GOAL_CONNECT);
     feed_xm3_until_pairing_starts(h);
@@ -518,7 +518,7 @@ static int test_lmp_pairing_request_refused_at_first_is_sent_again(void)
     /* Any other refusal ends the setup at once: 0x18, the peer does not allow pairing (not in pairing mode). */
     LmpTestHarness h2;
     btc_lmp_ops_t m2_ops = { &h2, harness_send_master, harness_start_enc_master, harness_rand,
-                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h2.master, &m2_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_start(&h2.master, peer_bd, BTC_LMP_GOAL_CONNECT);
     feed_xm3_until_pairing_starts(h2);
@@ -535,7 +535,7 @@ static int test_lmp_peer_stays_on_one_slot_without_a_loop(void)
     const uint8_t master_bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
 
     const uint8_t tid_peer = 1u; /* the Peripheral started the transaction */
@@ -1624,9 +1624,9 @@ static int test_lmp_as_peripheral(void)
     LmpTestHarness h;
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Sink", "0000");
 
@@ -1660,9 +1660,9 @@ static int test_lmp_peripheral_refuses_three_slots(void)
     LmpTestHarness h;
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Sink", "0000");
     CHECK(h.slave.peripheral_rx_slots == 3u, "three slots by default");
@@ -1720,9 +1720,9 @@ static int test_lmp_central_lets_the_peripheral_send_three_slots(void)
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr,
-                            central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Source", "0000");
     CHECK(h.master.central_rx_slots < 3u, "one slot by default");
@@ -1759,9 +1759,9 @@ static int test_lmp_central_lets_the_peripheral_send_three_slots(void)
     g_per_slots = 1u;
     btc_lmp_ops_t m1_ops = { &h1, harness_send_master, harness_start_enc_master, harness_rand,
                              harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr,
-                             central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p1_ops = { &h1, harness_send_slave, nullptr, harness_rand,
-                             nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h1.master, &m1_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h1.slave, &p1_ops, periph_bd, "Source", "0000");
     const int calls1 = g_rx_slots_calls;
@@ -2945,8 +2945,8 @@ static int enc_key_size_case(uint8_t size, bool *ok, uint8_t *err, int *starts, 
     const uint8_t periph_bd[6]  = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &s_ops, periph_bd, "Peripheral", "0000");
     h.slave.is_slave_sim = true;
@@ -3007,7 +3007,7 @@ static int test_lmp_encryption_key_size(void)
     const uint8_t central_bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
     const uint8_t periph_bd[6]  = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
     LmpTestHarness h;
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.slave, &s_ops, periph_bd, "Peripheral", "0000");
     btc_lmp_start_peripheral(&h.slave, central_bd);
     h.wire.clear();
@@ -3496,6 +3496,75 @@ static int test_upper_review(void)
     return 0;
 }
 
+/* Local change: the supervision timeout goes from the central to the peripheral and to both controllers, also after a
+ * role switch; quality of service requests, test mode and opcodes that do not exist get the answers of the spec. */
+struct LstoSide {
+    std::vector<uint16_t> told;
+    std::vector<std::vector<uint8_t>> sent;
+};
+
+static int test_lmp_supervision_and_qos(void)
+{
+    const uint8_t bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
+    LstoSide s;
+    btc_lmp_ops_t ops = {};
+    ops.ctx = &s;
+    ops.send_lmp = [](void *ctx, const uint8_t *pdu, uint8_t len) {
+        static_cast<LstoSide *>(ctx)->sent.emplace_back(pdu, pdu + len);
+    };
+    ops.on_supervision_timeout = [](void *ctx, uint16_t slots) { static_cast<LstoSide *>(ctx)->told.push_back(slots); };
+    /* the answer to one PDU with TID 0, as [opcode, parameters...]; empty for none */
+    auto answer = [&s](btc_lmp_t *l, std::vector<uint8_t> pdu) {
+        pdu[0] = (uint8_t)(pdu[0] << 1);
+        s.sent.clear();
+        btc_lmp_on_pdu(l, pdu.data(), (uint8_t)pdu.size());
+        std::vector<uint8_t> a = s.sent.empty() ? std::vector<uint8_t>() : s.sent.back();
+        if (!a.empty()) {
+            a[0] = (uint8_t)(a[0] >> 1);
+        }
+        return s.sent.size() > 1u ? std::vector<uint8_t>{ 0xEEu } : a;
+    };
+    using V = std::vector<uint8_t>;
+
+    btc_lmp_t l = {};
+    btc_lmp_init(&l, &ops, bd, "Sink", "0000");
+    btc_lmp_start_peripheral(&l, bd);
+    CHECK(answer(&l, { 55u, 0x80u, 0x0Cu }).empty() && s.told == std::vector<uint16_t>{ 0x0C80u },
+          "the peripheral's controller gets the central's supervision timeout, without an answer");
+    CHECK(answer(&l, { 55u, 0x80u }).empty() && s.told.size() == 1u, "a short one is ignored");
+    CHECK(answer(&l, { 41u, 40u, 0u, 1u }).empty(), "the central's poll interval needs no answer");
+    CHECK(answer(&l, { 42u, 6u, 0u, 1u }) == (V{ 3u, 42u }), "the peripheral takes any poll interval");
+    CHECK(answer(&l, { 42u, 6u, 0u }) == (V{ 4u, 42u, 0x1Eu }), "a request without its last byte");
+    CHECK(answer(&l, { 56u }) == (V{ 4u, 56u, 0x24u }), "no test mode");
+    CHECK(answer(&l, { 21u, 0u, 1u, 0u, 0u, 0u, 0u }) == (V{ 4u, 21u, 0x1Au }), "hold: a feature we do not have");
+    CHECK(answer(&l, { 70u }) == (V{ 4u, 70u, 0x19u }), "an opcode that does not exist");
+    CHECK(answer(&l, { 127u, 23u }) == (V{ 127u, 2u, 127u, 23u, 0x1Au }), "encryption pause: not a feature of ours");
+    CHECK(answer(&l, { 127u, 99u }) == (V{ 127u, 2u, 127u, 99u, 0x19u }), "an extended opcode that does not exist");
+
+    /* the role changes: ours to say, then the other side's again */
+    s.told.clear();
+    s.sent.clear();
+    btc_lmp_on_role_change(&l, 0x00u, true);
+    int said = 0;
+    for (const V &p : s.sent) {
+        said += (p[0] >> 1) == 55u && p.size() == 3u && p[1] == 0x40u && p[2] == 0x1Fu;
+    }
+    CHECK(said == 1 && s.told.back() == 8000u, "the new central says 5 s and keeps it");
+    btc_lmp_on_role_change(&l, 0x00u, false);
+    CHECK(s.told.back() == 0x7D00u, "the new peripheral waits 20 s until it is told");
+    btc_lmp_on_role_change(&l, 0x35u, false);
+    CHECK(s.told.size() == 2u, "a failed switch changes nothing");
+
+    btc_lmp_set_peripheral(&l, false);
+    btc_lmp_start(&l, bd, BTC_LMP_GOAL_CONNECT);
+    s.told.clear();
+    CHECK(answer(&l, { 55u, 0x80u, 0x0Cu }).empty() && s.told.empty(), "a peripheral does not set the central's");
+    CHECK(answer(&l, { 42u, 23u, 0u, 1u }) == (V{ 4u, 42u, 0x2Cu }), "more polls than the engine sends");
+    CHECK(answer(&l, { 42u, 24u, 0u, 1u }) == (V{ 3u, 42u }), "a poll interval the engine keeps");
+    std::printf("PASS: LMP supervision timeout, quality of service, unknown PDUs\n");
+    return 0;
+}
+
 int main(void)
 {
     std::printf("=== p4_bt_classic host tests ===\n");
@@ -3515,6 +3584,7 @@ int main(void)
     if (test_lmp_peripheral_refuses_three_slots() != 0) return 1;
     if (test_lmp_central_lets_the_peripheral_send_three_slots() != 0) return 1;
     if (test_lmp_role_switch() != 0) return 1;
+    if (test_lmp_supervision_and_qos() != 0) return 1; /* local change */
     if (test_lmp_encryption_key_size() != 0) return 1; /* local change */
     if (test_strangers_get_nothing() != 0) return 1; /* local change */
     if (test_lmp_encrypted_means_proven() != 0) return 1; /* local change */
