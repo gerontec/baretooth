@@ -140,6 +140,15 @@ menu "Soft-BR A2DP"
                 headphones and car radios that show them (softbr_a2dp_set_track and the functions after it), a sink
                 reads the source's (softbr_a2dp_sink_get_track). Off: buttons, play status and volume only.
 
+        config SOFTBR_BROWSING
+            bool "Browse folders and tracks over the remote control"
+            default n
+            depends on SOFTBR_TRACK_INFO
+            help
+                AVRCP browsing: a car radio shows the folders and tracks of a source and plays the one that is picked
+                (softbr_a2dp_set_library); a sink does so with a phone (softbr_a2dp_sink_browse_open and the functions
+                after it). Off by default: only a device with a display needs it.
+
         config SOFTBR_SBC_INPUT
             bool "Play stored SBC (softbr_a2dp_write_sbc)"
             default y

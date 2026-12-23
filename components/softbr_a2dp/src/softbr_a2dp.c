@@ -572,9 +572,57 @@ static esp_err_t player(esp_err_t err)
 
 esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *t)
 {
-    return player(t ? btc_player_track(t->title, t->artist, t->album, t->genre, t->track, t->tracks, t->duration_ms)
+    return player(t ? btc_player_track(t->title, t->artist, t->album, t->genre, t->track, t->tracks, t->duration_ms, t->uid)
                     : btc_player_no_track());
 }
+
+#if SOFTBR_WITH_BROWSING
+static softbr_a2dp_library_t s_library; /* the host's callbacks read it, under its lock as btc_host_library does */
+
+static uint32_t lib_count(void *ctx, uint64_t folder)
+{
+    const softbr_a2dp_library_t *l = ctx;
+    return l->count(l->ctx, folder);
+}
+
+static bool lib_item(void *ctx, uint64_t folder, uint32_t index, btc_item_t *out)
+{
+    const softbr_a2dp_library_t *l = ctx;
+    softbr_a2dp_item_t it = { 0 };
+    if (!l->item(l->ctx, folder, index, &it)) {
+        return false;
+    }
+    *out = (btc_item_t){ .uid = it.uid, .folder = it.folder, .playable = it.playable, .name = it.name,
+                         .artist = it.artist, .album = it.album, .duration_ms = it.duration_ms };
+    return true;
+}
+
+static bool lib_play(void *ctx, uint64_t uid)
+{
+    const softbr_a2dp_library_t *l = ctx;
+    return l->play && l->play(l->ctx, uid);
+}
+
+esp_err_t softbr_a2dp_set_library(const softbr_a2dp_library_t *library)
+{
+    if (library && (!library->count || !library->item)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const esp_err_t err = btc_host_library(NULL, false); /* from here on nobody reads s_library */
+    if (err != ESP_OK || !library) {
+        return err;
+    }
+    s_library = *library;
+    const btc_library_t l = { .ctx = &s_library, .name = s_library.name, .count = lib_count, .item = lib_item,
+                              .play = lib_play };
+    return btc_host_library(&l, false);
+}
+
+esp_err_t softbr_a2dp_library_changed(void)
+{
+    return btc_host_library(NULL, true);
+}
+#endif
 
 esp_err_t softbr_a2dp_set_play_status(softbr_a2dp_play_status_t status, uint32_t position_ms)
 {

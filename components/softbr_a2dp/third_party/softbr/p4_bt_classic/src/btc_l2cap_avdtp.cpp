@@ -138,6 +138,13 @@ constexpr bool kAvrcp = SOFTBR_WITH_AVRCP != 0 && kA2dp;
 SELF_INLINE uint8_t voice_recs(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->voice_recs : (uint8_t)0u; }
 /* The service the voice client asks for; 0: none, or no voice */
 SELF_INLINE uint16_t voice_asks(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->sdp_uuid : (uint16_t)0u; }
+#if SOFTBR_WITH_BROWSING
+/* A controller may browse here, or we may browse */
+static bool browses(const btc_upper_t *u)
+{
+    return voice_recs(u) == 0u && (local_is_sink(u) ? u->ops.on_browse != nullptr : btc_browse_served(u));
+}
+#endif
 
 static void trace_put(btc_upper_t *u, uint8_t dir, uint16_t cid, uint16_t len, const uint8_t *payload, uint16_t have)
 {
@@ -243,12 +250,42 @@ static btc_l2cap_chan_t *alloc_chan(btc_upper_t *u, uint16_t psm, btc_chan_role_
     return nullptr;
 }
 
+#if SOFTBR_WITH_BROWSING
+/* Local change: L2CAP's retransmission and flow control option for enhanced retransmission mode: in a request what this
+ * side takes, in a response the timers of the other one's frames, which a request leaves at 0. */
+#define RFC_LEN 11u
+static void put_rfc(uint8_t *o, uint8_t window, uint8_t tries, bool timers, uint16_t mps)
+{
+    o[0] = 0x04u;
+    o[1] = 0x09u;
+    o[2] = 0x03u;
+    o[3] = window;
+    o[4] = tries;
+    wr_le16(&o[5], timers ? BTC_ERTM_RETRANSMISSION_MS : 0u);
+    wr_le16(&o[7], timers ? BTC_ERTM_MONITOR_MS : 0u);
+    wr_le16(&o[9], mps);
+}
+#endif
+
 static void send_chan_config_req(btc_upper_t *u, btc_l2cap_chan_t *c)
 {
     if (c->local_cfg_sent) {
         return;
     }
     c->local_cfg_sent = true;
+#if SOFTBR_WITH_BROWSING
+    if (c->role == BTC_CHAN_ROLE_BROWSE) {
+        uint8_t r[8u + RFC_LEN];
+        wr_le16(&r[0], c->remote_cid);
+        wr_le16(&r[2], 0x0000u);
+        r[4] = 0x01u;
+        r[5] = 0x02u;
+        wr_le16(&r[6], BTC_ERTM_SDU);
+        put_rfc(&r[8], BTC_ERTM_WINDOW, BTC_ERTM_TRIES, false, BTC_ERTM_MPS);
+        send_l2cap_sig(u, L2CAP_CONF_REQ, next_sig_ident(u), r, sizeof(r));
+        return;
+    }
+#endif
     uint8_t req[8];
     wr_le16(&req[0], c->remote_cid);
     wr_le16(&req[2], 0x0000u); /* flags = 0 */
@@ -299,6 +336,16 @@ static void close_chan(btc_upper_t *u, btc_l2cap_chan_t *c)
 }
 
 /* Forward declarations */
+#if SOFTBR_WITH_BROWSING
+static void browse_end(btc_upper_t *u, btc_l2cap_chan_t *c)
+{
+    if (c && c->state != BTC_CHAN_WAIT_DISCONN_RSP) {
+        close_chan(u, c);
+        btc_browse_closed(u);
+    }
+}
+#endif
+
 static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c);
 static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role);
 static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len);
@@ -750,6 +797,12 @@ static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c)
         break;
     }
 
+#if SOFTBR_WITH_BROWSING
+    case BTC_CHAN_ROLE_BROWSE:
+        btc_browse_opened(u, c->local_cid, c->remote_cid, c->remote_mtu);
+        break;
+#endif
+
     default:
         break;
     }
@@ -796,8 +849,17 @@ static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
             if (u->ops.on_avrcp_state) {
                 u->ops.on_avrcp_state(u->ops.ctx, false);
             }
+#if SOFTBR_WITH_BROWSING
+            browse_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE)); /* it goes with the control channel */
+#endif
         }
     }
+#if SOFTBR_WITH_BROWSING
+    /* Unless it is one that we closed, whose end a request for the next one waits for */
+    if (old_role == BTC_CHAN_ROLE_BROWSE && (u->br.e.open || !u->br.unsent)) {
+        btc_browse_closed(u);
+    }
+#endif
 }
 
 /* ==== L2CAP Signaling Handler (`CID 0x0001`) ==== */
@@ -855,6 +917,11 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 } else {
                     busy = true;
                 }
+#if SOFTBR_WITH_BROWSING
+            } else if (psm == BTC_L2CAP_PSM_BROWSE && browses(u) && find_open_chan(u, BTC_CHAN_ROLE_AVCTP)) {
+                busy = find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE) != nullptr;
+                role = busy ? BTC_CHAN_ROLE_NONE : BTC_CHAN_ROLE_BROWSE;
+#endif
             } else if (kA2dp && psm == BTC_L2CAP_PSM_AVDTP) {
                 if (!find_chan_by_role(u, BTC_CHAN_ROLE_AVDTP_SIG)) {
                     role = BTC_CHAN_ROLE_AVDTP_SIG;
@@ -959,6 +1026,14 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 if ((otype & 0x7Fu) == 0x01u && olen >= 2u) {
                     uint16_t mtu = rd_le16(oval);
                     c->remote_mtu = (mtu < 48u) ? 48u : mtu;
+#if SOFTBR_WITH_BROWSING
+                } else if ((otype & 0x7Fu) == 0x04u && c->role == BTC_CHAN_ROLE_BROWSE) {
+                    const uint16_t mps = olen >= 9u ? rd_le16(&oval[7]) : 0u;
+                    u->br.cfg_ok = olen >= 9u && oval[0] == 0x03u && oval[1] >= 1u && oval[1] <= 63u && mps >= 48u;
+                    u->br.peer_window = olen >= 9u ? oval[1] : 0u;
+                    u->br.peer_tries  = olen >= 9u ? oval[2] : 0u;
+                    u->br.peer_mps    = mps;
+#endif
                 } else if ((otype & 0x7Fu) == 0x04u && olen >= 1u && oval[0] != 0x00u) {
                     /* Reject ERTM/Streaming mode -> negotiate Basic L2CAP mode (0x00) */
                     unacceptable_rfc = true;
@@ -979,6 +1054,34 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 send_l2cap_sig(u, L2CAP_CONF_RSP, ident, rsp, (uint16_t)(6u + unknown_len));
                 break;
             }
+
+#if SOFTBR_WITH_BROWSING
+            if (c->role == BTC_CHAN_ROLE_BROWSE && (flags & 0x0001u) == 0u) {
+                /* This channel has to have enhanced retransmission mode: a peer that asks for another one is told once. */
+                btc_browse_t *b = &u->br;
+                if (!b->cfg_ok && b->cfg_refused) {
+                    browse_end(u, c);
+                    break;
+                }
+                uint8_t rsp[6u + RFC_LEN];
+                wr_le16(&rsp[0], c->remote_cid);
+                wr_le16(&rsp[2], 0x0000u);
+                wr_le16(&rsp[4], b->cfg_ok ? 0x0000u : 0x0001u);
+                if (b->cfg_ok) {
+                    put_rfc(&rsp[6], b->peer_window, b->peer_tries, true, b->peer_mps < BTC_ERTM_MPS ? b->peer_mps : BTC_ERTM_MPS);
+                } else {
+                    put_rfc(&rsp[6], BTC_ERTM_WINDOW, BTC_ERTM_TRIES, true, BTC_ERTM_MPS);
+                }
+                b->cfg_refused = !b->cfg_ok;
+                send_l2cap_sig(u, L2CAP_CONF_RSP, ident, rsp, sizeof(rsp));
+                if (b->cfg_ok) {
+                    c->remote_cfg_rcvd = true;
+                    send_chan_config_req(u, c);
+                    check_chan_open_transition(u, c);
+                }
+                break;
+            }
+#endif
 
             if (unacceptable_rfc) {
                 uint8_t rsp[6 + sizeof(rfc_fallback)];
@@ -1015,6 +1118,10 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             if (result == 0x0000u && (flags & 0x0001u) == 0u) {
                 c->local_cfg_acked = true;
                 check_chan_open_transition(u, c);
+#if SOFTBR_WITH_BROWSING
+            } else if (result != 0x0000u && c->role == BTC_CHAN_ROLE_BROWSE) {
+                browse_end(u, c); /* the peer does not take the only mode there is */
+#endif
             } else if (result == 0x0001u) {
                 /* Retry config with peer's suggested MTU or default 672 */
                 c->local_cfg_sent = false;
@@ -1073,6 +1180,9 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             if (itype == 0x0002u) {
                 /* Extended Features Mask = 0x00000000 (Basic Mode) */
                 uint8_t rsp[8] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+#if SOFTBR_WITH_BROWSING
+                rsp[4] = browses(u) ? 0x08u : 0x00u; /* enhanced retransmission mode, for the browsing channel */
+#endif
                 send_l2cap_sig(u, L2CAP_INFO_RSP, ident, rsp, sizeof(rsp));
             } else if (itype == 0x0003u) {
                 /* Fixed Channels Supported: bit 1 = L2CAP Signaling (0x0001) */
@@ -1090,8 +1200,15 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             u->echo_rx_bytes += clen;
             break;
 
-        case L2CAP_CMD_REJECT:
         case L2CAP_INFO_RSP:
+#if SOFTBR_WITH_BROWSING
+            if (clen >= 4u && rd_le16(&d[0]) == 0x0002u) {
+                btc_browse_features(u, rd_le16(&d[2]) == 0x0000u && clen >= 8u && (d[4] & 0x08u) != 0u);
+            }
+#endif
+            break;
+
+        case L2CAP_CMD_REJECT:
             break;
 
         default: {
@@ -1158,6 +1275,28 @@ static const SdpAttr kAvrcpAttrs[] = {
 };
 static const uint16_t kAvrcpUuids[] = { 0x110Eu, 0x110Cu, 0x0100u, 0x0017u };
 
+#if SOFTBR_WITH_BROWSING
+/* Local change: the same with a library: the browsing channel, and the feature "supports browsing" */
+static const uint8_t kAvrcpBrowsing[] = { 0x35, 0x12, 0x35, 0x10,
+                                          0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B,   /* L2CAP, PSM 0x001B */
+                                          0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 }; /* AVCTP 1.4 */
+static const uint8_t kAvrcpBrowsingFeatures[] = { 0x09, 0x00, 0x53 };
+static const SdpAttr kAvrcpBrowsingAttrs[] = {
+    { 0x0000u, kAvrcpHandle, sizeof(kAvrcpHandle) },
+    { 0x0001u, kAvrcpClasses, sizeof(kAvrcpClasses) },
+    { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
+    { 0x0009u, kAvrcpProfile, sizeof(kAvrcpProfile) },
+    { 0x000Du, kAvrcpBrowsing, sizeof(kAvrcpBrowsing) },
+    { 0x0311u, kAvrcpBrowsingFeatures, sizeof(kAvrcpBrowsingFeatures) },
+};
+static const SdpRecord kSdpBrowsingRecords[] = {
+    { 0x00010001u, kA2dpAttrs, (uint8_t)(sizeof(kA2dpAttrs) / sizeof(kA2dpAttrs[0])), kA2dpUuids,
+      (uint8_t)(sizeof(kA2dpUuids) / sizeof(kA2dpUuids[0])) },
+    { 0x00010002u, kAvrcpBrowsingAttrs, (uint8_t)(sizeof(kAvrcpBrowsingAttrs) / sizeof(kAvrcpBrowsingAttrs[0])),
+      kAvrcpUuids, (uint8_t)(sizeof(kAvrcpUuids) / sizeof(kAvrcpUuids[0])) },
+};
+#endif
+
 [[maybe_unused]] static const SdpRecord kSdpRecords[] = { /* a source's */
     { 0x00010001u, kA2dpAttrs, (uint8_t)(sizeof(kA2dpAttrs) / sizeof(kA2dpAttrs[0])), kA2dpUuids,
       (uint8_t)(sizeof(kA2dpUuids) / sizeof(kA2dpUuids[0])) },
@@ -1185,7 +1324,7 @@ static const uint16_t kSnkUuids[] = { 0x110Bu, 0x0100u, 0x0019u, 0x1002u, 0x110D
 
 static const uint8_t kCtHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x04 };
 static const uint8_t kCtClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x0E, 0x19, 0x11, 0x0F };
-static const uint8_t kCtFeatures[] = { 0x09, 0x00, 0x01 }; /* Category 1 */
+static const uint8_t kCtFeatures[] = { 0x09, 0x00, SOFTBR_WITH_BROWSING ? 0x41 : 0x01 }; /* Category 1; browsing */
 static const SdpAttr kCtAttrs[] = {
     { 0x0000u, kCtHandle, sizeof(kCtHandle) },
     { 0x0001u, kCtClasses, sizeof(kCtClasses) },
@@ -1315,6 +1454,12 @@ static const SdpRecord *sdp_records(const btc_upper_t *u, size_t *n)
         return kSdpSinkRecords;
     }
 #if SOFTBR_WITH_SOURCE
+#if SOFTBR_WITH_BROWSING
+    if (browses(u)) {
+        *n = sizeof(kSdpBrowsingRecords) / sizeof(kSdpBrowsingRecords[0]);
+        return kSdpBrowsingRecords;
+    }
+#endif
     *n = kAvrcp ? SDP_RECORD_COUNT : 1u;
     return kSdpRecords;
 #else
@@ -1336,6 +1481,13 @@ static_assert(2u + 3u * (2u + 6u * 3u + sizeof(kBrowseGroup) + sizeof(kAvrcpProt
                       sizeof(kTgHandle) + sizeof(kTgClasses) <= SDP_ANSWER_MAX &&
                   sizeof(kA2dpProtocol) == sizeof(kAvrcpProtocol) && sizeof(kA2dpProfile) == sizeof(kAvrcpProfile),
               "the sink's three records fit in an answer");
+#if SOFTBR_WITH_BROWSING
+static_assert(2u + (2u + 5u * 3u + sizeof(kA2dpHandle) + sizeof(kA2dpClasses) + sizeof(kA2dpProtocol) +
+                    sizeof(kA2dpProfile) + sizeof(kA2dpFeatures)) +
+                      (2u + 6u * 3u + sizeof(kAvrcpHandle) + sizeof(kAvrcpClasses) + sizeof(kAvrcpProtocol) +
+                       sizeof(kAvrcpProfile) + sizeof(kAvrcpBrowsing) + sizeof(kAvrcpBrowsingFeatures)) <= SDP_ANSWER_MAX,
+              "and with a library");
+#endif
 /* Local change: each voice pair fits too. */
 static_assert(2u + (2u + 7u * 3u + sizeof(kHfpAgHandle) + sizeof(kHfpAgClasses) + sizeof(kHfpAgProtocol) +
                     sizeof(kBrowseGroup) + sizeof(kHfpProfile) + sizeof(kHfpAgNetwork) + sizeof(kHfpAgFeatures)) +
@@ -2944,6 +3096,9 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
     const bool     scms = u->offer_scms_t, delay = u->delay_reporting;
     const uint16_t sink_delay = u->sink_delay;
     const uint8_t  voice = voice_recs(u), battery = u->ct_battery;
+#if SOFTBR_WITH_BROWSING
+    btc_browse_closed(u); /* a request without an answer yet gets one */
+#endif
     /* Everything but the trace, which is read after the link has ended and is the struct's tail. prefer_32k is the
      * caller's to set again (btc_upper_set_prefer_32k). */
     memset(u, 0, offsetof(btc_upper_t, trace));
@@ -3018,7 +3173,36 @@ extern "C" void btc_upper_on_tick(btc_upper_t *u)
     if (kAvrcp && avctp_ready(u)) {
         btc_avrcp_tick(u);
     }
+#if SOFTBR_WITH_BROWSING
+    if (!btc_browse_tick(u)) {
+        browse_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE));
+    }
+#endif
 }
+
+#if SOFTBR_WITH_BROWSING
+bool btc_upper_browse_ready(btc_upper_t *u)
+{
+    return avctp_ready(u);
+}
+
+bool btc_upper_browse_open(btc_upper_t *u)
+{
+    const btc_l2cap_chan_t *c = find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE);
+    return avctp_ready(u) && (!c || c->state != BTC_CHAN_WAIT_DISCONN_RSP) &&
+           open_outgoing_chan(u, BTC_L2CAP_PSM_BROWSE, BTC_CHAN_ROLE_BROWSE) != nullptr;
+}
+
+bool btc_upper_browse_features(btc_upper_t *u)
+{
+    const uint8_t what[2] = { 0x02u, 0x00u }; /* the extended features */
+    if (!avctp_ready(u)) {
+        return false;
+    }
+    send_l2cap_sig(u, L2CAP_INFO_REQ, next_sig_ident(u), what, sizeof(what));
+    return true;
+}
+#endif
 
 extern "C" uint16_t btc_upper_audio_refusal(const btc_upper_t *u)
 {
@@ -3092,6 +3276,13 @@ extern "C" void btc_upper_on_l2cap_pdu(btc_upper_t *u, const uint8_t *sdu, uint1
             btc_avrcp_on_pdu(u, payload, plen); /* Local change: both roles' AVRCP */
         }
         break;
+#if SOFTBR_WITH_BROWSING
+    case BTC_CHAN_ROLE_BROWSE:
+        if (!btc_browse_on_pdu(u, payload, plen)) {
+            browse_end(u, c);
+        }
+        break;
+#endif
     case BTC_CHAN_ROLE_RFCOMM:
         if (SOFTBR_WITH_VOICE != 0 && u->ops.on_rfcomm_pdu) {
             u->ops.on_rfcomm_pdu(u->ops.ctx, payload, plen); /* Local change: voice */

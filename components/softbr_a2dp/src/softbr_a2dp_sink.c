@@ -152,11 +152,15 @@ static struct {
     void *pcm_ctx;
     softbr_a2dp_sink_sbc_cb_t sbc;
     void *sbc_ctx;
+#if SOFTBR_WITH_BROWSING
+    softbr_a2dp_sink_browse_cb_t browse;
+    void *browse_ctx;
+#endif
 } s_cb;
 static SemaphoreHandle_t s_evt_cb_mtx; /* held while the event callback runs: set_event_cb waits for it */
 static StaticSemaphore_t s_evt_cb_mtx_buf;
 /* The same for the PCM and SBC callbacks (set_pcm_cb, set_sbc_cb wait for a call under way), recursive so that a
- * callback may change its own registration. */
+ * callback may change its own registration. The browsing callback comes from the SBC callback's task and has its mutex. */
 static SemaphoreHandle_t s_pcm_cb_mtx, s_sbc_cb_mtx;
 static StaticSemaphore_t s_pcm_cb_mtx_buf, s_sbc_cb_mtx_buf;
 
@@ -503,6 +507,44 @@ static void on_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
     xSemaphoreGive(s->track_mtx);
 }
 
+#if SOFTBR_WITH_BROWSING
+static esp_err_t browse_err(uint8_t status)
+{
+    switch (status) {
+    case BTC_BROWSE_OK: return ESP_OK;
+    case BTC_BROWSE_ERR_NO_CHANNEL:
+    case BTC_BROWSE_ERR_NOT_BROWSABLE: return ESP_ERR_NOT_SUPPORTED;
+    case BTC_BROWSE_ERR_NO_ANSWER: return ESP_ERR_TIMEOUT;
+    case BTC_BROWSE_ERR_UIDS_CHANGED: return ESP_ERR_INVALID_VERSION;
+    case BTC_BROWSE_ERR_NO_SUCH_ITEM: return ESP_ERR_NOT_FOUND;
+    default: return ESP_FAIL;
+    }
+}
+
+static void on_browse(void *ctx, const btc_browse_event_t *ev)
+{
+    (void)ctx;
+    softbr_a2dp_item_t it;
+    if (ev->item) {
+        it = (softbr_a2dp_item_t){ .uid = ev->item->uid, .folder = ev->item->folder, .playable = ev->item->playable,
+                                   .name = ev->item->name, .artist = ev->item->artist, .album = ev->item->album,
+                                   .duration_ms = ev->item->duration_ms };
+    }
+    const softbr_a2dp_browse_event_t e = { .id = (softbr_a2dp_browse_event_id_t)ev->id, /* the same numbering */
+                                           .err = browse_err(ev->status), .status = ev->status, .value = ev->value,
+                                           .item = ev->item ? &it : NULL };
+    xSemaphoreTakeRecursive(s_sbc_cb_mtx, portMAX_DELAY);
+    portENTER_CRITICAL(&s_cb_mux);
+    const softbr_a2dp_sink_browse_cb_t cb = s_cb.browse;
+    void *cb_ctx = s_cb.browse_ctx;
+    portEXIT_CRITICAL(&s_cb_mux);
+    if (cb) {
+        cb(&e, cb_ctx);
+    }
+    xSemaphoreGiveRecursive(s_sbc_cb_mtx);
+}
+#endif
+
 /* ---- outputs ---- */
 
 static void amp(const sink_t *s, bool on)
@@ -835,6 +877,9 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
             .on_key         = SOFTBR_WITH_AVRCP ? on_key : NULL,
             .on_avrcp       = SOFTBR_WITH_AVRCP ? on_avrcp : NULL,
             .on_avrcp_event = SOFTBR_WITH_AVRCP ? on_avrcp_event : NULL,
+#if SOFTBR_WITH_BROWSING
+            .on_browse      = on_browse,
+#endif
         },
         .max_bitpool = s->cfg.max_bitpool,
         .scms_t      = s->cfg.scms_t,
@@ -1044,6 +1089,50 @@ esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out)
     *out = s->track;
     xSemaphoreGive(s->track_mtx);
     return ESP_OK;
+}
+#endif
+
+#if SOFTBR_WITH_BROWSING
+void softbr_a2dp_sink_set_browse_cb(softbr_a2dp_sink_browse_cb_t cb, void *ctx)
+{
+    portENTER_CRITICAL(&s_cb_mux);
+    s_cb.browse = cb;
+    s_cb.browse_ctx = ctx;
+    portEXIT_CRITICAL(&s_cb_mux);
+    if (s_sbc_cb_mtx) {
+        xSemaphoreTakeRecursive(s_sbc_cb_mtx, portMAX_DELAY); /* a call under way has finished after this */
+        xSemaphoreGiveRecursive(s_sbc_cb_mtx);
+    }
+}
+
+static esp_err_t browse(btc_browse_request_t r)
+{
+    return s_sink ? btc_host_sink_browse(&r) : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t softbr_a2dp_sink_browse_open(void)
+{
+    return browse((btc_browse_request_t){ .op = BTC_BROWSE_OPEN });
+}
+
+esp_err_t softbr_a2dp_sink_browse_list(bool now_playing, uint32_t first, uint32_t count)
+{
+    return browse((btc_browse_request_t){ .op = BTC_BROWSE_LIST, .now_playing = now_playing, .first = first, .count = count });
+}
+
+esp_err_t softbr_a2dp_sink_browse_enter(uint64_t folder)
+{
+    return browse((btc_browse_request_t){ .op = BTC_BROWSE_ENTER, .uid = folder });
+}
+
+esp_err_t softbr_a2dp_sink_browse_leave(void)
+{
+    return browse((btc_browse_request_t){ .op = BTC_BROWSE_LEAVE });
+}
+
+esp_err_t softbr_a2dp_sink_browse_play(bool now_playing, uint64_t uid)
+{
+    return browse((btc_browse_request_t){ .op = BTC_BROWSE_PLAY, .now_playing = now_playing, .uid = uid });
 }
 #endif
 

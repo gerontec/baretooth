@@ -688,6 +688,17 @@ static int test_rate_follows_the_link(void)
     CHECK(btc_rate_end_window(&r, 50u, 0u) == 20u && btc_rate_end_window(&r, 50u, 0u) == 20u &&
           btc_rate_end_window(&r, 50u, 0u) == 23u, "50 % busy would become 56 %: a step up");
     CHECK(btc_rate_end_window(&r, 72u, 0u) == 20u, "72 % busy is over the limit of 70: a step down");
+    {
+        btc_rate_t q = r;
+        q.hold_windows = 0u;
+        for (int i = 0; i < 20; i++) {
+            CHECK(btc_rate_end_shared_window(&q, 0u) == 20u, "a window shared with something else: neither up nor down");
+        }
+        CHECK(btc_rate_end_window(&q, 50u, 0u) == 20u && btc_rate_end_window(&q, 50u, 0u) == 20u &&
+              btc_rate_end_shared_window(&q, 0u) == 20u && btc_rate_end_window(&q, 50u, 0u) == 23u,
+              "and the windows before it still count");
+        CHECK(btc_rate_end_shared_window(&q, 1u) == 20u && q.hold_windows == BTC_RATE_HOLD_WINDOWS, "a lost packet counts");
+    }
     btc_rate_init(&r, 18u, 18u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
     CHECK(r.up_pct == BTC_RATE_UP_PCT && r.down_pct == BTC_RATE_DOWN_PCT, "a new stream starts with the defaults");
     btc_rate_set_limits(&r, 99u, 20u);

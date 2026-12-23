@@ -34,6 +34,9 @@ typedef struct {
     void (*on_key)(void *ctx, bt_classic_media_cmd_t key);          /* the source pressed VOL_UP or VOL_DOWN */
     void (*on_avrcp)(void *ctx, bool up);                           /* remote control channel up or down */
     void (*on_avrcp_event)(void *ctx, const btc_avrcp_event_t *ev); /* the source's player (btc_avrcp_event_t) */
+#if SOFTBR_WITH_BROWSING
+    void (*on_browse)(void *ctx, const btc_browse_event_t *ev);     /* its folders and tracks (btc_host_sink_browse) */
+#endif
 } btc_sink_ops_t;
 
 typedef struct {
@@ -54,6 +57,11 @@ esp_err_t btc_host_sink_key(bt_classic_media_cmd_t key);
 esp_err_t btc_host_sink_get_track(void);
 /* Our battery (0..BTC_BATTERY_MAX) for this source and those to come. */
 esp_err_t btc_host_sink_battery(uint8_t level);
+#if SOFTBR_WITH_BROWSING
+/* A request to the source's player (btc_browse.h), one at a time: its answer comes to on_browse, always, and there the
+ * next request may be made. ESP_ERR_INVALID_STATE: no remote control channel, or one is under way. */
+esp_err_t btc_host_sink_browse(const btc_browse_request_t *r);
+#endif
 /* The delay to report from now on: at once when a stream is configured with delay reporting, else with the next. */
 esp_err_t btc_host_sink_set_delay(uint16_t delay_100us);
 

@@ -259,6 +259,40 @@ esp_err_t softbr_a2dp_sink_suspend(void);
 esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out);
 void      softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out);
 
+/* ---- The source's folders and tracks (AVRCP browsing) ----
+ * Open the player, list the folder it starts in, enter one, list that, play a track. One request at a time; its answer
+ * comes to the callback, where the next one may be made. Not every phone lets others browse, and some do so for a few
+ * of their music apps only. Needs SOFTBR_BROWSING, which is off unless asked for. */
+typedef enum {
+    SOFTBR_A2DP_BROWSE_OPENED = 1, /* the answer to _open; value: items in the folder the player is in */
+    SOFTBR_A2DP_BROWSE_ITEM,       /* one item of a list; value: its place in the folder, from 0 */
+    SOFTBR_A2DP_BROWSE_LISTED,     /* the end of the list; value: how many came */
+    SOFTBR_A2DP_BROWSE_MOVED,      /* the answer to _enter and _leave; value: items in the folder */
+    SOFTBR_A2DP_BROWSE_PLAYS,      /* the answer to _play */
+    SOFTBR_A2DP_BROWSE_CHANGED,    /* by itself: the library (value 0: open it again) or the list that plays (1) is
+                                    * another one, and the numbers of items may have changed */
+} softbr_a2dp_browse_event_id_t;
+typedef struct {
+    softbr_a2dp_browse_event_id_t id;
+    esp_err_t err;      /* ESP_OK; ESP_ERR_NOT_SUPPORTED: nothing here can be browsed, or the link went;
+                         * ESP_ERR_TIMEOUT: no answer; ESP_ERR_NOT_FOUND: no such item; ESP_ERR_INVALID_VERSION: the
+                         * library has changed, open it again; ESP_FAIL: any other */
+    uint8_t   status;   /* AVRCP's error code behind it (4: none), for logs */
+    uint32_t  value;
+    const softbr_a2dp_item_t *item; /* _ITEM; valid during the call, texts of up to 127 bytes */
+} softbr_a2dp_browse_event_t;
+/* Called from the host's task, which also runs the link: copy and return. */
+typedef void (*softbr_a2dp_sink_browse_cb_t)(const softbr_a2dp_browse_event_t *event, void *ctx);
+void softbr_a2dp_sink_set_browse_cb(softbr_a2dp_sink_browse_cb_t cb, void *ctx);
+
+/* ESP_ERR_INVALID_STATE: no remote control channel, or the answer to the last request has not come yet. */
+esp_err_t softbr_a2dp_sink_browse_open(void);
+/* `count` items from number `first` on, of the folder or of the list that plays; fewer when it ends before. */
+esp_err_t softbr_a2dp_sink_browse_list(bool now_playing, uint32_t first, uint32_t count);
+esp_err_t softbr_a2dp_sink_browse_enter(uint64_t folder); /* one of the folder's own */
+esp_err_t softbr_a2dp_sink_browse_leave(void);            /* to the folder above */
+esp_err_t softbr_a2dp_sink_browse_play(bool now_playing, uint64_t uid);
+
 #ifdef __cplusplus
 }
 #endif

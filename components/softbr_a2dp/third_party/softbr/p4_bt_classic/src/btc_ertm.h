@@ -1,0 +1,89 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * L2CAP's enhanced retransmission mode (Core Spec Vol 3 Part A 8.6.5) for one channel: numbered frames with a
+ * checksum, acknowledged by the other side, sent again when one is missing, and SDUs in several frames. AVRCP's
+ * browsing channel has to use it.
+ *
+ * One SDU of ours is on its way at a time, in as many frames as the peer's MPS and window ask for; btc_ertm_send says
+ * no until all of them are acknowledged. Frames of the peer are taken in order only: after a gap REJ asks for them
+ * again from there, and nothing has to be stored but the SDU that is being put together. We are never busy (RNR is
+ * understood, not sent), and the checksum is always used.
+ *
+ * No calls out but send and deliver; time comes from btc_ertm_tick, about twice a second.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* The longest SDU each way, and the most of it in one frame: the L2CAP payload of 668 bytes without the control field,
+ * the SDU length and the checksum. */
+#define BTC_ERTM_SDU    662u
+#define BTC_ERTM_MPS    662u
+#define BTC_ERTM_FRAME  (BTC_ERTM_MPS + 6u)
+#define BTC_ERTM_WINDOW 8u  /* frames the peer may send before our answer */
+#define BTC_ERTM_TRIES  10u /* and how often it may send one */
+/* The timers go into our configuration response, in ms; the least the specification allows without a flush timeout. */
+#define BTC_ERTM_RETRANSMISSION_MS 2000u
+#define BTC_ERTM_MONITOR_MS        12000u
+
+typedef struct {
+    void *ctx;
+    /* A frame, an L2CAP PDU with its header; false: no room, it is tried again. */
+    bool (*send)(void *ctx, const uint8_t *pdu, uint16_t len);
+    /* A whole SDU; valid during the call. btc_ertm_send may be called from it. */
+    void (*deliver)(void *ctx, const uint8_t *sdu, uint16_t len);
+    /* Asked before each frame with data: false holds it back, and all after it, until btc_ertm_resume finds that it
+     * may go. NULL: always. */
+    bool (*may_send)(void *ctx);
+} btc_ertm_ops_t;
+
+/* From both sides' configuration. */
+typedef struct {
+    uint16_t local_cid, remote_cid; /* they are part of the checksum */
+    uint16_t mps;                   /* what the peer takes in a frame */
+    uint8_t  window;                /* frames it takes before its answer, 1..63 */
+    uint8_t  tries;                 /* how often it wants a frame at most; 0: no limit */
+} btc_ertm_cfg_t;
+
+typedef struct {
+    btc_ertm_ops_t ops;
+    btc_ertm_cfg_t cfg;
+    bool     open;
+    /* Sending: the SDU's frames count from 0; frame n has the number tx_base + n. */
+    uint8_t  tx_base;
+    uint8_t  tx_frames;   /* 0: nothing to send */
+    uint8_t  tx_acked;    /* frames 0..tx_acked - 1 have arrived */
+    uint8_t  tx_next;     /* the next one to go out */
+    uint8_t  tx_high;     /* one more than the last that ever went out */
+    uint8_t  tx_again;    /* times it went back without an acknowledgement since */
+    bool     polling;     /* asked "what have you got" (P bit): nothing goes out before the answer (F bit) */
+    bool     peer_busy;
+    uint8_t  polls;
+    uint8_t  timer;       /* ticks left; 0: off */
+    /* Receiving */
+    uint8_t  rx_next;     /* the number expected */
+    bool     rx_rejected; /* the gap has been reported */
+    bool     ack_due, final_due, reject_due;
+    uint16_t rx_len;      /* of the SDU that is put together; 0: none */
+    uint16_t rx_have;
+    uint16_t tx_len;
+    uint8_t  tx[BTC_ERTM_SDU];
+    uint8_t  rx[BTC_ERTM_SDU];
+} btc_ertm_t;
+
+void btc_ertm_open(btc_ertm_t *e, const btc_ertm_cfg_t *cfg, const btc_ertm_ops_t *ops);
+void btc_ertm_close(btc_ertm_t *e);
+/* False: another SDU is on its way, or this one is too long. While btc_ertm_idle, an SDU may be made in e->tx itself. */
+bool btc_ertm_send(btc_ertm_t *e, const uint8_t *sdu, uint16_t len);
+bool btc_ertm_idle(const btc_ertm_t *e); /* btc_ertm_send would take one */
+/* A received L2CAP payload; a tick. False: the channel is of no use any more and has to be closed. */
+bool btc_ertm_on_pdu(btc_ertm_t *e, const uint8_t *p, uint16_t len);
+bool btc_ertm_tick(btc_ertm_t *e);
+/* Whether a frame waits that was held back or found no room; sending it without waiting for the next tick. */
+bool btc_ertm_due(const btc_ertm_t *e);
+void btc_ertm_resume(btc_ertm_t *e);
+
+/* CRC-16 of x^16 + x^15 + x^2 + 1, lowest bit first, from `crc` on (0 at the start). */
+uint16_t btc_ertm_crc(uint16_t crc, const uint8_t *p, uint16_t len);

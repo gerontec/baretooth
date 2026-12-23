@@ -4,9 +4,9 @@
 # Host tests of the A2DP sink: the SBC decoder (test_sbc_dec.c), the jitter buffer with its drift correction
 # (test_sink_jbuf.c), the whole path from a source to the output (test_sink_pipeline.cpp), the PCM over USB through
 # tools/sink_capture.py (test_sink_usbpcm.c, needs python3), the Classic host's sink role (test_sink_host.cpp) and its
-# source role against upstream's frames (test_source_unchanged.cpp), AVRCP (test_avrcp.cpp). Everything of this library is built with -Wall
-# -Wextra -Werror, ASan and UBSan, and with the integer encoder, as in the firmware. With ffmpeg installed the decoder
-# and the encoder are also compared with ffmpeg's.
+# source role against upstream's frames (test_source_unchanged.cpp), AVRCP (test_avrcp.cpp) and its browsing
+# (test_browse.cpp). Everything of this library is built with -Wall -Wextra -Werror, ASan and UBSan, and with the integer
+# encoder, as in the firmware. With ffmpeg installed the decoder and the encoder are also compared with ffmpeg's.
 set -eu
 T=$(cd "$(dirname "$0")" && pwd)
 W=$T/../..
@@ -82,6 +82,16 @@ $CXX $CXXFLAGS $DEFS $INC "$T/test_sink_host.cpp" "$BTC/src/btc_l2cap_avdtp.cpp"
 $CXX $CXXFLAGS $DEFS $INC "$T/test_avrcp.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
     "$BTC/src/btc_player.cpp" "$BTC/src/btc_media_rx.cpp" $OBJ -lm -o "$B/test_avrcp"
 "$B/test_avrcp"
+
+# AVRCP browsing, and the tests above with it built in.
+BROWSE="-DSOFTBR_WITH_BROWSING=1 -Wno-missing-field-initializers"
+for t in test_browse test_avrcp test_sink_host; do
+    player="$BTC/src/btc_player.cpp"
+    [ $t = test_sink_host ] && player=
+    $CXX $CXXFLAGS $DEFS $BROWSE $INC "$T/$t.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
+        "$BTC/src/btc_browse.cpp" "$BTC/src/btc_ertm.cpp" $player "$BTC/src/btc_media_rx.cpp" $OBJ -lm -o "$B/$t.browse"
+    "$B/$t.browse"
+done
 
 # The source sends what upstream's sent, frame for frame.
 $CXX $CXXFLAGS $INC "$T/test_source_unchanged.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \

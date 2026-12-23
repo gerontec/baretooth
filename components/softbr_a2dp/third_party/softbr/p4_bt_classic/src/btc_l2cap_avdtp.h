@@ -15,6 +15,7 @@
 
 #include "bt_classic.h"
 #include "btc_aac.h"
+#include "btc_browse.h"
 #include "sbc_enc.h"
 #include "softbr_features.h"
 
@@ -46,6 +47,7 @@ typedef enum {
     BTC_CHAN_ROLE_AVDTP_MEDIA,
     BTC_CHAN_ROLE_AVCTP,
     BTC_CHAN_ROLE_RFCOMM, /* Local change: voice */
+    BTC_CHAN_ROLE_BROWSE, /* Local change: AVRCP browsing (btc_browse.h) */
 } btc_chan_role_t;
 
 typedef struct {
@@ -163,6 +165,7 @@ typedef struct {
     uint8_t  jump_serial;
     bool     has_track;
     uint32_t position_ms;               /* now; 0xFFFFFFFF: unknown */
+    uint64_t uid;                       /* the track's in the library (btc_library_t), 0: none */
     uint32_t track, tracks, duration_ms; /* 0: unknown */
     char     title[BTC_TRACK_TEXT];
     char     artist[BTC_TRACK_TEXT];
@@ -237,6 +240,14 @@ typedef struct {
      * information element), and the end of a change of codec (BTC_SWITCH_*). Either may be NULL. */
     void (*on_peer_codec)(void *ctx, uint8_t seid, uint8_t codec_type, const uint8_t *ie, uint8_t ie_len);
     void (*on_codec_switch)(void *ctx, uint8_t result);
+#endif
+#if SOFTBR_WITH_BROWSING
+    /* Source: what a controller may browse; NULL, or without a count: nothing. Sink: the answers to btc_upper_browse;
+     * NULL: it does not browse. */
+    const btc_library_t *library;
+    void (*on_browse)(void *ctx, const btc_browse_event_t *ev);
+    /* Whether a frame of browsing may go now; false: later (btc_browse_resume). NULL: always. */
+    bool (*browse_may_send)(void *ctx);
 #endif
 } btc_upper_ops_t;
 
@@ -419,8 +430,9 @@ typedef struct btc_upper {
      * down there. */
     struct {
         uint16_t regs, due, seen;
-        uint8_t  label[9];
+        uint8_t  label[BTC_AVRCP_EVENTS];
         uint8_t  status, battery, track_serial, jump_serial;
+        uint16_t library_serial;
         uint8_t  mode[BTC_PLAYER_MODES];
         bool     ended;
         uint8_t  held, held_ticks;
@@ -469,6 +481,10 @@ typedef struct btc_upper {
         uint8_t  sbc_ie[4];
         bool     sbc_delay;
     } sw;
+#endif
+
+#if SOFTBR_WITH_BROWSING
+    btc_browse_t     br;
 #endif
 
     /* The frames of the current or the last link, media packets left out. Kept last in the struct: btc_upper_reset
@@ -590,6 +606,12 @@ bool btc_upper_avrcp_set_mode(btc_upper_t *u, uint8_t mode, uint8_t value);
 bool btc_upper_avrcp_battery(btc_upper_t *u, uint8_t level);
 /* Source: what player_take gives has changed; a controller that wants to know is told at once, else within 0.5 s. */
 void btc_upper_player_changed(btc_upper_t *u);
+
+#if SOFTBR_WITH_BROWSING
+/* Sink: a request to the source's player (btc_browse.h); the answer comes through ops.on_browse, possibly at once.
+ * False: another one is under way, or it makes no sense. */
+bool btc_upper_browse(btc_upper_t *u, const btc_browse_request_t *r);
+#endif
 
 /* ==== Local change: voice (HFP and HSP over RFCOMM) ==== */
 

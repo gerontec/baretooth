@@ -159,6 +159,24 @@ def attrs_elements():
     return bytes(attrs)
 
 
+def browse_seed(mode, *ops):
+    """fuzz_browse: the state, then its operations."""
+    return bytes([mode, 9, 40, 3, 200]) + b"abcdefghij" * 10 + u16le(287) + u16le(150) + bytes([7, 10]) + b"".join(ops)
+
+
+def browse_msg(pdu, params, sar=0):
+    """A message of the browsing channel in one frame, its header made by the target."""
+    b = bytes([0x10, 0x11, 0x0E, pdu]) + len(params).to_bytes(2, "big") + params
+    return bytes([0x08 | sar << 4]) + u16le(len(b)) + b
+
+
+def browse_item(folder, uid, name):
+    n = b"\x00\x6A" + len(name).to_bytes(2, "big") + name
+    b = uid.to_bytes(8, "big") + (b"\x00\x01" + n if folder else b"\x00" + n + b"\x02" + bytes([0, 0, 0, 2]) + n +
+                                  bytes([0, 0, 0, 7, 0, 0x6A, 0, 3]) + b"123")
+    return bytes([2 if folder else 3]) + len(b).to_bytes(2, "big") + b
+
+
 def rtp_header(seq, ts, first=0x80):
     return bytes([first, 0x60, (seq >> 8) & 0xFF, seq & 0xFF,
                   (ts >> 24) & 0xFF, (ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF, 1, 2, 3, 4])
@@ -290,6 +308,30 @@ def main():
         ("headphones", bytes.fromhex("0b030b110c110e111e110811") + bytes([12, 0x09]) + b"A headphone" + bytes([2, 0x0A, 4]) +
          bytes(20)),
         ("short_name", bytes.fromhex("04021f110a") + bytes([4, 0x08]) + b"Pho" + bytes(4)),
+    ])
+
+    # Browsing: a controller that reads a source's library, and a phone that answers a sink
+    def b32(n):
+        return n.to_bytes(4, "big")
+
+    ack, tick = bytes([0x04]), bytes([0x07])
+    player = bytes([0, 1, 1, 0, 0, 0, 0, 1]) + bytes(7) + b"\x08" + bytes(8) + b"\x00\x6A\x00\x01P"
+    listing = browse_item(True, 5, b"Folder") + browse_item(False, 6, b"Track") + browse_item(False, 7, b"Other")
+    emit("fuzz_browse", [
+        ("source", browse_seed(
+            8, browse_msg(0x71, b"\x00" + b32(0) + b32(9) + b"\xFF"), browse_msg(0x70, b"\x00\x01"),
+            browse_msg(0x71, b"\x01" + b32(0) + b32(50) + b"\x00"), ack, browse_msg(0x75, b"\x01"),
+            browse_msg(0x72, b"\x00\x01\x01" + b32(0) + b32(2)), browse_msg(0x72, b"\x00\x01\x00" + bytes(8)),
+            browse_msg(0x73, b"\x01" + b32(0) + b32(3) + b"\x00\x01\x01" + b32(1)), browse_msg(0x80, b"\x00\x6A\x00\x01x"),
+            bytes([0x05, 0x00, 0x74, 11]) + b"\x01" + b32(0) + b32(3) + b"\x00\x01", bytes([0x05, 0x03, 0x31, 5, 0x0C]) + bytes(4),
+            bytes([0x16, 1, 7]), tick, browse_msg(0x75, b"\x01"))),
+        ("sink", browse_seed(
+            1, bytes([0x06, 1, 0, 0, 0]),
+            browse_msg(0x71, b"\x04\x00\x01\x00\x01\x01" + len(player).to_bytes(2, "big") + player),
+            browse_msg(0x70, b"\x04\x00\x01" + b32(3) + b"\x00\x6A\x00"), ack, bytes([0x06, 2, 0, 3, 0]),
+            browse_msg(0x71, b"\x04\x00\x01\x00\x03" + listing), ack, bytes([0x06, 3, 0, 0, 5]),
+            browse_msg(0x72, b"\x04" + b32(9)), ack, bytes([0x06, 5, 0, 0, 6]),
+            bytes([0x0D, 0x09, 0x74, 1, 4]), tick, bytes([0x06, 2, 0, 9, 0]), browse_msg(0x71, b"\x0B"))),
     ])
 
     # Media: mode 0 is 44.1 kHz SBC through sink_media_feed (RTP, SBC payload header, 3 frames), mode 1 is the

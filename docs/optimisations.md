@@ -40,6 +40,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [25. 32 kHz streaming option with symmetric Q15 anti-aliasing low-pass](#25-32-khz-streaming-option-with-symmetric-q15-anti-aliasing-low-pass)
   - [26. Integer sine lookup table in a2dp_tone](#26-integer-sine-lookup-table-in-a2dp_tone)
   - [27. Vendored integer OI SBC decoder with zero-heap state and configurable filter history](#27-vendored-integer-oi-sbc-decoder-with-zero-heap-state-and-configurable-filter-history)
+  - [62. Browsing in the gaps of the music](#62-browsing-in-the-gaps-of-the-music)
 - [Sink buffering and output](#sink-buffering-and-output)
   - [28. Sink jitter buffer with linear-interpolation drift correction](#28-sink-jitter-buffer-with-linear-interpolation-drift-correction)
   - [29. Split decode/output locking and I2S DMA buffering in the sink runtime](#29-split-decodeoutput-locking-and-i2s-dma-buffering-in-the-sink-runtime)
@@ -340,6 +341,23 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: Decodes real-time 44.1 kHz SBC streams cleanly on hardware (C6 sink: 10 min at 223 kbit/s, 0 underruns; C3 sink: 5 min at ~200 kbit/s, 0 underruns). Host tests verify all 256 SBC formats against `sbc_enc.c` and `ffmpeg`.
 - **Evidence**: **hardware measured** (C6, C3) and **simulator only** (`test_sbc_dec.c`, `components/softbr_a2dp/test/sink/run.sh`); `docs/peripheral-role.md`.
 - **Where**: `components/softbr_a2dp/src/sbc_dec.h` `SBC_DECODER_FILTER_BUFFERS`, `sbc_decoder_t`, `components/softbr_a2dp/src/sbc_dec.c` `sbc_decoder_init()`, `sbc_frame_probe()`, `sbc_decoder_decode()`
+- **Status**: in use
+
+### 62. Browsing in the gaps of the music
+- **Chips**: all, as a source with `SOFTBR_BROWSING`
+- **Cost before**: The bitpool (entry 22) takes what the link carries: 90 % busy with music alone. A device that lists
+  folders as fast as it gets answers (4 packets of 3 slots every 40 ms) took half of the link on top, and the control
+  took that for a weak link: from bitpool 34 down to 10 to 13 within a minute, and up again only 20 s after the last list.
+  A fixed share for browsing (a pause of 87 ms after each answer) ended at bitpool 13 as well.
+- **What was done**: While the stream plays, an answer goes when the radio has nothing to send and no packet of music
+  waits, or after 250 ms. The last acknowledged packet wakes the task that sends it, since the gaps are about 2 ms long.
+  A window of 2 s in which one went does not count for the bitpool, except for packets lost in it.
+- **Effect**: under constant browsing for 90 s the bitpool stays where it is with music alone, 34 from a C3 to a C6 and 20
+  from a C6 to a C3, with no packet lost and no underrun. A list of 215 items takes 11 s then and 1.1 to 1.7 s without
+  music; 20 items about 1 s.
+- **Evidence**: **hardware measured** (2026-12-24, both ways), host tests for the rule.
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_browse.h` (`btc_browse_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp`
+  (`cb_browse_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_end_shared_window`)
 - **Status**: in use
 
 ---

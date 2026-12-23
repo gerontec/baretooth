@@ -118,12 +118,12 @@ static int test_source(void)
     ASK(0x01, 0x11, Bytes{}, 0x0C, Bytes{ 0 }, "no modes");
 
     /* a track */
-    CHECK(btc_player_track("Test Tone", "Signal Generator", nullptr, "Noise", 3, 12, 180000) == 0, "a track");
+    CHECK(btc_player_track("Test Tone", "Signal Generator", nullptr, "Noise", 3, 12, 180000, 0) == 0, "a track");
     btc_upper_player_changed(&h.up);
     r = take(kTheirs);
     CHECK(r.size() == 1 && r[0] == vendor((uint8_t)((tl << 4) | 2), 0x0D, 0x31, Bytes{ 0x02 } + Bytes(8, 0)),
           "CHANGED with the registration's label");
-    btc_player_track("Test Tone 2", "Signal Generator", nullptr, "Noise", 4, 12, 180000);
+    btc_player_track("Test Tone 2", "Signal Generator", nullptr, "Noise", 4, 12, 180000, 0);
     btc_upper_player_changed(&h.up);
     CHECK(take(kTheirs).empty(), "a registration is good for one change");
     const Bytes all = Bytes{ 6 } + attr(1, "Test Tone 2") + attr(2, "Signal Generator") + attr(4, "4") +
@@ -174,7 +174,7 @@ static int test_source(void)
     r = take(kTheirs);
     CHECK(r.size() == 1 && r[0] == vendor((uint8_t)((el << 4) | 2), 0x0D, 0x31, { 0x03 }), "the end, once");
     ASK(0x01, 0x30, Bytes{}, 0x0C, be32(180000) + be32(180000) + Bytes{ 1 }, "the position stays at the end");
-    btc_player_track("Next", nullptr, nullptr, nullptr, 0, 0, 0);
+    btc_player_track("Next", nullptr, nullptr, nullptr, 0, 0, 0, 0);
     btc_upper_player_changed(&h.up);
     r = take(kTheirs);
     CHECK(r.size() == 1 && r[0] == vendor((uint8_t)((bl << 4) | 2), 0x0D, 0x31, { 0x04 }), "the start");
@@ -266,7 +266,7 @@ static int test_long_texts(void)
         std::string title(126, 'a'), artist(300, 'b'), album(127, 'c');
         title += "\xC3\xA9";                       /* 128 bytes: its last character does not fit */
         CHECK(btc_player_track(title.c_str(), artist.c_str(), album.c_str(), std::string(99, 'd').c_str(), 0xFFFFFFFF,
-                               0xFFFFFFFF, 0xFFFFFFFE) == 0,
+                               0xFFFFFFFF, 0xFFFFFFFE, 0) == 0,
               "a track");
         to_host(h, cid, vendor(0x50, 0x01, 0x20, Bytes(9, 0)));
         const std::vector<Bytes> r = take(kTheirs);
@@ -459,7 +459,7 @@ static int test_both(void)
     with_player(src);
     src.peer = &snk;
     snk.peer = &src;
-    btc_player_track("First", "Someone", "Songs", "Pop", 1, 2, 60000);
+    btc_player_track("First", "Someone", "Songs", "Pop", 1, 2, 60000, 0);
     btc_player_mode(2, 1, 0x0E);
     btc_upper_avrcp_battery(&snk.up, 2);
     btc_upper_start_initiator(&src.up);
@@ -478,7 +478,7 @@ static int test_both(void)
               text(7) == "60000" && value(BTC_AVRCP_EVT_MODE, 2) == 1,
           "the sink has the track and the mode as soon as it is connected");
     CHECK(src.cmds == std::vector<int>({ BTC_MEDIA_CMD_BATTERY(2) }), "the source has the sink's battery");
-    btc_player_track("Second", "Someone else", nullptr, nullptr, 2, 2, 90000);
+    btc_player_track("Second", "Someone else", nullptr, nullptr, 2, 2, 90000, 0);
     btc_upper_player_changed(&src.up);
     pump();
     CHECK(text(1) == "Second" && text(2) == "Someone else" && text(3).empty() && text(7) == "90000",
@@ -525,7 +525,7 @@ static int test_lost_frames(uint32_t percent, uint32_t seed)
     with_player(src);
     src.peer = &snk;
     snk.peer = &src;
-    btc_player_track("0", "Someone", "Songs", "Pop", 1, 9, 600000);
+    btc_player_track("0", "Someone", "Songs", "Pop", 1, 9, 600000, 0);
     btc_player_status(1, 0);
     btc_player_mode(2, 1, 0x0E);
     btc_player_battery(0);
@@ -539,7 +539,7 @@ static int test_lost_frames(uint32_t percent, uint32_t seed)
     size_t positions = 0;
     for (int n = 0; n < 8; n++) {
         const std::string title = "Track " + std::to_string(n);
-        btc_player_track(title.c_str(), "Someone", "Songs", "Pop", (uint32_t)n + 1u, 9, 600000);
+        btc_player_track(title.c_str(), "Someone", "Songs", "Pop", (uint32_t)n + 1u, 9, 600000, 0);
         btc_player_battery((uint8_t)(n % 2));
         btc_player_mode(2, (uint8_t)(1 + n % 3), 0x0E);
         btc_upper_player_changed(&src.up);

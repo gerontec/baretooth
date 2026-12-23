@@ -644,7 +644,7 @@ static int test_sdp_sink(void)
         CHECK(profile->seq.size() == 1 && profile->seq[0].seq[0].value == (i == 0 ? 0x110Du : 0x110Eu) &&
                   profile->seq[0].seq[1].value == want[i].profile_ver,
               "A2DP 1.3, AVRCP 1.5");
-        CHECK(features->value == want[i].features, "supported features: headphone and speaker; category 1; 2");
+        CHECK(features->value == (want[i].features | (SOFTBR_WITH_BROWSING && i == 1 ? 0x40u : 0u)), "supported features: headphone and speaker; category 1; 2");
     }
 
     /* Service search: handles. */
@@ -674,7 +674,7 @@ static int test_sdp_sink(void)
     }
     Elem one;
     CHECK(parse_elem(rec.data(), rec.size(), &one) == rec.size() && attr(one, 0x0000)->value == 0x00010004 &&
-              attr(one, 0x0311)->value == 1,
+              attr(one, 0x0311)->value == (SOFTBR_WITH_BROWSING ? 0x41u : 1u),
           "the controller's record, put together from its parts");
     r = sdp_ask(h, cid, 0x04, { 0x00, 0x01, 0x00, 0x04, 0x00, 0x10, 0x35, 0x03, 0x09, 0x00, 0x00, 0x02, 0x00, 0x40 });
     CHECK(r == Bytes({ 0x01, 0x00, 0x42, 0x00, 0x02, 0x00, 0x05 }), "a continuation state past the end: error 5");

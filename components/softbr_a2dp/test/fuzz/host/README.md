@@ -20,6 +20,8 @@ and the library has no per-link mutable statics (only one-time constant table se
   notifications, attributes, metadata continuation, keys and absolute volume.
 - `fuzz_pair` (`fuzz_pair.cpp`): `btc_lmp.cpp`, two sides that pair while PDUs between them are lost, repeated, changed and
   made up, and their users say yes or no: never a key without the yes that was asked for.
+- `fuzz_browse` (`fuzz_browse.cpp`): `btc_browse.cpp` and `btc_ertm.cpp`: a source whose library is browsed and a sink
+  that browses, over a channel in retransmission mode, frames with the right checksum and numbers or nearly so.
 - `fuzz_eir` (`fuzz_eir.cpp`): `btc_eir.h`, the name and services in a device's answer to a search.
 - `fuzz_media` (`fuzz_media.cpp`): `btc_media_rx.cpp`, `src/sink_media.c`, `src/sink_jbuf.c`, `src/sbc_dec.c` and
   `third_party/oi_sbc`. RTP, SBC payload header, fragmented frames, SBC and mSBC decoding, jitter buffer.

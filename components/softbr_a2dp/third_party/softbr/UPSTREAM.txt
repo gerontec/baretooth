@@ -57,7 +57,9 @@ The A2DP sink role (btc_upper_set_role), marked "Local change" in btc_l2cap_avdt
 - Received media packets are left out of the trace.
 New files: btc_avrcp.h/.cpp (AVRCP of both roles, controller and target; the source's target was in
 btc_l2cap_avdtp.cpp), btc_player.h/.cpp (the source's track, position and modes for it), btc_media_rx.h/.cpp
-(RTP and the SBC payload header of received media). test/host/run.sh builds btc_avrcp.cpp.
+(RTP and the SBC payload header of received media), btc_ertm.h/.cpp (L2CAP's enhanced retransmission mode, for one
+channel) and btc_browse.h/.cpp (AVRCP browsing of both roles over it; SOFTBR_WITH_BROWSING). test/host/run.sh builds
+btc_avrcp.cpp and tests btc_ertm.cpp.
 - The runtime's sink role, new file btc_host_sink.h: btc_host_sink_setup before bt_classic_init makes the host a
   sink, without the PCM ring, the media queue (now allocated apart from the runtime), the encoder and the stream
   task; the stream's configuration, its media packets, the player's events and the source's volume go to callbacks

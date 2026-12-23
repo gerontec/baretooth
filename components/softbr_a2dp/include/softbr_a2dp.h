@@ -278,6 +278,7 @@ typedef struct {
     const char *title, *artist, *album, *genre; /* UTF-8, or NULL; copied, cut at 127 bytes, the genre at 31 */
     uint32_t    track, tracks;                  /* its number and how many there are; 0: unknown */
     uint32_t    duration_ms;                    /* 0: unknown */
+    uint64_t    uid;                            /* its own in the library (softbr_a2dp_set_library); 0: none */
 } softbr_a2dp_track_t;
 /* Another track, from its start; NULL: none. The position then runs by itself while the player plays. */
 esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *track);
@@ -299,6 +300,37 @@ esp_err_t softbr_a2dp_set_player_mode(softbr_a2dp_mode_t mode, uint8_t value, ui
 
 /* The battery of this board. */
 esp_err_t softbr_a2dp_set_battery(softbr_a2dp_battery_t level);
+
+/* ---- Folders and tracks, for a device that can browse them: a car radio (AVRCP browsing) ----
+ * Needs SOFTBR_BROWSING, which is off unless asked for. */
+#define SOFTBR_A2DP_FOLDER_ROOT        ((uint64_t)0u)
+#define SOFTBR_A2DP_FOLDER_NOW_PLAYING (~(uint64_t)0u) /* not a folder: the list that is playing */
+/* A folder or a track. Texts are UTF-8, NULL or empty when there is none; 127 bytes of each are told. */
+typedef struct {
+    uint64_t    uid;         /* its own in the whole library, never 0 */
+    bool        folder;
+    bool        playable;    /* a folder that can be played as a whole; every track can */
+    const char *name;
+    const char *artist;
+    const char *album;
+    uint32_t    duration_ms; /* 0: unknown */
+} softbr_a2dp_item_t;
+/* The library as the device sees it: it goes from folder to folder, at most 8 deep, and asks for the items in each.
+ * The calls come from the host's task, which the link waits for: answer from memory within a few ms, and call no
+ * function of this library that blocks. */
+typedef struct {
+    const char *name;                                                 /* the player's; stays valid */
+    uint32_t  (*count)(void *ctx, uint64_t folder);                   /* items in a folder; 0 for a list there is not */
+    bool      (*item)(void *ctx, uint64_t folder, uint32_t index, softbr_a2dp_item_t *out); /* texts: valid until the
+                                                                       * next call */
+    bool      (*play)(void *ctx, uint64_t uid);                       /* play this one: note it and return; false: no */
+    void       *ctx;
+} softbr_a2dp_library_t;
+/* NULL: none. Before a device connects: it asks for what there is at the start. The struct is copied.
+ * ESP_ERR_TIMEOUT: a callback of the application keeps the host's task. */
+esp_err_t softbr_a2dp_set_library(const softbr_a2dp_library_t *library);
+/* After any change of the library or of the list that plays: the device then forgets what it knew. */
+esp_err_t softbr_a2dp_library_changed(void);
 uint8_t softbr_a2dp_get_volume(void);
 
 void softbr_a2dp_get_status(softbr_a2dp_status_t *out);

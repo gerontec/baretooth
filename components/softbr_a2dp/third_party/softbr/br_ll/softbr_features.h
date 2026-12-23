@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * What is built in. Everything is but the role switch and AAC, unless a switch here says otherwise: with ESP-IDF in menuconfig ("Soft-BR A2DP" >
- * "Features"; the component's CMakeLists.txt turns CONFIG_SOFTBR_... into these), with PlatformIO as
+ * What is built in. Everything is but the role switch, AAC and browsing, unless a switch here says otherwise: with
+ * ESP-IDF in menuconfig ("Soft-BR A2DP" > "Features"; the component's CMakeLists.txt turns CONFIG_SOFTBR_... into these), with PlatformIO as
  * -DSOFTBR_WITH_...=0 or 1 in build_flags. A function of the public API whose feature is off does not exist: a program
  * that calls it does not link. What each switch saves is in the component's README.
  */
@@ -59,6 +59,9 @@
 #ifndef SOFTBR_WITH_TRACK_INFO
 #define SOFTBR_WITH_TRACK_INFO SOFTBR_WITH_AVRCP /* title, position, repeat and shuffle, battery, over AVRCP */
 #endif
+#ifndef SOFTBR_WITH_BROWSING
+#define SOFTBR_WITH_BROWSING 0   /* the folders and tracks of a player, over AVRCP (softbr_a2dp_set_library); off by default */
+#endif
 #ifndef SOFTBR_WITH_SBC_INPUT
 #define SOFTBR_WITH_SBC_INPUT 1  /* softbr_a2dp_write_sbc: play stored SBC */
 #endif
@@ -102,6 +105,9 @@
 #endif
 #if SOFTBR_WITH_TRACK_INFO && !SOFTBR_WITH_AVRCP
 #error "softbr_a2dp: SOFTBR_WITH_TRACK_INFO needs SOFTBR_WITH_AVRCP"
+#endif
+#if SOFTBR_WITH_BROWSING && !SOFTBR_WITH_TRACK_INFO
+#error "softbr_a2dp: SOFTBR_WITH_BROWSING needs SOFTBR_WITH_TRACK_INFO"
 #endif
 #if SOFTBR_WITH_EIR && !SOFTBR_WITH_SCAN && !SOFTBR_WITH_INCOMING
 #error "softbr_a2dp: SOFTBR_WITH_EIR needs SOFTBR_WITH_SCAN or SOFTBR_WITH_INCOMING"

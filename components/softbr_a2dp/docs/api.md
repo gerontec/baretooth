@@ -476,6 +476,48 @@ What a car radio or a speaker with a display shows of a source. The functions ma
 | `softbr_a2dp_set_player_mode(mode, value, allowed)` | The player has this mode (equalizer, repeat, shuffle, scan), at `value`, and takes the values of `allowed` (bit n: value n). The device can then ask for another one: `SOFTBR_A2DP_EVT_PLAYER_MODE`. |
 | `softbr_a2dp_set_battery(level)` | The battery of this board: normal, low, critical, external power, full. |
 
+### Folders and tracks
+
+With `SOFTBR_BROWSING` on, a device that can browse, such as a car radio, goes through the application's library and picks what to play. The library stays in the application: the device's questions become calls to `count`, `item` and `play`, and nothing of it is copied.
+
+```c
+static uint32_t count(void *ctx, uint64_t folder)
+{
+    return folder == SOFTBR_A2DP_FOLDER_ROOT ? n_albums : folder <= n_albums ? albums[folder - 1].n_tracks : 0;
+}
+
+static bool item(void *ctx, uint64_t folder, uint32_t i, softbr_a2dp_item_t *out)
+{
+    if (folder == SOFTBR_A2DP_FOLDER_ROOT) {
+        out->uid = i + 1; /* the folder's number: count() and item() get it back */
+        out->folder = true;
+        out->name = albums[i].title;
+        return true;
+    }
+    const track_t *t = &albums[folder - 1].tracks[i];
+    out->uid = t->id; /* its own in the whole library, folders included, and never 0 */
+    out->name = t->title;
+    out->artist = t->artist;
+    out->album = albums[folder - 1].title;
+    out->duration_ms = t->ms;
+    return true;
+}
+
+static bool play(void *ctx, uint64_t uid)
+{
+    return xQueueSend(player_queue, &uid, 0) == pdTRUE; /* the player's task does the rest */
+}
+
+const softbr_a2dp_library_t library = { .name = "My player", .count = count, .item = item, .play = play };
+softbr_a2dp_set_library(&library); /* before a device connects */
+```
+
+- The calls come from the host's task, and the link waits for them: answer from memory within a few ms. Reading a file or a directory there is too slow; load the names first.
+- `softbr_a2dp_library_changed()` after any change of the library or of the list that plays. Numbers that a device still has from before are refused then, and it asks again.
+- `uid` in `softbr_a2dp_track_t` tells the device which item of the library is playing.
+- While music plays, answers go in the gaps it leaves, so that browsing does not cost sound quality: about 8 items every 0.4 s, all at once when nothing plays.
+- `SOFTBR_A2DP_FOLDER_NOW_PLAYING` is the list that is playing; `count` returns 0 for it when there is none.
+
 ## Sink (`softbr_a2dp_sink.h`)
 
 Public header: `components/softbr_a2dp/include/softbr_a2dp_sink.h`; its comments are the full reference. The library is a source, a sink or a voice device for a boot: `softbr_a2dp_sink_init` after `softbr_a2dp_init` or `softbr_voice_init` (or the other way round) returns `ESP_ERR_INVALID_STATE`. `softbr_a2dp_bonds`, `softbr_a2dp_forget`, `softbr_a2dp_forget_all` and `softbr_a2dp_diag_text` work in both source and sink roles.
@@ -518,3 +560,31 @@ Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
 | `softbr_a2dp_sink_set_output_delay(ms)` | `output_delay_ms` while running. |
 | `softbr_a2dp_sink_get_track(out)` | Title, artist, album, genre, number, duration, position, play status, modes. 440 bytes: not on a small stack. |
 | `softbr_a2dp_sink_get_status(out)` | State, format, volume, packets and losses, the buffer's average fill, the drift correction, underruns. |
+
+### Browsing the source's player
+
+With `SOFTBR_BROWSING` on, a sink with a display can show the folders and tracks of the phone's player. Not every phone lets others browse, and some do so only for a few of their music apps.
+
+| Function | Answer | |
+|---|---|---|
+| `softbr_a2dp_sink_set_browse_cb(cb, ctx)` | | Where the answers go. Called from the host's task: copy and return. The next request may be made there. |
+| `softbr_a2dp_sink_browse_open()` | `_OPENED` | Opens the player that plays, or else the first that can be browsed. |
+| `softbr_a2dp_sink_browse_list(now_playing, first, count)` | `_ITEM` each, then `_LISTED` | Items of the folder, or of the list that plays. |
+| `softbr_a2dp_sink_browse_enter(folder)`, `softbr_a2dp_sink_browse_leave()` | `_MOVED` | Into a folder of the current one, and back up. |
+| `softbr_a2dp_sink_browse_play(now_playing, uid)` | `_PLAYS` | Plays an item. |
+
+One request at a time: another one before the answer returns `ESP_ERR_INVALID_STATE`. An answer always comes: with `ESP_ERR_TIMEOUT` when the phone has said nothing for about 10 s. `SOFTBR_A2DP_BROWSE_CHANGED` comes by itself; after a change of the library (value 0), open it again.
+
+```c
+static void browse(const softbr_a2dp_browse_event_t *e, void *ctx)
+{
+    if (e->err != ESP_OK) {
+        return; /* e->err says why */
+    }
+    if (e->id == SOFTBR_A2DP_BROWSE_OPENED || e->id == SOFTBR_A2DP_BROWSE_MOVED) {
+        softbr_a2dp_sink_browse_list(false, 0, 20); /* the first 20 of e->value items */
+    } else if (e->id == SOFTBR_A2DP_BROWSE_ITEM) {
+        printf("%s %s\n", e->item->folder ? "folder" : "track ", e->item->name ? e->item->name : "");
+    }
+}
+```

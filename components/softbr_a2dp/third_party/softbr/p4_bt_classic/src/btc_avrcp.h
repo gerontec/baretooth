@@ -15,8 +15,8 @@
  * notifies it (its own buttons), and sets it.
  *
  * AVCTP single packets: a frame here has 512 bytes at most, fewer than the MTU we ask for; a peer with a smaller one
- * gets ours in AVCTP fragments. Not in it: browsing (its channel needs L2CAP's enhanced retransmission mode), several
- * players, attributes of a player's own.
+ * gets ours in AVCTP fragments. Folders and tracks are btc_browse.h's, on a channel of their own; the commands and
+ * events of browsing that go over this one are here. Not in it: several players, attributes of a player's own.
  *
  * State in btc_upper_t; answers through btc_upper_ops_t.on_avrcp_event, on_peer_volume and on_media_cmd.
  */

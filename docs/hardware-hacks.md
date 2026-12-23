@@ -643,8 +643,8 @@ Evidence tags used throughout:
 ### 45. L2CAP AVDTP NO_RESOURCES retry and ERTM rejection to Basic mode
 - **Chips**: all
 - **Origin**: upstream (`esp32-p4-c6-le-audio` v0.2.1, MIT)
-- **Problem**: Headsets can reject an AVDTP L2CAP connection request with `NO_RESOURCES (0x0004)` after `PENDING` while busy, or request Enhanced Retransmission Mode (ERTM) in L2CAP configuration, which the minimal host does not implement.
-- **What was done**: On `0x0004`, the host retries opening the AVDTP signalling channel on tick. On an incoming ERTM configuration request, it replies `Unacceptable Parameters` proposing Basic mode (`mode = 0`).
+- **Problem**: Headsets can reject an AVDTP L2CAP connection request with `NO_RESOURCES (0x0004)` after `PENDING` while busy, or request Enhanced Retransmission Mode (ERTM) in L2CAP configuration, which the host has for AVRCP's browsing channel only (`btc_ertm.cpp`).
+- **What was done**: On `0x0004`, the host retries opening the AVDTP signalling channel on tick. On an incoming ERTM configuration request for any other channel, it replies `Unacceptable Parameters` proposing Basic mode (`mode = 0`).
 - **Evidence**: **hardware measured**; a pair of headphones (upstream, 2026-11-15) returned `0x0004` while busy and connected on retry.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_l2cap_avdtp.cpp` `handle_l2cap_signaling()`
 - **Status**: in use

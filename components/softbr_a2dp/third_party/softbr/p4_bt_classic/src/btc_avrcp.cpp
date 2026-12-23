@@ -41,6 +41,8 @@ enum : uint8_t {
     PDU_REQUEST_CONTINUING     = 0x40u,
     PDU_ABORT_CONTINUING       = 0x41u,
     PDU_SET_ABSOLUTE_VOLUME    = 0x50u,
+    PDU_SET_ADDRESSED_PLAYER   = 0x60u,
+    PDU_PLAY_ITEM              = 0x74u,
 
     CAP_COMPANY_ID = 0x02u,
     CAP_EVENTS     = 0x03u,
@@ -52,6 +54,10 @@ enum : uint8_t {
     EVT_PLAYBACK_POS    = 0x05u,
     EVT_BATTERY         = 0x06u,
     EVT_MODES           = 0x08u,
+    EVT_NOW_PLAYING     = 0x09u, /* the list that plays, the players, the one in charge, the library: with browsing */
+    EVT_PLAYERS         = 0x0Au,
+    EVT_PLAYER          = 0x0Bu,
+    EVT_UIDS            = 0x0Cu,
     EVT_VOLUME_CHANGED  = 0x0Du,
 
     ERR_INVALID_COMMAND   = 0x00u,
@@ -78,12 +84,14 @@ constexpr uint16_t kFrameMax   = kHead + 1u + 8u * kAttrs + 3u * (BTC_TRACK_TEXT
 static_assert(kFrameMax <= 512u, "the track's attributes fit one frame");
 
 constexpr bool kTrackInfo = SOFTBR_WITH_TRACK_INFO != 0;
+constexpr bool kBrowsing  = SOFTBR_WITH_BROWSING != 0;
 
 constexpr uint16_t bit(uint8_t event) { return (uint16_t)(1u << event); }
 
 /* The events the controller follows: a sink the player's, a source the volume. */
 constexpr uint16_t kSinkFollows = (uint16_t)(bit(EVT_PLAYBACK_STATUS) |
-    (kTrackInfo ? bit(EVT_TRACK_CHANGED) | bit(EVT_PLAYBACK_POS) | bit(EVT_BATTERY) | bit(EVT_MODES) : 0u));
+    (kTrackInfo ? bit(EVT_TRACK_CHANGED) | bit(EVT_PLAYBACK_POS) | bit(EVT_BATTERY) | bit(EVT_MODES) : 0u) |
+    (kBrowsing ? bit(EVT_NOW_PLAYING) | bit(EVT_PLAYER) | bit(EVT_UIDS) : 0u));
 constexpr uint16_t kSourceFollows = bit(EVT_VOLUME_CHANGED);
 
 /* PASS THROUGH operation IDs of the keys, by bt_classic_media_cmd_t. */
@@ -392,6 +400,10 @@ void ct_notified(btc_upper_t *u, uint8_t label, uint8_t ctype, const uint8_t *q,
         emit(u, BTC_AVRCP_EVT_BATTERY, q[1]);
     } else if (kTrackInfo && ev == EVT_MODES) {
         ct_modes(u, &q[1], (uint32_t)(n - 1u));
+#if SOFTBR_WITH_BROWSING
+    } else if (ctype == RSP_CHANGED && (ev == EVT_NOW_PLAYING || ev == EVT_PLAYER || ev == EVT_UIDS)) {
+        btc_browse_changed(u, ev == EVT_NOW_PLAYING);
+#endif
     }
     /* A registration is good for one change. */
     if (ctype == RSP_CHANGED && (ct_follows(u) & bit(ev))) {
@@ -469,6 +481,10 @@ void ct_response(btc_upper_t *u, const uint8_t *p, uint16_t len)
                                 (follow & bit(EVT_PLAYBACK_POS) ? kAskNone : kAskStatus) |
                                 (u->ct_battery != 0xFFu ? kAskBattery : kAskNone)));
         }
+#if SOFTBR_WITH_BROWSING
+    } else if (pdu == PDU_PLAY_ITEM || pdu == PDU_SET_ADDRESSED_PLAYER) {
+        btc_browse_answer(u, pdu, n < 1u || ctype == RSP_NOT_IMPLEMENTED ? (uint8_t)ERR_INVALID_COMMAND : q[0]);
+#endif
     } else if (pdu == PDU_REGISTER_NOTIFICATION) {
         ct_notified(u, (uint8_t)(p[0] >> 4), ctype, q, n);
     } else if (kTrackInfo && pdu == PDU_GET_PLAY_STATUS && ctype == RSP_STABLE && n >= 9u) {
@@ -513,7 +529,7 @@ void ct_response(btc_upper_t *u, const uint8_t *p, uint16_t len)
 /* The player, held until player_give; a source without one has a play status only. */
 const btc_player_t *player_take(btc_upper_t *u)
 {
-    static const btc_player_t kNone = { BTC_PLAYER_AUTO, 0xFFu, {}, {}, 0u, 0u, false, kNoPosition, 0u, 0u, 0u,
+    static const btc_player_t kNone = { BTC_PLAYER_AUTO, 0xFFu, {}, {}, 0u, 0u, false, kNoPosition, 0u, 0u, 0u, 0u,
                                         {}, {}, {}, {} };
     const btc_player_t *p = kTrackInfo && u->ops.player_take ? u->ops.player_take(u->ops.ctx) : nullptr;
     return p ? p : &kNone;
@@ -558,6 +574,11 @@ uint16_t tg_events(const btc_upper_t *u, const btc_player_t *p)
                               bit(EVT_PLAYBACK_POS) | (p->battery != 0xFFu ? bit(EVT_BATTERY) : 0u) |
                               (modes_of(p, r) > 1u ? bit(EVT_MODES) : 0u));
         }
+#if SOFTBR_WITH_BROWSING
+        if (btc_browse_served(u)) {
+            mask = (uint16_t)(mask | bit(EVT_NOW_PLAYING) | bit(EVT_PLAYERS) | bit(EVT_PLAYER) | bit(EVT_UIDS));
+        }
+#endif
     }
     return mask;
 }
@@ -573,8 +594,23 @@ bool tg_notify(btc_upper_t *u, const btc_player_t *p, uint8_t ev, uint8_t ctype)
         break;
     case EVT_TRACK_CHANGED: /* all zeros: a track, without a UID, as there is no browsing; all ones: none */
         memset(&r[1], p->has_track ? 0x00 : 0xFF, 8u);
+        if (kBrowsing && p->has_track) {
+            wr32(&r[1], (uint32_t)(p->uid >> 32));
+            wr32(&r[5], (uint32_t)p->uid);
+        }
         n = 9u;
         break;
+#if SOFTBR_WITH_BROWSING
+    case EVT_PLAYER: /* ours is number 1 */
+        wr16(&r[1], 1u);
+        wr16(&r[3], u->ops.library ? u->ops.library->serial : 0u);
+        n = 5u;
+        break;
+    case EVT_UIDS:
+        wr16(&r[1], u->ops.library ? u->ops.library->serial : 0u);
+        n = 3u;
+        break;
+#endif
     case EVT_PLAYBACK_POS:
         wr32(&r[1], p->position_ms);
         n = 5u;
@@ -628,6 +664,12 @@ void tg_poll(btc_upper_t *u, const btc_player_t *p)
         (t.told_ms == kNoPosition || p->position_ms - t.told_ms >= t.interval_s * 1000u)) {
         due = (uint16_t)(due | bit(EVT_PLAYBACK_POS)); /* also when it went back: the difference wraps */
     }
+#if SOFTBR_WITH_BROWSING
+    if (u->ops.library && u->ops.library->serial != t.library_serial) {
+        t.library_serial = u->ops.library->serial;
+        due = (uint16_t)(due | bit(EVT_UIDS) | bit(EVT_NOW_PLAYING));
+    }
+#endif
     t.status       = status;
     t.track_serial = p->track_serial;
     t.jump_serial  = p->jump_serial;
@@ -935,6 +977,20 @@ void tg_command(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
             return;
         }
         break;
+#if SOFTBR_WITH_BROWSING
+    case PDU_SET_ADDRESSED_PLAYER:
+    case PDU_PLAY_ITEM:
+        if (player) {
+            const uint8_t st = btc_browse_command(u, pdu, q, n);
+            if (st == BTC_BROWSE_OK) {
+                send_vendor(u, label, true, RSP_ACCEPTED, pdu, &st, 1u);
+            } else {
+                reject(u, label, pdu, st);
+            }
+            return;
+        }
+        break;
+#endif
     default: /* our answers never come in parts: also RequestContinuingResponse and its Abort */
         break;
     }
@@ -955,6 +1011,9 @@ void btc_avrcp_opened(btc_upper_t *u)
     memset(u->ct_label, 0xFF, sizeof(u->ct_label));
     memset(&u->tg, 0, sizeof(u->tg));
     u->tg.told_ms = kNoPosition;
+#if SOFTBR_WITH_BROWSING
+    u->tg.library_serial = u->ops.library ? u->ops.library->serial : (uint16_t)0u;
+#endif
     ct_ask(u, kAskCaps);
 }
 
@@ -1065,3 +1124,27 @@ extern "C" bool btc_upper_avrcp_battery(btc_upper_t *u, uint8_t level)
     u->ct_battery = level;
     return ct_ask(u, kAskBattery);
 }
+
+#if SOFTBR_WITH_BROWSING
+bool btc_avrcp_address_player(btc_upper_t *u, uint16_t player)
+{
+    const uint8_t p[2] = { (uint8_t)(player >> 8), (uint8_t)player };
+    return send_vendor(u, next_label(u), false, CTYPE_CONTROL, PDU_SET_ADDRESSED_PLAYER, p, sizeof(p));
+}
+
+bool btc_avrcp_play_item(btc_upper_t *u, uint8_t scope, uint64_t uid, uint16_t counter)
+{
+    uint8_t p[11] = { scope };
+    wr32(&p[1], (uint32_t)(uid >> 32));
+    wr32(&p[5], (uint32_t)uid);
+    wr16(&p[9], counter);
+    return send_vendor(u, next_label(u), false, CTYPE_CONTROL, PDU_PLAY_ITEM, p, sizeof(p));
+}
+
+uint8_t btc_avrcp_play_status(btc_upper_t *u)
+{
+    const uint8_t s = play_status(u, player_take(u));
+    player_give(u);
+    return s;
+}
+#endif

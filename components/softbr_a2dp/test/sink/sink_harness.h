@@ -45,7 +45,7 @@ struct Host {
     sbc_params_t ready_sbc{};
     uint16_t     media_mtu = 0;
     bool         streaming = false;
-    uint32_t     lose_percent = 0, lose_seed = 0; /* so many AVCTP frames find the link's queue full */
+    uint32_t     lose_percent = 0, lose_seed = 0; /* so many AVCTP frames find the queue full */
     bool         avrcp = false;
     int          avrcp_ups = 0, avrcp_downs = 0;
     std::vector<int> cmds;
@@ -159,7 +159,7 @@ inline bool cb_send(void *ctx, const uint8_t *sdu, uint16_t len)
     if (h->lose_percent != 0) {
         const uint16_t cid = (uint16_t)(sdu[2] | (sdu[3] << 8));
         for (const btc_l2cap_chan_t &c : h->up.chans) {
-            if (c.role == BTC_CHAN_ROLE_AVCTP && c.remote_cid == cid) {
+            if ((c.role == BTC_CHAN_ROLE_AVCTP || c.role == BTC_CHAN_ROLE_BROWSE) && c.remote_cid == cid) {
                 h->lose_seed = h->lose_seed * 1103515245u + 12345u;
                 if ((h->lose_seed >> 16) % 100u < h->lose_percent) {
                     return false;

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-or-later AND MIT */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
  * How much sound quality the link can carry: the SBC bitpool, and how many frames go into one media packet.
  *
@@ -283,6 +284,13 @@ static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint
         r->up_windows = 0u;
     }
     return r->bitpool;
+}
+
+/* Local change: the end of a window in which the link also carried something else (browsing, which takes what the
+ * stream leaves): how busy it was says nothing about the stream. Only packets lost in it count. */
+static inline uint8_t btc_rate_end_shared_window(btc_rate_t *r, uint32_t lost)
+{
+    return lost > 0u ? btc_rate_end_window(r, 0u, lost) : r->bitpool;
 }
 
 #ifdef __cplusplus

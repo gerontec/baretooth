@@ -75,6 +75,10 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_set_player_mode),
     F(softbr_a2dp_set_battery),
 #endif
+#if CONFIG_SOFTBR_BROWSING
+    F(softbr_a2dp_set_library),
+    F(softbr_a2dp_library_changed),
+#endif
 #endif
 #if APP_SINK && CONFIG_SOFTBR_A2DP_SINK
     F(softbr_a2dp_sink_init),
@@ -100,6 +104,14 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_sink_get_track),
     F(softbr_a2dp_sink_set_player_mode),
     F(softbr_a2dp_sink_set_battery),
+#endif
+#if CONFIG_SOFTBR_BROWSING
+    F(softbr_a2dp_sink_set_browse_cb),
+    F(softbr_a2dp_sink_browse_open),
+    F(softbr_a2dp_sink_browse_list),
+    F(softbr_a2dp_sink_browse_enter),
+    F(softbr_a2dp_sink_browse_leave),
+    F(softbr_a2dp_sink_browse_play),
 #endif
 #endif
 #if APP_VOICE && CONFIG_SOFTBR_VOICE

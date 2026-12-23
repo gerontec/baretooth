@@ -88,7 +88,7 @@ template <size_t N> void put(char (&dst)[N], const char *src)
 } /* namespace */
 
 extern "C" esp_err_t btc_player_track(const char *title, const char *artist, const char *album, const char *genre,
-                                      uint32_t track, uint32_t tracks, uint32_t duration_ms)
+                                      uint32_t track, uint32_t tracks, uint32_t duration_ms, uint64_t uid)
 {
     return change([=](btc_player_t &p) {
         put(p.title, title);
@@ -98,6 +98,7 @@ extern "C" esp_err_t btc_player_track(const char *title, const char *artist, con
         p.track       = track;
         p.tracks      = tracks;
         p.duration_ms = duration_ms;
+        p.uid         = uid;
         p.position_ms = 0u;
         p.has_track   = true;
         p.track_serial++;
@@ -110,6 +111,7 @@ extern "C" esp_err_t btc_player_no_track(void)
         if (p.has_track) {
             p.title[0] = p.artist[0] = p.album[0] = p.genre[0] = '\0';
             p.track = p.tracks = p.duration_ms = 0u;
+            p.uid         = 0u;
             p.position_ms = 0xFFFFFFFFu;
             p.has_track   = false;
             p.track_serial++;
