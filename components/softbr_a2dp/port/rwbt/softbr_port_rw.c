@@ -24,6 +24,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "softbr_port.h"
+#include "softbr_features.h"
 
 static const char *TAG = "softbr_rw";
 
@@ -245,6 +246,7 @@ esp_err_t softbr_port_start(void)
     return ESP_OK;
 }
 
+#if SOFTBR_WITH_INCOMING
 /* The peripheral role's counters (engine and radio), for a log; read without a lock, a diagnostic. */
 size_t br_c3_peripheral_text(char *out, size_t size)
 {
@@ -296,6 +298,7 @@ size_t br_c3_peripheral_text(char *out, size_t size)
     }
     return len + br_c3_radio_reply_text(out + len, size - len);
 }
+#endif
 
 void softbr_port_set_fast_pick(bool on)
 {

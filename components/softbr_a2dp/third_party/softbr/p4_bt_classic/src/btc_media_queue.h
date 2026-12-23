@@ -16,6 +16,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "softbr_features.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

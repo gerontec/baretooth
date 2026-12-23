@@ -54,10 +54,8 @@
       "-Icomponents/softbr_a2dp/third_party/oi_sbc/shim",
       "-Icomponents/softbr_a2dp/third_party/oi_sbc/include",
       "-DBTC_SINGLE_CHIP=1",
-      "-DBTC_EVT_STACK=12288",
-      "-DBTC_SBC_STACK=12288",
       "-DSBC_ENC_FIXED=1",
-      "-DBTC_SINK=1",
+      "-DSOFTBR_WITH_ROLE_SWITCH=0",
       "-DBTC_CENTRAL_RX_BY_LAP=1",
       "-DBTC_PERIPHERAL_RX_BY_LAP=1",
       "-DBTC_RX_HOLDS_NEXT_SLOT=1"

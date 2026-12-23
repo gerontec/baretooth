@@ -2,21 +2,279 @@
 # Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
 menu "Soft-BR A2DP"
 
-    config SOFTBR_A2DP_SINK
-        bool "A2DP sink (softbr_a2dp_sink.h)"
-        default y
-        help
-            Lets the board be a speaker: a phone, a computer or another board streams to it. Turn it off in a
-            source-only application to leave out the sink's side of the Classic host (about 5 KB of flash). The
-            rest of the sink only takes flash and RAM in an application that calls softbr_a2dp_sink_init.
+    menu "Features"
 
-    config SOFTBR_VOICE
-        bool "Voice: HFP and HSP, SCO and eSCO (softbr_voice.h)"
-        default y
-        help
-            Lets the board be a hands-free unit or headset, or an audio gateway, with CVSD and mSBC voice. Turn it
-            off to leave its sources out of the build; it only takes flash and RAM in an application that calls
-            softbr_voice_init.
+        comment "Turn on at least one of the source, the sink and voice"
+            depends on !SOFTBR_A2DP_SOURCE && !SOFTBR_A2DP_SINK && !SOFTBR_VOICE
+
+        config SOFTBR_A2DP_SOURCE
+            bool "A2DP source: play to headphones and speakers (softbr_a2dp.h)"
+            default y
+            help
+                What each option here saves is in the component's README. The functions of an option that is off do not
+                exist: an application that calls one does not link.
+
+        config SOFTBR_A2DP_SINK
+            bool "A2DP sink: be a speaker (softbr_a2dp_sink.h)"
+            default y
+            help
+                A phone, a computer or another board streams to this one.
+
+        config SOFTBR_VOICE
+            bool "Voice: calls with HFP and HSP, SCO and eSCO (softbr_voice.h)"
+            default y
+            help
+                The board is a hands-free unit or headset, or an audio gateway (a phone's part).
+
+        config SOFTBR_VOICE_HANDS_FREE
+            bool "Voice: the hands-free unit and headset"
+            default y
+            depends on SOFTBR_VOICE
+            help
+                SOFTBR_VOICE_HF. Voice needs this side, the gateway or both.
+
+        config SOFTBR_VOICE_GATEWAY
+            bool "Voice: the audio gateway"
+            default y
+            depends on SOFTBR_VOICE
+            help
+                SOFTBR_VOICE_AG, the phone's part, for a headset to connect to; softbr_voice_ring and softbr_voice_dial.
+
+        config SOFTBR_VOICE_MSBC
+            bool "Voice: wideband speech (mSBC)"
+            default y
+            depends on SOFTBR_VOICE
+            help
+                Off: every call uses CVSD at 8 kHz, which all devices have. Also saves most of the voice codec's RAM and
+                a good part of its CPU time.
+
+        config SOFTBR_INCOMING
+            bool "Be found and connected to (the peripheral role)"
+            default y
+            help
+                Off: the board only connects out (softbr_a2dp_connect and its like), and the ..._set_scan functions do
+                not exist. Headphones that connect back by themselves when switched on, and phones that look for a
+                speaker, then do not get through.
+
+        config SOFTBR_ROLE_SWITCH
+            bool "Role switch"
+            default n
+            depends on SOFTBR_INCOMING
+            help
+                Lets a device that connected to the board, or that the board connected to, swap the central and the
+                peripheral role with it. Off by default: it has not run with devices of other makes (docs/peripheral-
+                role.md).
+
+        config SOFTBR_SCAN
+            bool "Search for devices"
+            default y
+            help
+                softbr_a2dp_scan and softbr_a2dp_connect_nearest. Off: connect by address or to the device used last.
+
+        config SOFTBR_BONDS
+            bool "Keep pairings in flash"
+            default y
+            help
+                Off: a pairing lasts until the restart, and nothing is written to NVS by this library.
+
+        config SOFTBR_PIN
+            bool "Pairing with a PIN"
+            default y
+            help
+                For devices from before Bluetooth 2.1 (2007). Newer ones use Secure Simple Pairing, which stays.
+
+        config SOFTBR_HOP_MAP
+            bool "Avoid busy channels (adaptive frequency hopping)"
+            default y
+            help
+                Measures which channels fail, a Wi-Fi network's for the most part, and leaves them out. Off: every link
+                uses all 79 channels.
+
+        config SOFTBR_AVRCP
+            bool "Remote control (AVRCP)"
+            default y
+            help
+                Play, pause and the other buttons, the volume shared with the other side and, as a sink, title and
+                artist. Off: the volume functions only change the level on this board.
+
+        config SOFTBR_SBC_INPUT
+            bool "Play stored SBC (softbr_a2dp_write_sbc)"
+            default y
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                For applications that play audio encoded beforehand.
+
+        config SOFTBR_32K
+            bool "Streams at 32 kHz (softbr_a2dp_set_sample_rate)"
+            default y
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                With the low-pass filter that goes with it. Off: always 44.1 kHz.
+
+        config SOFTBR_I2S
+            bool "I2S output of the sink and of voice"
+            default y
+            depends on SOFTBR_A2DP_SINK || SOFTBR_VOICE
+            help
+                Off: the received sound goes to the application's callback only.
+
+        config SOFTBR_USB_PCM
+            bool "USB output of the sink and of voice"
+            default y
+            depends on SOFTBR_A2DP_SINK || SOFTBR_VOICE
+            help
+                The received sound over the USB serial port, for tools/sink_capture.py to record on a computer. A
+                product does not need it.
+
+        config SOFTBR_DIAG
+            bool "Diagnosis (softbr_a2dp_diag_text)"
+            default y
+            help
+                The radio's counters and the last protocol messages as text. A report of a problem needs it; a product
+                that is finished does not.
+
+    endmenu
+
+    menu "Memory"
+
+        choice SOFTBR_MEMORY
+            prompt "Buffers and stacks"
+            default SOFTBR_MEMORY_STANDARD
+            help
+                What the sizes trade is with each of them under "Custom" and in the component's README. The line "stack
+                never used" of softbr_a2dp_diag_text shows what the tasks need in your application.
+
+            config SOFTBR_MEMORY_STANDARD
+                bool "Standard: the sizes the library is tested with"
+            config SOFTBR_MEMORY_LOW
+                bool "Low: smaller buffers and stacks"
+            config SOFTBR_MEMORY_CUSTOM
+                bool "Custom: set each one"
+        endchoice
+
+        if SOFTBR_MEMORY_CUSTOM
+
+        config SOFTBR_MEM_BTC_PCM_RING_FRAMES
+            int "Source: sound between softbr_a2dp_write and the encoder, in stereo frames"
+            range 3229 32768
+            default 8192
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                4 bytes each. A smaller ring lets the application be away for a shorter time between two writes: 8192
+                are 186 ms at 44.1 kHz, 3328 are 75 ms. 50 ms are kept filled.
+
+        config SOFTBR_MEM_BTC_MEDIA_QUEUE_DEPTH
+            int "Source: encoded packets waiting for the link"
+            range 8 64
+            default 32
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                516 bytes each. A smaller queue covers a shorter silence of the headphones (a turned head, a hand over
+                the antenna) before sound is lost: 32 packets hold at least 279 ms, 12 at least 105 ms.
+
+        config SOFTBR_MEM_BTC_RX_QUEUE_DEPTH
+            int "Packets from the radio waiting for the host"
+            range 8 64
+            default 24
+            help
+                680 bytes each. A source gets signalling only: 8 are enough. A sink's sound comes through it: with
+                fewer than 16, packets can be lost while the host is busy.
+
+        config SOFTBR_MEM_BTC_MAX_SCAN_DEVICES
+            int "Devices one search keeps"
+            range 1 64
+            default 24
+            depends on SOFTBR_SCAN
+            help
+                About 90 bytes each. Devices found after the list is full are left out.
+
+        config SOFTBR_MEM_BTC_LMP_TRACE
+            int "Link messages kept for softbr_a2dp_diag_text"
+            range 1 256
+            default 64
+            depends on SOFTBR_DIAG
+            help
+                Fewer show less of what went wrong before.
+
+        config SOFTBR_MEM_BTC_UPPER_TRACE
+            int "L2CAP messages kept for softbr_a2dp_diag_text"
+            range 1 256
+            default 64
+            depends on SOFTBR_DIAG
+            help
+                Fewer show less of what went wrong before.
+
+        config SOFTBR_MEM_SOFTBR_C3_EVT_Q_LEN
+            int "ESP32-C3/S3: radio events waiting for the engine"
+            range 8 64
+            default 16
+            depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+            help
+                276 bytes each. Two TX/RX pairs have at most 4 in flight.
+
+        config SOFTBR_MEM_BTC_EVT_STACK
+            int "Stack of the host task, bytes"
+            range 5120 32768
+            default 12288
+            help
+                It also runs the application's SBC callback of a sink.
+
+        config SOFTBR_MEM_BTC_SBC_STACK
+            int "Source: stack of the encoder task, bytes"
+            range 5120 32768
+            default 12288
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                Resamples, encodes and queues the sound.
+
+        config SOFTBR_MEM_SOFTBR_RW_ENG_STACK
+            int "ESP32-C3/S3: stack of the engine task, bytes"
+            range 4096 32768
+            default 6144
+            depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+            help
+                Runs the link layer.
+
+        config SOFTBR_MEM_SOFTBR_A2DP_EVT_STACK
+            int "Stack of the event task, bytes"
+            range 2048 32768
+            default 3072
+            help
+                Runs the application's event callback: more if that needs more.
+
+        config SOFTBR_MEM_SBR_STORE_STACK
+            int "Stack of the task that writes pairings to flash, bytes"
+            range 2048 32768
+            default 3072
+            depends on SOFTBR_BONDS
+            help
+                It only writes.
+
+        config SOFTBR_MEM_SOFTBR_A2DP_SINK_OUT_STACK
+            int "Sink: stack of the output task, bytes"
+            range 3072 32768
+            default 4096
+            depends on SOFTBR_A2DP_SINK
+            help
+                Runs the application's sound callback: more if that needs more.
+
+        config SOFTBR_MEM_SOFTBR_VOICE_STACK
+            int "Voice: stack of the audio task, bytes"
+            range 4096 32768
+            default 6144
+            depends on SOFTBR_VOICE
+            help
+                Runs the codec and the application's microphone and speaker callbacks.
+
+        config SOFTBR_MEM_CONST_TABLES
+            bool "Keep the cipher and checksum tables in flash"
+            default n
+            help
+                Saves 5.9 KB of RAM and takes as much flash. The radio's preparation of a packet then depends on the
+                flash cache.
+
+        endif
+    endmenu
 
     config ESP_DEFAULT_TASK_PRIO
         int "Priority of Soft-BR's host TX task (br_host)"

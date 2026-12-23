@@ -15,6 +15,7 @@
 
 #include "bt_classic.h"
 #include "sbc_enc.h"
+#include "softbr_features.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -199,7 +200,10 @@ typedef struct {
 #define BTC_UPPER_AUDIO_RETRIES     4u
 
 /* One L2CAP frame of the link, kept for a diagnosis (btc_upper_trace_read). */
-#ifndef BTC_UPPER_TRACE
+#if !SOFTBR_WITH_DIAG
+#undef BTC_UPPER_TRACE
+#define BTC_UPPER_TRACE 1u /* Local change: none kept */
+#elif !defined(BTC_UPPER_TRACE)
 #define BTC_UPPER_TRACE 64u
 #endif
 typedef struct {

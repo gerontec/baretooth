@@ -35,6 +35,7 @@
 #include "cis_c6.h"
 #if CONFIG_CYBERDECK_WIFI_TAP
 #include "wifi_tap.h"
+#include "softbr_features.h"
 #endif
 
 static const char *TAG = "br_c6";
@@ -1366,7 +1367,9 @@ static const br_platform_ops_t k_br_ops = {
 	.schedule_tx     = br_c6_schedule_tx,
 	.schedule_rx     = br_c6_schedule_rx,
 	.schedule_tx_rx  = br_c6_schedule_tx_rx,
+#if SOFTBR_WITH_INCOMING
 	.schedule_rx_reply = br_c6_schedule_rx_reply, /* Local change: peripheral role */
+#endif
 	.cancel_all      = br_c6_cancel_all,
 	.radio_caps      = br_c6_radio_caps,
 	.set_gauss_bt05  = br_c6_set_gauss_bt05,
@@ -1833,6 +1836,7 @@ void br_c6_deinit(void)
 	br_c6_live_mark(false);
 }
 
+#if SOFTBR_WITH_INCOMING
 /* Local change: see br_c6.h. */
 /* Local change: read without a lock, a diagnostic. */
 size_t br_c6_peripheral_text(char *out, size_t size)
@@ -1907,6 +1911,7 @@ size_t br_c6_peripheral_text(char *out, size_t size)
 #endif
 	return len;
 }
+#endif
 
 void br_c6_get_page_progress(br_page_progress_t *out)
 {

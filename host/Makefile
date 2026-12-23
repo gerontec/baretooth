@@ -11,7 +11,7 @@ BR_TESTS := test_air_hop test_crypto test_engine test_fast_paths
 VA      := ../components/softbr_a2dp
 OI      := $(VA)/third_party/oi_sbc
 BTC     := $(VA)/third_party/softbr/p4_bt_classic
-VA_INC  := -DSBC_ENC_FIXED=1 -I$(VA)/src -I$(BTC)/src -I$(BTC)/include -I$(OI)/shim -I$(OI)/include
+VA_INC  := -DSBC_ENC_FIXED=1 -I$(VA)/src -I$(BR) -I$(BTC)/src -I$(BTC)/include -I$(OI)/shim -I$(OI)/include
 VA_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror $(SAN) $(VA_INC)
 VA_SRC  := $(VA)/src/voice_audio.c $(VA)/src/voice_codec.c $(VA)/src/sbc_dec.c $(BTC)/src/sbc_enc.c
 OI_SRC  := $(wildcard $(OI)/srce/*.c)

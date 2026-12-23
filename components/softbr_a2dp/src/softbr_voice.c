@@ -33,16 +33,21 @@
 #include "freertos/task.h"
 #include "sbr_store.h"
 #include "sink_usbpcm.h"
+#include "softbr_features.h"
 #include "softbr_internal.h"
 #include "softbr_port.h"
 #include "voice_audio.h"
 #include "voice_link.h"
 
+#if SOFTBR_WITH_VOICE /* the whole file: softbr_features.h */
+
 static const char *TAG = "softbr_voice";
 
 #define RXQ          16u   /* packets waiting for the audio task: 60 ms */
 #define AUDIO_PRIO   12    /* above the host's event task (10), below the radio */
-#define AUDIO_STACK  6144
+#ifndef SOFTBR_VOICE_STACK
+#define SOFTBR_VOICE_STACK 6144 /* the audio task: the codec and the callbacks of the application */
+#endif
 #define PRIME_PKTS   2u    /* sent when the link starts, so that the controller's queue is never empty */
 #define BACKLOG_MAX  6u    /* more waiting (22.5 ms) and the task is behind: the oldest are dropped */
 #define BUSY_MAX_US  10000 /* the longest the task works without blocking: then it sleeps a tick */
@@ -103,6 +108,27 @@ typedef struct {
 } voice_t;
 
 static voice_t *s_v;
+
+/* What is in use; constant for what is not built in (softbr_features.h), so that its code is dropped */
+static inline __attribute__((always_inline)) bool wide_band(const softbr_voice_config_t *c)
+{
+    return SOFTBR_WITH_MSBC != 0 && c->wide_band;
+}
+
+static inline __attribute__((always_inline)) bool is_ag(const softbr_voice_config_t *c)
+{
+    return SOFTBR_WITH_HANDS_FREE == 0 || (SOFTBR_WITH_GATEWAY != 0 && c->side == SOFTBR_VOICE_AG);
+}
+
+static inline __attribute__((always_inline)) bool wants_i2s(const softbr_voice_config_t *c)
+{
+    return SOFTBR_WITH_I2S != 0 && (c->outputs & SOFTBR_VOICE_OUT_I2S);
+}
+
+static inline __attribute__((always_inline)) bool wants_usb(const softbr_voice_config_t *c)
+{
+    return SOFTBR_WITH_USB_PCM != 0 && (c->outputs & SOFTBR_VOICE_OUT_USB);
+}
 
 static portMUX_TYPE s_cb_mux = portMUX_INITIALIZER_UNLOCKED;
 static struct {
@@ -293,7 +319,7 @@ static bool h_sync_request(void *ctx, const btc_lmp_sync_t *p)
 {
     voice_t *v = ctx;
     /* transparent data is mSBC; we take it only when we offer it */
-    if (p->air_mode == 3u && !v->cfg.wide_band) {
+    if (p->air_mode == 3u && !wide_band(&v->cfg)) {
         return false;
     }
     return p->air_mode == 2u || p->air_mode == 3u;
@@ -420,7 +446,7 @@ static void h_sco(void *ctx, const uint8_t *p, uint8_t len, uint8_t status)
 
 static void i2s_rate(voice_t *v, uint32_t rate)
 {
-    if (!v->i2s) {
+    if (SOFTBR_WITH_I2S == 0 || !v->i2s) {
         return;
     }
     if (v->i2s_on) {
@@ -453,7 +479,7 @@ static void output(voice_t *v, const int16_t *pcm, size_t n, uint32_t rate, bool
         }
     }
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
-    if ((v->cfg.outputs & SOFTBR_VOICE_OUT_USB) && v->usb_block) {
+    if (wants_usb(&v->cfg) && v->usb_block) {
         int16_t *const blk = (int16_t *)&v->usb_block[SINK_USBPCM_HEADER];
         if (rate != v->usb_rate || gap) {
             v->usb_fill = 0u; /* a new stream: the part block before it is dropped */
@@ -479,7 +505,7 @@ static void output(voice_t *v, const int16_t *pcm, size_t n, uint32_t rate, bool
 #else
     (void)gap;
 #endif
-    if (v->i2s_on) {
+    if (SOFTBR_WITH_I2S != 0 && v->i2s_on) {
         size_t done = 0;
         (void)i2s_channel_write(v->i2s, pcm, n * sizeof(int16_t), &done, 0);
     }
@@ -593,7 +619,7 @@ static void audio_task(void *arg)
 static esp_err_t outputs_setup(voice_t *v)
 {
 #if SOC_USB_SERIAL_JTAG_SUPPORTED
-    if (v->cfg.outputs & SOFTBR_VOICE_OUT_USB) {
+    if (wants_usb(&v->cfg)) {
         v->usb_block = calloc(1, USB_BLOCK);
         if (!v->usb_block) {
             return ESP_ERR_NO_MEM;
@@ -610,7 +636,7 @@ static esp_err_t outputs_setup(voice_t *v)
         }
     }
 #endif
-    if (v->cfg.outputs & SOFTBR_VOICE_OUT_I2S) {
+    if (wants_i2s(&v->cfg)) {
         if (v->cfg.i2s.bclk < 0 || v->cfg.i2s.ws < 0 || v->cfg.i2s.dout < 0) {
             return ESP_ERR_INVALID_ARG;
         }
@@ -650,6 +676,12 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     if (!cfg) {
         cfg = &def;
     }
+    if ((cfg->side == SOFTBR_VOICE_AG) != is_ag(cfg) ||
+        ((cfg->outputs & SOFTBR_VOICE_OUT_I2S) && !SOFTBR_WITH_I2S) ||
+        ((cfg->outputs & SOFTBR_VOICE_OUT_USB) && !SOFTBR_WITH_USB_PCM)) {
+        ESP_LOGE(TAG, "a side or an output that is not built in (softbr_features.h)");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     bool bonds = false;
     esp_err_t err = softbr_lower_start(cfg->store_bonds, &bonds);
     if (err != ESP_OK) {
@@ -683,9 +715,9 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         .audio = op_audio,
         .event = op_event,
     };
-    const bool ag = cfg->side == SOFTBR_VOICE_AG;
+    const bool ag = is_ag(cfg);
     voice_link_init(&v->vl, ag ? VOICE_SIDE_AG : VOICE_SIDE_HF, &lo);
-    voice_link_set_codecs(&v->vl, (uint8_t)((1u << HFP_CODEC_CVSD) | (cfg->wide_band ? (1u << HFP_CODEC_MSBC) : 0u)));
+    voice_link_set_codecs(&v->vl, (uint8_t)((1u << HFP_CODEC_CVSD) | (wide_band(cfg) ? (1u << HFP_CODEC_MSBC) : 0u)));
     voice_link_set_hsp_only(&v->vl, cfg->hsp_only);
     uint8_t recs = ag ? BTC_VOICE_REC_HSP_AG : BTC_VOICE_REC_HSP_HS;
     if (!cfg->hsp_only) {
@@ -710,13 +742,13 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     }
     softbr_role = SOFTBR_ROLE_VOICE;
     s_v = v;
-    if (xTaskCreate(audio_task, "softbr_voice", AUDIO_STACK, v, AUDIO_PRIO, &v->audio_task) != pdPASS) {
+    if (xTaskCreate(audio_task, "softbr_voice", SOFTBR_VOICE_STACK, v, AUDIO_PRIO, &v->audio_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
     bc.device_name = cfg->device_name ? cfg->device_name : "softbr-voice";
     bc.legacy_pin = cfg->legacy_pin ? cfg->legacy_pin : "0000";
-    if (bonds) {
+    if (SOFTBR_WITH_BONDS != 0 && bonds) {
         bc.kv = sbr_store_kv();
     }
     err = bt_classic_init(&bc);
@@ -733,6 +765,7 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     ESP_LOGI(TAG, "up: %s%s, port %s, address %02X:%02X:%02X:%02X:%02X:%02X", ag ? "Audio Gateway" :
              "Hands-Free/Headset", cfg->hsp_only ? " (HSP only)" : "", softbr_port_name(), a[5], a[4], a[3], a[2], a[1],
              a[0]);
+    softbr_role_up = true;
     return ESP_OK;
 }
 
@@ -760,6 +793,7 @@ void softbr_voice_set_speaker_cb(softbr_voice_speaker_cb_t cb, void *ctx)
     portEXIT_CRITICAL(&s_cb_mux);
 }
 
+#if SOFTBR_WITH_INCOMING
 esp_err_t softbr_voice_set_scan(bool discoverable, bool connectable)
 {
     voice_t *v = s_v;
@@ -768,10 +802,11 @@ esp_err_t softbr_voice_set_scan(bool discoverable, bool connectable)
     }
     uint32_t cod = v->cfg.class_of_device;
     if (cod == 0u) {
-        cod = v->cfg.side == SOFTBR_VOICE_AG ? 0x5A020Cu : 0x200404u;
+        cod = is_ag(&v->cfg) ? 0x5A020Cu : 0x200404u;
     }
     return bt_classic_set_scan(discoverable, connectable, cod);
 }
+#endif
 
 esp_err_t softbr_voice_connect_addr(const uint8_t addr[6])
 {
@@ -810,10 +845,11 @@ esp_err_t softbr_voice_audio(bool on)
     return request(on ? REQ_AUDIO_ON : REQ_AUDIO_OFF);
 }
 
+#if SOFTBR_WITH_GATEWAY
 esp_err_t softbr_voice_ring(const char *number)
 {
     voice_t *v = s_v;
-    if (!v || v->cfg.side != SOFTBR_VOICE_AG) {
+    if (!v || !is_ag(&v->cfg)) {
         return ESP_ERR_INVALID_STATE;
     }
     snprintf(v->number, sizeof(v->number), "%s", number ? number : "");
@@ -822,11 +858,12 @@ esp_err_t softbr_voice_ring(const char *number)
 
 esp_err_t softbr_voice_dial(void)
 {
-    if (!s_v || s_v->cfg.side != SOFTBR_VOICE_AG) {
+    if (!s_v || !is_ag(&s_v->cfg)) {
         return ESP_ERR_INVALID_STATE;
     }
     return request(REQ_DIAL);
 }
+#endif
 
 esp_err_t softbr_voice_answer(void)
 {
@@ -911,6 +948,7 @@ void softbr_voice_get_status(softbr_voice_status_t *out)
     out->test.acl_second = d.test_acl_second != 0u;
 }
 
+#if SOFTBR_WITH_DIAG
 esp_err_t softbr_voice_set_test(const softbr_voice_test_t *t)
 {
     if (!s_v) {
@@ -929,3 +967,6 @@ esp_err_t softbr_voice_set_test(const softbr_voice_test_t *t)
     btc_host_voice_set_test(&b);
     return ESP_OK;
 }
+#endif
+
+#endif /* SOFTBR_WITH_VOICE */

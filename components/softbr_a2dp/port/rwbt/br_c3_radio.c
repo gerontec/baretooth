@@ -843,7 +843,11 @@ static volatile bool s_sp_on;
 static void sp_frm(uint8_t slot_id, uint32_t gen, uint8_t irq_type);
 #endif
 
-/* peripheral role (schedule_rx_reply), below */
+#if (defined(SOFTBR_C3_PROBE) || defined(SOFTBR_C3_SPROBE)) && !SOFTBR_WITH_INCOMING
+#error "the bench probes need the peripheral role (SOFTBR_WITH_INCOMING)"
+#endif
+/* peripheral role (schedule_rx_reply), below; nothing without it (SOFTBR_WITH_INCOMING 0) */
+#define SL_REPLY(sl) (SOFTBR_WITH_INCOMING != 0 && (sl)->reply)
 static void rep_rx_irq(c3_slot_t *sl);
 static void rep_rx_end(c3_slot_t *sl, uint8_t irq_type);
 static void rep_tx_end(uint8_t irq_type);
@@ -852,6 +856,7 @@ static void rep_init(void);
 static void rep_reaped(c3_slot_t *sl);
 static void rep_tx_reaped(void);
 static void rep_remark(void);
+static bool rep_cancel(uint8_t slot_id);
 #define C3_REPLY_SLOT 6u /* the TX slot of pair 3 (CS 6, TXDESC 3, its own TX buffer), kept out of the pool */
 
 /* Arbiter items on air (indexed by slot_id 0..C3_POOL_MAX_SLOTS-1): running sequence number (0 = none),
@@ -919,7 +924,7 @@ IRAM_ATTR static void c3_frm_cbk(uint32_t timestamp, uint32_t dummy, uint8_t irq
         arb_done(&sl->elt); /* the event is over: give the element back to the arbiter (r_lld_test_frm_isr does) */
     }
 
-    if (!is_tx && sl->reply) {
+    if (!is_tx && SL_REPLY(sl)) {
         portENTER_CRITICAL_ISR(&s_mux);
         if (irq_type == 2u) {
             drain_rx_descs_isr(cs, sl);
@@ -1725,7 +1730,7 @@ int br_c3_radio_init(void)
     if (s_pool_pairs > C3_POOL_USE_PAIRS) {
         s_pool_pairs = C3_POOL_USE_PAIRS; /* pair 3's TX slot is the peripheral role's answer item (C3_REPLY_SLOT) */
     }
-    if (s_pool[C3_REPLY_SLOT].tx_buf_em == 0u) {
+    if (SOFTBR_WITH_INCOMING != 0 && s_pool[C3_REPLY_SLOT].tx_buf_em == 0u) {
         printf("c3_radio: no TX buffer for the peripheral role's answers (%u of 4): no peripheral role\n",
                (unsigned)s_alloc_pairs);
     }
@@ -2288,7 +2293,7 @@ static void reap_expired_slots_locked(uint32_t now_hs, uint16_t now_hus)
         sl->active     = false;
         sl->rx_got_pkt = false;
         s_stats.pairs_reaped++;
-        if (sl->reply) {
+        if (SL_REPLY(sl)) {
             rep_reaped(sl);
         }
         if (i == C3_REPLY_SLOT) {
@@ -2716,6 +2721,7 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
     return 0;
 }
 
+#if SOFTBR_WITH_INCOMING
 /* ---- Peripheral role: schedule_rx_reply (docs/peripheral-role.md "The ESP32-C3 as peripheral",
  * docs/re/c3-slave-timing.md 11) ----
  * The window is an RX item through the arbiter, as for the central. Its answer cannot wait for the window's end: a
@@ -3561,6 +3567,44 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     return 0;
 }
 
+/* c3_cancel_all: true for a slot whose answer is in the ROM ring: it reports, and the slot stays taken until then */
+static bool rep_cancel(uint8_t slot_id)
+{
+    return slot_id == C3_REPLY_SLOT && s_rtx.pending;
+}
+
+/* The rest of c3_cancel_all */
+static void rep_cancel_all(void)
+{
+    s_rep.st       = REP_IDLE;
+    s_rep.ev_ready = false;
+    if (s_look_tmr) {
+        gptimer_set_alarm_action(s_look_tmr, NULL);
+    }
+}
+
+static bool rep_answers(void)
+{
+    return s_look_tmr != NULL;
+}
+#else
+static void rep_rx_irq(c3_slot_t *sl) { (void)sl; }
+static void rep_rx_end(c3_slot_t *sl, uint8_t irq_type) { (void)sl; (void)irq_type; }
+static void rep_tx_end(uint8_t irq_type) { (void)irq_type; }
+static void rep_start(uint8_t slot_id) { (void)slot_id; }
+static void rep_reaped(c3_slot_t *sl) { (void)sl; }
+static void rep_tx_reaped(void) {}
+static void rep_remark(void) {}
+static bool rep_cancel(uint8_t slot_id) { (void)slot_id; return false; }
+static void rep_cancel_all(void) {}
+static bool rep_answers(void) { return false; }
+static void rep_init(void)
+{
+    /* as with the peripheral role: the search after a TX item cut to its shortest */
+    REG32(BLE_RWBLECNTL) = (REG32(BLE_RWBLECNTL) & ~(BLE_RWBLECNTL_ABORT | 0xFu)) | 1u;
+}
+#endif /* SOFTBR_WITH_INCOMING */
+
 static void c3_cancel_all(void *ctx)
 {
     (void)ctx;
@@ -3571,8 +3615,8 @@ static void c3_cancel_all(void *ctx)
         if (s_item_running[i] != 0u) {
             any_running = true;
         }
-        if (i == C3_REPLY_SLOT && s_rtx.pending) {
-            continue; /* the answer is in the ROM ring: it reports, and the slot stays taken until then */
+        if (rep_cancel(i)) {
+            continue;
         }
         TR('K', i, s_item_running[i]);
         drop_slot_keep_abort(i);
@@ -3587,11 +3631,7 @@ static void c3_cancel_all(void *ctx)
         force_abort_if_stuck();
     }
     s_evt_head = s_evt_tail = 0u;
-    s_rep.st       = REP_IDLE;
-    s_rep.ev_ready = false;
-    if (s_look_tmr) {
-        gptimer_set_alarm_action(s_look_tmr, NULL);
-    }
+    rep_cancel_all();
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -3607,7 +3647,7 @@ static void c3_radio_caps(void *ctx, br_radio_caps_t *out)
      * 563/560 (voice, 2026-12-19: an ACL TX queued in the slot after the voice reception) */
     out->rx_holds_next_slot   = true;
     /* a 1-slot packet in a window for 3-slot ones is answered from its header (look_cb) */
-    out->answers_early        = (s_look_tmr != NULL);
+    out->answers_early        = rep_answers();
 }
 
 static void c3_set_gauss_bt05(void *ctx, bool en) { (void)ctx; (void)en; }
@@ -3663,7 +3703,9 @@ void br_c3_radio_fill_ops(br_platform_ops_t *ops)
     ops->schedule_tx    = c3_sched_tx;
     ops->schedule_rx    = c3_sched_rx;
     ops->schedule_tx_rx = c3_sched_tx_rx;
+#if SOFTBR_WITH_INCOMING
     ops->schedule_rx_reply = (s_look_tmr && s_pool && s_pool[C3_REPLY_SLOT].tx_buf_em != 0u) ? c3_sched_rx_reply : NULL;
+#endif
     ops->cancel_all     = c3_cancel_all;
     ops->radio_caps     = c3_radio_caps;
     ops->set_gauss_bt05 = c3_set_gauss_bt05;
@@ -3683,12 +3725,14 @@ void br_c3_radio_poll(uint32_t wait_ms)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
     }
 
+#if SOFTBR_WITH_INCOMING
     if (s_reap_report) {
         s_reap_report = false;
         if (s_eng) {
             br_engine_on_tx_done(s_eng, s_reap_tag, true); /* an answer item reaped (rep_tx_reaped) */
         }
     }
+#endif
     while (s_evt_head != s_evt_tail) {
         radio_evt_t ev = s_evt_q[s_evt_tail];
         s_evt_tail = (uint8_t)((s_evt_tail + 1u) % EVT_Q_LEN);
@@ -3807,6 +3851,7 @@ size_t br_c3_radio_text(char *out, size_t size)
  *                     on with the next case) */
 #include "esp_system.h"
 #include "esp_mac.h"
+#include "softbr_features.h"
 
 #define SP_TIMGENCNTL 0x600310E0u
 #define SP_PWRUP_1M   0x60031080u

@@ -11,6 +11,7 @@
 #include "br_fast.h"
 #include "br_hop.h"
 #include "br_proto.h"
+#include "softbr_features.h"
 
 /* Opaque slot_tag encoding: [31:28] = phase, [27:0] = master clk at slot start */
 #define TAG_MAKE(phase, clk28) ((((uint32_t)(phase) & 0x0Fu) << 28) | ((uint32_t)(clk28) & 0x0FFFFFFFu))
@@ -545,7 +546,9 @@ struct br_engine {
 	bool           afh_pending_enable;
 	br_afh_state_t afh_next;
 
+#if SOFTBR_WITH_INCOMING
 	br_slave_t sl;
+#endif
 	br_rs_t    rs;             /* local change: role switch */
 	bool       enc_stop_pending; /* local change: our LMP_stop_encryption_req is out; its acknowledgement ends E0 */
 	uint8_t    detach;         /* local change: BR_DETACH_*, the link is ending in an orderly way */
@@ -553,8 +556,29 @@ struct br_engine {
 	uint32_t   detach_end_us;  /* local change: at the latest */
 	uint8_t    acl_slot_cap;   /* local change, voice: the longest ACL packet that fits before the next voice slot */
 	uint32_t   acl_end_clk;    /* local change, voice: the central clock at the end of the ACL pair (or exchange) queued */
+#if SOFTBR_WITH_VOICE
 	br_sco_t   sco;            /* local change, voice */
+#endif
 };
+
+/* Local change: what a feature that is not built in (softbr_features.h) always is */
+#if SOFTBR_WITH_INCOMING
+#define BR_SL_ST(e)  ((e)->sl.st)
+#define BR_PERIPH(e) ((e)->is_slave)
+#else
+#define BR_SL_ST(e)  SL_OFF
+#define BR_PERIPH(e) false
+#endif
+#if SOFTBR_WITH_ROLE_SWITCH
+#define BR_RS_PHASE(e) ((e)->rs.phase)
+#else
+#define BR_RS_PHASE(e) RS_NONE
+#endif
+#if SOFTBR_WITH_VOICE
+#define BR_SCO_ON(e) ((e)->sco.on)
+#else
+#define BR_SCO_ON(e) false
+#endif
 
 void br_i_schedule_next_step(br_engine_t *e);
 void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_disconn);
@@ -578,6 +602,7 @@ void br_i_link_fields_init(br_engine_t *e);
 void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len);
 uint32_t br_i_now(const br_engine_t *e);
 
+#if SOFTBR_WITH_INCOMING
 /* br_slave.c */
 void br_slave_step(br_engine_t *e);                 /* scanning, answering or connected as peripheral */
 void br_slave_stop(br_engine_t *e);                 /* forget everything in flight (the radio is cancelled by the caller) */
@@ -593,7 +618,29 @@ bool br_slave_rs_due(br_engine_t *e, uint32_t clk);  /* a window at central slot
 /* local change, voice: the first central slot a window can still be queued for, and that window's opening before
  * the slot (early) and search past it (m) */
 uint32_t br_slave_voice_window(br_engine_t *e, uint32_t *early, uint32_t *m);
+#else
+static inline void br_slave_step(br_engine_t *e) { (void)e; }
+static inline void br_slave_stop(br_engine_t *e) { (void)e; }
+static inline void br_slave_resume(br_engine_t *e) { (void)e; }
+static inline bool br_slave_on_timer(br_engine_t *e) { (void)e; return false; }
+static inline bool br_slave_on_rx(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_ind_t *ind)
+{
+	(void)e; (void)slot_tag; (void)ind;
+	return false;
+}
+static inline bool br_slave_on_tx(br_engine_t *e, uint32_t slot_tag, bool skipped)
+{
+	(void)e; (void)slot_tag; (void)skipped;
+	return false;
+}
+static inline uint8_t br_slave_set_scan(br_engine_t *e, uint8_t scan_enable)
+{
+	(void)e;
+	return scan_enable == 0u ? 0x00u : 0x11u; /* Unsupported Feature */
+}
+#endif
 
+#if SOFTBR_WITH_VOICE
 /* br_sco.c (local change, voice) */
 void    br_sco_reset(br_engine_t *e);                    /* off, nothing queued */
 uint8_t br_sco_add(br_engine_t *e, const uint8_t *p, uint8_t len); /* BR_VS_SCO_ADD; HCI status */
@@ -623,13 +670,63 @@ uint32_t br_sco_next_deadline(const br_engine_t *e, bool *any);
 /* the radio interrupt, peripheral */
 const br_radio_tx_req_t *br_sco_pick_reply(br_engine_t *e, uint32_t rx_tag, const br_radio_rx_ind_t *ind, bool *ours);
 uint8_t br_sco_peek(br_engine_t *e, uint32_t rx_tag, const br_radio_rx_ind_t *ind, bool *ours);
+#else
+static inline void br_sco_reset(br_engine_t *e) { (void)e; }
+static inline void br_sco_forget(br_engine_t *e) { (void)e; }
+static inline void br_sco_fill(br_engine_t *e, bool acl_wants) { (void)e; (void)acl_wants; }
+static inline void br_sco_fill_after_acl(br_engine_t *e) { (void)e; }
+static inline void br_sco_acl_count(br_engine_t *e, uint32_t clk, bool heard) { (void)e; (void)clk; (void)heard; }
+static inline bool br_sco_on_rx(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_ind_t *ind)
+{
+	(void)e; (void)slot_tag; (void)ind;
+	return false;
+}
+static inline bool br_sco_on_tx(br_engine_t *e, uint32_t slot_tag, bool skipped)
+{
+	(void)e; (void)slot_tag; (void)skipped;
+	return false;
+}
+static inline bool br_sco_overdue(br_engine_t *e, uint32_t now) { (void)e; (void)now; return false; }
+static inline bool br_sco_pool_free(br_engine_t *e) { (void)e; return true; }
+static inline bool br_sco_periph_acl_room(br_engine_t *e, uint32_t clk, uint32_t *from_clk, uint32_t *to_clk)
+{
+	(void)e;
+	*from_clk = *to_clk = clk;
+	return false;
+}
+static inline uint32_t br_sco_next_deadline(const br_engine_t *e, bool *any)
+{
+	(void)e;
+	*any = false;
+	return 0u;
+}
+static inline const br_radio_tx_req_t *br_sco_pick_reply(br_engine_t *e, uint32_t rx_tag,
+		const br_radio_rx_ind_t *ind, bool *ours)
+{
+	(void)e; (void)rx_tag; (void)ind;
+	*ours = false;
+	return NULL;
+}
+static inline uint8_t br_sco_peek(br_engine_t *e, uint32_t rx_tag, const br_radio_rx_ind_t *ind, bool *ours)
+{
+	(void)e; (void)rx_tag; (void)ind;
+	*ours = false;
+	return 0u;
+}
+#endif
 
 /* br_engine.c, shared with br_sco.c */
 uint32_t br_i_clk_to_us(const br_engine_t *e, uint32_t clk);
 uint32_t br_i_pick_clk(br_engine_t *e, uint32_t min_clk, uint32_t extra_us); /* earliest central slot to queue */
 bool     br_i_acl_work(const br_engine_t *e); /* local change, voice: the ACL has something to send or to fetch */
 
+#if SOFTBR_WITH_ROLE_SWITCH
 /* br_engine.c, role switch (local change) */
 void br_rs_begin(br_engine_t *e);                   /* the instant: TDD switch */
 void br_rs_fail(br_engine_t *e);                    /* newconnectionTO: back to the old piconet */
 void br_rs_peripheral_up(br_engine_t *e);           /* the new peripheral heard the new central */
+#else
+static inline void br_rs_begin(br_engine_t *e) { (void)e; }
+static inline void br_rs_fail(br_engine_t *e) { (void)e; }
+static inline void br_rs_peripheral_up(br_engine_t *e) { (void)e; }
+#endif

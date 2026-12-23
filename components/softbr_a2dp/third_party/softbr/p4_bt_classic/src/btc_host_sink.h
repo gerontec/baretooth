@@ -9,17 +9,14 @@
  * sink asks for the stream), stop (suspend), disconnect, volume (the sink's own; a source that follows it is told),
  * bonds, status. bt_classic_write_pcm and bt_classic_write_sbc are a source's: they take nothing.
  *
- * Without the sink (BTC_SINK 0, CONFIG_SOFTBR_A2DP_SINK=n) btc_host_sink_setup returns ESP_ERR_NOT_SUPPORTED and the
+ * Without the sink (SOFTBR_WITH_SINK 0, CONFIG_SOFTBR_A2DP_SINK=n) btc_host_sink_setup returns ESP_ERR_NOT_SUPPORTED and the
  * protocol layer is a source only.
  */
 #pragma once
 
 #include "bt_classic.h"
 #include "btc_l2cap_avdtp.h"
-
-#ifndef BTC_SINK
-#define BTC_SINK 1
-#endif
+#include "softbr_features.h"
 
 #ifdef __cplusplus
 extern "C" {

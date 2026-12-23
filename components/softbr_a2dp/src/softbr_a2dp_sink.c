@@ -40,12 +40,11 @@
 #include "sink_jbuf.h"
 #include "sink_media.h"
 #include "sink_usbpcm.h"
+#include "softbr_features.h"
 #include "softbr_internal.h"
 #include "softbr_port.h"
 
-#if !BTC_SINK
-#error "softbr_a2dp_sink.c needs the sink role of the Classic host (BTC_SINK 1)"
-#endif
+#if SOFTBR_WITH_SINK /* the whole file: softbr_features.h */
 
 /* Stacks. The output task runs the application's PCM callback and the I2S driver's write; the event task runs the
  * application's event callback (3 KB, as the source's). */
@@ -121,6 +120,27 @@ typedef struct {
 } sink_t;
 
 static sink_t *s_sink; /* set once softbr_a2dp_sink_init has succeeded */
+
+/* The outputs in use; constant for one that is not built in (softbr_features.h), so that its code is dropped */
+static inline __attribute__((always_inline)) bool has_i2s(const sink_t *s)
+{
+    return SOFTBR_WITH_I2S != 0 && s->i2s != NULL;
+}
+
+static inline __attribute__((always_inline)) bool i2s_runs(const sink_t *s)
+{
+    return SOFTBR_WITH_I2S != 0 && s->i2s_on;
+}
+
+static inline __attribute__((always_inline)) bool wants_i2s(const softbr_a2dp_sink_config_t *c)
+{
+    return SOFTBR_WITH_I2S != 0 && (c->outputs & SOFTBR_A2DP_SINK_OUT_I2S);
+}
+
+static inline __attribute__((always_inline)) bool wants_usb(const softbr_a2dp_sink_config_t *c)
+{
+    return SOFTBR_WITH_USB_PCM != 0 && (c->outputs & SOFTBR_A2DP_SINK_OUT_USB);
+}
 
 /* Callbacks of the application, set before or after init */
 static portMUX_TYPE s_cb_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -231,7 +251,7 @@ static void evt_task(void *arg)
 static uint16_t delay_for(const sink_t *s, uint32_t rate)
 {
     uint32_t d = (uint32_t)s->cfg.buffer_ms * 10u + atomic_load(&s->output_delay_ms) * 10u;
-    if (s->i2s) {
+    if (has_i2s(s)) {
         d += (I2S_DESC * I2S_FRAMES - I2S_FRAMES / 2u) * 10000u / (rate ? rate : 44100u);
     }
     return (uint16_t)(d > 65535u ? 65535u : d);
@@ -511,7 +531,7 @@ static esp_err_t i2s_setup(sink_t *s)
 
 static void i2s_stop(sink_t *s)
 {
-    if (s->i2s && s->i2s_on) {
+    if (i2s_runs(s)) {
         amp(s, false);
         (void)i2s_channel_disable(s->i2s);
         s->i2s_on = false;
@@ -520,7 +540,7 @@ static void i2s_stop(sink_t *s)
 
 static void i2s_start(sink_t *s, uint32_t rate)
 {
-    if (!s->i2s) {
+    if (!has_i2s(s)) {
         return;
     }
     i2s_stop(s);
@@ -630,18 +650,18 @@ static void play(sink_t *s)
             cb(pcm, SOFTBR_A2DP_SINK_BLOCK, rate, ctx);
         }
         xSemaphoreGiveRecursive(s_pcm_cb_mtx);
-        if (s->cfg.outputs & SOFTBR_A2DP_SINK_OUT_USB) {
+        if (wants_usb(&s->cfg)) {
             usb_write(s, rate, flags);
             flags = 0u;
         }
-        if (s->i2s_on) {
+        if (i2s_runs(s)) {
             size_t done_bytes = 0u;
             (void)i2s_channel_write(s->i2s, pcm, SOFTBR_A2DP_SINK_BLOCK * 4u, &done_bytes, 1000);
         } else if (!(cb && s->cfg.pcm_cb_paces)) {
             pace(&due_ns, &rem, rate);
         }
     }
-    if (s->i2s_on) {
+    if (i2s_runs(s)) {
         /* The end of the sound is still in the I2S buffers: silence behind it lets it out before the clocks stop. */
         memset(pcm, 0, SOFTBR_A2DP_SINK_BLOCK * 4u);
         for (uint32_t n = 0u; n < I2S_DESC * I2S_FRAMES; n += SOFTBR_A2DP_SINK_BLOCK) {
@@ -673,7 +693,7 @@ static void sink_free(sink_t *s)
     if (!s) {
         return;
     }
-    if (s->i2s) {
+    if (has_i2s(s)) {
         (void)i2s_del_channel(s->i2s);
     }
     if (s->rx_mtx) vSemaphoreDelete(s->rx_mtx);
@@ -719,7 +739,7 @@ static sink_t *sink_new(const softbr_a2dp_sink_config_t *cfg, esp_err_t *err)
     s->track.position_ms = POS_UNKNOWN;
     change_volume(s, c->volume);
 
-    if (c->outputs & SOFTBR_A2DP_SINK_OUT_I2S) {
+    if (wants_i2s(c)) {
         *err = i2s_setup(s);
         if (*err != ESP_OK) {
             ESP_LOGE(TAG, "I2S output: %s", esp_err_to_name(*err));
@@ -727,7 +747,7 @@ static sink_t *sink_new(const softbr_a2dp_sink_config_t *cfg, esp_err_t *err)
             return NULL;
         }
     }
-    if (c->outputs & SOFTBR_A2DP_SINK_OUT_USB) {
+    if (wants_usb(c)) {
         *err = usb_setup();
         if (*err != ESP_OK) {
             ESP_LOGE(TAG, "USB output: %s", esp_err_to_name(*err));
@@ -750,7 +770,12 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
     if (!cfg) {
         cfg = &def;
     }
-    if ((cfg->outputs & SOFTBR_A2DP_SINK_OUT_I2S) && (cfg->i2s.bclk < 0 || cfg->i2s.ws < 0 || cfg->i2s.dout < 0)) {
+    if (((cfg->outputs & SOFTBR_A2DP_SINK_OUT_I2S) && !SOFTBR_WITH_I2S) ||
+        ((cfg->outputs & SOFTBR_A2DP_SINK_OUT_USB) && !SOFTBR_WITH_USB_PCM)) {
+        ESP_LOGE(TAG, "an output that is not built in (SOFTBR_WITH_I2S, SOFTBR_WITH_USB_PCM)");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (wants_i2s(cfg) && (cfg->i2s.bclk < 0 || cfg->i2s.ws < 0 || cfg->i2s.dout < 0)) {
         ESP_LOGE(TAG, "I2S output: set the bclk, ws and dout pins");
         return ESP_ERR_INVALID_ARG;
     }
@@ -781,9 +806,9 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
             .on_streaming   = on_streaming,
             .on_media       = on_media,
             .on_volume      = on_volume,
-            .on_key         = on_key,
-            .on_avrcp       = on_avrcp,
-            .on_avrcp_event = on_avrcp_event,
+            .on_key         = SOFTBR_WITH_AVRCP ? on_key : NULL,
+            .on_avrcp       = SOFTBR_WITH_AVRCP ? on_avrcp : NULL,
+            .on_avrcp_event = SOFTBR_WITH_AVRCP ? on_avrcp_event : NULL,
         },
         .max_bitpool = s->cfg.max_bitpool,
         .scms_t      = s->cfg.scms_t,
@@ -799,7 +824,7 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
         bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
         bc.device_name = s->cfg.device_name ? s->cfg.device_name : "softbr-a2dp sink";
         bc.legacy_pin = s->cfg.legacy_pin ? s->cfg.legacy_pin : "0000";
-        if (bonds) {
+        if (SOFTBR_WITH_BONDS != 0 && bonds) {
             bc.kv = sbr_store_kv();
         }
         err = bt_classic_init(&bc);
@@ -827,7 +852,7 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
     }
     pending = NULL;
     s_sink = s;
-    softbr_sink_up = true;
+    softbr_role_up = true;
     ESP_LOGI(TAG, "up: port %s, jitter buffer %u ms (%lu frames)", softbr_port_name(), (unsigned)s->cfg.buffer_ms,
              (unsigned long)s->jb.cap);
     return ESP_OK;
@@ -870,6 +895,7 @@ void softbr_a2dp_sink_set_sbc_cb(softbr_a2dp_sink_sbc_cb_t cb, void *ctx)
     }
 }
 
+#if SOFTBR_WITH_INCOMING
 esp_err_t softbr_a2dp_sink_set_scan(bool discoverable, bool connectable)
 {
     sink_t *s = s_sink;
@@ -884,6 +910,7 @@ esp_err_t softbr_a2dp_sink_set_scan(bool discoverable, bool connectable)
     }
     return err;
 }
+#endif
 
 esp_err_t softbr_a2dp_sink_connect_addr(const uint8_t addr[6])
 {
@@ -903,6 +930,7 @@ esp_err_t softbr_a2dp_sink_disconnect(void)
     return s_sink ? bt_classic_disconnect() : ESP_ERR_INVALID_STATE;
 }
 
+#if SOFTBR_WITH_AVRCP
 esp_err_t softbr_a2dp_sink_key(softbr_a2dp_key_t key)
 {
     if (!s_sink) {
@@ -913,6 +941,7 @@ esp_err_t softbr_a2dp_sink_key(softbr_a2dp_key_t key)
     }
     return btc_host_sink_key((bt_classic_media_cmd_t)key); /* the same numbering */
 }
+#endif
 
 esp_err_t softbr_a2dp_sink_set_volume(uint8_t volume)
 {
@@ -954,6 +983,7 @@ esp_err_t softbr_a2dp_sink_suspend(void)
     return s_sink ? bt_classic_stop() : ESP_ERR_INVALID_STATE;
 }
 
+#if SOFTBR_WITH_AVRCP
 esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out)
 {
     sink_t *s = s_sink;
@@ -968,6 +998,7 @@ esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out)
     xSemaphoreGive(s->track_mtx);
     return ESP_OK;
 }
+#endif
 
 void softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out)
 {
@@ -1023,3 +1054,5 @@ void softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out)
     out->buffer_ms = (uint16_t)((uint64_t)sink_jbuf_avg(&s->jb) * 1000u / (s->jb.rate ? s->jb.rate : 44100u));
     xSemaphoreGive(s->jb_mtx);
 }
+
+#endif /* SOFTBR_WITH_SINK */

@@ -1,0 +1,103 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/* Refers to every public function that is there with the chosen features (see ../CMakeLists.txt). */
+#include <stdio.h>
+
+#include "sdkconfig.h"
+#include "softbr_a2dp.h"
+#include "softbr_a2dp_sink.h"
+#include "softbr_voice.h"
+
+typedef void (*fn_t)(void);
+#define F(f) (fn_t)(f)
+
+static const fn_t s_used[] = {
+    F(softbr_a2dp_backend),
+    F(softbr_a2dp_bonds),
+    F(softbr_a2dp_forget),
+    F(softbr_a2dp_forget_all),
+#if CONFIG_SOFTBR_DIAG
+    F(softbr_a2dp_diag_text),
+#endif
+#if APP_SOURCE && CONFIG_SOFTBR_A2DP_SOURCE
+    F(softbr_a2dp_init),
+    F(softbr_a2dp_set_event_cb),
+    F(softbr_a2dp_connect),
+    F(softbr_a2dp_connect_addr),
+    F(softbr_a2dp_connect_last),
+    F(softbr_a2dp_start),
+    F(softbr_a2dp_stop),
+    F(softbr_a2dp_disconnect),
+    F(softbr_a2dp_write),
+    F(softbr_a2dp_set_volume),
+    F(softbr_a2dp_get_volume),
+    F(softbr_a2dp_get_status),
+#if CONFIG_SOFTBR_SCAN
+    F(softbr_a2dp_scan),
+    F(softbr_a2dp_connect_nearest),
+#endif
+#if CONFIG_SOFTBR_INCOMING
+    F(softbr_a2dp_set_scan),
+#endif
+#if CONFIG_SOFTBR_SBC_INPUT
+    F(softbr_a2dp_write_sbc),
+    F(softbr_a2dp_sbc_frame_info),
+#endif
+#if CONFIG_SOFTBR_32K
+    F(softbr_a2dp_set_sample_rate),
+#endif
+#endif
+#if APP_SINK && CONFIG_SOFTBR_A2DP_SINK
+    F(softbr_a2dp_sink_init),
+    F(softbr_a2dp_sink_set_event_cb),
+    F(softbr_a2dp_sink_set_pcm_cb),
+    F(softbr_a2dp_sink_set_sbc_cb),
+    F(softbr_a2dp_sink_connect_addr),
+    F(softbr_a2dp_sink_connect_last),
+    F(softbr_a2dp_sink_disconnect),
+    F(softbr_a2dp_sink_set_volume),
+    F(softbr_a2dp_sink_get_volume),
+    F(softbr_a2dp_sink_set_output_delay),
+    F(softbr_a2dp_sink_start),
+    F(softbr_a2dp_sink_suspend),
+    F(softbr_a2dp_sink_get_status),
+#if CONFIG_SOFTBR_INCOMING
+    F(softbr_a2dp_sink_set_scan),
+#endif
+#if CONFIG_SOFTBR_AVRCP
+    F(softbr_a2dp_sink_key),
+    F(softbr_a2dp_sink_get_track),
+#endif
+#endif
+#if APP_VOICE && CONFIG_SOFTBR_VOICE
+    F(softbr_voice_init),
+    F(softbr_voice_set_event_cb),
+    F(softbr_voice_set_mic_cb),
+    F(softbr_voice_set_speaker_cb),
+    F(softbr_voice_connect_addr),
+    F(softbr_voice_connect_last),
+    F(softbr_voice_disconnect),
+    F(softbr_voice_audio),
+    F(softbr_voice_answer),
+    F(softbr_voice_hangup),
+    F(softbr_voice_set_gains),
+    F(softbr_voice_get_status),
+#if CONFIG_SOFTBR_INCOMING
+    F(softbr_voice_set_scan),
+#endif
+#if CONFIG_SOFTBR_VOICE_GATEWAY
+    F(softbr_voice_ring),
+    F(softbr_voice_dial),
+#endif
+#if CONFIG_SOFTBR_DIAG
+    F(softbr_voice_set_test),
+#endif
+#endif
+};
+
+void app_main(void)
+{
+    for (size_t i = 0; i < sizeof(s_used) / sizeof(s_used[0]); i++) {
+        printf("%p\n", (const void *)s_used[i]);
+    }
+}

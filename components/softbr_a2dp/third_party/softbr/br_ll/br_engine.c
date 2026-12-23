@@ -201,7 +201,9 @@ void br_engine_reset(br_engine_t *e)
 		e->ops.cancel_all(e->ops.ctx); /* first: nothing of the peripheral's left on the radio */
 	}
 	br_slave_stop(e);
+#if SOFTBR_WITH_INCOMING
 	e->sl.scan_enable = 0u;
+#endif
 	e->is_slave       = false;
 	e->shadow_active = false; /* local change */
 	e->ahead_active  = false;
@@ -1088,6 +1090,9 @@ static bool page_id_answer(br_engine_t *e, uint32_t rx_clk, uint8_t xp, uint8_t 
  * map. The baseband's sequence numbers and the packet in flight are kept on both sides, so nothing is lost or
  * delivered twice. */
 
+static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind_t *ind);
+
+#if SOFTBR_WITH_ROLE_SWITCH
 static void rs_role_event(br_engine_t *e, uint8_t status, uint8_t role)
 {
 	uint8_t p[8];
@@ -1104,8 +1109,8 @@ static void rs_role_event(br_engine_t *e, uint8_t status, uint8_t role)
 static void rs_refuse(br_engine_t *e, uint8_t st)
 {
 	send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, st, NULL, 0u);
-	if (e->state == BR_STATE_CONNECTED && e->rs.phase == RS_NONE) {
-		rs_role_event(e, st, e->is_slave ? 1u : 0u);
+	if (e->state == BR_STATE_CONNECTED && BR_RS_PHASE(e) == RS_NONE) {
+		rs_role_event(e, st, BR_PERIPH(e) ? 1u : 0u);
 	}
 }
 
@@ -1138,7 +1143,7 @@ static bool rs_queue_slot_offset(br_engine_t *e, uint8_t tid)
 /* The central's clock now: ours as the central, the one we follow as the peripheral. */
 static uint32_t rs_clk_now(br_engine_t *e)
 {
-	if (e->is_slave) {
+	if (BR_PERIPH(e)) {
 		return br_slave_central_clk_now(e);
 	}
 	sync_clk_to_now(e, br_i_now(e));
@@ -1314,8 +1319,6 @@ static void rs_central_step(br_engine_t *e)
 	queue_pair(e, &tx, &rx);
 }
 
-static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind_t *ind);
-
 static void rs_central_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind_t *ind)
 {
 	br_rs_t *r = &e->rs;
@@ -1348,12 +1351,13 @@ static void rs_central_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind
 /* Whether a pair of the central at tx_clk would reach the instant of an agreed switch. */
 static bool rs_due(const br_engine_t *e, uint32_t tx_clk)
 {
-	if (e->rs.phase != RS_ARMED || e->rs.to_central) {
+	if (BR_RS_PHASE(e) != RS_ARMED || e->rs.to_central) {
 		return false;
 	}
 	const int32_t left = (int32_t)(((e->rs.instant - tx_clk) & 0x0FFFFFFFu) << 4) >> 4;
 	return left < (int32_t)BR_RS_QUIET_TICKS;
 }
+#endif /* SOFTBR_WITH_ROLE_SWITCH */
 
 static void schedule_step(br_engine_t *e);
 
@@ -1366,12 +1370,12 @@ bool br_i_acl_work(const br_engine_t *e)
 
 void br_i_schedule_next_step(br_engine_t *e)
 {
-	if (e->sl.st != SL_OFF) {
+	if (BR_SL_ST(e) != SL_OFF) {
 		br_slave_step(e);
 		return;
 	}
 	schedule_step(e);
-	if (e->sco.on && e->sl.st == SL_OFF) {
+	if (BR_SCO_ON(e) && BR_SL_ST(e) == SL_OFF) {
 		br_sco_fill_after_acl(e); /* local change, voice: the instance that waited for the ACL's turn */
 	}
 }
@@ -1381,7 +1385,7 @@ static void schedule_step(br_engine_t *e)
 	if (e->state == BR_STATE_IDLE) {
 		return;
 	}
-	if (e->sco.on && e->state == BR_STATE_CONNECTED && e->rs.phase == RS_NONE) {
+	if (BR_SCO_ON(e) && e->state == BR_STATE_CONNECTED && BR_RS_PHASE(e) == RS_NONE) {
 		/* local change, voice: its slots first, the ACL in the room they leave */
 		const uint32_t t = br_i_now(e);
 		const bool wants = e->pair_in_flight || e->arq_waiting_ack || e->lmp_count > 0u ||
@@ -1394,15 +1398,17 @@ static void schedule_step(br_engine_t *e)
 	if (e->pair_in_flight) {
 		return;
 	}
-	if (e->rs.phase >= RS_TDD) {
+#if SOFTBR_WITH_ROLE_SWITCH
+	if (BR_RS_PHASE(e) >= RS_TDD) {
 		rs_central_step(e); /* local change: the new central of a role switch */
 		return;
 	}
+#endif
 	uint32_t now = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us;
 	sync_clk_to_now(e, now);
 	e->build_class = 0u;
 
-	if (e->state == BR_STATE_INQUIRY) {
+	if (SOFTBR_WITH_SCAN != 0 && e->state == BR_STATE_INQUIRY) {
 		if ((int32_t)(now - e->inq_end_us) >= 0 ||
 		    (e->inq_max_rsp > 0u && e->inq_rsp_cnt >= e->inq_max_rsp)) {
 			br_i_teardown_to_idle(e, 0u, false);
@@ -1701,7 +1707,7 @@ static void schedule_step(br_engine_t *e)
 			e->peer_data_recent = false;
 		}
 		bool has_work = br_i_acl_work(e) ||
-		                (e->rs.phase == RS_ARMED); /* local change: no sleep past the instant of a switch */
+		                (BR_RS_PHASE(e) == RS_ARMED); /* local change: no sleep past the instant of a switch */
 
 		e->build_class = has_work ? 1u : 0u;
 		uint32_t target_min_clk = e->next_sched_clk;
@@ -1729,7 +1735,7 @@ static void schedule_step(br_engine_t *e)
 		uint32_t fast_clk   = 0u;
 		bool     fast_tried = false;
 		bool     fast       = false;
-		if (has_work && e->knobs.fast_pick && e->knobs.ks_ahead && e->enc_tx_on && !e->sco.on) {
+		if (has_work && e->knobs.fast_pick && e->knobs.ks_ahead && e->enc_tx_on && !BR_SCO_ON(e)) {
 			fast_tried     = true;
 			e->build_class = 2u;
 			if (e->build_allow_us[2] == 0u) {
@@ -1752,6 +1758,7 @@ static void schedule_step(br_engine_t *e)
 			tx_clk = pick_next_master_clk(e, target_min_clk);
 		}
 		int32_t room = 0x7FFF; /* local change, voice: clock ticks before the next voice slot not queued yet */
+#if SOFTBR_WITH_VOICE
 		if (e->sco.on) {
 			uint32_t from = 0u, to = 0u;
 			if (!br_sco_acl_room(e, &from, &to) || !br_sco_pool_free(e)) {
@@ -1779,10 +1786,13 @@ static void schedule_step(br_engine_t *e)
 			}
 			e->acl_slot_cap = (room >= 8) ? 3u : 1u;
 		}
+#endif
+#if SOFTBR_WITH_ROLE_SWITCH
 		if (rs_due(e, tx_clk)) {
 			br_rs_begin(e); /* local change: the instant of an agreed role switch */
 			return;
 		}
+#endif
 		uint32_t tx_us  = clk_to_us(e, tx_clk);
 
 		br_pkt_hdr_t hdr;
@@ -1902,7 +1912,7 @@ void br_engine_on_tx_done(br_engine_t *e, uint32_t slot_tag, bool skipped)
 	if (br_sco_on_tx(e, slot_tag, skipped)) {
 		return; /* local change, voice */
 	}
-	if (e->sl.st != SL_OFF && br_slave_on_tx(e, slot_tag, skipped)) {
+	if (BR_SL_ST(e) != SL_OFF && br_slave_on_tx(e, slot_tag, skipped)) {
 		return;
 	}
 	if (e->shadow_active && slot_tag == e->shadow_tx_tag) {
@@ -2050,7 +2060,7 @@ static void start_detach(br_engine_t *e, uint8_t reason)
 	if (e->detach != BR_DETACH_NONE) {
 		return; /* on its way already */
 	}
-	const uint8_t pdu[2] = { (uint8_t)((BR_LMP_OP_DETACH << 1) | (e->is_slave ? 1u : 0u)), reason };
+	const uint8_t pdu[2] = { (uint8_t)((BR_LMP_OP_DETACH << 1) | (BR_PERIPH(e) ? 1u : 0u)), reason };
 	if (!enqueue_lmp_tx(e, pdu, 2u)) {
 		e->lmp_head = e->lmp_tail = e->lmp_count = 0; /* what waits there no longer matters */
 		(void)enqueue_lmp_tx(e, pdu, 2u);
@@ -2104,7 +2114,7 @@ void br_i_accept_payload(br_engine_t *e, bool multislot, const uint8_t *body, ui
 			/* Local change: the peer ends the link: up until it has our acknowledgement, no new data from us */
 			e->detach        = BR_DETACH_ENDING;
 			e->detach_reason = (plen >= 2u && pay[1] != 0u) ? pay[1] : 0x13u;
-			e->detach_end_us = br_i_now(e) + (e->is_slave ? BR_DETACH_PERIPH_US : BR_DETACH_CENTRAL_US);
+			e->detach_end_us = br_i_now(e) + (BR_PERIPH(e) ? BR_DETACH_PERIPH_US : BR_DETACH_CENTRAL_US);
 		}
 		send_vendor_lmp_rx(e, pay, (uint8_t)plen);
 		return;
@@ -2261,7 +2271,7 @@ static void acl_pair_done(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind
 	const bool heard = (e->stats.rx_hec_ok != heard0);
 
 	br_i_chan_count(e, e->pair_chan, heard);
-	if (e->sco.on) {
+	if (BR_SCO_ON(e)) {
 		br_sco_acl_count(e, e->last_poll_clk, heard); /* local change, voice2: where next to voice */
 	}
 	if (heard) {
@@ -2298,7 +2308,7 @@ void br_engine_on_rx_done(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_i
 	if (br_sco_on_rx(e, slot_tag, ind)) {
 		return; /* local change, voice */
 	}
-	if (e->sl.st != SL_OFF && br_slave_on_rx(e, slot_tag, ind)) {
+	if (BR_SL_ST(e) != SL_OFF && br_slave_on_rx(e, slot_tag, ind)) {
 		return;
 	}
 	if (e->shadow_active && slot_tag == e->shadow_rx_tag) {
@@ -2366,7 +2376,7 @@ void br_engine_on_rx_done(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_i
 	uint8_t phase   = (uint8_t)TAG_PHASE(slot_tag);
 	uint32_t rx_clk = TAG_CLK(slot_tag);
 
-	if (phase == PHASE_INQ && e->state == BR_STATE_INQUIRY && ind->sync_matched) {
+	if (SOFTBR_WITH_SCAN != 0 && phase == PHASE_INQ && e->state == BR_STATE_INQUIRY && ind->sync_matched) {
 		br_rx_decoded_t dec;
 		if (br_air_extract_rx(e->inq_sw, BR_DCI_UAP, br_whiten_seed_x(e->inq_last_x),
 				true, NULL, NULL, ind, &dec) &&
@@ -2416,8 +2426,10 @@ void br_engine_on_rx_done(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_i
 		}
 	} else if (phase == PHASE_ACL && e->state == BR_STATE_CONNECTED) {
 		acl_pair_done(e, rx_clk, ind);
-	} else if (phase == PHASE_RS && e->rs.phase >= RS_TDD) {
+#if SOFTBR_WITH_ROLE_SWITCH
+	} else if (phase == PHASE_RS && BR_RS_PHASE(e) >= RS_TDD) {
 		rs_central_rx(e, rx_clk, ind); /* local change */
+#endif
 	}
 
 	br_i_schedule_next_step(e);
@@ -2428,7 +2440,7 @@ void br_engine_on_timer(br_engine_t *e)
 	if (!e) {
 		return;
 	}
-	if (e->sl.st != SL_OFF && br_slave_on_timer(e)) {
+	if (BR_SL_ST(e) != SL_OFF && br_slave_on_timer(e)) {
 		return;
 	}
 	const uint32_t now = br_i_now(e);
@@ -2474,6 +2486,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, sizeof(ret));
 		break;
 	}
+#if SOFTBR_WITH_DIAG
 	case BR_VS_GET_DIAG: {
 		/* The counters, then br_build_times_t as it is, then br_link_diag_t field by field, then br_turnaround_t
 		 * (local change M3). The longest silent run starts again with each answer. */
@@ -2509,6 +2522,8 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, sizeof(ret));
 		break;
 	}
+#endif
+#if SOFTBR_WITH_DIAG
 	case BR_VS_GET_GAPS: {
 		br_gap_t gaps[BR_GAP_LOG];
 		uint16_t missed = 0u;
@@ -2536,6 +2551,8 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, (uint8_t)(8u + 8u * n));
 		break;
 	}
+#endif
+#if SOFTBR_WITH_DIAG
 	case BR_VS_GET_CHAN_STATS: {
 		uint8_t ret[5 + 2u * BR_NUM_CHANNELS];
 		ret[0] = BR_VENDOR_MAGIC_0;
@@ -2548,6 +2565,8 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, sizeof(ret));
 		break;
 	}
+#endif
+#if SOFTBR_WITH_HOP_MAP
 	case BR_VS_GET_CHAN_WINDOW: {
 		uint8_t ret[5 + 2u * BR_NUM_CHANNELS];
 		ret[0] = BR_VENDOR_MAGIC_0;
@@ -2562,6 +2581,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, sizeof(ret));
 		break;
 	}
+#endif
 	case BR_VS_SET_KNOBS: {
 		if (plen < 9u) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x12u, NULL, 0u);
@@ -2614,7 +2634,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	}
 	case BR_VS_START_ENC: {
 		/* [magic4][0x05][handle_lo][handle_hi][en_rand16][kc_prime16] (total 39 B) */
-		if (e->state != BR_STATE_CONNECTED || e->is_slave || plen < 39u) {
+		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || plen < 39u) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -2647,7 +2667,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	}
 	case BR_VS_SET_AFH: {
 		/* [magic4][0x07][handle_lo][handle_hi][mode][map10] (total 18 B) */
-		if (e->state != BR_STATE_CONNECTED || e->is_slave || plen < 18u) {
+		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || plen < 18u) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -2703,12 +2723,13 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		break;
 	}
+#if SOFTBR_WITH_INCOMING
 	case BR_VS_SLAVE_ENC: {
 		/* [magic4][0x0F][handle_lo][handle_hi][on][kc_prime16] (total 24 B). The peripheral's side of
 		 * LMP_start_encryption_req (Core Spec Vol 2 Part C 4.2.5.3): "the Peripheral shall start encryption"
 		 * in both directions on receiving it, so the LMP_accepted the host queues next goes out encrypted.
 		 * on = 0: LMP_stop_encryption_req, both directions back to clear. */
-		if (e->state != BR_STATE_CONNECTED || !e->is_slave || plen < 24u) {
+		if (e->state != BR_STATE_CONNECTED || !BR_PERIPH(e) || plen < 24u) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -2726,9 +2747,11 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		} /* local change: on is reported when the central has shown that it has the key (br_slave.c, enc_tentative) */
 		break;
 	}
+#endif
+#if SOFTBR_WITH_ROLE_SWITCH
 	case BR_VS_SLOT_OFFSET: {
 		/* Local change: [magic4][0x10][handle2][tid] as the peripheral */
-		if (e->state != BR_STATE_CONNECTED || !e->is_slave || e->sl.st != SL_LINK || plen < 8u) {
+		if (e->state != BR_STATE_CONNECTED || !BR_PERIPH(e) || e->sl.st != SL_LINK || plen < 8u) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -2743,9 +2766,9 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	}
 	case BR_VS_SWITCH_REQ: {
 		/* Local change: [magic4][0x11][handle2][tid]. As the peripheral the slot offset goes first (Part C 4.4.2). */
-		const bool periph = e->is_slave && e->sl.st == SL_LINK;
-		if (e->state != BR_STATE_CONNECTED || e->rs.phase != RS_NONE || e->enc_rx_on || e->enc_tx_on || plen < 8u ||
-		    (!periph && (e->is_slave || !e->ops.schedule_rx_reply)) || e->lmp_count + 2u > BR_LMP_TX_QUEUE) {
+		const bool periph = BR_PERIPH(e) && e->sl.st == SL_LINK;
+		if (e->state != BR_STATE_CONNECTED || BR_RS_PHASE(e) != RS_NONE || e->enc_rx_on || e->enc_tx_on || plen < 8u ||
+		    (!periph && (BR_PERIPH(e) || !e->ops.schedule_rx_reply)) || e->lmp_count + 2u > BR_LMP_TX_QUEUE) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -2765,9 +2788,9 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	}
 	case BR_VS_ROLE_SWITCH: {
 		/* Local change: [magic4][0x12][handle2][instant4][offset2] */
-		const bool periph = e->is_slave && e->sl.st == SL_LINK;
-		if (e->state != BR_STATE_CONNECTED || e->rs.phase != RS_NONE || e->enc_rx_on || e->enc_tx_on || plen < 13u ||
-		    (!periph && e->is_slave)) {
+		const bool periph = BR_PERIPH(e) && e->sl.st == SL_LINK;
+		if (e->state != BR_STATE_CONNECTED || BR_RS_PHASE(e) != RS_NONE || e->enc_rx_on || e->enc_tx_on || plen < 13u ||
+		    (!periph && BR_PERIPH(e))) {
 			rs_refuse(e, 0x0Cu);
 			break;
 		}
@@ -2824,11 +2847,12 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		br_i_schedule_next_step(e);
 		break;
 	}
+#endif
 	case BR_VS_STOP_ENC_LMP: {
 		/* Local change: [magic4][0x13][handle2] as the central (Core Spec Vol 2 Part C 4.2.5.4, after the peer accepted
 		 * LMP_encryption_mode_req for no encryption) */
 		static const uint8_t pdu[1] = { (uint8_t)(18u << 1) }; /* LMP_stop_encryption_req, TID 0 */
-		if (e->state != BR_STATE_CONNECTED || e->is_slave || !e->enc_tx_on || e->enc_stop_pending) {
+		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || !e->enc_tx_on || e->enc_stop_pending) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -2862,6 +2886,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		break;
 	}
+#if SOFTBR_WITH_VOICE
 	case BR_VS_SCO_ADD: {
 		/* Local change, voice: [magic4][0x14][handle2][esco][lt_addr][T][D][W][flags][len][idle] */
 		const uint8_t st = (plen >= 15u) ? br_sco_add(e, &param[5], (uint8_t)(plen - 5u)) : 0x12u;
@@ -2889,6 +2914,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, (uint8_t)sizeof(ret));
 		break;
 	}
+#endif
 	default:
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x11u, NULL, 0u);
 		break;
@@ -2906,7 +2932,9 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 		if (len < 4u || ((uint16_t)((uint16_t)h4[1] | ((uint16_t)h4[2] << 8)) & 0x0FFFu) != BR_SCO_HANDLE) {
 			return false;
 		}
+#if SOFTBR_WITH_VOICE
 		br_sco_host_data(e, h4, len);
+#endif
 		return true;
 	}
 
@@ -2969,7 +2997,7 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 		}
 		send_cmd_status(e, opcode, 0x00u);
 		if (e->state == BR_STATE_CONNECTED) {
-			if (e->rs.phase == RS_NONE && (!e->is_slave || e->sl.st == SL_LINK)) {
+			if (BR_RS_PHASE(e) == RS_NONE && (!BR_PERIPH(e) || BR_SL_ST(e) == SL_LINK)) {
 				start_detach(e, param[2]); /* local change */
 				br_i_schedule_next_step(e);
 			} else {
@@ -2992,6 +3020,7 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 	}
 
 	switch (opcode) {
+#if SOFTBR_WITH_SCAN
 	case BR_HCI_OP_INQUIRY: {
 		/* Params: LAP[3], Inquiry_Length (1.28s units, 1..0x30), Num_Responses */
 		if (plen < 5u) {
@@ -3002,7 +3031,7 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 			send_cmd_status(e, opcode, 0x0Cu);
 			return true;
 		}
-		if (e->sl.st != SL_OFF) {
+		if (BR_SL_ST(e) != SL_OFF) {
 			/* scanning pauses while we inquire, and comes back when the inquiry ends */
 			if (e->ops.cancel_all) {
 				e->ops.cancel_all(e->ops.ctx);
@@ -3037,6 +3066,7 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 		br_i_schedule_next_step(e);
 		return true;
 	}
+#endif
 	case BR_HCI_OP_INQUIRY_CANCEL: {
 		if (e->state == BR_STATE_INQUIRY) {
 			br_i_teardown_to_idle(e, 0u, false);
@@ -3054,7 +3084,7 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 			send_cmd_status(e, opcode, 0x0Cu);
 			return true;
 		}
-		if (e->sl.st != SL_OFF) {
+		if (BR_SL_ST(e) != SL_OFF) {
 			if (e->ops.cancel_all) {
 				e->ops.cancel_all(e->ops.ctx); /* as for an inquiry */
 			}
@@ -3305,15 +3335,23 @@ void br_engine_get_stats(const br_engine_t *e, br_diag_stats_t *out)
 void br_engine_get_slave_diag(const br_engine_t *e, br_slave_diag_t *out)
 {
 	if (e != NULL && out != NULL) {
+#if SOFTBR_WITH_INCOMING
 		*out = e->sl.diag;
 		out->build_us = e->sl.build_us;
+#else
+		memset(out, 0, sizeof(*out));
+#endif
 	}
 }
 
 void br_engine_get_sco_diag(const br_engine_t *e, br_sco_diag_t *out)
 {
 	if (e && out) {
+#if SOFTBR_WITH_VOICE
 		*out = e->sco.diag;
+#else
+		memset(out, 0, sizeof(*out));
+#endif
 	}
 }
 

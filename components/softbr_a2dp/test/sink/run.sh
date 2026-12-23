@@ -20,7 +20,7 @@ CXX="${CXX:-c++}"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror $SAN"
 DEFS="-DSBC_ENC_FIXED=1"
-INC="-I$W/src -I$BTC/src -I$BTC/include -I$OI/shim -I$OI/include"
+INC="-I$W/src -I$BTC/src -I$BTC/include -I$W/third_party/softbr/br_ll -I$OI/shim -I$OI/include"
 
 OBJ=""
 build() { # compiler flags, file

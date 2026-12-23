@@ -161,6 +161,7 @@ void voice_plc_good(voice_plc_t *p, int16_t *pcm, size_t n)
 
 /* ==== mSBC ==== */
 
+#if SOFTBR_WITH_MSBC
 static uint8_t sbc_crc8(uint8_t crc, const uint8_t *d, size_t bits)
 {
     for (size_t i = 0; i < bits; i++) {
@@ -186,14 +187,22 @@ static void msbc_encode(sbc_enc_t *enc, const int16_t *pcm, uint8_t out[MSBC_FRA
     buf[3] = sbc_crc8(sbc_crc8(0x0Fu, &buf[1], 16u), &buf[4], 32u);
     memcpy(out, buf, MSBC_FRAME_BYTES);
 }
+#endif
 
 /* ==== The codec ==== */
+
+/* Constant without mSBC (softbr_features.h), so that its code is dropped */
+static inline __attribute__((always_inline)) bool is_msbc(const voice_audio_t *a)
+{
+    return SOFTBR_WITH_MSBC != 0 && a->codec == VOICE_AUDIO_MSBC;
+}
 
 void voice_audio_init(voice_audio_t *a, voice_audio_codec_t codec)
 {
     memset(a, 0, sizeof(*a));
-    a->codec = codec == VOICE_AUDIO_MSBC ? VOICE_AUDIO_MSBC : VOICE_AUDIO_CVSD;
-    if (a->codec == VOICE_AUDIO_MSBC) {
+    a->codec = SOFTBR_WITH_MSBC != 0 && codec == VOICE_AUDIO_MSBC ? VOICE_AUDIO_MSBC : VOICE_AUDIO_CVSD;
+#if SOFTBR_WITH_MSBC
+    if (is_msbc(a)) {
         const sbc_params_t p = { SBC_FREQ_16000, 16u, SBC_MODE_MONO, SBC_ALLOC_LOUDNESS, 8u, VOICE_MSBC_BITPOOL };
         static const int16_t silence[VOICE_MSBC_SAMPLES];
         for (int k = 0; k < 2; k++) { /* the first time for the frame of silence, then afresh for sending */
@@ -205,12 +214,14 @@ void voice_audio_init(voice_audio_t *a, voice_audio_codec_t codec)
         }
         sbc_decoder_init(&a->u.msbc.dec, true, false);
         msbc_rx_init(&a->u.msbc.rx);
-    } else {
+    } else
+#endif
+    {
         cvsd_enc_init(&a->u.cvsd.enc);
         cvsd_dec_init(&a->u.cvsd.dec);
     }
     voice_plc_init(&a->plc, voice_audio_rate(a));
-    if (a->codec == VOICE_AUDIO_MSBC) {
+    if (is_msbc(a)) {
         a->plc.replace = MSBC_SETTLE;
         a->plc.xfade   = MSBC_XFADE;
     }
@@ -218,23 +229,28 @@ void voice_audio_init(voice_audio_t *a, voice_audio_codec_t codec)
 
 uint16_t voice_audio_rate(const voice_audio_t *a)
 {
-    return a->codec == VOICE_AUDIO_MSBC ? 16000u : 8000u;
+    return is_msbc(a) ? 16000u : 8000u;
 }
 
 size_t voice_audio_tx_need(const voice_audio_t *a)
 {
-    if (a->codec == VOICE_AUDIO_MSBC) {
+#if SOFTBR_WITH_MSBC
+    if (is_msbc(a)) {
         return a->u.msbc.second ? 0u : VOICE_MSBC_SAMPLES;
     }
+#else
+    (void)a;
+#endif
     return VOICE_CVSD_SAMPLES;
 }
 
 void voice_audio_tx(voice_audio_t *a, const int16_t *pcm, uint8_t out[VOICE_PKT_BYTES])
 {
-    if (a->codec == VOICE_AUDIO_CVSD) {
+    if (!is_msbc(a)) {
         cvsd_encode(&a->u.cvsd.enc, pcm, VOICE_CVSD_SAMPLES, out);
         return;
     }
+#if SOFTBR_WITH_MSBC
     if (!a->u.msbc.second) {
         uint8_t frame[MSBC_FRAME_BYTES];
         msbc_encode(&a->u.msbc.enc, pcm, frame);
@@ -246,8 +262,10 @@ void voice_audio_tx(voice_audio_t *a, const int16_t *pcm, uint8_t out[VOICE_PKT_
         memcpy(out, &a->u.msbc.air[VOICE_PKT_BYTES], VOICE_PKT_BYTES);
         a->u.msbc.second = false;
     }
+#endif
 }
 
+#if SOFTBR_WITH_MSBC
 /* A frame concealed: the decoder decodes a frame of silence (its filters in a known state), the output is the
  * repetition. */
 static void msbc_conceal(voice_audio_t *a, int16_t *dst)
@@ -259,6 +277,7 @@ static void msbc_conceal(voice_audio_t *a, int16_t *dst)
     }
     a->samples_concealed += VOICE_MSBC_SAMPLES;
 }
+#endif
 
 size_t voice_audio_rx(voice_audio_t *a, const uint8_t *pkt, uint8_t status, int16_t *pcm)
 {
@@ -267,7 +286,7 @@ size_t voice_audio_rx(voice_audio_t *a, const uint8_t *pkt, uint8_t status, int1
     if (!good) {
         a->pkts_lost++;
     }
-    if (a->codec == VOICE_AUDIO_CVSD) {
+    if (!is_msbc(a)) {
         if (good) {
             cvsd_decode(&a->u.cvsd.dec, pkt, VOICE_CVSD_SAMPLES, pcm);
             voice_plc_good(&a->plc, pcm, VOICE_CVSD_SAMPLES);
@@ -305,6 +324,7 @@ size_t voice_audio_rx(voice_audio_t *a, const uint8_t *pkt, uint8_t status, int1
         }
         return VOICE_CVSD_SAMPLES;
     }
+#if SOFTBR_WITH_MSBC
     uint8_t frames[4][MSBC_FRAME_BYTES];
     uint8_t seq[4];
     bool    lost[4];
@@ -346,4 +366,7 @@ size_t voice_audio_rx(voice_audio_t *a, const uint8_t *pkt, uint8_t status, int1
     }
     a->u.msbc.rx_out += out;
     return out;
+#else
+    return 0u;
+#endif
 }

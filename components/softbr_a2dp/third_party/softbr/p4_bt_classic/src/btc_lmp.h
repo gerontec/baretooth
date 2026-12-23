@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "softbr_features.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -84,7 +86,10 @@ typedef struct {
 
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
  * sides (Sony WH-1000XM3, 2026-11-15: after about eleven PDUs each way) and the counters do not say at which. */
-#ifndef BTC_LMP_TRACE
+#if !SOFTBR_WITH_DIAG
+#undef BTC_LMP_TRACE
+#define BTC_LMP_TRACE 1u /* Local change: none kept */
+#elif !defined(BTC_LMP_TRACE)
 #define BTC_LMP_TRACE 64u
 #endif
 typedef struct {

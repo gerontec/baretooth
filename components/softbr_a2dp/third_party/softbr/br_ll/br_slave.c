@@ -16,6 +16,8 @@
 #include "br_engine_int.h"
 #include <string.h>
 
+#if SOFTBR_WITH_INCOMING /* local change */
+
 #define CLK_MASK           0x0FFFFFFFu
 
 #define SL_SCAN_WIN_US   1250u          /* a scan window searches for the access code this long */
@@ -67,7 +69,7 @@ uint32_t br_slave_us_of(const br_engine_t *e, uint32_t clk)
 
 bool br_slave_rs_due(br_engine_t *e, uint32_t clk)
 {
-	if (e->rs.phase != RS_ARMED || !e->rs.to_central) {
+	if (BR_RS_PHASE(e) != RS_ARMED || !e->rs.to_central) {
 		return false;
 	}
 	const int32_t left = (int32_t)(((e->rs.instant - clk) & CLK_MASK) << 4) >> 4;
@@ -88,6 +90,7 @@ static void sl_win(const br_slave_t *s, uint32_t now, uint32_t *early, uint32_t 
 	*early = (w > 60u) ? w - 60u : 0u; /* the radio opens about 80 us early by itself */
 }
 
+#if SOFTBR_WITH_VOICE
 uint32_t br_slave_voice_window(br_engine_t *e, uint32_t *early, uint32_t *m)
 {
 	const br_slave_t *s = &e->sl;
@@ -102,6 +105,7 @@ uint32_t br_slave_voice_window(br_engine_t *e, uint32_t *early, uint32_t *m)
 	}
 	return clk;
 }
+#endif
 
 static void sl_caps(br_engine_t *e, br_radio_caps_t *caps)
 {
@@ -478,7 +482,7 @@ static void sl_rs_fhs_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 static void sl_fhs_arm(br_engine_t *e)
 {
 	br_slave_t *s = &e->sl;
-	if (e->rs.phase == RS_TDD) {
+	if (BR_RS_PHASE(e) == RS_TDD) {
 		sl_rs_fhs_arm(e);
 		return;
 	}
@@ -541,7 +545,7 @@ static void sl_fhs_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	br_slave_t *s = &e->sl;
 	br_xchg_t  *x = &s->x;
 	x->armed = false;
-	if (e->rs.phase == RS_TDD) {
+	if (BR_RS_PHASE(e) == RS_TDD) {
 		sl_rs_fhs_done(e, ind);
 		return;
 	}
@@ -648,7 +652,7 @@ static void sl_link_arm(br_engine_t *e)
 	br_xchg_t  *x = &s->x;
 	const uint32_t now = br_i_now(e);
 	if (s->st == SL_NEW_CONN && (int32_t)(now - s->new_conn_end_us) >= 0) {
-		if (e->rs.phase == RS_NEW) {
+		if (BR_RS_PHASE(e) == RS_NEW) {
 			br_rs_fail(e); /* local change: back to the old piconet */
 			return;
 		}
@@ -678,14 +682,14 @@ static void sl_link_arm(br_engine_t *e)
 	 * windows moves the grid onto either half and onto any poll period: after three in a row on a link (a streaming
 	 * central's own rhythm leaves single gaps, and stepping on those lost a third of the packets heard), after one
 	 * while a new connection waits for the central's first POLL (newconnectionTO is 32 slots). */
-	if (s->miss_run >= (s->st == SL_NEW_CONN ? 1u : SL_STEP_AFTER) && clk != first && !e->sco.on && sl_coin(e)) {
+	if (s->miss_run >= (s->st == SL_NEW_CONN ? 1u : SL_STEP_AFTER) && clk != first && !BR_SCO_ON(e) && sl_coin(e)) {
 		clk = (clk + 4u) & CLK_MASK;
 		s->diag.phase_steps++;
 	}
 	/* local change, voice: the exchange goes after the voice slots queued and ends before the next reserved slot
 	 * not queued yet; it takes the central's 3-slot packets only where they fit; ours stay at one slot */
 	bool expect_long = s->expect_long;
-	if (e->sco.on) {
+	if (BR_SCO_ON(e)) {
 		uint32_t from = 0u, to = 0u;
 		if (!br_sco_pool_free(e) || !br_sco_periph_acl_room(e, clk, &from, &to)) {
 			sl_timer(e, 2000u); /* the next voice exchange's report calls again */
@@ -870,7 +874,7 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 			s->diag.replies_data++;
 		}
 	}
-	if (e->sco.on) {
+	if (BR_SCO_ON(e)) {
 		br_sco_acl_count(e, x->clk, !ind->skipped && r->hec_ok && r->hdr.lt_addr == e->lt_addr); /* local change */
 	}
 	if (!ind->skipped && r->hec_ok && r->hdr.lt_addr == e->lt_addr) {
@@ -896,7 +900,7 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 		}
 		s->sync_us         = now;
 		e->last_peer_rx_us = now;
-		if (s->st == SL_NEW_CONN && e->rs.phase == RS_NEW) {
+		if (s->st == SL_NEW_CONN && BR_RS_PHASE(e) == RS_NEW) {
 			br_rs_peripheral_up(e); /* local change: the role switch is through */
 		} else if (s->st == SL_NEW_CONN) {
 			sl_link_up(e);
@@ -1170,7 +1174,7 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 void br_slave_step(br_engine_t *e)
 {
 	br_slave_t *s = &e->sl;
-	if (s->st == SL_LINK && e->sco.on) {
+	if (s->st == SL_LINK && BR_SCO_ON(e)) {
 		br_sco_fill(e, true); /* local change, voice: its exchanges first */
 	}
 	if (s->x.armed || !e->ops.schedule_rx_reply) {
@@ -1186,7 +1190,7 @@ void br_slave_step(br_engine_t *e)
 	case SL_NEW_CONN:
 	case SL_LINK:
 		sl_link_arm(e);
-		if (s->st == SL_LINK && e->sco.on) {
+		if (s->st == SL_LINK && BR_SCO_ON(e)) {
 			br_sco_fill_after_acl(e); /* local change, voice: what waited for the exchange */
 		}
 		break;
@@ -1332,7 +1336,7 @@ bool br_slave_on_timer(br_engine_t *e)
 		x->armed = false;
 		if (x->kind == XK_LINK) {
 			s->next_clk = (x->clk + 4u) & CLK_MASK;
-		} else if (x->kind == XK_FHS && e->rs.phase == RS_TDD) {
+		} else if (x->kind == XK_FHS && BR_RS_PHASE(e) == RS_TDD) {
 			e->rs.k = (uint8_t)(e->rs.k + 1u);
 		} else if (x->kind == XK_FHS) {
 			s->resp_n = (uint8_t)(s->resp_n + 1u);
@@ -1341,3 +1345,4 @@ bool br_slave_on_timer(br_engine_t *e)
 	br_slave_step(e);
 	return true;
 }
+#endif /* SOFTBR_WITH_INCOMING */

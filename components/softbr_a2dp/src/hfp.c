@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "softbr_features.h"
+
 /* The AG's indicators, in the order of its +CIND (1-based). */
 enum { IND_SERVICE = 1, IND_CALL, IND_CALLSETUP, IND_CALLHELD, IND_SIGNAL, IND_ROAM, IND_BATTCHG };
 
@@ -22,9 +24,11 @@ static bool is_hsp(const hfp_t *h)
     return h->role == HFP_ROLE_HSP_AG || h->role == HFP_ROLE_HSP_HS;
 }
 
+/* Constant when only one side is built in (softbr_features.h), so that the other's code is dropped. */
 bool hfp_is_ag(const hfp_t *h)
 {
-    return h->role == HFP_ROLE_AG || h->role == HFP_ROLE_HSP_AG;
+    return SOFTBR_WITH_HANDS_FREE == 0 ||
+           (SOFTBR_WITH_GATEWAY != 0 && (h->role == HFP_ROLE_AG || h->role == HFP_ROLE_HSP_AG));
 }
 
 static char up(char c)
@@ -652,7 +656,7 @@ void hfp_connected(hfp_t *h)
     if (is_hsp(h)) {
         h->slc = true;
         event(h, HFP_EV_CONNECTED, 0, NULL);
-    } else if (h->role == HFP_ROLE_HF) {
+    } else if (!hfp_is_ag(h) && h->role == HFP_ROLE_HF) {
         h->slc_step = SLC_BRSF;
         hf_slc_step(h);
         hf_next(h);
@@ -747,14 +751,14 @@ bool hfp_audio_connect(hfp_t *h)
     }
     switch (h->role) {
     case HFP_ROLE_AG:
-        return ag_audio(h);
+        return hfp_is_ag(h) && ag_audio(h);
     case HFP_ROLE_HSP_AG:
         h->codec = HFP_CODEC_CVSD;
         h->call  = HFP_CALL_ACTIVE;
         audio(h, true, HFP_CODEC_CVSD);
         return true;
     case HFP_ROLE_HF:
-        if (!h->slc) {
+        if (hfp_is_ag(h) || !h->slc) {
             return false;
         }
         if ((h->peer_features & HFP_AGF_CODEC_NEG) && (h->local_features & HFP_HFF_CODEC_NEG)) {
@@ -774,7 +778,7 @@ bool hfp_audio_connect(hfp_t *h)
 
 bool hfp_ag_codec_failed(hfp_t *h, uint8_t codec)
 {
-    if (h->role != HFP_ROLE_AG || !h->slc || !codec_neg(h) || codec == HFP_CODEC_CVSD || codec >= 8u) {
+    if (!hfp_is_ag(h) || h->role != HFP_ROLE_AG || !h->slc || !codec_neg(h) || codec == HFP_CODEC_CVSD || codec >= 8u) {
         return false;
     }
     h->codecs_failed = (uint8_t)(h->codecs_failed | (1u << codec));
@@ -842,7 +846,7 @@ bool hfp_ag_incoming(hfp_t *h, const char *number)
 
 bool hfp_ag_outgoing(hfp_t *h)
 {
-    if (h->role != HFP_ROLE_AG || !h->slc || h->call != HFP_CALL_IDLE) {
+    if (!hfp_is_ag(h) || h->role != HFP_ROLE_AG || !h->slc || h->call != HFP_CALL_IDLE) {
         return false;
     }
     ag_set_call(h, HFP_CALL_DIALING);
@@ -854,7 +858,7 @@ bool hfp_ag_outgoing(hfp_t *h)
 
 bool hfp_ag_alerting(hfp_t *h)
 {
-    if (h->role != HFP_ROLE_AG || h->call != HFP_CALL_DIALING) {
+    if (!hfp_is_ag(h) || h->role != HFP_ROLE_AG || h->call != HFP_CALL_DIALING) {
         return false;
     }
     ag_set_call(h, HFP_CALL_ALERTING);
@@ -881,7 +885,7 @@ bool hfp_ag_ended(hfp_t *h)
 
 static bool hf_cmd(hfp_t *h, const char *cmd)
 {
-    if (h->role != HFP_ROLE_HF || !h->slc) {
+    if (hfp_is_ag(h) || h->role != HFP_ROLE_HF || !h->slc) {
         return false;
     }
     hf_queue(h, cmd, false, false);
@@ -918,7 +922,7 @@ bool hfp_hf_dial(hfp_t *h, const char *number)
 
 bool hfp_hs_button(hfp_t *h)
 {
-    if (h->role != HFP_ROLE_HSP_HS || !h->up) {
+    if (hfp_is_ag(h) || h->role != HFP_ROLE_HSP_HS || !h->up) {
         return false;
     }
     hf_queue(h, "AT+CKPD=200", false, false);

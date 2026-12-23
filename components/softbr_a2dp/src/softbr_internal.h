@@ -24,8 +24,9 @@ typedef enum {
 /* Defined in softbr_a2dp.c. The role is taken by the first init that reaches the host, also when it then fails:
  * the host's role cannot change afterwards. */
 extern softbr_role_t softbr_role;
-/* softbr_a2dp_sink_init finished: the bonds and the diagnostics of softbr_a2dp.h work in the sink's role too. */
-extern bool softbr_sink_up;
+/* softbr_a2dp_sink_init or softbr_voice_init finished: the bonds and the diagnostics of softbr_a2dp.h work in those
+ * roles too. */
+extern bool softbr_role_up;
 
 /* What both roles start first, each step once per boot: NVS (for bonds, or for the PHY's calibration data), the radio
  * port and the bond store. *bonds: whether bonds can be kept (false: NVS not usable, or store_bonds false). */

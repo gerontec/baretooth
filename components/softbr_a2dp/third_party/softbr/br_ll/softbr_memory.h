@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * How much RAM the library takes. SOFTBR_MEMORY_LOW 1 (menuconfig "Soft-BR A2DP" > "Memory", or -DSOFTBR_MEMORY_LOW=1)
+ * sets the smaller sizes below; each can also be defined by itself, in either case. The standard sizes are next to the
+ * code that uses them. What each one trades is in the component's README ("Memory").
+ */
+#pragma once
+
+#ifndef SOFTBR_MEMORY_LOW
+#define SOFTBR_MEMORY_LOW 0
+#endif
+
+#if SOFTBR_MEMORY_LOW
+#ifndef BR_CONST_TABLES
+#define BR_CONST_TABLES 1             /* the CRC, whitening and cipher tables stay in flash */
+#endif
+#ifndef BTC_PCM_RING_FRAMES
+#define BTC_PCM_RING_FRAMES 3328u     /* 75 ms at 44.1 kHz */
+#endif
+#ifndef BTC_MEDIA_QUEUE_DEPTH
+#define BTC_MEDIA_QUEUE_DEPTH 12u     /* 105 ms and more */
+#endif
+#ifndef BTC_RX_QUEUE_DEPTH
+#if SOFTBR_WITH_SINK || SOFTBR_WITH_VOICE
+#define BTC_RX_QUEUE_DEPTH 16u        /* a sink's media packets come through it */
+#else
+#define BTC_RX_QUEUE_DEPTH 8u         /* a source gets signalling only */
+#endif
+#endif
+#ifndef BTC_LMP_TRACE
+#define BTC_LMP_TRACE 4u
+#endif
+#ifndef BTC_UPPER_TRACE
+#define BTC_UPPER_TRACE 4u
+#endif
+#ifndef BTC_MAX_SCAN_DEVICES
+#define BTC_MAX_SCAN_DEVICES 8
+#endif
+#ifndef SOFTBR_C3_EVT_Q_LEN
+#define SOFTBR_C3_EVT_Q_LEN 10u       /* two pairs have at most 4 events in flight */
+#endif
+#ifndef BTC_EVT_STACK
+#define BTC_EVT_STACK 8192
+#endif
+#ifndef BTC_SBC_STACK
+#define BTC_SBC_STACK 8192
+#endif
+#endif /* SOFTBR_MEMORY_LOW */

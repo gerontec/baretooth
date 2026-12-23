@@ -13,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "kv_cache.h"
+#include "softbr_features.h"
 #include "nvs.h"
 
 static const char *TAG = "softbr_a2dp";

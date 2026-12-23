@@ -15,12 +15,14 @@
 #include "bt_classic.h"
 #include "btc_lowpass.h"
 #include "sbc_enc.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "sbr_store.h"
+#include "softbr_features.h"
 #include "softbr_internal.h"
 #include "softbr_port.h"
 
@@ -30,30 +32,35 @@
 
 static const char *TAG = "softbr_a2dp";
 
+static bool s_up;
+static bool s_port_up;
+static bool s_store_up;
+
+#if SOFTBR_WITH_SOURCE
 typedef struct {
     softbr_a2dp_event_cb_t cb;
     void *ctx;
 } event_cb_t;
 
-static bool s_up;
-static bool s_port_up;
-static bool s_store_up;
 static bool s_host_up;
 static portMUX_TYPE s_cb_mux = portMUX_INITIALIZER_UNLOCKED;
 static event_cb_t s_cb;
 static SemaphoreHandle_t s_cb_mtx;
 static StaticSemaphore_t s_cb_mtx_buf;
 static TaskHandle_t s_evt_task;
+#endif
 
 softbr_role_t softbr_role;
-bool softbr_sink_up;
+bool softbr_role_up;
 
 /* Either role is up: what does not depend on the role works. */
 static bool host_up(void)
 {
-    return s_up || softbr_sink_up;
+    return s_up || softbr_role_up;
 }
 
+#if SOFTBR_WITH_SOURCE
+#if SOFTBR_WITH_SCAN
 static void to_dev(const bt_classic_device_t *in, softbr_a2dp_device_t *out)
 {
     memcpy(out->addr, in->addr, sizeof(out->addr));
@@ -65,6 +72,7 @@ static void to_dev(const bt_classic_device_t *in, softbr_a2dp_device_t *out)
     memcpy(out->name, in->name, sizeof(out->name));
     out->name[sizeof(out->name) - 1] = '\0';
 }
+#endif
 
 static void from_dev(const softbr_a2dp_device_t *in, bt_classic_device_t *out)
 {
@@ -130,7 +138,7 @@ static void evt_task(void *arg)
             deliver_event(SOFTBR_A2DP_EVT_STATE, now);
         }
         bt_classic_media_cmd_t key;
-        while ((key = bt_classic_take_media_command()) != BTC_MEDIA_CMD_NONE) {
+        while (SOFTBR_WITH_AVRCP != 0 && (key = bt_classic_take_media_command()) != BTC_MEDIA_CMD_NONE) {
             deliver_event(SOFTBR_A2DP_EVT_MEDIA_KEY, (uint32_t)key); /* same numbering as softbr_a2dp_key_t */
         }
         const uint8_t vol = vol_from_host(bt_classic_get_volume());
@@ -140,10 +148,12 @@ static void evt_task(void *arg)
         }
     }
 }
+#endif /* SOFTBR_WITH_SOURCE */
 
 esp_err_t softbr_lower_start(bool store_bonds, bool *bonds)
 {
     *bonds = false;
+    store_bonds = SOFTBR_WITH_BONDS != 0 && store_bonds;
     /* esp_phy reads calibration data from NVS when CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE is enabled;
      * initialize NVS if needed for PHY or bonds, but never erase it. */
 #if CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE
@@ -186,6 +196,7 @@ esp_err_t softbr_lower_start(bool store_bonds, bool *bonds)
     return ESP_OK;
 }
 
+#if SOFTBR_WITH_SOURCE
 esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg)
 {
     if (s_up || softbr_role == SOFTBR_ROLE_SINK || softbr_role == SOFTBR_ROLE_VOICE) {
@@ -208,7 +219,7 @@ esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg)
         bc.legacy_pin = cfg->legacy_pin ? cfg->legacy_pin : "0000";
         bc.sbc_bitpool = cfg->sbc_bitpool ? cfg->sbc_bitpool : 35u;
         bc.prefer_44k1 = cfg->prefer_44k1;
-        if (bonds) {
+        if (SOFTBR_WITH_BONDS != 0 && bonds) {
             bc.kv = sbr_store_kv();
         }
         softbr_role = SOFTBR_ROLE_SOURCE;
@@ -238,11 +249,14 @@ esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg)
     return ESP_OK;
 }
 
+#endif /* SOFTBR_WITH_SOURCE */
+
 const char *softbr_a2dp_backend(void)
 {
     return softbr_port_name();
 }
 
+#if SOFTBR_WITH_SOURCE
 void softbr_a2dp_set_event_cb(softbr_a2dp_event_cb_t cb, void *ctx)
 {
     portENTER_CRITICAL(&s_cb_mux);
@@ -256,6 +270,7 @@ void softbr_a2dp_set_event_cb(softbr_a2dp_event_cb_t cb, void *ctx)
     }
 }
 
+#if SOFTBR_WITH_SCAN
 int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_ms, bool resolve_names)
 {
     if (!s_up) {
@@ -274,11 +289,14 @@ int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_m
     }
     return n;
 }
+#endif
 
+#if SOFTBR_WITH_INCOMING
 esp_err_t softbr_a2dp_set_scan(bool discoverable, bool connectable)
 {
     return s_up ? bt_classic_set_scan(discoverable, connectable, 0u) : ESP_ERR_INVALID_STATE;
 }
+#endif
 
 esp_err_t softbr_a2dp_connect(const softbr_a2dp_device_t *dev)
 {
@@ -309,6 +327,7 @@ esp_err_t softbr_a2dp_connect_last(void)
     return s_up ? bt_classic_connect_bonded() : ESP_ERR_INVALID_STATE;
 }
 
+#if SOFTBR_WITH_SCAN
 esp_err_t softbr_a2dp_connect_nearest(uint32_t scan_ms)
 {
     if (!s_up) {
@@ -334,6 +353,7 @@ esp_err_t softbr_a2dp_connect_nearest(uint32_t scan_ms)
     free(raw);
     return bt_classic_connect_device(&chosen);
 }
+#endif
 
 esp_err_t softbr_a2dp_start(void)
 {
@@ -358,6 +378,7 @@ size_t softbr_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sample_rate
     return bt_classic_write_pcm(pcm, frames, sample_rate, channels, timeout_ms);
 }
 
+#if SOFTBR_WITH_SBC_INPUT
 size_t softbr_a2dp_write_sbc(const uint8_t *sbc, size_t len, int timeout_ms)
 {
     if (!s_up || !sbc) {
@@ -385,6 +406,7 @@ size_t softbr_a2dp_sbc_frame_info(const uint8_t hdr[4], uint32_t *sample_rate, u
     }
     return len;
 }
+#endif
 
 struct softbr_a2dp_sbc_encoder {
     sbc_enc_t enc;
@@ -443,10 +465,12 @@ void softbr_a2dp_lowpass(softbr_a2dp_lowpass_t *lp, int16_t *l, int16_t *r)
     }
 }
 
+#if SOFTBR_WITH_32K
 void softbr_a2dp_set_sample_rate(uint32_t hz)
 {
     bt_classic_set_prefer_32k(hz == 32000u);
 }
+#endif
 
 esp_err_t softbr_a2dp_set_volume(uint8_t volume)
 {
@@ -489,6 +513,8 @@ void softbr_a2dp_get_status(softbr_a2dp_status_t *out)
     out->last_disconnect_reason = st.last_disconnect_reason;
 }
 
+#endif /* SOFTBR_WITH_SOURCE */
+
 int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out)
 {
     if (!host_up() || !out || max_out <= 0) {
@@ -510,7 +536,9 @@ esp_err_t softbr_a2dp_forget(const uint8_t addr[6])
         return ESP_ERR_INVALID_STATE;
     }
     const esp_err_t err = bt_classic_forget(addr);
-    sbr_store_sync(2000);
+    if (SOFTBR_WITH_BONDS != 0) {
+        sbr_store_sync(2000);
+    }
     return err;
 }
 
@@ -520,8 +548,32 @@ esp_err_t softbr_a2dp_forget_all(void)
         return ESP_ERR_INVALID_STATE;
     }
     const esp_err_t err = bt_classic_forget_bonds();
-    sbr_store_sync(2000);
+    if (SOFTBR_WITH_BONDS != 0) {
+        sbr_store_sync(2000);
+    }
     return err;
+}
+
+#if SOFTBR_WITH_DIAG
+/* What the library's tasks have never used of their stacks: to set their sizes by (README "Memory") */
+static size_t memory_text(char *out, size_t size)
+{
+    static const char *const names[] = { "btc_evt", "btc_sbc", "softbr_rw", "br_host", "softbr_a2dp", "sbr_store",
+                                         "softbr_sink", "softbr_snk_ev", "softbr_voice" };
+    int n = snprintf(out, size, "heap: free %lu, least %lu; stack never used:",
+                     (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && n > 0 && (size_t)n < size; i++) {
+        const TaskHandle_t t = xTaskGetHandle(names[i]);
+        if (t) {
+            n += snprintf(out + n, size - (size_t)n, " %s %lu", names[i],
+                          (unsigned long)(uxTaskGetStackHighWaterMark(t) * sizeof(StackType_t)));
+        }
+    }
+    if (n > 0 && (size_t)n < size) {
+        n += snprintf(out + n, size - (size_t)n, "\n");
+    }
+    return n < 0 ? 0u : ((size_t)n < size ? (size_t)n : size - 1u);
 }
 
 size_t softbr_a2dp_diag_text(char *out, size_t size)
@@ -539,10 +591,14 @@ size_t softbr_a2dp_diag_text(char *out, size_t size)
                      (unsigned long)ps.radio_reabort, (unsigned long)ps.radio_rx_desc,
                      (unsigned long)ps.radio_rx_sync, (unsigned long)ps.radio_rx_long_sync,
                      (unsigned long)ps.radio_rx_long);
-    if (n < 0 || (size_t)n >= size || !host_up()) {
-        return n < 0 ? 0 : ((size_t)n >= size ? size - 1 : (size_t)n);
+    if (n < 0 || (size_t)n >= size) {
+        return n < 0 ? 0 : size - 1;
     }
     size_t len = (size_t)n;
+    len += memory_text(out + len, size - len);
+    if (!host_up() || len + 1 >= size) {
+        return len;
+    }
     bt_classic_diag_t d;
     bt_classic_get_diag(&d);
     n = snprintf(out + len, size - len,
@@ -581,3 +637,4 @@ size_t softbr_a2dp_diag_text(char *out, size_t size)
     }
     return len < size ? len : size - 1;
 }
+#endif

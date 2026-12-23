@@ -4,6 +4,7 @@
  * Bluetooth Classic Baseband Air-Framing, FEC, Whitening, HEC, CRC-16, and ESP32-C6 Mode-0 codecs.
  */
 #include "br_air.h"
+#include "softbr_features.h"
 #include <string.h>
 
 /* Core Spec Vol 2 Part B §6.3.3.1:

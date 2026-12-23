@@ -31,6 +31,7 @@
 
 #include "sbc_dec.h"
 #include "sbc_enc.h"
+#include "softbr_features.h"
 #include "voice_codec.h"
 
 #ifdef __cplusplus
@@ -73,6 +74,7 @@ typedef struct {
             cvsd_enc_t enc;
             cvsd_dec_t dec;
         } cvsd;
+#if SOFTBR_WITH_MSBC
         struct {
             sbc_enc_t     enc;
             sbc_decoder_t dec;
@@ -83,6 +85,7 @@ typedef struct {
             uint64_t      rx_out;              /* samples given out since voice_audio_init */
             uint8_t       zero[MSBC_FRAME_BYTES]; /* a frame of silence: decoded for a lost one */
         } msbc;
+#endif
     } u;
     voice_plc_t plc;
     bool        silence; /* lost audio is silent instead of concealed (to compare); the decoders are kept as they are */

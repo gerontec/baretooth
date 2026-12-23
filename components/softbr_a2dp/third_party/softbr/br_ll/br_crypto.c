@@ -5,6 +5,7 @@
  * SAFER+ (E1, E21, E22, E3), Kc' key reduction, E0 stream cipher, and SSP SHA-256 / HMAC-SHA256 (f1, f2, f3, g).
  */
 #include "br_crypto.h"
+#include "softbr_features.h"
 #include "br_fast.h" /* BR_ISR_CODE, BR_ISR_TABLE */
 #include <string.h>
 

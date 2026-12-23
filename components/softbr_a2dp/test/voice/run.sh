@@ -17,7 +17,7 @@ CXX="${CXX:-c++}"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror $SAN"
 CXXFLAGS="-std=c++17 -O1 -g -Wall -Wextra -Werror $SAN"
-INC="-I$W/src -I$BTC/src -I$BTC/include"
+INC="-I$W/src -I$BTC/src -I$BTC/include -I$W/third_party/softbr/br_ll"
 
 $CC $CFLAGS $INC "$T/test_voice_codec.c" "$W/src/voice_codec.c" -lm -o "$B/test_voice_codec"
 "$B/test_voice_codec"

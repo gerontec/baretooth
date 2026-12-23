@@ -40,6 +40,8 @@
 #include "br_engine_int.h"
 #include <string.h>
 
+#if SOFTBR_WITH_VOICE
+
 #define CLK_MASK      0x0FFFFFFFu
 #define SCO_GUARD_US  3000u   /* a report this long after its window's end is taken as lost */
 #define SCO_RX_DUR_US 500u    /* central: the RX window of the peripheral's answer, as for ACL pairs */
@@ -87,7 +89,7 @@ static bool gap_after_rx(br_engine_t *e)
 {
 	br_radio_caps_t caps;
 	caps_of(e, &caps);
-	return caps.rx_holds_next_slot && !e->is_slave;
+	return caps.rx_holds_next_slot && !BR_PERIPH(e);
 }
 
 static uint8_t pool_pairs(br_engine_t *e)
@@ -95,7 +97,7 @@ static uint8_t pool_pairs(br_engine_t *e)
 	br_radio_caps_t caps;
 	caps_of(e, &caps);
 	uint8_t n = (uint8_t)(caps.max_pipelined_slots / 2u);
-	if (e->is_slave && n > 2u) {
+	if (BR_PERIPH(e) && n > 2u) {
 		n--; /* the answers sent after their report still hold a slot each (voice and ACL): one pair for both */
 	}
 	return n < 2u ? 2u : n;
@@ -155,7 +157,7 @@ uint8_t br_sco_add(br_engine_t *e, const uint8_t *p, uint8_t len)
 	const uint16_t handle = (uint16_t)((uint16_t)p[0] | ((uint16_t)(p[1] & 0x0Fu) << 8));
 	const bool    esco = p[2] != 0u;
 	const uint8_t lt = p[3], t = p[4], d = p[5], w = p[6], flags = p[7], n = p[8], idle = p[9];
-	if (handle != BR_ACL_HANDLE_BASE || e->state != BR_STATE_CONNECTED || e->rs.phase != RS_NONE) {
+	if (handle != BR_ACL_HANDLE_BASE || e->state != BR_STATE_CONNECTED || BR_RS_PHASE(e) != RS_NONE) {
 		return 0x0Cu; /* Command Disallowed */
 	}
 	if ((t & 1u) || t < 6u || t > 18u || (d & 1u) || d >= t || (w != 0u && w != 2u) || n == 0u ||
@@ -163,7 +165,7 @@ uint8_t br_sco_add(br_engine_t *e, const uint8_t *p, uint8_t len)
 	    (esco && (lt == 0u || lt > 7u || lt == e->lt_addr)) || (esco && t < 4u + w)) {
 		return 0x12u; /* Invalid HCI Command Parameters */
 	}
-	if (!e->is_slave && (w != 0u || t != 6u)) {
+	if (!BR_PERIPH(e) && (w != 0u || t != 6u)) {
 		br_radio_caps_t caps;
 		caps_of(e, &caps);
 		if (caps.rx_holds_next_slot) {
@@ -173,7 +175,9 @@ uint8_t br_sco_add(br_engine_t *e, const uint8_t *p, uint8_t len)
 	if (e->ops.cancel_all && br_sco_busy(e)) {
 		e->ops.cancel_all(e->ops.ctx); /* parameters changed under items already queued */
 		e->pair_in_flight = false;
+#if SOFTBR_WITH_INCOMING
 		e->sl.x.armed     = false;
+#endif
 	}
 	br_sco_reset(e);
 	br_sco_t *s = &e->sco;
@@ -713,6 +717,7 @@ static void central_fill(br_engine_t *e, bool acl_wants, bool hold)
 
 /* ==== Peripheral ==== */
 
+#if SOFTBR_WITH_INCOMING
 static bool periph_queue(br_engine_t *e, uint32_t clk, bool win, uint32_t early, uint32_t m)
 {
 	br_sco_t *s = &e->sco;
@@ -838,10 +843,13 @@ static void periph_fill(br_engine_t *e, bool hold)
 		s->last_win   = !ok || !s->esco || s->w_ticks == 0u;
 	}
 }
+#else
+static void periph_fill(br_engine_t *e, bool hold) { (void)e; (void)hold; }
+#endif
 
 void br_sco_fill(br_engine_t *e, bool acl_wants)
 {
-	if (!e->sco.on || e->state != BR_STATE_CONNECTED || e->rs.phase != RS_NONE) {
+	if (!e->sco.on || e->state != BR_STATE_CONNECTED || BR_RS_PHASE(e) != RS_NONE) {
 		return;
 	}
 	if (e->sco.stop) {
@@ -851,8 +859,8 @@ void br_sco_fill(br_engine_t *e, bool acl_wants)
 		return;
 	}
 	e->sco.acl_wants = acl_wants;
-	if (e->is_slave) {
-		if (e->sl.st == SL_LINK) {
+	if (BR_PERIPH(e)) {
+		if (BR_SL_ST(e) == SL_LINK) {
 			periph_fill(e, true);
 		}
 	} else {
@@ -862,11 +870,11 @@ void br_sco_fill(br_engine_t *e, bool acl_wants)
 
 void br_sco_fill_after_acl(br_engine_t *e)
 {
-	if (!e->sco.on || e->sco.stop || e->state != BR_STATE_CONNECTED || e->rs.phase != RS_NONE) {
+	if (!e->sco.on || e->sco.stop || e->state != BR_STATE_CONNECTED || BR_RS_PHASE(e) != RS_NONE) {
 		return;
 	}
-	if (e->is_slave) {
-		if (e->sl.st == SL_LINK) {
+	if (BR_PERIPH(e)) {
+		if (BR_SL_ST(e) == SL_LINK) {
 			periph_fill(e, false);
 		}
 	} else {
@@ -886,6 +894,7 @@ static br_sco_item_t *item_of_rx(br_sco_t *s, uint32_t tag)
 	return NULL;
 }
 
+#if SOFTBR_WITH_INCOMING
 static void periph_rx(br_engine_t *e, br_sco_item_t *it, const br_radio_rx_ind_t *ind)
 {
 	br_sco_t *s = &e->sco;
@@ -917,6 +926,9 @@ static void periph_rx(br_engine_t *e, br_sco_item_t *it, const br_radio_rx_ind_t
 	}
 	instance_rx(e, it, it->heard, it->got, bad, it->body);
 }
+#else
+static void periph_rx(br_engine_t *e, br_sco_item_t *it, const br_radio_rx_ind_t *ind) { (void)e; (void)it; (void)ind; }
+#endif
 
 static void central_rx(br_engine_t *e, br_sco_item_t *it, const br_radio_rx_ind_t *ind)
 {
@@ -960,7 +972,7 @@ bool br_sco_on_rx(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_ind_t *in
 		return true; /* given up, or from before BR_VS_SCO_REMOVE */
 	}
 	it->used  = false;
-	if (e->is_slave) {
+	if (BR_PERIPH(e)) {
 		it->armed = false;
 		periph_rx(e, it, ind);
 	} else {
@@ -1022,6 +1034,7 @@ bool br_sco_overdue(br_engine_t *e, uint32_t now)
 
 /* ==== The radio interrupt (peripheral) ==== */
 
+#if SOFTBR_WITH_INCOMING
 static inline br_sco_item_t * BR_ISR_CODE isr_item(br_sco_t *s, uint32_t rx_tag)
 {
 	for (uint8_t i = 0; i < BR_SCO_FLIGHT; i++) {
@@ -1104,3 +1117,5 @@ const br_radio_tx_req_t * BR_ISR_CODE br_sco_pick_reply(br_engine_t *e, uint32_t
 	e->sl.busy_until_us = tx->anchor_us + tx->duration_us;
 	return tx;
 }
+#endif /* SOFTBR_WITH_INCOMING */
+#endif /* SOFTBR_WITH_VOICE */

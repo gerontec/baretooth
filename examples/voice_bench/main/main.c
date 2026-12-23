@@ -26,6 +26,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
+#include "softbr_a2dp.h"
 #include "softbr_voice.h"
 
 static const char *TAG = "voice_bench";
@@ -349,6 +350,11 @@ static void status_line(void)
     static char text[3000];
     br_c6_peripheral_text(text, sizeof text);
     ESP_LOGI(TAG, "%s", text);
+#endif
+#if defined(VOICE_BENCH_DIAG) && CONFIG_SOFTBR_DIAG
+    static char diag[1024];
+    softbr_a2dp_diag_text(diag, sizeof diag);
+    printf("%s\n", diag);
 #endif
     softbr_voice_status_t st;
     softbr_voice_get_status(&st);

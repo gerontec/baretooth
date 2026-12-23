@@ -216,10 +216,13 @@ volatile uint8_t g_br_force_every = 4u;
 br_c6_off_stat_t g_br_off_stat[BR_OFFSET_MAX + 1u];
 static uint32_t s_force_n;
 #endif
+#if SOFTBR_WITH_INCOMING
 static bool cut_now(br_hw_slot_t *s, br_engine_t *eng, uint32_t t); /* in IRAM: see the definitions */
 static void cut_arm(br_hw_slot_t *s);
+#endif
 
 static br_c6_radio_stats_t s_rstats;
+#if SOFTBR_WITH_INCOMING
 /* Local change 2026-12-19: the offsets for the central of the link (br_pick_offsets), worked out once per sync word */
 static const br_offsets_t *offsets_of(uint64_t sw)
 {
@@ -235,6 +238,7 @@ static const br_offsets_t *offsets_of(uint64_t sw)
 	}
 	return &last;
 }
+#endif
 static uint8_t s_rx_recipe = BR_RX_RECIPE_STOCK; /* what the engine's RX slots are built with */
 /* ID-only slots take packets of BR_RX_ID_MAX_LEN bytes at most. Off: with the limit the modem delivers one byte
  * of the answer, which the engine does not accept as a match yet (run 15), without it the whole sync word tail. */
@@ -271,6 +275,8 @@ static uint32_t s_gauss_orig[4];
 static void br_c6_recycle_cb(void *sch_ptr, void *ls_ptr, uint8_t sm_num);
 static void rearm_rx_timer(void);
 static void hook_install(void);
+/* Local change: a slot of the peripheral role; none without it (SOFTBR_WITH_INCOMING 0) */
+#define SLOT_REPLY(s) (SOFTBR_WITH_INCOMING != 0 && (s)->reply)
 static void early_init(void);
 static void reply_recycled(br_hw_slot_t *s, bool skipped);
 static void reply_service(void);
@@ -325,6 +331,7 @@ static bool controller_links(const br_hw_slot_t *s)
  * item that links to itself or to an item seen before, the last operations and the queue are printed and the chip
  * stops, before the radio interrupt would walk the queue for ever. */
 #include "esp_rom_sys.h"
+#include "softbr_features.h"
 #define QC_RING 48u
 static struct { uint32_t t; uint8_t op, slot; int16_t rc; uint32_t head, cur, st, a, b; } s_qc[QC_RING];
 static uint32_t s_qc_n;
@@ -700,7 +707,7 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 
 	uint32_t lead = sched_lead_us();
 	/* Open the correlator before the nominal slot boundary, clamped cleanly after the preceding TX end */
-	uint32_t air_start = req->anchor_us - (s->reply ? BR_REPLY_EARLY_US : BR_RX_EARLY_US);
+	uint32_t air_start = req->anchor_us - (SLOT_REPLY(s) ? BR_REPLY_EARLY_US : BR_RX_EARLY_US);
 	uint32_t start_tick = air_start - lead;
 	if (min_start_tick != 0u && (int32_t)(start_tick - min_start_tick) < 0) {
 		start_tick = min_start_tick;
@@ -722,7 +729,7 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 		 * counts the search from there (probe 2026-12-16: empty windows ended 112 us + search after the insert) */
 		search = end_tick - r_ble_lll_timer_current_tick_get();
 	}
-	if (s->reply) {
+	if (SLOT_REPLY(s)) {
 		/* Local change (peripheral role): the search and the item end with the last packet start the engine waits
 		 * for; a packet heard before that runs on to its own end (probes 2026-12-16). */
 		end_tick = req->anchor_us + req->rx_sync_win_us + BR_SYNC_TAIL_US + s->shift;
@@ -731,7 +738,7 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 	uint16_t sync_win = (search > 0xFFFFu) ? 0xFFFFu : (uint16_t)search;
 	s->end_tick       = end_tick;
 	s->anchor_tick    = req->anchor_us;
-	s->due_tick       = end_tick + (s->reply ? BR_REPLY_LOST_US : BR_RX_SETTLE_US);
+	s->due_tick       = end_tick + (SLOT_REPLY(s) ? BR_REPLY_LOST_US : BR_RX_SETTLE_US);
 
 	uint32_t *sch = s->sch;
 	uint8_t *schb = (uint8_t *)sch;
@@ -763,14 +770,14 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 	*(uint32_t *)(schb + 68u) = 0u;
 
 	(void)air_start;
-	if (starts_too_soon(start_tick, s->reply ? BR_REPLY_INSERT_US : BR_INSERT_MIN_US)) {
+	if (starts_too_soon(start_tick, SLOT_REPLY(s) ? BR_REPLY_INSERT_US : BR_INSERT_MIN_US)) {
 		s_rstats.insert_late++;
 		s->busy = false;
 		return -1;
 	}
 	last_mark(BR_AT_SCHED_INSERT);
 	qc_log(11, s->idx, 0, sch[11], sch[12]);
-	const int rc = s->reply ? insert_close(sch) : r_ble_lll_sched_insert(sch, NULL, NULL);
+	const int rc = SLOT_REPLY(s) ? insert_close(sch) : r_ble_lll_sched_insert(sch, NULL, NULL);
 	qc_log(1, s->idx, rc, sch[11], sch[12]);
 	qc_check("rx insert");
 	last_mark(BR_AT_ADAPTER);
@@ -802,7 +809,7 @@ static void IRAM_ATTR br_c6_recycle_cb(void *sch_ptr, void *ls_ptr, uint8_t sm_n
 		return;
 	}
 
-	if (s->reply) {
+	if (SLOT_REPLY(s)) {
 		reply_recycled(s, (((const uint8_t *)s->sch)[55] & 0x02u) != 0u); /* Local change: peripheral role */
 		return;
 	}
@@ -1030,7 +1037,7 @@ void br_c6_radio_service(void)
 	reply_service(); /* Local change: peripheral role */
 	for (uint8_t i = 0; i < BR_SLOT_COUNT; i++) {
 		br_hw_slot_t *s = &s_slots[i];
-		if (!s->busy || s->is_tx || s->reply) {
+		if (!s->busy || s->is_tx || SLOT_REPLY(s)) {
 			continue;
 		}
 		const uint32_t now = r_ble_lll_timer_current_tick_get();
@@ -1329,6 +1336,7 @@ void br_c6_radio_get_stats(br_c6_radio_stats_t *out)
 	}
 }
 
+#if SOFTBR_WITH_INCOMING
 /* ---- Local change (peripheral role): the END interrupt ----
  * r_ble_phy_isr calls the function at ble_phy_module_env_p + 64 before anything else (ble_status_check, a debug
  * feature, is the only user in the controller). phy_hook takes INT0 bit 3, the end of a packet, for the items whose
@@ -1517,7 +1525,7 @@ static bool BR_C6_ISR_CODE early_look(gptimer_handle_t tmr, const gptimer_alarm_
 	}
 	br_hw_slot_t *s = &s_slots[idx];
 	br_engine_t *eng = br_c6_engine_isr();
-	if (!s->busy || !s->reply || s->is_tx || !s->look || !s->go || s->ended || s->cancelled ||
+	if (!s->busy || !SLOT_REPLY(s) || s->is_tx || !s->look || !s->go || s->ended || s->cancelled ||
 	    s->mate == BR_NO_MATE || eng == NULL) {
 		return false;
 	}
@@ -1780,7 +1788,7 @@ static void BR_C6_ISR_CODE phy_hook(void)
 	const uint32_t state = BR_REG(BR_HW_SCH_STATE);
 	br_hw_slot_t *s = slot_of_item(state & 0x000FFFFFu);
 	s_rstats.end_irqs++;
-	if (s != NULL && s->busy && s->reply && s->end_irq) {
+	if (s != NULL && s->busy && SLOT_REPLY(s) && s->end_irq) {
 		reply_on_end(s, t);
 		return;
 	}
@@ -1815,7 +1823,7 @@ static void reply_service(void)
 {
 	for (uint8_t i = 0; i < BR_SLOT_COUNT; i++) {
 		br_hw_slot_t *s = &s_slots[i];
-		if (!s->busy || !s->reply) {
+		if (!s->busy || !SLOT_REPLY(s)) {
 			continue;
 		}
 		br_engine_t *eng = br_c6_engine_ll();
@@ -1999,6 +2007,15 @@ static void hook_install(void)
 	*(void (**)(void))(void *)(ble_phy_module_env_p + BR_PHY_HOOK_OFF) = phy_hook;
 	BR_REG(BR_INT0_EN) |= BR_INT0_END;
 }
+#else
+static void reply_recycled(br_hw_slot_t *s, bool skipped) { (void)s; (void)skipped; }
+static void reply_service(void) {}
+static void hook_install(void) {}
+static void early_init(void) {}
+#ifdef SOFTBR_C6_PROBE
+#error "the bench probes need the peripheral role (SOFTBR_WITH_INCOMING)"
+#endif
+#endif /* SOFTBR_WITH_INCOMING */
 
 #ifdef SOFTBR_C6_PROBE
 /* ---- Bench probes of the peripheral role (docs/re/c6-slave-timing.md, "Probe results") ---- */
