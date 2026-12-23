@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir numpy
+      - name: Host tests and simulators
+        run: |
+          set -eu
+          make -C host test
+          components/softbr_a2dp/test/run.sh
+          components/softbr_a2dp/test/sink/run.sh
+          components/softbr_a2dp/test/voice/run.sh
+          components/softbr_a2dp/third_party/softbr/br_ll/test/run.sh
+          components/softbr_a2dp/third_party/softbr/br_ll/sim/run.sh
+          components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/host/run.sh
+          components/softbr_a2dp/third_party/softbr/c6/test/run.sh
+          python3 tools/test_br_sniff.py
+
+  firmware:
+    runs-on: ubuntu-24.04
+    container:
+      image: espressif/idf:v5.5.5
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [a2dp_tone, a2dp_wav, a2dp_sink, voice_bench]
+        target: [esp32c3, esp32s3, esp32c6]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.example }} for ${{ matrix.target }}
+        shell: bash
+        env:
+          EXAMPLE: ${{ matrix.example }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if ! command -v idf.py >/dev/null 2>&1; then
+            . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          fi
+          repo="$(pwd)"
+          cd "examples/$EXAMPLE"
+          idf.py -B build -DIDF_TARGET="$TARGET" build 2>&1 | tee build.log
+          python3 - "$repo" "$PWD/build" build.log <<'PY'
+          import os, re, sys
+
+          repo = os.path.realpath(sys.argv[1])
+          build_dir = os.path.realpath(sys.argv[2])
+          ex_dir = os.path.dirname(build_dir)
+          ansi = re.compile(r"\x1b\[[0-9;]*m")
+          rx = re.compile(r"^(.+?):\d+(?::\d+)?:\s*warning:\s*(.*)$")
+          hits = []
+          with open(sys.argv[3], encoding="utf-8", errors="replace") as f:
+              for raw in f:
+                  line = ansi.sub("", raw).rstrip("\r\n")
+                  m = rx.match(line)
+                  if not m:
+                      continue
+                  p = m.group(1)
+                  if os.path.isabs(p):
+                      cand = os.path.realpath(p)
+                  else:
+                      cand = os.path.realpath(os.path.join(build_dir, p))
+                      if not os.path.exists(cand):
+                          for base in (ex_dir, repo):
+                              alt = os.path.realpath(os.path.join(base, p))
+                              if os.path.exists(alt):
+                                  cand = alt
+                                  break
+                  in_repo = cand == repo or cand.startswith(repo + os.sep)
+                  in_build = cand == build_dir or cand.startswith(build_dir + os.sep)
+                  if in_repo and not in_build:
+                      hits.append(line)
+          if hits:
+              print("Compiler warnings in repository files:", file=sys.stderr)
+              for h in hits:
+                  print("  " + h, file=sys.stderr)
+              sys.exit(1)
+          PY
+          if [ "$TARGET" = "esp32c6" ]; then
+            python3 "$repo/components/softbr_a2dp/port/esp32c6/cmake/verify_hooks.py" \
+              --elf "build/$EXAMPLE.elf" \
+              --map "build/$EXAMPLE.map" \
+              --hooks "$repo/components/softbr_a2dp/port/esp32c6/cmake/ble_hooks.txt" \
+              --orig-lib "$IDF_PATH/components/bt/controller/lib_esp32c6/esp32c6-bt-lib/esp32c6/libble_app.a"
+          fi
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure clang is available
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+          fi
+      - name: Fuzz host parsers (60 s per target)
+        run: components/softbr_a2dp/test/fuzz/host/run.sh 60
+      - name: Fuzz stream parsers (60 s per target)
+        run: components/softbr_a2dp/test/fuzz/stream/run.sh 60
+      - name: Upload fuzz crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: components/softbr_a2dp/test/fuzz/*/build/crashes
+          if-no-files-found: ignore
+
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check relative Markdown links
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          root = pathlib.Path.cwd().resolve()
+          files = subprocess.check_output(["git", "ls-files", "-z", "*.md"], text=True).split("\0")
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          code_span_re = re.compile(r"`[^`]*`")
+          broken = []
+          for rel in sorted(f for f in files if f):
+              md = root / rel
+              text = md.read_text(encoding="utf-8", errors="replace")
+              in_fence = False
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  s = line.lstrip()
+                  if s.startswith("```") or s.startswith("~~~"):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+                  cleaned = code_span_re.sub("", line)
+                  for m in link_re.finditer(cleaned):
+                      target = m.group(1).strip()
+                      if target.startswith("<") and ">" in target:
+                          target = target[1:target.index(">")]
+                      else:
+                          target = target.split()[0] if target else ""
+                      if not target or target.startswith(("http://", "https://", "mailto:", "#")):
+                          continue
+                      path_part = target.split("#", 1)[0].split("?", 1)[0]
+                      if not path_part:
+                          continue
+                      resolved = (md.parent / path_part).resolve()
+                      if not resolved.exists() or not (resolved == root or root in resolved.parents):
+                          broken.append(f"{rel}:{lineno}: {target}")
+          if broken:
+              print("Broken relative Markdown links:", file=sys.stderr)
+              for b in broken:
+                  print("  " + b, file=sys.stderr)
+              sys.exit(1)
+          print("All relative Markdown links resolved.")
+          PY

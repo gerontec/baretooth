@@ -1,0 +1,53 @@
+# Changelog
+
+Notable changes to `softbr-a2dp`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
+project uses semantic versioning (`library.json`, `idf_component.yml`).
+
+## [0.2.0] - 2026-12-23
+
+First public release. What runs on which chip, and what has only been simulated, is listed feature by feature in
+[docs/spec-coverage.md](docs/spec-coverage.md). Licence: AGPL-3.0-or-later, with an additional permission for
+Espressif's binary libraries ([ADDITIONAL-PERMISSION.md](ADDITIONAL-PERMISSION.md)).
+
+### Added
+- **Link layer**: Bluetooth Classic Basic Rate in software on the BLE radio of the ESP32-C3, ESP32-S3 and ESP32-C6, as
+  central and as peripheral: inquiry, paging, 1-slot and 3-slot packets, ARQ, E0 encryption, adaptive hopping, SCO and
+  eSCO slots, and a role switch that is off by default (`-DSOFTBR_ROLE_SWITCH=1`).
+- **A2DP source** (`softbr_a2dp.h`, `examples/a2dp_tone`, `examples/a2dp_wav`): any PCM rate in, fixed-point SBC with an
+  adaptive bitpool, AVRCP keys and absolute volume, bonds kept in NVS.
+- **A2DP sink** (`softbr_a2dp_sink.h`, `examples/a2dp_sink`): SBC decoder, jitter buffer with drift correction, output
+  over I2S, USB or a callback, delay reporting, optional SCMS-T, track metadata and absolute volume.
+- **Voice** (`softbr_voice.h`, `examples/voice_bench`): HFP 1.8 and HSP 1.2 as gateway and as hands-free or headset,
+  CVSD and mSBC with packet-loss concealment.
+- **Builds**: ESP-IDF component, and a PlatformIO library for the C3 and S3 (`examples/platformio`).
+- **Tests**: host suites with ASan and UBSan, two engines talking over simulated air (`sim_duplex`), libFuzzer targets for
+  everything that reads a peer's packets, and a Basic Rate decoder for SDR captures (`tools/br_sniff.py`).
+
+### Security
+- Encryption keys shorter than 7 bytes are refused (CVE-2019-9506), and encryption never starts without a link key.
+- A device without a bond can pair only while the board is discoverable, and an unencrypted link gets SDP only and is
+  ended after about 45 s.
+- An independent review before the release found these, all fixed and covered by tests: a link another device opens
+  counts as encrypted only when that device has sent something encrypted, not when it has asked for encryption, and a
+  clear LMP_accepted no longer starts ours (either let a device that only copied the address of a paired one in); open
+  channels carry nothing while encryption is off; a refusal of a pairing request or a name that was not asked for
+  changes nothing; a role switch no longer lets a device pair that could not before; a mono or dual-channel SBC
+  configuration with a bitpool above 128 no longer hangs the encoder; an L2CAP length near 65535, an SDP answer that
+  never ends and a media channel opened too early are refused.
+- A second review of those fixes found these, fixed too: a clear packet in the slot that was ready when encryption was
+  turned on counted as encrypted; a device could pair during a scan that only asks for names; during a role switch what
+  came in clear was still taken for up to 3 s; two tasks could work on the same link's state when a callback took more
+  than 2 s, and a stream that ended at the wrong moment could crash a two-core chip; a device that connected in the
+  moment the application ended a link or opened one lost its link, or was answered with another device's key.
+
+### Known issues
+- One link at a time, and one of source, sink or voice per boot. A2DP is SBC only (voice uses CVSD and mSBC), no EDR,
+  no LE Audio, no BLE alongside. Not Bluetooth-qualified. Tied to ESP-IDF v5.5.5.
+- This version has run between an ESP32-C3 and an ESP32-C6 only, not yet with a phone, a computer or a commercial
+  headset (earlier versions played to commercial headphones). On the ESP32-S3 it is built but has not run.
+- ESP32-C3 as a peripheral (the ESP32-S3 shares its port): an early link or the first packets are still lost now and
+  then; as a source to a central that takes 1-slot packets only it reaches about 86 kbit/s, too little for audio; it
+  sends no voice packets.
+- ESP32-C6: about 4.6 % of central addresses hold it to 1-slot packets as a peripheral, and as a central it receives
+  1-slot packets only.
+- Role switch: a switch that made an ESP32-C3 the peripheral stalled its radio.

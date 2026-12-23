@@ -1,0 +1,41 @@
+softbr_a2dp (part of softbr-a2dp)
+Copyright 2026 the softbr-a2dp authors
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General
+Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any
+later version (see LICENSE), with an additional permission for Espressif's binary libraries (see
+ADDITIONAL-PERMISSION.md).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+details.
+
+The SPDX line at the top of a source file decides its licence: a file marked MIT is MIT as a whole, the few lines
+changed in it included. A file without such a line is under the AGPL as above, unless it has its own licence header or
+is listed below.
+
+Third-party code included in this component, each part under its own licence:
+
+- third_party/softbr/: the Soft-BR engine (br_ll), the Bluetooth Classic host (p4_bt_classic) and the ESP32-C6
+  adapter (c6), based on esp32-p4-c6-le-audio v0.2.1, Copyright (c) 2026 Ernest Domaradzki (visual_form),
+  MIT License. See third_party/softbr/LICENSE and NOTICE; third_party/softbr/UPSTREAM.txt lists the local changes.
+  Larger changes and the files added there are the softbr-a2dp authors', under the AGPL as above: a file with them says
+  "AGPL-3.0-or-later AND MIT", a file kept (nearly) as it was "MIT". c6/cmake/ble_hooks.cmake also contains a copy of
+  ESP-IDF's add_prebuilt_library, as below.
+- third_party/oi_sbc/: the SBC decoder of Open Interface North America, from ESP-IDF v5.5.5 (Bluedroid),
+  Copyright (C) 2014 The Android Open Source Project, Copyright 2002 - 2004 Open Interface North America, Inc.,
+  Apache License 2.0. See third_party/oi_sbc/LICENSE and README.md. The small headers in its shim/ folder are the
+  softbr-a2dp authors'.
+- port/esp32c6/cmake/: adapted from the same project's c6_firmware/cmake, MIT License as above; the changes under
+  the AGPL. ble_hooks.cmake also contains a copy of ESP-IDF v5.5.5's add_prebuilt_library (tools/cmake/utilities.cmake),
+  Copyright Espressif Systems, Apache License 2.0 (third_party/oi_sbc/LICENSE has its text).
+- port/: in esp32c6/softbr_port_c6.c, rwbt/softbr_port_rw.c, common/esp_hosted.h and common/esp_hosted_cyberdeck.h,
+  the esp_hosted_cyberdeck_* receive functions (from host/drivers/bt/hci_stub_drv.c) and their declarations come from
+  esp_hosted 1.4.0, Copyright 2015-2024 Espressif Systems (Shanghai) PTE LTD, Apache License 2.0
+  (third_party/oi_sbc/LICENSE has its text), as changed in esp32-p4-c6-le-audio; our changes to them and the rest of
+  those files are under the AGPL.
+- docs/c6-link-layer.md and docs/measurements.md: from the same project's docs/, MIT License as above.
+
+Not included, taken from ESP-IDF at build time: ESP-IDF v5.5.5 and the Bluetooth LE controller libraries and ROM of
+the ESP32-C3, ESP32-S3 and ESP32-C6 (Espressif Systems). For the ESP32-C6 the build links a copy of libble_app.a
+with one symbol weakened; the file in ESP-IDF is not changed.

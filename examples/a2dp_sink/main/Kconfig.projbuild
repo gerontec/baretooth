@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
+menu "A2DP sink example"
+
+    config A2DP_SINK_NAME
+        string "Bluetooth name"
+        default "softbr sink"
+
+    choice A2DP_SINK_OUTPUT
+        prompt "Output"
+        default A2DP_SINK_OUTPUT_I2S
+        help
+            Where the audio goes. Either can also be chosen at build time: -DA2DP_SINK_USB=1 for USB.
+
+        config A2DP_SINK_OUTPUT_I2S
+            bool "I2S DAC or amplifier"
+        config A2DP_SINK_OUTPUT_USB
+            bool "PCM over the board's USB port, recorded with tools/sink_capture.py"
+    endchoice
+
+    if A2DP_SINK_OUTPUT_I2S
+        config A2DP_SINK_I2S_BCLK
+            int "I2S bit clock GPIO"
+            default 4
+        config A2DP_SINK_I2S_WS
+            int "I2S word select (LRCK) GPIO"
+            default 5
+        config A2DP_SINK_I2S_DOUT
+            int "I2S data GPIO"
+            default 6
+        config A2DP_SINK_I2S_MCLK
+            int "I2S master clock GPIO (-1: none)"
+            default -1
+            help
+                Most I2S DACs and amplifiers make their own master clock.
+        config A2DP_SINK_AMP_GPIO
+            int "Amplifier enable GPIO (-1: none)"
+            default -1
+            help
+                Switched on before I2S starts with a stream and off before it stops.
+        config A2DP_SINK_AMP_ACTIVE_LOW
+            bool "The amplifier is enabled by a low level"
+            default n
+        config A2DP_SINK_VOLUME_CAP_DB
+            int "Level at full volume, dB below full scale (0: full scale)"
+            range -60 0
+            default 0
+            help
+                For a small speaker or an amplifier that clips at full scale.
+    endif
+
+endmenu

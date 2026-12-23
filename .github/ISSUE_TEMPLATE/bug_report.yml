@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
+name: Bug report
+description: Report a build, connection, audio, or crash problem in softbr-a2dp.
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: chip
+    attributes:
+      label: Chip
+      description: Select the target chip or host environment.
+      options:
+        - ESP32-C3
+        - ESP32-S3
+        - ESP32-C6
+        - Host / simulator
+    validations:
+      required: true
+
+  - type: input
+    id: idf_version
+    attributes:
+      label: ESP-IDF version
+      description: softbr_a2dp is tested with ESP-IDF v5.5.5 only. Paste the output of `idf.py --version` (or your PlatformIO framework version).
+      placeholder: "ESP-IDF v5.5.5"
+    validations:
+      required: true
+
+  - type: input
+    id: peer
+    attributes:
+      label: Peer device
+      description: Make, model, and OS or firmware version (headphones, speaker, phone, or another ESP32 board).
+      placeholder: "Example headphones (or ESP32-C6 running a2dp_sink)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: Role
+      description: Select the role softbr-a2dp is running.
+      options:
+        - A2DP source
+        - A2DP sink
+        - Voice AG (HFP/HSP)
+        - Voice HF/HS (HFP/HSP)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Steps to reproduce, what you expected, run duration, and counters if streaming.
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Serial log and diagnostics
+      description: Paste serial output and `softbr_a2dp_diag_text` if available. Replace real Bluetooth addresses with `AA:BB:CC:DD:EE:FF`.
+      render: text
+    validations:
+      required: true

@@ -1,0 +1,247 @@
+# softbr_a2dp
+
+Bluetooth Classic A2DP audio source and sink (SBC) as an ESP-IDF component (and a PlatformIO library for the C3/S3) for ESP32 chips whose radio is BLE-only: ESP32-C6, ESP32-C3, and ESP32-S3.
+
+The Basic Rate link layer runs in software ("Soft-BR", `third_party/softbr/br_ll`) on top of the chip's 1 Msym/s BLE radio. The Classic host stack (`third_party/softbr/p4_bt_classic`: LMP, L2CAP, SDP, AVDTP, AVRCP, and an integer SBC encoder) runs on the same chip.
+
+Full API reference: [docs/api.md](docs/api.md).
+
+## Scope
+
+What it is:
+- Bluetooth Classic A2DP 1.3 audio source using SBC (44.1 kHz or 48 kHz, or 32 kHz when asked for with `softbr_a2dp_set_sample_rate` and the sink offers it) with AVRCP volume and media keys.
+- Single-chip implementation: link layer, host stack, and application share one ESP32.
+- A source connects outbound to Classic speakers or headphones (the central of the link).
+- Or an A2DP 1.3 sink (`softbr_a2dp_sink.h`; runs between two of these boards, not yet tested with a phone): a phone, a computer or another board streams to the board, which plays it on an I2S DAC, hands the PCM to a callback or sends it over USB; with AVRCP keys, track information and absolute volume, delay reporting, and SCMS-T when asked for. See [Sink](#sink).
+
+What it is not:
+- Source, sink and voice at once: the library is one of the three for a boot.
+- One link at a time.
+- A2DP is SBC only (no AAC, aptX, or LDAC); voice uses CVSD and mSBC.
+- No LE Audio (no CIS or BIS).
+- Equal on every chip when others connect to the board: that has run on the ESP32-C6 and ESP32-C3 and is only built for the ESP32-S3, and an ESP32-C3 or S3 sends no voice then ([docs/peripheral-role.md](../../docs/peripheral-role.md) has the state of each). A sink can also page its source itself.
+- Not a Bluetooth-qualified controller or host.
+
+## Status per chip
+
+Tested 2026-12-05 and 2026-12-09 on real boards with one pair of commercial Classic headphones, on earlier versions of
+this code. This version has not been tried with headphones yet.
+
+- **ESP32-C6**: streams. Paired with the headphones, played the example tone at 44.1 kHz SBC (bitpool
+  adapting 17..34, 76 000+ packets in one run, no drops after the first seconds), and after a reboot reconnected from
+  the bond saved in NVS without scanning. Pipelines up to 4 TX/RX pairs (about 640 page IDs/s sent, 0 baseband errors).
+  Builds with ESP-IDF v5.5.5, 0 warnings, the controller hook verifies on the linked ELF.
+- **ESP32-C3**: streams (2026-12-09). It paged and paired the same headphones, reconnected from the
+  saved bond after reboots, and played a 30 s 44.1 kHz file from `tools/play_wav.py` in real time (bitpool adapting
+  35 to 20, 30 media packets dropped in the first 10 s and none after, 0 underruns). Radio items run through the
+  controller's arbiter with `CONFIG_SOFTBR_RW_POOL_PAIRS=2`, 0 baseband errors. Its pages went unanswered until
+  2026-12-09 because the controller's DTM TX format sends a hardware pattern instead of the packet; TX items now use
+  the BLE connection format, which sends the buffer ([docs/c3-baseband-re.md](../../docs/c3-baseband-re.md) section 8).
+- **ESP32-S3**: same controller and the same adapter as the C3 (all constants identical,
+  [docs/s3-rwbt-map.md](../../docs/s3-rwbt-map.md)). Streams (2026-12-09): with the C3's TX fix an ESP32-S3 board paired with the headphones and played the same 30 s
+  file in real time (bitpool 23, 3 of 1512 media packets dropped, 4 PCM underruns), `CONFIG_SOFTBR_RW_POOL_PAIRS=2`.
+
+Between two boards (2026-12-16 to 2026-12-19, [docs/peripheral-role.md](../../docs/peripheral-role.md)), the ESP32-C3
+as the central and the ESP32-C6 as the peripheral (the C6 answers inquiry and page):
+
+- C3 source to C6 sink: 10 minutes, 35 627 media packets, none dropped or lost, no buffer underrun, bitpool 34
+  (231 kbit/s at L2CAP in 3-slot packets).
+- C6 source to C3 sink: 5 minutes, none dropped or lost, no underrun, bitpool 28; the C3 sends the PCM over USB and
+  the test tone had no break.
+- Both again with a central address that is not one of ours (300 s each, no packet lost): the C6 takes 3-slot packets
+  from about 95 % of all addresses; it holds the rest to 1-slot packets.
+- C6 source (central) to C3 sink (peripheral, since 2026-12-22; the S3 shares the port: built, not run): 10 minutes
+  in 3-slot packets at bitpool 34 from a clean start, no packet lost and no underrun; later runs still saw occasional
+  early link loss or drops in the first minute ([docs/peripheral-role.md](../../docs/peripheral-role.md)).
+- Voice: HFP calls with CVSD and mSBC, either chip as the gateway, 5 minutes each
+  ([docs/voice.md](../../docs/voice.md)). As the peripheral, the C3 (and the S3, which shares its port) sends no voice.
+
+Built and host-tested, but not yet run on hardware in this version:
+
+- 32 kHz streams (`softbr_a2dp_set_sample_rate`) and the low-pass in front of them (the low-pass has no host test).
+- The adaptive hop map (channels a Wi-Fi network blocks leave the hop sequence; `btc_afh.h`, host test in `test/`).
+- The fast slot pick (local change M3: a pair goes at the earliest slot its build allows) was on in the board runs above,
+  but has not been measured on its own.
+- Stored SBC playback with re-encoding at the link's bitpool (`softbr_a2dp_write_sbc`) and the SBC encoder API
+  (built only; the encoder behind it is host-tested).
+- The A2DP sink with a phone or computer as the source. Its I2S output has run on the C6, but the sound has only been
+  checked from the PCM sent over USB.
+- Any chip with headphones, and the ESP32-S3 at all: the headphone runs above used earlier versions; this one has run
+  between a C3 and a C6 (above).
+- Role switch (`-DSOFTBR_ROLE_SWITCH=1`, off by default): runs both ways in the simulator; on hardware, one switch
+  between a C3 and a C6 went through, after which the C3's ROM ring stalled and it restarted
+  ([docs/peripheral-role.md](../../docs/peripheral-role.md), "Role switch").
+
+## Requirements
+
+- **ESP-IDF v5.5.5** exactly. The ESP32-C6 link-time hook and HP-SRAM offsets are validated against that version's `libble_app.a`, and the ESP32-C3/ESP32-S3 port references ROM and baseband tables from that version's controller libraries.
+- Required and example `sdkconfig` options (from `examples/a2dp_tone/sdkconfig.defaults*`):
+  - Common:
+    - `CONFIG_BT_ENABLED=y`: enables the Bluetooth subsystem.
+    - `CONFIG_BT_CONTROLLER_ONLY=y`: enables the controller without Bluedroid or NimBLE, because `softbr_a2dp` supplies its own Classic host.
+    - `CONFIG_FREERTOS_HZ=1000`: sets a 1 ms FreeRTOS tick. The ESP32-C3 and ESP32-S3 port requires this because its task polling and radio waits are in milliseconds.
+    - `CONFIG_COMPILER_OPTIMIZATION_PERF=y`: recommended for SBC encoding and link-layer timing.
+    - `CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144`: stack for the example application task.
+  - ESP32-C3 (`sdkconfig.defaults.esp32c3`):
+    - `CONFIG_BT_CONTROLLER_ENABLED=y`: enables the C3 Bluetooth controller.
+    - `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y`: runs the CPU at 160 MHz for SBC encoding and radio scheduling.
+    - `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y`, `CONFIG_GPTIMER_ISR_IRAM_SAFE=y`: the radio's end timer runs from IRAM;
+      `br_c3_radio.c` stops the build with `#error` without them.
+    - Kconfig `CONFIG_SOFTBR_RW_POOL_PAIRS` (C3 and S3, default `2`, the value run on hardware): radio TX/RX pairs in
+      flight at once.
+  - ESP32-C6 (`sdkconfig.defaults.esp32c6`):
+    - `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y`: runs the CPU at 160 MHz.
+    - `CONFIG_BT_LE_HCI_INTERFACE_USE_RAM=y`: uses the in-RAM VHCI interface.
+    - `CONFIG_BT_LE_SLEEP_ENABLE=y`: matches the tested C6 controller configuration.
+    - `CONFIG_BT_LE_MAX_CONNECTIONS=6`: sizes the controller's global HP-SRAM block pool that Soft-BR allocates from.
+    - `CONFIG_BT_LE_CONTROLLER_TASK_STACK_SIZE=8192`: gives the controller LL task stack room for the Soft-BR engine running inside it.
+    - `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y`, `CONFIG_GPTIMER_ISR_IRAM_SAFE=y`: needed for 3-slot reception from a central (`br_c6_radio.c` disables it if `CONFIG_GPTIMER_ISR_IRAM_SAFE` is off).
+    - Kconfig `CONFIG_ESP_DEFAULT_TASK_PRIO` (default `22`, defined in `components/softbr_a2dp/Kconfig`) sets the priority of the C6 port's `br_host` task.
+  - ESP32-S3 (`sdkconfig.defaults.esp32s3`):
+    - `CONFIG_BT_CONTROLLER_ENABLED=y`: enables the S3 Bluetooth controller.
+    - `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y`: runs the CPU at 240 MHz.
+    - `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y`, `CONFIG_GPTIMER_ISR_IRAM_SAFE=y`: required, as on the C3.
+    - `CONFIG_SPIRAM=y`, `CONFIG_SPIRAM_MODE_OCT=y`: the S3 board used for testing has octal PSRAM. The library keeps
+      its buffers in internal RAM, so drop these two lines on a board without octal PSRAM (it stops at boot otherwise).
+- **Example app images** (`examples/a2dp_tone`, ESP-IDF v5.5.5): ESP32-C3 489 KB, ESP32-S3 479 KB, ESP32-C6 594 KB.
+
+## Quick start
+
+1. Add the component to your project.
+
+   ESP-IDF: copy or link this folder into your project's `components/softbr_a2dp`, or point `EXTRA_COMPONENT_DIRS` at the
+   repository's `components` folder:
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+set(EXTRA_COMPONENT_DIRS "/path/to/softbr-a2dp/components")
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(my_app)
+```
+
+   PlatformIO (ESP32-C3/S3, Arduino or ESP-IDF framework): add the repository to `lib_deps`; its root `library.json`
+   builds this folder. The library's flags set `BTC_SINGLE_CHIP=1` and `SBC_ENC_FIXED=1`; without Kconfig
+   the pool-pair default above applies. The `sdkconfig` options above still apply (`CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y`
+   and `CONFIG_GPTIMER_ISR_IRAM_SAFE=y` are checked at compile time): `sdkconfig.defaults` with `framework = espidf`,
+   `custom_sdkconfig` with the Arduino framework.
+
+2. Minimal usage (from `include/softbr_a2dp.h`):
+
+```c
+#include "softbr_a2dp.h"
+
+softbr_a2dp_config_t cfg = SOFTBR_A2DP_CONFIG_DEFAULT();
+cfg.device_name = "my speaker box";
+ESP_ERROR_CHECK(softbr_a2dp_init(&cfg));
+if (softbr_a2dp_connect_last() != ESP_OK) {
+    softbr_a2dp_device_t found[8];
+    int n = softbr_a2dp_scan(found, 8, 6000, true);
+    for (int i = 0; i < n; i++) {
+        if (found[i].is_audio_sink && softbr_a2dp_connect(&found[i]) == ESP_OK) {
+            break;
+        }
+    }
+}
+softbr_a2dp_start();
+for (;;) {
+    softbr_a2dp_write(pcm, frames, 44100, 2, 100);
+}
+```
+
+3. Build the included 440 Hz tone example from the repository root:
+
+```sh
+examples/a2dp_tone/build.sh esp32c6
+# or:
+examples/a2dp_tone/build.sh esp32c3
+examples/a2dp_tone/build.sh esp32s3
+```
+
+Output goes to `examples/a2dp_tone/build-<target>/`.
+
+## Sink
+
+`softbr_a2dp_sink_init` starts the library as a sink (`softbr_a2dp_sink.h`, with the full API in its comments; the
+example is [`examples/a2dp_sink`](../../examples/a2dp_sink)). The audio goes from the media packets through the SBC
+decoder (`src/sbc_dec.c`), a jitter buffer and a drift correction (`src/sink_jbuf.c`), and the volume to:
+
+- a PCM callback, always when one is set: 256 stereo frames at a time;
+- an I2S DAC or amplifier (`SOFTBR_A2DP_SINK_OUT_I2S`): BCLK, WS and DOUT pins, an optional MCLK, and an optional
+  enable pin with either polarity, switched on before I2S starts and off before it stops;
+- the board's USB serial port (`SOFTBR_A2DP_SINK_OUT_USB`), for `tools/sink_capture.py`, which writes a WAV file.
+
+The output has the clock: the I2S DAC's, or the callback's if it blocks (`pcm_cb_paces`), or the system timer's. The
+source's clock differs from it by up to a few hundred ppm, so a buffer without a correction would run dry or fill up
+within minutes to hours. The buffer is held at its target (`buffer_ms`, 150 ms) by taking out or adding one sample at a
+time, spread over 64 samples by linear interpolation, at most `max_correction_ppm` (1000). In the host test a source
+300 ppm fast or slow, with packets late by up to 80 ms, streams for an hour without an underrun, with the average
+within 9 ms of the target.
+
+The delay reported to the source (AVDTP delay reporting, for lip sync) is the buffer's target, the I2S buffers and
+`output_delay_ms` for what the application buffers after the callback.
+
+RAM beyond what both roles share, at the defaults: 47 KB for the jitter buffer, 4.2 KB for the decoder, the packet
+parser and the state, 4 KB for the output task's stack, 3.8 KB for the I2S buffers (8 KB for the USB port's). A source
+has a 32 KB PCM ring, a 16 KB media queue and a 12 KB encoder task stack instead.
+
+An application that is only a source can leave the sink out with `CONFIG_SOFTBR_A2DP_SINK=n`. That saves about 5 KB of
+flash: the sink's side of the protocol layer. The linker drops the runtime, the decoder and the I2S driver (together
+about 36 KB) by itself when nothing calls them.
+
+## Usage notes
+
+- **Blocking calls**: `softbr_a2dp_scan`, `softbr_a2dp_connect*`, `softbr_a2dp_start`, `softbr_a2dp_disconnect`, and `softbr_a2dp_forget*` block. Connection attempts can take up to about 30 s. Public calls are thread-safe (serialized by the host).
+- **Event callback**: The callback registered with `softbr_a2dp_set_event_cb` runs in the library's own FreeRTOS task (`softbr_a2dp`, polling at 50 ms), never from an interrupt. Keep the callback short and do not run long blocking calls in it.
+- **PCM write pacing**: `softbr_a2dp_write` takes 16-bit signed PCM (mono or interleaved stereo) at any input sample rate and resamples it to the negotiated A2DP rate (44.1, 48 or 32 kHz). Down to 32 kHz the input first passes a 31-tap low-pass (`softbr_a2dp_lowpass`, also exported for file converters) cut at 15 kHz for 44.1 kHz input; 48 kHz input sees it about 9 % higher, so a little of its top octave aliases, and faster input (88.2, 96 kHz) aliases on every link, as linear resampling alone does. With `timeout_ms > 0`, it waits until the internal PCM ring drops to its target level (about 50 ms), which paces producers that can run ahead (such as file decoders). With `timeout_ms <= 0`, it never waits and drops frames that do not fit (for producers with their own clock).
+- **Volume**: Values are in `0..127` (AVRCP absolute volume scale). Volume changes are sent over AVRCP when the peer supports it; otherwise a software gain curve (40 dB range, muted at 0) is applied to the PCM stream.
+- **Bond storage**: When `store_bonds` is `true`, up to four paired devices (most recently used first) are stored in NVS under namespace `softbr_a2dp`. Writes are cached in RAM and flushed by a low-priority task (`sbr_store`). `softbr_a2dp_init` calls `nvs_flash_init()` if NVS has not been initialized yet.
+- **Stored SBC and 32 kHz**: `softbr_a2dp_write_sbc` streams `.sbc` files (8 subbands, at the stream's rate) and re-encodes each frame at the link's bitpool and the volume, so files stored at bitpool 53 (`tools/to_sbc.sh`) play on any link. `softbr_a2dp_sbc_encoder_new` and `softbr_a2dp_sbc_encode` make such files on the device. `softbr_a2dp_set_sample_rate(32000)` asks for a 32 kHz stream from the next connect when the sink offers it: more bitpool on the same air time, sound up to about 15 kHz.
+- **Diagnostics**: `softbr_a2dp_diag_text` formats port counters, link and media counters, a 79-channel response map, and the last link's LMP and L2CAP traces as text for logs and bug reports.
+
+## How it works
+
+The component combines four layers inside one firmware image:
+
+- **Soft-BR engine (`third_party/softbr/br_ll`)**: A portable C Basic Rate link layer. It builds every air packet in software (access code, header with HEC, payload with CRC, whitening, E0 encryption, AFH, ARQ, and 1-slot or 3-slot packets) and hands raw 1 Msym/s GFSK transmit and receive items to the chip's radio port.
+- **Classic host (`third_party/softbr/p4_bt_classic`)**: Implements LMP (SSP P-192 ECDH Just Works, legacy PIN fallback, link-key authentication, E0 setup, AFH, SCO and eSCO), L2CAP, SDP, AVDTP 1.3 source and sink, AVRCP, adaptive SBC bitpool control, and a fixed-point integer SBC encoder (`SBC_ENC_FIXED=1`, `BTC_SINGLE_CHIP=1`).
+- **In-process HCI (`port/common/esp_hosted_cyberdeck.h`)**: The Classic host speaks standard HCI H4 (plus vendor command/event `0xFC31` for LMP, encryption, AFH, and diagnostics). Each chip port implements this transport in-process rather than over SDIO.
+- **Radio ports (`port/<chip>`, `port/common/softbr_port.h`)**: Selected at CMake configure time based on `IDF_TARGET`.
+
+**ESP32-C6 (`port/esp32c6`)**: Runs on top of the stock ESP-IDF v5.5.5 BLE controller (`libble_app.a`). At configure time, `project_include.cmake` produces a copy of `libble_app.a` with one symbol (`r_ble_lll_sched_pop_executed_sch` in `ble_lll_sched.c.o`) weakened and aliased to `orig_r_ble_lll_sched_pop_executed_sch`; run `verify_hooks.py` after a build to check the linked ELF (`port/esp32c6/PORT.md`). The Soft-BR engine runs inside the BLE controller's LL task and inserts raw radio items into the controller's scheduler; non-Soft-BR HCI packets pass through VHCI. See `port/esp32c6/PORT.md` for build and hook details.
+
+**ESP32-C3 and ESP32-S3 (`port/rwbt`)**: Targets the RivieraWaves BLE controller (`libbtdm_app.a` and ROM). `br_c3_radio.c` submits Soft-BR TX items (BLE connection format 2) and RX items (DTM RX test format 29) through the controller's own arbiter using Exchange Memory control structures and ROM function tables, counting baseband errors instead of asserting. `softbr_port_rw.c` runs the Soft-BR engine in a dedicated FreeRTOS task (`softbr_rw`) that drains an H2C queue and calls `br_c3_radio_poll(1)` every millisecond. The ESP32-S3 has the same controller and shares this port; [docs/s3-rwbt-map.md](../../docs/s3-rwbt-map.md) maps every constant it uses.
+
+## Build-time settings
+
+Besides Kconfig, these macros size buffers and tasks. Define them for the component (`target_compile_definitions` in ESP-IDF, `build_flags` in PlatformIO). The low-RAM column is what one ESP32-C3 application with little free heap uses; the task stacks there were sized for that application, so keep the defaults unless you have checked your own.
+
+| Macro | Default | Low-RAM example | What it sizes |
+|---|---|---|---|
+| `BR_CONST_TABLES` | `0` | `1` | `1`: Soft-BR's CRC, whitening and cipher tables (5.9 KB) as const data in flash, from `br_*_tables.h` (`tools/gen_br_tables.sh` makes them) |
+| `BTC_RX_QUEUE_DEPTH` | `24` | `8` | incoming HCI packets queued for the host |
+| `BTC_PCM_RING_FRAMES` | `8192` | `3328` | stereo PCM ring between `softbr_a2dp_write` and the encoder |
+| `BTC_MEDIA_QUEUE_DEPTH` | `32` | `12` | SBC media packets waiting for the link |
+| `BTC_LMP_TRACE`, `BTC_UPPER_TRACE` | `64` | `4` | records in the LMP and L2CAP/AVDTP trace rings (`softbr_a2dp_diag_text`) |
+| `BTC_MAX_SCAN_DEVICES` | `24` | `8` | devices one inquiry keeps |
+| `SOFTBR_C3_EVT_Q_LEN` | `16` | `10` | C3/S3: radio events queued for the engine task (2 pairs have at most 4 in flight) |
+| `BTC_EVT_STACK`, `BTC_SBC_STACK` | `12288` | | host event and stream task stacks |
+| `SOFTBR_RW_ENG_STACK` | `6144` | | C3/S3 engine task stack |
+| `SOFTBR_A2DP_EVT_STACK`, `SBR_STORE_STACK` | `3072` | | event callback task and bond store task stacks |
+| `SOFTBR_A2DP_SINK_OUT_STACK` | `4096` | | sink: output task stack (it runs the PCM callback and the I2S write) |
+
+## Limitations and coexistence
+
+- **Wi-Fi coexistence**: Wi-Fi shares the 2.4 GHz radio. Both chip ports schedule Soft-BR items through the controller's scheduler or arbiter so Wi-Fi keeps air turns, and the host adapts SBC bitpool to link load. While a stream runs, the host also leaves channels that a nearby Wi-Fi network blocks out of the hop map (adaptive frequency hopping, `p4_bt_classic/src/btc_afh.h`): every ten seconds it reads per-channel answer counts from the controller, drops a channel that, like a neighbouring channel, answered less than half as often as the good ones, in two readings in a row (Wi-Fi blocks a band of neighbouring channels; chance misses are scattered), keeps at least 20, and tries a dropped channel again after a minute, twice as long each time it fails again (up to 8 minutes). Heavy Wi-Fi traffic still reduces available A2DP bandwidth and can lower bitpool or cause packet drops.
+- **BLE coexistence**: Concurrent BLE use by the application is not supported. `softbr_a2dp` initializes and owns the BLE controller in `ESP_BT_MODE_BLE` for Soft-BR operation.
+- **Radio and protocol scope**: one link at a time, as an A2DP source or sink (SBC) or for voice (HFP or HSP, CVSD and mSBC); no LE Audio.
+- **ESP-IDF coupling**: Tied to ESP-IDF v5.5.5 because of the C6 binary hook and the C3/S3 ROM/register offsets.
+
+## Credits and licences
+
+- This component's own code, and the larger changes and new files in `third_party/softbr`: GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE), [NOTICE](NOTICE)), with an additional permission for Espressif's binary libraries ([ADDITIONAL-PERMISSION.md](ADDITIONAL-PERMISSION.md)). Whoever passes on a firmware that contains it also provides the complete source, the application and build scripts included, under the AGPL, and with a consumer product what its owner needs to install a changed version; people who use the firmware over a network are offered that source too.
+- Upstream Soft-BR engine, Classic host, and C6 adapter: `ernimen7/esp32-p4-c6-le-audio` (MIT License, tag v0.2.1). See [third_party/softbr/LICENSE](third_party/softbr/LICENSE) and [third_party/softbr/UPSTREAM.txt](third_party/softbr/UPSTREAM.txt).
+- Single-chip adaptation, bond store structure, and paging changes: local changes, listed in [third_party/softbr/UPSTREAM.txt](third_party/softbr/UPSTREAM.txt).
+- SBC decoder (`third_party/oi_sbc`, except the headers in its `shim/`, which are ours): Open Interface North America, from ESP-IDF v5.5.5 ([Apache License 2.0](third_party/oi_sbc/LICENSE)).
+- Upstream's own list of third-party parts: [third_party/softbr/NOTICE](third_party/softbr/NOTICE).
+- `port/esp32c6/cmake/`: adapted from the upstream project's `c6_firmware/cmake` (MIT License, as above; the changes under the AGPL); `ble_hooks.cmake` also contains a copy of ESP-IDF v5.5.5's `add_prebuilt_library` (Espressif Systems, Apache License 2.0) with one substitution.
+- The `esp_hosted_cyberdeck_*` receive functions in `port/`: adapted from esp_hosted 1.4.0 (Espressif Systems, Apache License 2.0); [NOTICE](NOTICE) names the files.

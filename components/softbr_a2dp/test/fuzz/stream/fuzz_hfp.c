@@ -1,0 +1,404 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * libFuzzer target for src/hfp.c (HFP 1.8 and HSP 1.2 AT command and result parser/state machine).
+ *
+ * Caller contract (from voice_link.c and softbr_voice.c):
+ * - Single-threaded: hfp_init is called first with a valid hfp_role_t (0..3), optional hfp_set_codecs,
+ *   then hfp_connected, hfp_input, hfp_tick, hfp_audio_state, hfp_disconnected and local call/volume/audio APIs.
+ * - hfp_input receives arbitrary bytes from RFCOMM on_data, split at any byte boundary across packets.
+ * - Local string arguments (number, cmd) are NUL-terminated C strings.
+ * - Each peer chunk is copied into a heap buffer of exact length before hfp_input so ASan catches
+ *   any read past the end.
+ */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hfp.h"
+
+#define MAX_STEPS 256u
+#define MAX_CHUNK 512u
+
+typedef struct {
+    const uint8_t *p;
+    size_t         n;
+    size_t         off;
+} reader_t;
+
+static bool rd_u8(reader_t *r, uint8_t *out)
+{
+    if (r->off >= r->n) {
+        return false;
+    }
+    *out = r->p[r->off++];
+    return true;
+}
+
+static bool rd_u16(reader_t *r, uint16_t *out)
+{
+    if (r->off + 2u > r->n) {
+        return false;
+    }
+    *out = (uint16_t)((uint16_t)r->p[r->off] | ((uint16_t)r->p[r->off + 1u] << 8));
+    r->off += 2u;
+    return true;
+}
+
+static bool rd_bytes(reader_t *r, uint8_t *dst, size_t len)
+{
+    if (r->off + len > r->n) {
+        return false;
+    }
+    if (len > 0u) {
+        memcpy(dst, &r->p[r->off], len);
+        r->off += len;
+    }
+    return true;
+}
+
+typedef struct {
+    uint32_t tx_bytes;
+    uint32_t events;
+    uint32_t audio_calls;
+} hfp_ctx_t;
+
+static void cb_send(void *ctx, const uint8_t *p, size_t len)
+{
+    hfp_ctx_t *c = (hfp_ctx_t *)ctx;
+    if (len > 0u && p != NULL) {
+        volatile uint8_t touch = (uint8_t)(p[0] ^ p[len - 1u]);
+        (void)touch;
+    }
+    c->tx_bytes += (uint32_t)len;
+}
+
+static void cb_event(void *ctx, hfp_event_t ev, int value, const char *text)
+{
+    hfp_ctx_t *c = (hfp_ctx_t *)ctx;
+    (void)ev;
+    (void)value;
+    if (text != NULL) {
+        volatile size_t l = strlen(text);
+        (void)l;
+    }
+    c->events++;
+}
+
+static void cb_audio(void *ctx, bool up, uint8_t codec)
+{
+    hfp_ctx_t *c = (hfp_ctx_t *)ctx;
+    (void)up;
+    (void)codec;
+    c->audio_calls++;
+}
+
+static void feed_exact(hfp_t *h, const uint8_t *buf, size_t len)
+{
+    if (len == 0u) {
+        uint8_t *z = (uint8_t *)malloc(1u);
+        if (z) {
+            hfp_input(h, z, 0u);
+            free(z);
+        }
+        return;
+    }
+    uint8_t *heap = (uint8_t *)malloc(len);
+    if (!heap) {
+        return;
+    }
+    memcpy(heap, buf, len);
+    hfp_input(h, heap, len);
+    free(heap);
+}
+
+static void feed_str(hfp_t *h, const char *s)
+{
+    feed_exact(h, (const uint8_t *)s, strlen(s));
+}
+
+static void reach_slc(hfp_t *h)
+{
+    hfp_connected(h);
+    if (h->role == HFP_ROLE_AG) {
+        feed_str(h, "AT+BRSF=180\rAT+BAC=1,2\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
+    } else if (h->role == HFP_ROLE_HF) {
+        feed_str(h, "\r\n+BRSF: 864\r\n\r\nOK\r\n");
+        feed_str(h, "\r\nOK\r\n");
+        feed_str(h, "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),"
+                    "(\"callheld\",(0-2)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5))\r\n\r\nOK\r\n");
+        feed_str(h, "\r\n+CIND: 1,0,0,0,5,0,5\r\n\r\nOK\r\n");
+        feed_str(h, "\r\nOK\r\n");
+    }
+}
+
+static void setup_state(hfp_t *h, hfp_ctx_t *ctx, uint8_t mode)
+{
+    const hfp_role_t role = (hfp_role_t)(mode & 3u);
+    const hfp_ops_t ops = { ctx, cb_send, cb_event, cb_audio };
+    hfp_init(h, role, &ops);
+    if ((mode & 4u) != 0u) {
+        hfp_set_codecs(h, (uint8_t)(1u << HFP_CODEC_CVSD));
+    }
+    const uint8_t st = (uint8_t)((mode >> 3) % 6u);
+    if (st == 0u) {
+        return; /* disconnected */
+    }
+    if (st == 1u) {
+        hfp_connected(h);
+        return; /* RFCOMM up, before SLC */
+    }
+    reach_slc(h);
+    if (st == 2u) {
+        return; /* SLC up */
+    }
+    if (st == 3u) {
+        if (hfp_is_ag(h)) {
+            (void)hfp_ag_incoming(h, "5551234");
+        } else {
+            feed_str(h, "\r\n+CIEV: 3,1\r\n\r\nRING\r\n\r\n+CLIP: \"5551234\",129\r\n");
+        }
+        return;
+    }
+    if (st == 4u) {
+        if (hfp_is_ag(h)) {
+            (void)hfp_ag_incoming(h, "5551234");
+            (void)hfp_ag_answered(h);
+            feed_str(h, "AT+BCS=2\r");
+            hfp_audio_state(h, true);
+        } else {
+            feed_str(h, "\r\n+CIEV: 2,1\r\n\r\n+BCS: 2\r\n\r\nOK\r\n");
+            hfp_audio_state(h, true);
+        }
+        return;
+    }
+    /* st == 5: codec negotiation in progress */
+    (void)hfp_audio_connect(h);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (!data || size < 1u) {
+        return 0;
+    }
+    reader_t rd = { data, size, 0u };
+    uint8_t mode = 0u;
+    (void)rd_u8(&rd, &mode);
+
+    hfp_t h;
+    hfp_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    setup_state(&h, &ctx, mode);
+
+    for (unsigned step = 0u; step < MAX_STEPS && rd.off < rd.n; step++) {
+        uint8_t op = 0u;
+        if (!rd_u8(&rd, &op)) {
+            break;
+        }
+        switch (op % 10u) {
+        case 0u: {
+            /* Short peer chunk (0..255 bytes) for arbitrary AT line splitting. */
+            uint8_t len = 0u;
+            if (!rd_u8(&rd, &len)) {
+                return 0;
+            }
+            if (rd.off + len > rd.n) {
+                len = (uint8_t)(rd.n - rd.off);
+            }
+            uint8_t buf[256];
+            if (!rd_bytes(&rd, buf, len)) {
+                return 0;
+            }
+            feed_exact(&h, buf, len);
+            break;
+        }
+        case 1u: {
+            /* Longer peer chunk (up to 512 bytes) to cover HFP_LINE_MAX overflow. */
+            uint16_t len = 0u;
+            if (!rd_u16(&rd, &len)) {
+                return 0;
+            }
+            if (len > MAX_CHUNK) {
+                len = MAX_CHUNK;
+            }
+            if (rd.off + len > rd.n) {
+                len = (uint16_t)(rd.n - rd.off);
+            }
+            uint8_t buf[MAX_CHUNK];
+            if (!rd_bytes(&rd, buf, len)) {
+                return 0;
+            }
+            feed_exact(&h, buf, len);
+            break;
+        }
+        case 2u: {
+            uint8_t ticks = 0u;
+            if (!rd_u8(&rd, &ticks)) {
+                return 0;
+            }
+            const unsigned n = (unsigned)(ticks % 20u) + 1u;
+            for (unsigned i = 0u; i < n; i++) {
+                hfp_tick(&h);
+            }
+            break;
+        }
+        case 3u: {
+            uint8_t arg = 0u;
+            if (!rd_u8(&rd, &arg)) {
+                return 0;
+            }
+            if ((arg & 1u) != 0u) {
+                hfp_connected(&h);
+            } else {
+                hfp_disconnected(&h);
+            }
+            break;
+        }
+        case 4u: {
+            uint8_t on = 0u;
+            if (!rd_u8(&rd, &on)) {
+                return 0;
+            }
+            hfp_audio_state(&h, (on & 1u) != 0u);
+            break;
+        }
+        case 5u: {
+            uint8_t arg = 0u;
+            if (!rd_u8(&rd, &arg)) {
+                return 0;
+            }
+            if ((arg & 1u) != 0u) {
+                (void)hfp_audio_connect(&h);
+            } else {
+                (void)hfp_audio_disconnect(&h);
+            }
+            break;
+        }
+        case 6u: {
+            uint8_t codec = 0u;
+            if (!rd_u8(&rd, &codec)) {
+                return 0;
+            }
+            (void)hfp_ag_codec_failed(&h, codec);
+            break;
+        }
+        case 7u: {
+            uint8_t arg = 0u;
+            if (!rd_u8(&rd, &arg)) {
+                return 0;
+            }
+            const uint8_t gain = (uint8_t)(arg & 0x1Fu);
+            if ((arg & 0x80u) != 0u) {
+                (void)hfp_set_mic(&h, gain);
+            } else {
+                (void)hfp_set_speaker(&h, gain);
+            }
+            break;
+        }
+        case 8u: {
+            uint8_t sub = 0u;
+            if (!rd_u8(&rd, &sub)) {
+                return 0;
+            }
+            switch (sub % 5u) {
+            case 0u: {
+                uint8_t nlen = 0u;
+                if (!rd_u8(&rd, &nlen)) {
+                    return 0;
+                }
+                if (nlen > 31u) {
+                    nlen = 31u;
+                }
+                if (rd.off + nlen > rd.n) {
+                    nlen = (uint8_t)(rd.n - rd.off);
+                }
+                char num[32];
+                if (!rd_bytes(&rd, (uint8_t *)num, nlen)) {
+                    return 0;
+                }
+                num[nlen] = '\0';
+                (void)hfp_ag_incoming(&h, (sub & 0x80u) ? NULL : num);
+                break;
+            }
+            case 1u:
+                (void)hfp_ag_outgoing(&h);
+                break;
+            case 2u:
+                (void)hfp_ag_alerting(&h);
+                break;
+            case 3u:
+                (void)hfp_ag_answered(&h);
+                break;
+            default:
+                (void)hfp_ag_ended(&h);
+                break;
+            }
+            break;
+        }
+        case 9u: {
+            uint8_t sub = 0u;
+            if (!rd_u8(&rd, &sub)) {
+                return 0;
+            }
+            switch (sub % 6u) {
+            case 0u:
+                (void)hfp_hf_answer(&h);
+                break;
+            case 1u:
+                (void)hfp_hf_hangup(&h);
+                break;
+            case 2u: {
+                uint8_t nlen = 0u;
+                if (!rd_u8(&rd, &nlen)) {
+                    return 0;
+                }
+                if (nlen > 31u) {
+                    nlen = 31u;
+                }
+                if (rd.off + nlen > rd.n) {
+                    nlen = (uint8_t)(rd.n - rd.off);
+                }
+                char num[32];
+                if (!rd_bytes(&rd, (uint8_t *)num, nlen)) {
+                    return 0;
+                }
+                num[nlen] = '\0';
+                (void)hfp_hf_dial(&h, num);
+                break;
+            }
+            case 3u:
+                (void)hfp_hf_dial(&h, NULL);
+                break;
+            case 4u:
+                (void)hfp_hs_button(&h);
+                break;
+            default: {
+                uint8_t clen = 0u;
+                if (!rd_u8(&rd, &clen)) {
+                    return 0;
+                }
+                if (clen > 47u) {
+                    clen = 47u;
+                }
+                if (rd.off + clen > rd.n) {
+                    clen = (uint8_t)(rd.n - rd.off);
+                }
+                char cmd[48];
+                if (!rd_bytes(&rd, (uint8_t *)cmd, clen)) {
+                    return 0;
+                }
+                cmd[clen] = '\0';
+                (void)hfp_send_command(&h, cmd);
+                break;
+            }
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return 0;
+}

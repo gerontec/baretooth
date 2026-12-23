@@ -1,0 +1,52 @@
+# Classic host fuzzing
+
+libFuzzer targets for the Classic host in
+`components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/` and its media path in
+`components/softbr_a2dp/src/`. The fuzz input is what a peer sends; local API calls only move the host into
+connected, open and streaming states. Each target states its caller contract at the top of the file and copies
+peer packets into exact-sized heap buffers so ASan catches reads past their end. Every input rebuilds its state
+and the library has no per-link mutable statics (only one-time constant table setup in `br_crypto.c` and
+`sbc_enc.c`).
+
+## Targets
+
+- `fuzz_lmp` (`fuzz_lmp.cpp`): `btc_lmp.cpp` and `br_crypto.c`. LMP setup, SSP and PIN pairing, authentication,
+  encryption, role switch, power control, SCO and eSCO. Starts idle, paired, connected and with SCO or eSCO open.
+- `fuzz_lmp_hold` (`fuzz_lmp.cpp` with `-DBTC_RX_HOLDS_NEXT_SLOT=1`): the same with the port/rwbt voice rule
+  (no eSCO window), as built by `components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/host/run.sh`.
+- `fuzz_l2cap` (`fuzz_l2cap.cpp`): `btc_l2cap_avdtp.cpp`, `btc_avrcp.cpp`. L2CAP signalling, SDP, AVDTP, AVCTP,
+  AVRCP and RFCOMM, as source, sink, streaming and voice.
+- `fuzz_avrcp` (`fuzz_avrcp.cpp`): `btc_avrcp.cpp` over an open AVCTP channel as a sink: capabilities,
+  notifications, attributes, metadata continuation, keys and absolute volume.
+- `fuzz_media` (`fuzz_media.cpp`): `btc_media_rx.cpp`, `src/sink_media.c`, `src/sink_jbuf.c`, `src/sbc_dec.c` and
+  `third_party/oi_sbc`. RTP, SBC payload header, fragmented frames, SBC and mSBC decoding, jitter buffer.
+
+## Run
+
+```sh
+components/softbr_a2dp/test/fuzz/host/run.sh [seconds per target, default 60] [target ...]
+```
+
+`run.sh` builds each target with `clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all`
+(C with `-std=c11`, C++ with `-std=c++17`, defines and includes from the test scripts), writes the seeds from
+`seeds.py` into `build/seeds/<target>/`, and runs libFuzzer with `-max_total_time`, `-timeout=10`, `-max_len`,
+`-print_final_stats=1`, a corpus in `build/corpus/<target>/`, logs in `build/logs/<target>.log` and artifacts in
+`build/crashes/<target>/`. It prints one summary line per target (`OK` or `CRASH <file>`, runs, coverage),
+continues with the next target after a crash, and exits non-zero if any target crashed. Paths are relative to
+this directory, and `build/` is ignored by git.
+
+The files of `third_party/oi_sbc/srce/` are built with `-fwrapv` and without the shift and signed-integer-overflow
+checks in UBSan, as in `components/softbr_a2dp/test/sink/run.sh`; every other file uses full UBSan.
+`seeds.py` writes valid exchanges for the deep states: LMP SSP and PIN pairing with encryption, SCO and eSCO,
+streaming AVDTP source and sink, AVRCP metadata continuation and notifications, RTP with SBC frames and mSBC
+frames. Its bytes come from `test_bt_classic.cpp` and `test/sink/`.
+
+## Replay a finding
+
+```sh
+components/softbr_a2dp/test/fuzz/host/run.sh --replay <target> <file>...
+```
+
+This builds `<target>` with `standalone_main.c` (no libFuzzer) using `cc` and `c++` (override with `CC` and
+`CXX`), with ASan and UBSan, and feeds each file to `LLVMFuzzerTestOneInput`. Use a file from
+`build/crashes/<target>/`, or any seed in `build/seeds/<target>/`.

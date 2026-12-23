@@ -1,0 +1,499 @@
+# softbr_a2dp API Reference
+
+Public headers: `components/softbr_a2dp/include/softbr_a2dp.h` (the source, and what source and sink share), `softbr_a2dp_sink.h` (the sink, [below](#sink-softbr_a2dp_sinkh)), and `softbr_voice.h` (HFP/HSP voice, documented in its header and [`docs/voice.md`](../../../docs/voice.md)).
+
+All public functions are declared with C linkage (`extern "C"`). All functions are thread-safe unless noted otherwise. Only one Classic link is supported at a time.
+
+## Macros
+
+### `SOFTBR_A2DP_CONFIG_DEFAULT()`
+
+Initializer macro for `softbr_a2dp_config_t`:
+
+```c
+#define SOFTBR_A2DP_CONFIG_DEFAULT() { \
+    .device_name = "softbr-a2dp",      \
+    .legacy_pin = "0000",              \
+    .sbc_bitpool = 35,                 \
+    .prefer_44k1 = true,               \
+    .store_bonds = true,               \
+}
+```
+
+## Types
+
+### `softbr_a2dp_config_t`
+
+Configuration passed to `softbr_a2dp_init`.
+
+| Field | Type | Description |
+|---|---|---|
+| `device_name` | `const char *` | Local Classic device name (UTF-8, up to 63 characters). If `NULL`, defaults to `"softbr-a2dp"`. |
+| `legacy_pin` | `const char *` | PIN for pre-2.1 peers without Secure Simple Pairing (up to 15 characters). If `NULL`, defaults to `"0000"`. |
+| `sbc_bitpool` | `uint8_t` | Starting SBC bitpool in `10..53`; the stream adapts it to the link from there. `0` or any value outside `10..53` defaults to `35` (about 229 kbit/s at 44.1 kHz joint stereo). |
+| `prefer_44k1` | `bool` | If `true`, select 44.1 kHz when the sink offers both 44.1 kHz and 48 kHz. |
+| `store_bonds` | `bool` | If `true`, persist link keys in NVS namespace `"softbr_a2dp"` so `softbr_a2dp_connect_last` works across restarts. If `false`, keep bonds in RAM only. |
+
+### `softbr_a2dp_device_t`
+
+Inquiry result describing a discovered Bluetooth Classic device.
+
+| Field | Type | Description |
+|---|---|---|
+| `addr` | `uint8_t[6]` | BD_ADDR in little-endian order (`addr[5]` is the MSB, `addr[0]` is the LSB). |
+| `class_of_device` | `uint32_t` | 24-bit Class of Device from the inquiry FHS packet. |
+| `clock_offset` | `uint16_t` | 15-bit clock offset from inquiry; speeds up subsequent paging. |
+| `page_scan_rep` | `uint8_t` | Page scan repetition mode: `0` (R0), `1` (R1), or `2` (R2). |
+| `rssi` | `int8_t` | Received signal strength in dBm. |
+| `is_audio_sink` | `bool` | `true` when Class of Device major class is Audio/Video (`0x04`) or the Rendering bit (`0x040000`) is set. |
+| `name` | `char[64]` | NUL-terminated UTF-8 remote name, or a generated fallback string built from Class of Device and address. |
+
+### `softbr_a2dp_state_t`
+
+Link and stream state reported in `softbr_a2dp_status_t.state` and `SOFTBR_A2DP_EVT_STATE`.
+
+| Enumerator | Value | Description |
+|---|---|---|
+| `SOFTBR_A2DP_IDLE` | `0` | No active scan or connection (also returned before init). |
+| `SOFTBR_A2DP_SCANNING` | `1` | Inquiry or name resolution in progress. |
+| `SOFTBR_A2DP_CONNECTING` | `2` | Paging or establishing ACL with a bonded peer. |
+| `SOFTBR_A2DP_PAIRING` | `3` | LMP authentication or pairing in progress. |
+| `SOFTBR_A2DP_CONFIGURING` | `4` | SDP discovery and AVDTP stream configuration in progress. |
+| `SOFTBR_A2DP_CONNECTED` | `5` | Audio channel open (AVDTP OPEN), not streaming. |
+| `SOFTBR_A2DP_STREAMING` | `6` | Audio streaming active (AVDTP START). |
+
+### `softbr_a2dp_status_t`
+
+Snapshot populated by `softbr_a2dp_get_status`.
+
+| Field | Type | Description |
+|---|---|---|
+| `state` | `softbr_a2dp_state_t` | Current link/stream state. |
+| `bonded` | `bool` | `true` if at least one bonded device is stored. |
+| `encrypted` | `bool` | `true` if the current ACL link is E0-encrypted. |
+| `avrcp` | `bool` | `true` if the AVRCP channel is open (volume and media keys). |
+| `sample_rate` | `uint32_t` | Negotiated SBC sample rate (`44100`, `48000`, or `32000` after `softbr_a2dp_set_sample_rate(32000)`), or `0` before negotiation. |
+| `bitpool` | `uint8_t` | Current SBC bitpool (adapts to link load while streaming). |
+| `peer_addr` | `uint8_t[6]` | BD_ADDR of the current or last-connected/bonded peer (little-endian). |
+| `peer_name` | `char[64]` | NUL-terminated name of the current or last-connected/bonded peer. |
+| `packets_sent` | `uint32_t` | Media packets sent since the link came up. |
+| `packets_dropped` | `uint32_t` | Media packets dropped due to RF backpressure. |
+| `pcm_underruns` | `uint32_t` | Count of times the PCM ring ran dry while streaming. |
+| `last_disconnect_reason` | `uint8_t` | HCI disconnect reason code of the last link loss. |
+
+### `softbr_a2dp_event_t`
+
+Event identifier passed to `softbr_a2dp_event_cb_t`.
+
+| Enumerator | Value | `arg` meaning |
+|---|---|---|
+| `SOFTBR_A2DP_EVT_STATE` | `0` | New state cast from `softbr_a2dp_state_t`. |
+| `SOFTBR_A2DP_EVT_MEDIA_KEY` | `1` | Remote-control key cast from `softbr_a2dp_key_t`. |
+| `SOFTBR_A2DP_EVT_VOLUME` | `2` | Updated volume in `0..127`. |
+
+### `softbr_a2dp_key_t`
+
+AVRCP pass-through media key values delivered with `SOFTBR_A2DP_EVT_MEDIA_KEY`.
+
+| Enumerator | Value |
+|---|---|
+| `SOFTBR_A2DP_KEY_PLAY` | `1` |
+| `SOFTBR_A2DP_KEY_PAUSE` | `2` |
+| `SOFTBR_A2DP_KEY_STOP` | `3` |
+| `SOFTBR_A2DP_KEY_NEXT` | `4` |
+| `SOFTBR_A2DP_KEY_PREV` | `5` |
+| `SOFTBR_A2DP_KEY_VOL_UP` | `6` |
+| `SOFTBR_A2DP_KEY_VOL_DOWN` | `7` |
+
+### `softbr_a2dp_event_cb_t`
+
+```c
+typedef void (*softbr_a2dp_event_cb_t)(softbr_a2dp_event_t event, uint32_t arg, void *ctx);
+```
+
+Callback invoked from the library's `softbr_a2dp` FreeRTOS task (never from an ISR) when state, media keys, or volume change. The task polls the host every 50 ms. Keep the callback short.
+
+### `softbr_a2dp_bond_t`
+
+Entry returned by `softbr_a2dp_bonds`.
+
+| Field | Type | Description |
+|---|---|---|
+| `addr` | `uint8_t[6]` | Paired device BD_ADDR (little-endian). |
+| `name` | `char[64]` | NUL-terminated stored device name. |
+
+## Functions
+
+### `softbr_a2dp_init`
+
+```c
+esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg);
+```
+
+Initializes NVS when `store_bonds` is `true` or `CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE` is enabled (never erasing NVS: if `nvs_flash_init()` returns `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`, it logs a warning and continues with bonds in RAM only), starts the chip's BLE controller and Soft-BR radio port, loads stored bonds if enabled, starts the Classic host tasks, verifies the Soft-BR ping, and creates the `softbr_a2dp` event task. Call once (or retry after a failure).
+
+Parameters:
+- `cfg`: Configuration struct, or `NULL` to use `SOFTBR_A2DP_CONFIG_DEFAULT()`.
+
+Return values:
+- `ESP_OK`: Library started.
+- `ESP_ERR_INVALID_STATE`: Already initialized, or `softbr_a2dp_sink_init` or `softbr_voice_init` was called this boot.
+- `ESP_ERR_NOT_SUPPORTED`: The chip's radio port failed to start, or Soft-BR did not answer the host's ping.
+- `ESP_ERR_NO_MEM`: Memory, semaphore, queue, or task allocation failed.
+- `ESP_ERR_TIMEOUT`: Radio init timed out on the C3/S3 port.
+- Other `esp_err_t`: Failure from `nvs_flash_init()`, `esp_bt_controller_init()`, `esp_bt_controller_enable()`, or `esp_vhci_host_register_callback()`.
+
+### `softbr_a2dp_backend`
+
+```c
+const char *softbr_a2dp_backend(void);
+```
+
+Returns a static string identifying the compiled radio port, such as `"esp32c6 libble_app hook"`, `"esp32c3 rwbt arbiter"`, or `"esp32s3 rwbt arbiter"`. Safe to call before `softbr_a2dp_init`.
+
+### `softbr_a2dp_set_event_cb`
+
+```c
+void softbr_a2dp_set_event_cb(softbr_a2dp_event_cb_t cb, void *ctx);
+```
+
+Registers or replaces the event callback. Safe to call before or after `softbr_a2dp_init`.
+
+Parameters:
+- `cb`: Callback function, or `NULL` to disable notifications.
+- `ctx`: User context pointer passed verbatim to `cb`.
+
+### `softbr_a2dp_scan`
+
+```c
+int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_ms, bool resolve_names);
+```
+
+Disconnects any active link, runs a blocking GIAC Classic inquiry, and writes discovered devices to `out` sorted with audio sinks first and strongest RSSI first.
+
+Parameters:
+- `out`: Destination array for discovered devices.
+- `max_out`: Capacity of `out`. Values above `16` are capped at `16`.
+- `duration_ms`: Inquiry duration in milliseconds (typically `5000..10000`). Converted to 1.28 s inquiry units and clamped to `2..12` units (about 2.56 s to 15.36 s).
+- `resolve_names`: If `true`, briefly pages up to the first 4 discovered audio sinks that do not already have a cached bonded name to request `LMP_name_req` (adds about 1 s per device).
+
+Return values:
+- `>= 0`: Number of devices written to `out` (`0..min(max_out, 16)`).
+- `-1`: Library is not initialized, `out` is `NULL`, `max_out <= 0`, Soft-BR did not answer ping, or `HCI_Inquiry` failed.
+
+### `softbr_a2dp_connect`
+
+```c
+esp_err_t softbr_a2dp_connect(const softbr_a2dp_device_t *dev);
+```
+
+Disconnects any existing link, pages `dev`, runs LMP setup, authentication/pairing (using a stored link key if present, otherwise SSP Just Works or legacy PIN), E0 encryption, SDP, and AVDTP OPEN. Blocks until the audio channel is open or the attempt fails (up to about 30 s: 3 page attempts of 5.5 s for R0/R1 or 10.6 s for R2, plus up to 12 s for upper-layer setup).
+
+Parameters:
+- `dev`: Device descriptor, typically obtained from `softbr_a2dp_scan`.
+
+Return values:
+- `ESP_OK`: Audio channel open (`SOFTBR_A2DP_CONNECTED`).
+- `ESP_ERR_INVALID_STATE`: Library is not initialized, or an incoming link connected while connectable (that link stays).
+- `ESP_ERR_INVALID_ARG`: `dev` is `NULL`.
+- `ESP_ERR_NOT_SUPPORTED`: Soft-BR did not answer ping.
+- `ESP_ERR_TIMEOUT`: No answer to paging, or the audio channel did not open within 12 s.
+- `ESP_ERR_NOT_ALLOWED`: Peer answered and refused the audio channel (for example, it is busy with another phone or computer).
+- `ESP_FAIL`: `HCI_Create_Connection` failed, pairing/authentication failed, or the ACL link was lost during setup.
+
+### `softbr_a2dp_connect_addr`
+
+```c
+esp_err_t softbr_a2dp_connect_addr(const uint8_t addr[6]);
+```
+
+Connects to a device by BD_ADDR alone. Uses `clock_offset = 0` and `page_scan_rep = 1` (R1), unless `addr` is already in the bond table, in which case its saved `clock_offset` and `page_scan_rep` are reused.
+
+Parameters:
+- `addr`: 6-byte little-endian BD_ADDR.
+
+Return values:
+- Same as `softbr_a2dp_connect` (`ESP_ERR_INVALID_ARG` if `addr` is `NULL`).
+
+### `softbr_a2dp_connect_last`
+
+```c
+esp_err_t softbr_a2dp_connect_last(void);
+```
+
+Connects to the most recently used device in the bond list, using its stored link key, clock offset, and page scan repetition mode.
+
+Return values:
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+- `ESP_ERR_NOT_FOUND`: No bonded device is stored.
+- Otherwise, same return values as `softbr_a2dp_connect`.
+
+### `softbr_a2dp_connect_nearest`
+
+```c
+esp_err_t softbr_a2dp_connect_nearest(uint32_t scan_ms);
+```
+
+Scans for `scan_ms` (without name resolution, up to 12 results), picks the discovered audio sink with the highest RSSI, and connects to it.
+
+Parameters:
+- `scan_ms`: Inquiry duration in milliseconds (same clamping as `softbr_a2dp_scan`).
+
+Return values:
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+- `ESP_ERR_NO_MEM`: Temporary scan buffer allocation failed.
+- `ESP_ERR_NOT_FOUND`: Scan found no audio sink (or scan returned an error).
+- Otherwise, same return values as `softbr_a2dp_connect`.
+
+### `softbr_a2dp_start`
+
+```c
+esp_err_t softbr_a2dp_start(void);
+```
+
+Sends AVDTP START and blocks up to 3 s until the stream enters `SOFTBR_A2DP_STREAMING`. Returns `ESP_OK` immediately if already streaming.
+
+Return values:
+- `ESP_OK`: Streaming active.
+- `ESP_ERR_INVALID_STATE`: Library is not initialized, or no AVDTP channel is open.
+- `ESP_FAIL`: ACL link dropped while waiting.
+- `ESP_ERR_TIMEOUT`: Peer did not start streaming within 3 s.
+
+### `softbr_a2dp_stop`
+
+```c
+esp_err_t softbr_a2dp_stop(void);
+```
+
+Clears the PCM ring buffer and resampler state immediately. If currently streaming, requests AVDTP SUSPEND while keeping the ACL and AVDTP channels open.
+
+Return values:
+- `ESP_OK`: Request accepted (also returned if already stopped or idle while initialized).
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+
+### `softbr_a2dp_disconnect`
+
+```c
+esp_err_t softbr_a2dp_disconnect(void);
+```
+
+Synchronously disconnects the active ACL link (if up), aborts controller activity, resets upper layers, and returns the state to `SOFTBR_A2DP_IDLE`.
+
+Return values:
+- `ESP_OK`: Disconnected (or already idle).
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+
+### `softbr_a2dp_write`
+
+```c
+size_t softbr_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sample_rate, int channels, int timeout_ms);
+```
+
+Writes 16-bit signed PCM frames into the host's stereo ring buffer, resampling linearly when `sample_rate` differs from the negotiated A2DP rate (44100, 48000 or 32000 Hz). On the way down to a 32 kHz stream, 44.1 and 48 kHz input first passes the 31-tap low-pass described under `softbr_a2dp_lowpass`. The ring size is `BTC_PCM_RING_FRAMES` (default 8192 frames, about 185 ms at 44.1 kHz).
+
+Parameters:
+- `pcm`: Input PCM samples (1 sample per frame for mono; interleaved left, right for stereo).
+- `frames`: Number of input frames.
+- `sample_rate`: Input sample rate in Hz. Passing `0` uses the negotiated output rate (or `44100` before negotiation).
+- `channels`: `1` (mono, duplicated to both channels) or `2` (interleaved stereo).
+- `timeout_ms`: Pacing behavior.
+  - `timeout_ms > 0`: While streaming, waits up to `timeout_ms` (in 2 ms steps) until the ring buffer drops to at most 2205 frames (about 50 ms at 44.1 kHz). Use this to pace producers that can run ahead, such as file players.
+  - `timeout_ms <= 0`: Never waits. Use this for producers driven by an external clock.
+
+Return values:
+- Number of input frames accepted (`0..frames`). Unaccepted frames are dropped and counted in the host's dropped-frame counter (reported by `softbr_a2dp_diag_text`).
+- Returns `0` if the library is not initialized, `pcm` is `NULL`, `frames == 0`, or `channels` is neither `1` nor `2`.
+
+### `softbr_a2dp_write_sbc`
+
+```c
+size_t softbr_a2dp_write_sbc(const uint8_t *sbc, size_t len, int timeout_ms);
+```
+
+Streams SBC frames as stored in a file (8 subbands). Each frame is re-encoded at the bitpool the link carries and at the current volume (`sbc_transcode_frame`), so a file stored at bitpool 53 plays on any link. Frames must be at the stream's sample rate; check with `softbr_a2dp_sbc_frame_info` and `softbr_a2dp_get_status`.
+
+- Takes whole frames only and returns the bytes taken; write the rest again together with what follows.
+- `timeout_ms`: waits for room as `softbr_a2dp_write` does.
+
+### `softbr_a2dp_sbc_frame_info`
+
+```c
+size_t softbr_a2dp_sbc_frame_info(const uint8_t hdr[4], uint32_t *sample_rate, uint32_t *samples);
+```
+
+Reads the 4-byte SBC frame header at `hdr`. Returns the frame's length in bytes, and its sample rate and samples per channel through the non-`NULL` pointers; `0` if it is not a frame `softbr_a2dp_write_sbc` takes.
+
+### SBC encoder: `softbr_a2dp_sbc_encoder_new`, `_free`, `_frame_bytes`, `softbr_a2dp_sbc_encode`
+
+```c
+#define SOFTBR_A2DP_SBC_FRAME_SAMPLES 128u
+softbr_a2dp_sbc_encoder_t *softbr_a2dp_sbc_encoder_new(uint32_t sample_rate, uint8_t bitpool);
+void softbr_a2dp_sbc_encoder_free(softbr_a2dp_sbc_encoder_t *enc);
+size_t softbr_a2dp_sbc_encoder_frame_bytes(const softbr_a2dp_sbc_encoder_t *enc);
+size_t softbr_a2dp_sbc_encode(softbr_a2dp_sbc_encoder_t *enc, const int16_t *pcm, int channels, uint8_t *out, size_t cap);
+```
+
+An encoder for making `.sbc` files on the device, separate from the stream (it works with the Bluetooth stack down). `sample_rate` is `44100` or `32000`; joint stereo, 16 blocks, 8 subbands, loudness allocation, at `bitpool` `2..250` (53, as `tools/to_sbc.sh` stores, gives files `softbr_a2dp_write_sbc` re-encodes at the link's bitpool). `softbr_a2dp_sbc_encoder_new` returns `NULL` for another rate, a bitpool out of range, or when out of memory.
+
+`softbr_a2dp_sbc_encode` takes `SOFTBR_A2DP_SBC_FRAME_SAMPLES` sample frames of PCM at the encoder's rate (`channels` 1 or 2, interleaved) and writes one frame of `softbr_a2dp_sbc_encoder_frame_bytes(enc)` bytes at `out`; it returns `0` when `cap` is smaller than a frame.
+
+### `softbr_a2dp_lowpass_reset`, `softbr_a2dp_lowpass`
+
+```c
+#define SOFTBR_A2DP_LOWPASS_TAPS 31u
+void softbr_a2dp_lowpass_reset(softbr_a2dp_lowpass_t *lp);
+void softbr_a2dp_lowpass(softbr_a2dp_lowpass_t *lp, int16_t *l, int16_t *r);
+```
+
+The low-pass `softbr_a2dp_write` applies to 44.1 or 48 kHz PCM on its way down to a 32 kHz stream, for making 32 kHz files the same way: flat to 13 kHz, -6 dB at 15 kHz, -40 dB from 17 kHz (at 44.1 kHz input; 48 kHz input sees the response about 9 % higher). One state per stereo stream; pass every input frame in order, in place, before resampling.
+
+### `softbr_a2dp_set_sample_rate`
+
+```c
+void softbr_a2dp_set_sample_rate(uint32_t hz);
+```
+
+From the next connect on: `32000` asks for a 32 kHz stream when the device offers it (more SBC bitpool on the same air time; sound up to about 15 kHz after the low-pass); any other value restores the usual 44.1 kHz choice. `softbr_a2dp_get_status()` reports the rate the link got. Not yet run on hardware.
+
+### `softbr_a2dp_set_volume`
+
+```c
+esp_err_t softbr_a2dp_set_volume(uint8_t volume);
+```
+
+Sets the playback volume. Updates the software PCM gain curve (40 dB range, muted at `0`) and sends AVRCP `SetAbsoluteVolume` when AVRCP is connected.
+
+Parameters:
+- `volume`: Volume level in `0..127`. Values above `127` are clamped to `127`.
+
+Return values:
+- `ESP_OK`: Volume updated.
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+
+### `softbr_a2dp_get_volume`
+
+```c
+uint8_t softbr_a2dp_get_volume(void);
+```
+
+Returns the current volume in `0..127` (reflecting local changes and AVRCP updates from the peer). Default after `softbr_a2dp_init` is `100`. Returns `0` before initialization.
+
+### `softbr_a2dp_get_status`
+
+```c
+void softbr_a2dp_get_status(softbr_a2dp_status_t *out);
+```
+
+Copies a snapshot of the current link and stream status into `*out`. Does nothing if `out` is `NULL`. Before initialization, zeroes `*out` (`state == SOFTBR_A2DP_IDLE`).
+
+### `softbr_a2dp_set_scan`
+
+```c
+esp_err_t softbr_a2dp_set_scan(bool discoverable, bool connectable);
+```
+
+Enables or disables Classic inquiry scan (`discoverable`) and page scan (`connectable`) so another device can find and connect to this board as the peripheral of the link. Both are off after `softbr_a2dp_init`. A new device can pair only while `discoverable` is `true`; `(false, true)` allows known bonded devices to reconnect without allowing new pairings. See [`docs/peripheral-role.md`](../../../docs/peripheral-role.md) for per-chip peripheral support.
+
+Return values:
+- `ESP_OK`: Scan state updated.
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+- `ESP_FAIL`: Controller rejected the HCI command.
+
+### `softbr_a2dp_bonds`
+
+```c
+int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out);
+```
+
+Lists remembered (paired) devices, ordered most recently used first. Up to 4 bonds are kept; pairing a fifth device evicts the least recently used one.
+
+Parameters:
+- `out`: Destination array.
+- `max_out`: Maximum number of entries to write (capped at `4`).
+
+Return values:
+- Number of entries written (`0..4`). Returns `0` if not initialized, `out` is `NULL`, or `max_out <= 0`.
+
+### `softbr_a2dp_forget`
+
+```c
+esp_err_t softbr_a2dp_forget(const uint8_t addr[6]);
+```
+
+Removes one paired device from the bond list, clears the active LMP link key if it matches the current peer, and waits up to 2000 ms for the NVS flush task to persist the change.
+
+Parameters:
+- `addr`: 6-byte little-endian BD_ADDR to remove.
+
+Return values:
+- `ESP_OK`: Bond removed.
+- `ESP_ERR_NOT_FOUND`: `addr` was not in the bond list.
+- `ESP_ERR_INVALID_STATE`: Library is not initialized, or `addr` is `NULL`.
+
+### `softbr_a2dp_forget_all`
+
+```c
+esp_err_t softbr_a2dp_forget_all(void);
+```
+
+Clears all remembered bonds and the active LMP link key, erases the stored NVS entry if persistence is enabled, and waits up to 2000 ms for the NVS flush task.
+
+Return values:
+- `ESP_OK`: All bonds cleared.
+- `ESP_ERR_INVALID_STATE`: Library is not initialized.
+
+### `softbr_a2dp_diag_text`
+
+```c
+size_t softbr_a2dp_diag_text(char *out, size_t size);
+```
+
+Formats port statistics, link and media counters, per-channel response map (`0..78`), and the last link's LMP and L2CAP traces into `out` as NUL-terminated text for logs and bug reports. Before initialization, writes only the port statistics line. Full output with populated LMP and L2CAP traces can require around 6 KB; output is truncated to fit `size`.
+
+Parameters:
+- `out`: Destination buffer.
+- `size`: Size of `out` in bytes.
+
+Return values:
+- Number of characters written, excluding the terminating NUL (`0..size - 1`). Returns `0` if `out` is `NULL` or `size == 0`.
+
+## Sink (`softbr_a2dp_sink.h`)
+
+Public header: `components/softbr_a2dp/include/softbr_a2dp_sink.h`; its comments are the full reference. The library is a source, a sink or a voice device for a boot: `softbr_a2dp_sink_init` after `softbr_a2dp_init` or `softbr_voice_init` (or the other way round) returns `ESP_ERR_INVALID_STATE`. `softbr_a2dp_bonds`, `softbr_a2dp_forget`, `softbr_a2dp_forget_all` and `softbr_a2dp_diag_text` work in both source and sink roles.
+
+### `softbr_a2dp_sink_config_t`
+
+Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
+
+| Field | Default | Description |
+|---|---|---|
+| `device_name`, `legacy_pin`, `store_bonds` | `"softbr-a2dp sink"`, `"0000"`, `true` | As for the source. |
+| `class_of_device` | `0` | `0` is `0x240414`: audio, rendering, loudspeaker. |
+| `max_bitpool` | `53` | The largest SBC bitpool offered, `53..250`. |
+| `scms_t` | `false` | Offer SCMS-T content protection. |
+| `buffer_ms` | `150` | Target of the jitter buffer, `40..500` ms. 47 KB of RAM at the default. |
+| `max_correction_ppm` | `1000` | Limit of the drift correction. |
+| `output_delay_ms` | `0` | What the application still buffers after the PCM callback; added to the delay reported to the source. |
+| `volume` | `100` | Volume at the start, `0..127`. A source with absolute volume sets it. |
+| `volume_cap_db` | `0` | Level at full volume, `0` (full scale) to `-60` dB. |
+| `outputs` | `0` | `SOFTBR_A2DP_SINK_OUT_I2S`, `SOFTBR_A2DP_SINK_OUT_USB`, both, or `0` for the PCM callback only. |
+| `i2s` | pins `-1` | `bclk`, `ws`, `dout`, optional `mclk` and amplifier `enable` pin, `enable_low` for an active-low one. |
+| `pcm_cb_paces` | `false` | Without I2S: the PCM callback blocks until its own output has room, and is the output's clock. Otherwise the system timer is. |
+
+### Functions
+
+| Function | |
+|---|---|
+| `softbr_a2dp_sink_init(cfg)` | Starts the radio, the host and the outputs. Neither discoverable nor connectable yet. |
+| `softbr_a2dp_sink_set_event_cb(cb, ctx)` | Events: state, stream configured, volume set by the source, play status, track, position. |
+| `softbr_a2dp_sink_set_pcm_cb(cb, ctx)` | 256 frames of 16-bit stereo at a time, after the jitter buffer, the drift correction and the volume. |
+| `softbr_a2dp_sink_set_sbc_cb(cb, ctx)` | The SBC frames as received instead, without decoding. |
+| `softbr_a2dp_sink_set_scan(discoverable, connectable)` | Whether a phone can find and connect to the board. A new device can pair only while `discoverable` is on; `(false, true)` lets known devices back in and nobody else. See [`docs/peripheral-role.md`](../../../docs/peripheral-role.md) for per-chip support. |
+| `softbr_a2dp_sink_connect_addr(addr)`, `softbr_a2dp_sink_connect_last()` | Page a source and open its stream; block up to about 30 s. |
+| `softbr_a2dp_sink_disconnect()` | |
+| `softbr_a2dp_sink_start()`, `softbr_a2dp_sink_suspend()` | Start and pause the stream from this side. |
+| `softbr_a2dp_sink_key(key)` | A key for the source's player. |
+| `softbr_a2dp_sink_set_volume(v)`, `softbr_a2dp_sink_get_volume()` | `0..127`; told to a source that follows it. |
+| `softbr_a2dp_sink_set_output_delay(ms)` | `output_delay_ms` while running. |
+| `softbr_a2dp_sink_get_track(out)` | Title, artist, album, duration, position, play status. |
+| `softbr_a2dp_sink_get_status(out)` | State, format, volume, packets and losses, the buffer's average fill, the drift correction, underruns. |

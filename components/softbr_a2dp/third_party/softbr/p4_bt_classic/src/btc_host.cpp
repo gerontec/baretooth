@@ -1,0 +1,3428 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later AND MIT */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * ESP32-P4 Bluetooth Classic host runtime: HCI over the esp_hosted SDIO transport to the ESP32-C6 (Soft-BR in
+ * c6_firmware), LMP, L2CAP, SDP, AVDTP and AVRCP, and the SBC stream.
+ *  - HCI goes out through esp_hosted_cyberdeck_hci_tx and comes in through a receive callback of esp_hosted, which
+ *    the LE Audio host (p4_le_audio) shares: each host takes its own packets and ignores the rest;
+ *  - the samples go through a ring that is read once it holds kPcmTargetFrames; a writer that does not wait is
+ *    kept there by a small change of the resampling ratio, a writer that waits keeps itself there;
+ *  - the controller's counters are kept for bt_classic_get_diag;
+ *  - nothing large is static: the runtime, the queues and the task stacks are in PSRAM.
+ * Trial records: docs/bt-classic-soft-br.md.
+ */
+#include "bt_classic.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#include "br_air.h"
+#include "br_engine.h"
+#include "br_proto.h"
+#include "btc_bonds.h"
+#include "btc_host_sink.h"
+#include "btc_host_voice.h"
+#include "btc_l2cap_avdtp.h"
+#include "btc_lmp.h"
+#include "btc_media_queue.h"
+#include "btc_afh.h"
+#include "btc_lowpass.h"
+#include "btc_rate.h"
+#include "sbc_enc.h"
+
+#if !SBC_ENC_FIXED
+#error "btc_host.cpp needs SBC_ENC_FIXED=1 (stored SBC frames are re-encoded with sbc_transcode_frame)"
+#endif
+
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#include "esp_hosted.h"
+#include "esp_hosted_cyberdeck.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+namespace {
+
+constexpr const char *kTag     = "bt_classic";
+constexpr const char *kBondKey = "bt.classic_bond";
+
+/* The largest H4 packet the controller hands up: an ACL frame whose L2CAP payload fills the MTU this host
+ * advertises (H4 type, ACL header, L2CAP header, payload), or an event (H4 type, header, 255 bytes). A frame over
+ * the MTU breaks the configuration and is dropped. */
+constexpr size_t kRxItemMax = (1u + 4u + 4u + BTC_L2CAP_LOCAL_MTU) > (1u + 2u + 255u)
+                                  ? (1u + 4u + 4u + BTC_L2CAP_LOCAL_MTU) : (1u + 2u + 255u);
+
+struct RxQueueItem {
+    uint16_t len;
+    uint8_t  data[kRxItemMax];
+};
+
+/* Both are the host's largest buffers (about 25 KB and 32 KB at these defaults); a host short of RAM can lower them:
+ * an audio source receives little (signalling only), and a writer that waits for room keeps the ring near
+ * kPcmTargetFrames. */
+#ifndef BTC_RX_QUEUE_DEPTH
+#define BTC_RX_QUEUE_DEPTH 24u
+#endif
+#ifndef BTC_PCM_RING_FRAMES
+#define BTC_PCM_RING_FRAMES 8192u /* ~185 ms stereo PCM @ 44.1 kHz */
+#endif
+constexpr size_t kRxQueueDepth   = BTC_RX_QUEUE_DEPTH;
+constexpr size_t kPcmRingFrames  = BTC_PCM_RING_FRAMES;
+/* What the ring holds before it is read, and what the resampler steers it back to: 50 ms at 44.1 kHz. The writer
+ * brings 10 ms at a time on the codec's clock, the reader takes 15 to 23 ms at a time on the system timer's. */
+constexpr size_t kPcmTargetFrames = 2205u;
+static_assert(kPcmRingFrames >= kPcmTargetFrames + 1024u, "the PCM ring must hold the target fill and one write");
+/* Stored SBC frames (bt_classic_write_sbc) take the ring's bytes, each after its length in two bytes; one is copied
+ * out into the stream task's PCM frame buffer (128 stereo samples) before it is re-encoded, which bounds its size
+ * (a 16-block joint stereo frame up to bitpool 249). */
+constexpr size_t kRingBytes    = kPcmRingFrames * 2u * sizeof(int16_t);
+constexpr size_t kSbcStoredMax = 128u * 2u * sizeof(int16_t);
+#ifndef BTC_MAX_SCAN_DEVICES
+#define BTC_MAX_SCAN_DEVICES 24
+#endif
+#ifndef BTC_EVT_STACK
+#define BTC_EVT_STACK 12288
+#endif
+#ifndef BTC_SBC_STACK
+#define BTC_SBC_STACK 12288
+#endif
+constexpr int    kMaxScanDevices = BTC_MAX_SCAN_DEVICES;
+constexpr int    kMaxFlightCreds = 8;     /* Leaves 4 credits in C6 Soft-BR (12 total) for signaling */
+constexpr uint8_t kReqStart   = 1u << 0; /* BtcRuntime::upper_req */
+constexpr uint8_t kReqSuspend = 1u << 1;
+constexpr uint8_t kReqVolume  = 1u << 2;
+constexpr uint8_t kReqSinkKey   = 1u << 3; /* local change: the sink role's (sink_work) */
+constexpr uint8_t kReqSinkTrack = 1u << 4;
+constexpr uint8_t kReqSinkDelay = 1u << 5;
+
+struct BtcRuntime {
+    /* Local change: `lmp` and `upper` are the event task's; what another task does to them (the stream task's media
+     * packets, a link started or ended from the API) it does under proto_mtx (ProtoLock). Order: api_mtx, proto_mtx,
+     * state_mtx, pcm_mtx. Never held while waiting for the controller. */
+    SemaphoreHandle_t    proto_mtx    = nullptr;
+    std::mutex           api_mtx;
+    std::mutex           state_mtx;
+    std::mutex           pcm_mtx;
+    portMUX_TYPE         rx_spin = portMUX_INITIALIZER_UNLOCKED;
+
+    SemaphoreHandle_t    rx_sem       = nullptr;
+    SemaphoreHandle_t    cmd_sem      = nullptr;
+    SemaphoreHandle_t    inq_sem      = nullptr;
+    SemaphoreHandle_t    conn_sem     = nullptr;
+    SemaphoreHandle_t    setup_sem    = nullptr;
+    TaskHandle_t         evt_task     = nullptr;
+    TaskHandle_t         stream_task  = nullptr;
+
+    bt_classic_config_t  cfg          = BT_CLASSIC_CONFIG_DEFAULT();
+    char                 dev_name[64] = "Tab5 Classic";
+    char                 pin_str[16]  = "0000";
+
+    bool                 initialized      = false;
+    bool                 c6_ready         = false;
+    uint8_t              local_bdaddr[6]  = {0x36, 0x10, 0x22, 0x33, 0x44, 0x55};
+
+    /* Synchronous HCI Command wait */
+    std::atomic<uint16_t> wait_opcode{0};
+    uint8_t              cmd_status       = 0xFFu;
+    uint8_t              cmd_ret[252]     = {};
+    uint8_t              cmd_ret_len      = 0u;
+
+    /* Inquiry & Page wait */
+    bool                 scanning_active  = false;
+    bt_classic_device_t  scan_devs[kMaxScanDevices] = {};
+    int                  scan_count       = 0;
+
+    uint8_t              conn_status      = 0xFFu;
+    bool                 acl_up           = false;
+    bool                 incoming         = false; /* local change: the peer opened the link (we are its peripheral) */
+    uint8_t              scan_enable      = 0u;
+    bool                 setup_ok         = false;
+    uint8_t              setup_err        = 0u;
+    /* Where the traces are copied to before they are printed: here, in PSRAM with the rest, and neither on the
+     * caller's stack nor in the internal RAM. */
+    btc_lmp_rec_t        lmp_trace_copy[BTC_LMP_TRACE]     = {};
+    btc_upper_rec_t      l2cap_trace_copy[BTC_UPPER_TRACE] = {};
+    bool                 avdtp_ready_flag = false;
+
+    /* ACL TX flow-control credits for handle 0x0B00 */
+    std::atomic<int>     acl_credits{kMaxFlightCreds};
+    std::atomic<int64_t> last_credit_us{0};
+
+    /* The remembered devices, most recently used first (btc_bonds.h); under state_mtx */
+    btc_bonds_t          bonds            = {};
+
+    /* Live status & media command */
+    bt_classic_status_t  status           = {};
+    std::atomic<int>     media_cmd{BTC_MEDIA_CMD_NONE};
+    std::atomic<uint8_t> volume{200}; /* 0..255 (~78%) */
+    /* What other tasks want from the upper layer (kReq*): the event task, which runs everything else in that
+     * layer, does it. */
+    std::atomic<uint8_t> upper_req{0};
+    std::atomic<bool>    reset_due{false}; /* local change: see reset_if_due */
+
+    /* Protocol engines */
+    btc_lmp_t            lmp              = {};
+    btc_upper_t          upper            = {};
+    sbc_enc_t            sbc              = {};
+    sbc_params_t         sbc_cfg          = {};
+
+    /* RX Queue from SDIO thread -> evt_task */
+    RxQueueItem         *rx_q = nullptr; /* kRxQueueDepth items, allocated apart from the runtime */
+    size_t               rx_head          = 0u;
+    size_t               rx_tail          = 0u;
+    size_t               rx_count         = 0u;
+
+    /* Stereo PCM Ring Buffer + Fractional Linear Resampler */
+    int16_t             *pcm_ring = nullptr; /* kPcmRingFrames stereo frames, allocated apart */
+    size_t               pcm_r            = 0u;
+    size_t               pcm_w            = 0u;
+    size_t               pcm_avail        = 0u;
+    uint32_t             resamp_phase_q16 = 0u;
+    int16_t              resamp_prev_l    = 0;
+    int16_t              resamp_prev_r    = 0;
+    bool                 resamp_has_prev  = false;
+    /* 44.1 or 48 kHz PCM going to a 32 kHz stream passes this low-pass first (btc_lowpass.h); reset with the
+     * resampler. lp_pending: the caller's next input frame is already through the filter, as lp_l/lp_r (the ring
+     * filled before it was used up; the caller hands it over again, and it must not pass the filter twice). */
+    int16_t              lp_hist[BTC_LOWPASS_TAPS][2] = {};
+    uint8_t              lp_pos           = 0u;
+    bool                 lp_pending       = false;
+    int16_t              lp_l             = 0;
+    int16_t              lp_r             = 0;
+    bool                 pcm_primed       = false; /* the ring reached its target and is being read */
+    int64_t              pcm_last_write_us = 0;
+    /* The ring holds stored SBC frames instead of PCM: then sbc_r, sbc_w and sbc_bytes count its bytes and pcm_avail
+     * the samples those frames carry, so that the target fill, the writer's wait and the underruns work as for PCM.
+     * A write of the other kind empties the ring. */
+    bool                 src_sbc          = false;
+    size_t               sbc_r            = 0u;
+    size_t               sbc_w            = 0u;
+    size_t               sbc_bytes        = 0u;
+
+    /* Media packets waiting for room in the controller (btc_media_queue.h): the stream task's alone. Local change:
+     * allocated apart, so that a sink, which sends none, does without its 16 KB. */
+    btc_media_queue_t   *media_q          = nullptr;
+
+    /* The controller's counters as it last reported them (bt_classic_get_diag); written in the receive thread. */
+    portMUX_TYPE         diag_spin        = portMUX_INITIALIZER_UNLOCKED;
+    bt_classic_diag_t    c6               = {};
+
+    /* The hop map (btc_afh.h), the stream task's. afh_tried/afh_heard: the last window's channel counts
+     * (BR_VS_GET_CHAN_WINDOW), written by the receive thread when the stream task asked for them, then afh_fresh set;
+     * read by the stream task, which asks again only ten seconds later. afh_streamed: the stream ran all through that
+     * window. afh_on: this link's first map went out and the speaker takes maps. */
+    btc_afh_t            afh              = {};
+    std::atomic<bool>    afh_on{false};
+    std::atomic<bool>    afh_fresh{false};
+    bool                 afh_streamed     = false;
+    uint8_t              afh_tried[BR_NUM_CHANNELS] = {};
+    uint8_t              afh_heard[BR_NUM_CHANNELS] = {};
+};
+static_assert(BTC_AFH_CHANNELS == BR_NUM_CHANNELS, "btc_afh.h counts the Classic channels");
+
+BtcRuntime *g_rt = nullptr;
+
+/* Local change: the A2DP sink role (btc_host_sink.h), set before the host starts. Without the sink (BTC_SINK 0) the
+ * test is constant and the role's code goes. */
+static btc_host_sink_cfg_t   s_sink = {};
+static bool                  s_sink_role = false;
+static std::atomic<uint32_t> s_sink_keys{0}; /* keys waiting for the event task, oldest in the low byte */
+static std::atomic<uint16_t> s_sink_delay{0}; /* what btc_host_sink_set_delay set last: written from any task */
+static inline __attribute__((always_inline)) bool is_sink(void)
+{
+    return BTC_SINK != 0 && s_sink_role;
+}
+
+/* Local change: the voice role (btc_host_voice.h), set before the host starts. Like the sink it has no stream. */
+static btc_voice_ops_t s_voice = {};
+static bool            s_voice_role = false;
+static uint8_t         s_voice_recs = 0u;
+static std::atomic<bool> s_voice_end{false}; /* the link was ended by another task: the event task tells the role */
+static br_sco_diag_t   s_sco_diag = {};      /* the controller's counters of the synchronous link (rx_spin) */
+/* Local change, voice2: BR_VS_SCO_ADD refused by the controller after LMP agreed (receive thread to event task) */
+static std::atomic<uint8_t> s_sco_add_fail{0u};
+/* Local change, voice2: tests of the voice role (btc_host_voice_set_test), the event task's counters */
+static btc_voice_test_t s_vtest = {};        /* written by any task, read by the event task: under s_vtest_spin */
+static portMUX_TYPE s_vtest_spin = portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<bool> s_vtest_new{false};
+static btc_voice_test_t vtest_get(void)
+{
+    portENTER_CRITICAL(&s_vtest_spin);
+    const btc_voice_test_t t = s_vtest;
+    portEXIT_CRITICAL(&s_vtest_spin);
+    return t;
+}
+static uint32_t s_vtest_maps = 0u;
+static inline __attribute__((always_inline)) bool is_voice(void)
+{
+    return s_voice_role;
+}
+static inline __attribute__((always_inline)) bool no_stream(void)
+{
+    return is_sink() || is_voice();
+}
+
+/* Local change: page attempts per connect (upstream: a constant 3). */
+static unsigned s_page_attempts = 3u;
+
+extern "C" void bt_classic_set_page_attempts(unsigned n)
+{
+    s_page_attempts = (n < 1u) ? 1u : (n > 20u ? 20u : n);
+}
+
+extern "C" unsigned bt_classic_get_page_attempts(void)
+{
+    return s_page_attempts;
+}
+
+static void format_cod_fallback_name(const uint8_t bd[6], uint32_t cod, char *out, size_t cap)
+{
+    uint8_t major = (uint8_t)((cod >> 8) & 0x1Fu);
+    uint8_t minor = (uint8_t)((cod >> 2) & 0x3Fu);
+    /* Local change: English placeholders (upstream: Polish). Shown when the device's name could not be read. cod 0: the
+     * class is not known either (upstream said headphones, which a sink or a voice device mostly is not talking to). */
+    const char *prefix = "BT device";
+    if (major == 0x04u) {
+        if (minor == 0x01u || minor == 0x02u || minor == 0x06u) {
+            prefix = "BT headphones";
+        } else if (minor == 0x05u || minor == 0x04u || minor == 0x08u || minor == 0x0Au) {
+            prefix = "BT speaker";
+        } else {
+            prefix = "Audio BT";
+        }
+    } else if ((cod & 0x040000u) != 0u) {
+        prefix = "Audio BT";
+    }
+    std::snprintf(out, cap, "%s (%02X:%02X:%02X)", prefix, bd[2], bd[1], bd[0]);
+}
+
+static bool is_cod_audio_sink(uint32_t cod)
+{
+    uint8_t major = (uint8_t)((cod >> 8) & 0x1Fu);
+    return (major == 0x04u) || ((cod & 0x040000u) != 0u);
+}
+
+/* A name from one field of the runtime to another. A record found by its address and the destination are different
+ * objects, but the compiler cannot see that, and snprintf's arguments must not overlap: through a buffer. */
+static void copy_name(char *dst, size_t cap, const char *src)
+{
+    char tmp[64];
+    std::snprintf(tmp, sizeof(tmp), "%s", src);
+    std::snprintf(dst, cap, "%s", tmp);
+}
+
+/* Local change: proto_mtx for as long as this lives. The API's tasks and the stream task wait only so long: a callback
+ * of the application may keep the event task, and then nobody may hang on it. */
+class ProtoLock {
+public:
+    ProtoLock(BtcRuntime *rt, TickType_t wait)
+        : m_(rt->proto_mtx), held_(xSemaphoreTakeRecursive(rt->proto_mtx, wait) == pdTRUE) {}
+    ~ProtoLock() { if (held_) xSemaphoreGiveRecursive(m_); }
+    ProtoLock(const ProtoLock &) = delete;
+    ProtoLock &operator=(const ProtoLock &) = delete;
+    bool held() const { return held_; }
+private:
+    SemaphoreHandle_t m_;
+    bool              held_;
+};
+constexpr uint32_t kProtoWaitMs = 2000u;
+
+/* The record of a remembered device, nullptr when it is not remembered. Under state_mtx. */
+static void *runtime_calloc(size_t n, size_t size)
+{
+#if BTC_SINGLE_CHIP
+    /* Single-chip build: no PSRAM, internal RAM only. */
+    void *mem = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#else
+    void *mem = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    return mem ? mem : std::calloc(n, size);
+}
+
+static btc_bond_t *bond_of(BtcRuntime *rt, const uint8_t addr[6])
+{
+    const int at = btc_bonds_find(&rt->bonds, addr);
+    return at >= 0 ? &rt->bonds.items[at] : nullptr;
+}
+
+static void save_bonds_locked(BtcRuntime *rt)
+{
+    rt->status.bonded = rt->bonds.count > 0u;
+    if (rt->bonds.count == 0u) {
+        if (rt->cfg.kv.erase) {
+            rt->cfg.kv.erase(rt->cfg.kv.ctx, kBondKey);
+        }
+        return;
+    }
+    uint8_t buf[BTC_BONDS_STORE_MAX];
+    const size_t n = btc_bonds_store(&rt->bonds, buf, sizeof(buf));
+    if (n > 0u && rt->cfg.kv.set) {
+        rt->cfg.kv.set(rt->cfg.kv.ctx, kBondKey, buf, n);
+    }
+}
+
+static void load_bonds_locked(BtcRuntime *rt)
+{
+    rt->bonds = {};
+    if (!rt->cfg.kv.get) {
+        return;
+    }
+    uint8_t buf[BTC_BONDS_STORE_MAX];
+    size_t got = 0u;
+    if (rt->cfg.kv.get(rt->cfg.kv.ctx, kBondKey, buf, sizeof(buf), &got) == 0 &&
+        btc_bonds_load(&rt->bonds, buf, got) && rt->bonds.count > 0u) {
+        const btc_bond_t &last = rt->bonds.items[0];
+        rt->status.bonded = true;
+        memcpy(rt->status.peer_addr, last.addr, 6u);
+        std::snprintf(rt->status.peer_name, sizeof(rt->status.peer_name), "%s", last.name);
+        ESP_LOGI(kTag, "Classic: %u remembered device(s), last used '%s'", (unsigned)rt->bonds.count,
+                 last.name);
+    }
+}
+
+/* ---- Raw HCI TX Helpers ---- */
+static bool send_hci_cmd_sync(BtcRuntime *rt, uint16_t opcode, const uint8_t *params, uint8_t plen,
+                              uint32_t timeout_ms, uint8_t *out_status = nullptr,
+                              uint8_t *out_ret = nullptr, uint8_t *out_ret_len = nullptr)
+{
+    uint8_t h4[260];
+    h4[0] = BR_H4_CMD;
+    h4[1] = (uint8_t)(opcode & 0xFFu);
+    h4[2] = (uint8_t)((opcode >> 8) & 0xFFu);
+    h4[3] = plen;
+    if (plen > 0u && params != nullptr) {
+        memcpy(&h4[4], params, plen);
+    }
+
+    xSemaphoreTake(rt->cmd_sem, 0); /* Drain stale signal */
+    rt->cmd_status  = 0xFFu;
+    rt->cmd_ret_len = 0u;
+    rt->wait_opcode.store(opcode, std::memory_order_release);
+
+    if (esp_hosted_cyberdeck_hci_tx(h4, (uint16_t)(4u + plen)) != 0) {
+        rt->wait_opcode.store(0u, std::memory_order_release);
+        return false;
+    }
+
+    if (xSemaphoreTake(rt->cmd_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        rt->wait_opcode.store(0u, std::memory_order_release);
+        return false;
+    }
+
+    if (out_status) *out_status = rt->cmd_status;
+    if (out_ret && out_ret_len) {
+        *out_ret_len = rt->cmd_ret_len;
+        if (rt->cmd_ret_len > 0u) {
+            memcpy(out_ret, rt->cmd_ret, rt->cmd_ret_len);
+        }
+    }
+    return rt->cmd_status == 0x00u;
+}
+
+static void send_hci_cmd_fire_and_forget(uint16_t opcode, const uint8_t *params, uint8_t plen)
+{
+    uint8_t h4[64];
+    if (4u + plen > sizeof(h4)) {
+        return;
+    }
+    h4[0] = BR_H4_CMD;
+    h4[1] = (uint8_t)(opcode & 0xFFu);
+    h4[2] = (uint8_t)((opcode >> 8) & 0xFFu);
+    h4[3] = plen;
+    if (plen > 0u && params != nullptr) {
+        memcpy(&h4[4], params, plen);
+    }
+    (void)esp_hosted_cyberdeck_hci_tx(h4, (uint16_t)(4u + plen));
+}
+
+/* What the stream task and the receive thread tell bt_classic_get_diag and each other. */
+static std::atomic<uint16_t> s_media_waiting{0};
+static std::atomic<uint16_t> s_media_most{0}; /* most waiting at once since the last bt_classic_get_diag */
+static std::atomic<uint32_t> s_media_lost{0};
+static std::atomic<uint16_t> s_media_mtu{0};  /* the speaker's MTU on the media channel */
+static std::atomic<uint8_t>  s_busy_pct{0};   /* the link's load in the last rate window */
+static std::atomic<uint8_t>  s_hop_channels{0}; /* channels in the hop map; 0 until the link's first map */
+static std::atomic<uint16_t> s_hop_changes{0};  /* maps sent after the first one, this boot */
+static std::atomic<uint32_t> s_rate_windows{0};
+static std::atomic<uint32_t> s_bitpool_up{0};
+static std::atomic<uint32_t> s_bitpool_down{0};
+static std::atomic<uint32_t> s_l2cap_rx{0};
+static std::atomic<uint32_t> s_pcm_underruns{0};
+static std::atomic<uint32_t> s_pcm_dropped{0};
+static std::atomic<uint16_t> s_soft_gain_q15{32767}; /* for a speaker that does not set the level itself */
+static std::atomic<uint8_t>  s_rate_up_pct{BTC_RATE_UP_PCT};   /* bt_classic_set_link_limits */
+static std::atomic<uint8_t>  s_rate_down_pct{BTC_RATE_DOWN_PCT};
+static std::atomic<bool>     s_prefer_32k{false}; /* bt_classic_set_prefer_32k; the upper layer takes it per link */
+
+/* The upper layer, for a link that ended or one about to start, with the sample rate preference of the moment. */
+static void upper_reset(BtcRuntime *rt)
+{
+    btc_upper_reset(&rt->upper);
+    btc_upper_set_prefer_32k(&rt->upper, s_prefer_32k.load(std::memory_order_relaxed));
+}
+
+/* The link's load for btc_rate.h: the time in which the controller held data that had not gone out yet. It
+ * starts when a frame is handed over while nothing was on its way, and ends when the controller has given every
+ * credit back; s_link_busy_us collects it for the stream task's window. */
+static std::atomic<int64_t>  s_link_busy_since_us{0};
+static std::atomic<uint32_t> s_link_busy_us{0};
+
+/* The controller's counters for the link, as BR_VS_GET_DIAG returns them: what goes out, what comes back and how
+ * the peer answers. Receive thread. */
+static void keep_c6_diag(BtcRuntime *rt, const uint8_t *ret, size_t len)
+{
+    br_diag_stats_t d;
+    memcpy(&d, ret, sizeof(d));
+    const uint8_t *b = ret + sizeof(d);
+    portENTER_CRITICAL(&rt->diag_spin);
+    bt_classic_diag_t &o = rt->c6;
+    o.slots_tx = d.slots_tx;
+    o.slots_rx = d.slots_rx;
+    o.slots_skipped = d.slots_skipped;
+    o.pairs_lost = d.pairs_lost;
+    o.rx_sync_ok = d.rx_sync_ok;
+    o.rx_hec_ok = d.rx_hec_ok;
+    o.rx_hec_err = d.rx_hec_err;
+    o.rx_crc_ok = d.rx_crc_ok;
+    o.rx_crc_err = d.rx_crc_err;
+    o.tx_acks = d.tx_acks;
+    o.tx_naks = d.tx_naks;
+    o.tx_retrans = d.tx_retrans;
+    o.acl_sdu_tx = d.acl_sdu_tx;
+    o.lmp_tx = d.lmp_tx_cnt;
+    o.lmp_rx = d.lmp_rx_cnt;
+    /* Then the build times: 6 bytes from an engine without the keystream counters, 10 with them (local change M1);
+     * then the link's 10 bytes; then, from local change M3 on, 14 bytes of turnaround. */
+    const size_t   extra = len > sizeof(d) ? len - sizeof(d) : 0u;
+    const size_t   bt    = extra >= 20u ? 10u : 6u;
+    const uint8_t *l     = b + bt;
+    if (extra >= 6u) {
+        o.pairs_late         = (uint16_t)(b[0] | (b[1] << 8));
+        o.build_longest_us   = (uint16_t)(b[2] | (b[3] << 8));
+        o.build_allowance_us = (uint16_t)(b[4] | (b[5] << 8));
+    }
+    if (bt == 10u) {
+        o.ks_hits   = (uint16_t)(b[6] | (b[7] << 8));
+        o.ks_misses = (uint16_t)(b[8] | (b[9] << 8));
+    }
+    if (extra >= bt + 3u) {
+        o.tx_max_slots  = l[0];
+        o.tx_size_level = l[1];
+        o.tx_flushes    = l[2];
+    }
+    if (extra >= bt + 10u) {
+        o.size_strikes  = l[3];
+        o.probes        = (uint16_t)(l[4] | (l[5] << 8));
+        o.pairs_refused = (uint16_t)(l[6] | (l[7] << 8));
+        /* The controller starts this one again with every answer: keep the longest since the link came up. */
+        o.silent_run_max = std::max<uint16_t>(o.silent_run_max, (uint16_t)(l[8] | (l[9] << 8)));
+    }
+    if (bt == 10u && extra >= bt + 10u + 14u) {
+        const uint8_t *t = l + 10;
+        for (int i = 0; i < 5; i++) {
+            o.gap_slots[i] = (uint16_t)(t[i * 2] | (t[i * 2 + 1] << 8));
+        }
+        o.fast_allowance_us = (uint16_t)(t[10] | (t[11] << 8));
+        o.fast_picks        = (uint16_t)(t[12] | (t[13] << 8));
+    }
+    o.c6_reports++;
+    portEXIT_CRITICAL(&rt->diag_spin);
+}
+
+/* The gaps in the speaker's answers, as BR_VS_GET_GAPS returns (and forgets) them: summed up. Receive thread. */
+static void keep_c6_gaps(BtcRuntime *rt, const uint8_t *ret, size_t len)
+{
+    const unsigned n      = ret[0];
+    const unsigned missed = (unsigned)ret[1] | ((unsigned)ret[2] << 8);
+    if (len < 3u + 8u * n) {
+        return;
+    }
+    portENTER_CRITICAL(&rt->diag_spin);
+    bt_classic_diag_t &o = rt->c6;
+    o.gaps_unrecorded += missed;
+    for (unsigned i = 0; i < n; i++) {
+        const uint8_t *g = &ret[3u + 8u * i];
+        const unsigned len_100us = (unsigned)g[4] | ((unsigned)g[5] << 8);
+        const unsigned pairs     = (unsigned)g[6] | ((unsigned)g[7] << 8);
+        o.gaps++;
+        o.gap_pairs += pairs;
+        o.gap_total_100us += len_100us;
+        o.gap_longest_100us = std::max<uint16_t>(o.gap_longest_100us, (uint16_t)len_100us);
+    }
+    portEXIT_CRITICAL(&rt->diag_spin);
+}
+
+/* Pairs answered per RF channel, as BR_VS_GET_CHAN_STATS returns them: one character per channel 0..78, '0'..'9'
+ * for the tenth of its pairs that got an answer, '-' for a channel with fewer than four pairs. Receive thread. */
+static void keep_c6_chan(BtcRuntime *rt, const uint8_t *tried, const uint8_t *heard)
+{
+    char row[BR_NUM_CHANNELS + 1u];
+    for (size_t ch = 0; ch < BR_NUM_CHANNELS; ch++) {
+        const unsigned tenth = tried[ch] ? (unsigned)heard[ch] * 10u / tried[ch] : 0u;
+        row[ch] = (tried[ch] < 4u) ? '-' : (char)('0' + (tenth > 9u ? 9u : tenth));
+    }
+    row[BR_NUM_CHANNELS] = '\0';
+    portENTER_CRITICAL(&rt->diag_spin);
+    memcpy(rt->c6.chan_row, row, sizeof(row));
+    portEXIT_CRITICAL(&rt->diag_spin);
+}
+
+/* The counts of one window (BR_VS_GET_CHAN_WINDOW), for the stream task's hop map. Receive thread. */
+static void keep_chan_window(BtcRuntime *rt, const uint8_t *tried, const uint8_t *heard)
+{
+    memcpy(rt->afh_tried, tried, BR_NUM_CHANNELS);
+    memcpy(rt->afh_heard, heard, BR_NUM_CHANNELS);
+    rt->afh_fresh.store(true, std::memory_order_release);
+}
+
+/* LMP_set_AFH with `map` (bit n: channel n), through the controller, which picks the instant. */
+static void send_afh_map(const uint8_t map[10])
+{
+    uint8_t afh[18];
+    afh[0] = BR_VENDOR_MAGIC_0;
+    afh[1] = BR_VENDOR_MAGIC_1;
+    afh[2] = BR_VENDOR_MAGIC_2;
+    afh[3] = BR_VENDOR_MAGIC_3;
+    afh[4] = BR_VS_SET_AFH;
+    afh[5] = (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu);
+    afh[6] = (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu);
+    afh[7] = 1u; /* AFH on */
+    memcpy(&afh[8], map, 10u);
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, afh, sizeof(afh));
+}
+
+/* A new channel window: the hop map follows it (btc_afh.h). Stream task; nothing is printed here, the diagnostics
+ * show the map (bt_classic_get_diag). */
+static void __attribute__((noinline)) afh_update(BtcRuntime *rt)
+{
+    if (!rt->acl_up || !rt->afh_on.load(std::memory_order_acquire) ||
+        !btc_afh_window(&rt->afh, rt->afh_tried, rt->afh_heard, rt->afh_streamed)) {
+        return;
+    }
+    send_afh_map(rt->afh.map);
+    s_hop_channels.store(btc_afh_used(&rt->afh), std::memory_order_relaxed);
+    s_hop_changes.fetch_add(1u, std::memory_order_relaxed);
+}
+
+/* ---- LMP & Upper Layer Callbacks (invoked on evt_task / stream_task) ---- */
+static void cb_send_lmp(void *ctx, const uint8_t *pdu, uint8_t len)
+{
+    (void)ctx;
+    if (!pdu || len == 0u || len > BR_MAX_DM1_BYTES) {
+        return;
+    }
+    uint8_t p[8 + BR_MAX_DM1_BYTES];
+    p[0] = BR_VENDOR_MAGIC_0;
+    p[1] = BR_VENDOR_MAGIC_1;
+    p[2] = BR_VENDOR_MAGIC_2;
+    p[3] = BR_VENDOR_MAGIC_3;
+    p[4] = BR_VS_SEND_LMP;
+    p[5] = (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu);
+    p[6] = (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu);
+    p[7] = len;
+    memcpy(&p[8], pdu, len);
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, (uint8_t)(8u + len));
+}
+
+/* The peer's word on multi-slot packets goes to the controller, which sends 1-slot packets until then. */
+static void cb_on_peer_max_slots(void *ctx, uint8_t slots, uint8_t why, uint8_t err)
+{
+    (void)ctx;
+    static const char *const kWhy[] = { "the speaker sent LMP_max_slot", "the speaker accepted our LMP_max_slot_req",
+                                        "the speaker refused our LMP_max_slot_req" };
+    ESP_LOGD(kTag, "ACL packets to the speaker: up to %u slot(s) (%s%s%02X)", (unsigned)slots,
+             why < 3u ? kWhy[why] : "?", why == 2u ? ", reason 0x" : ", ", (unsigned)err);
+    const uint8_t p[6] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                           BR_VS_SET_TX_SLOTS, slots };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+/* Local change: as the central, the longest packet the peripheral may send us (we tell it next with LMP). */
+static void cb_on_rx_slots(void *ctx, uint8_t slots)
+{
+    (void)ctx;
+    ESP_LOGI(kTag, "ACL packets from the peer: up to %u slot(s)", (unsigned)slots);
+    const uint8_t p[6] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                           BR_VS_SET_RX_SLOTS, slots };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+/* Local change, role switch (btc_lmp.h; Core Spec Vol 2 Part B 8.6.5): BTC_ROLE_SWITCH 1 where the radio can take either
+ * role of a switch (the port says so in port.cmake; else LMP_switch_req is refused as before). BTC_ROLE_SWITCH_ASK: 0
+ * never ask, 1 ask as the peripheral of a link the peer opened when our radio receives better as the central (it takes
+ * 3-slot packets as the central, BTC_CENTRAL_RX_BY_LAP, and the central's sync word gives them only through the cut or
+ * not at all, br_pick_offsets), 2 always ask. */
+#ifndef BTC_ROLE_SWITCH
+#define BTC_ROLE_SWITCH 0
+#endif
+#ifndef BTC_ROLE_SWITCH_ASK
+#define BTC_ROLE_SWITCH_ASK 1
+#endif
+
+static void cb_send_slot_offset(void *ctx, uint8_t tid)
+{
+    (void)ctx;
+    const uint8_t p[8] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SLOT_OFFSET,
+                           (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), tid };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+static void cb_request_switch(void *ctx, uint8_t tid)
+{
+    (void)ctx;
+    ESP_LOGI(kTag, "Classic: asking for a role switch");
+    const uint8_t p[8] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SWITCH_REQ,
+                           (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), tid };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+static void cb_role_switch(void *ctx, uint32_t instant27, uint16_t slot_offset)
+{
+    (void)ctx;
+    const uint8_t p[13] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_ROLE_SWITCH,
+                            (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu),
+                            (uint8_t)instant27, (uint8_t)(instant27 >> 8), (uint8_t)(instant27 >> 16),
+                            (uint8_t)(instant27 >> 24), (uint8_t)slot_offset, (uint8_t)(slot_offset >> 8) };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+static void cb_stop_encryption(void *ctx)
+{
+    (void)ctx;
+    const uint8_t p[7] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_STOP_ENC_LMP,
+                           (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu) };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+static void cb_start_encryption(void *ctx, const uint8_t en_rand[16], const uint8_t kc_prime[16])
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.phase = BTC_PHASE_ENCRYPTING;
+    }
+    uint8_t p[39];
+    p[0] = BR_VENDOR_MAGIC_0;
+    p[1] = BR_VENDOR_MAGIC_1;
+    p[2] = BR_VENDOR_MAGIC_2;
+    p[3] = BR_VENDOR_MAGIC_3;
+    p[4] = BR_VS_START_ENC;
+    p[5] = (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu);
+    p[6] = (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu);
+    memcpy(&p[7], en_rand, 16u);
+    memcpy(&p[23], kc_prime, 16u);
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+/* Local change: the controller's side of encryption on a link the peer opened (BR_VS_SLAVE_ENC). */
+static void cb_peripheral_encryption(void *ctx, bool on, const uint8_t kc_prime[16])
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    if (on) {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.phase = BTC_PHASE_ENCRYPTING;
+    }
+    uint8_t p[24] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SLAVE_ENC,
+                      (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu),
+                      (uint8_t)(on ? 1u : 0u) };
+    if (on && kc_prime) {
+        memcpy(&p[8], kc_prime, 16u);
+    }
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+static void cb_random_bytes(void *ctx, uint8_t *out, size_t len)
+{
+    (void)ctx;
+    esp_fill_random(out, len);
+}
+
+/* Local change: the name a remembered device has now. Only from a link that is encrypted (any device can use its
+ * address), and written only when it is another one (the flash). state_mtx held. */
+static void remember_name_locked(BtcRuntime *rt, const char *name)
+{
+    btc_bond_t *bond = bond_of(rt, rt->status.peer_addr);
+    if (bond == nullptr || name[0] == '\0' || std::strncmp(bond->name, name, sizeof(bond->name) - 1u) == 0) {
+        return;
+    }
+    copy_name(bond->name, sizeof(bond->name), name);
+    save_bonds_locked(rt);
+}
+
+static void cb_on_remote_name(void *ctx, const char *name_utf8)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    if (!name_utf8 || !name_utf8[0]) {
+        return;
+    }
+    if (rt->lmp.goal == BTC_LMP_GOAL_NAME_ONLY) {
+        return; /* local change: a scan asks devices that are not status.peer_addr; bt_classic_scan takes the name */
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    std::snprintf(rt->status.peer_name, sizeof(rt->status.peer_name), "%s", name_utf8);
+    if (rt->lmp.encrypted) {
+        remember_name_locked(rt, name_utf8);
+    }
+}
+
+static void cb_on_link_key(void *ctx, const uint8_t peer_bdaddr[6], const uint8_t link_key[16])
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    /* A new device goes to the front of the list; with the list full the one used longest ago is forgotten. */
+    btc_bond_t *bond = btc_bonds_touch(&rt->bonds, peer_bdaddr);
+    memcpy(bond->link_key, link_key, 16u);
+    if (rt->status.peer_name[0] != '\0') {
+        copy_name(bond->name, sizeof(bond->name), rt->status.peer_name);
+    } else if (bond->name[0] == '\0') {
+        format_cod_fallback_name(peer_bdaddr, 0u, bond->name, sizeof(bond->name));
+    }
+    save_bonds_locked(rt);
+    ESP_LOGI(kTag, "Classic: pairing key saved for '%s'", bond->name);
+}
+
+static void cb_on_setup_done(void *ctx, bool ok, uint8_t err_reason)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->setup_ok  = ok;
+        rt->setup_err = err_reason;
+        if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT) {
+            rt->status.encrypted = rt->lmp.encrypted;
+            rt->status.state     = BT_CLASSIC_CONFIGURING;
+            rt->status.phase     = BTC_PHASE_SDP;
+            if (rt->lmp.encrypted && rt->lmp.remote_name_done) {
+                remember_name_locked(rt, rt->lmp.remote_name); /* local change: learnt before encryption was on */
+            }
+        }
+    }
+    if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT && !rt->incoming && !is_voice()) {
+        btc_upper_start_initiator(&rt->upper);
+    }
+    /* local change: on a link the peer opened, the peer opens L2CAP, SDP and AVDTP and btc_upper answers */
+    if (ok && is_voice() && s_voice.on_link) { /* local change: the voice link starts from here (softbr_voice.c) */
+        s_voice.on_link(s_voice.ctx, true, !rt->incoming);
+    }
+    xSemaphoreGive(rt->setup_sem);
+}
+
+static bool cb_link_encrypted(void *ctx)
+{
+    return static_cast<BtcRuntime *>(ctx)->lmp.encrypted;
+}
+
+/* Local change: encryption was on and went off less than 3 s ago, for a key refresh or a role switch */
+static bool cb_link_paused(void *ctx)
+{
+    const BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    return !rt->lmp.encrypted && rt->lmp.setup_ok && rt->lmp.clear_ticks < 6u;
+}
+
+static bool cb_send_l2cap_pdu(void *ctx, const uint8_t *l2cap_sdu, uint16_t sdu_len)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    if (!rt->acl_up || !l2cap_sdu || sdu_len == 0u || sdu_len > BR_ACL_SDU_MAX) {
+        return false;
+    }
+
+    /* Check/consume ACL credit (with 600 ms stall-recovery guard) */
+    int creds = rt->acl_credits.load(std::memory_order_acquire);
+    if (creds <= 0) {
+        int64_t now_us = esp_timer_get_time();
+        int64_t prev_us = rt->last_credit_us.load(std::memory_order_acquire);
+        if (now_us - prev_us > 600000) {
+            rt->acl_credits.store(2, std::memory_order_release);
+            rt->last_credit_us.store(now_us, std::memory_order_release);
+        } else {
+            return false;
+        }
+    }
+    if (rt->acl_credits.fetch_sub(1, std::memory_order_acq_rel) >= kMaxFlightCreds) {
+        s_link_busy_since_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+    }
+    rt->last_credit_us.store(esp_timer_get_time(), std::memory_order_release);
+
+    uint8_t h4[5 + BR_ACL_SDU_MAX];
+    uint16_t hdr = (uint16_t)(BR_ACL_HANDLE_BASE | (0x02u << 12)); /* PB = 10 (first auto-flush) */
+    h4[0] = BR_H4_ACL;
+    h4[1] = (uint8_t)(hdr & 0xFFu);
+    h4[2] = (uint8_t)((hdr >> 8) & 0xFFu);
+    h4[3] = (uint8_t)(sdu_len & 0xFFu);
+    h4[4] = (uint8_t)((sdu_len >> 8) & 0xFFu);
+    memcpy(&h4[5], l2cap_sdu, sdu_len);
+
+    if (esp_hosted_cyberdeck_hci_tx(h4, (uint16_t)(5u + sdu_len)) != 0) {
+        rt->acl_credits.fetch_add(1, std::memory_order_acq_rel);
+        return false;
+    }
+    return true;
+}
+
+static void cb_on_avdtp_ready(void *ctx, const sbc_params_t *negotiated_sbc, uint16_t media_mtu)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    s_media_mtu.store(media_mtu, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->sbc_cfg = *negotiated_sbc;
+        if (!is_sink()) { /* local change: a sink has no encoder */
+            sbc_enc_init(&rt->sbc, &rt->sbc_cfg);
+        }
+        rt->status.sample_rate     = sbc_sample_rate_hz(rt->sbc_cfg.freq);
+        rt->status.sbc_bitpool     = rt->sbc_cfg.bitpool;
+        rt->status.sbc_frame_bytes = sbc_frame_length(&rt->sbc_cfg);
+        rt->status.state           = BT_CLASSIC_READY;
+        rt->status.phase           = BTC_PHASE_AVDTP_OPEN;
+        rt->avdtp_ready_flag       = true;
+    }
+    ESP_LOGI(kTag, "Classic: stream ready, %lu Hz, mode %u, bitpool %u (%u B a frame)",
+             (unsigned long)rt->status.sample_rate, (unsigned)rt->sbc_cfg.mode,
+             (unsigned)rt->status.sbc_bitpool, (unsigned)rt->status.sbc_frame_bytes);
+    xSemaphoreGive(rt->setup_sem);
+}
+
+static void cb_on_stream_state(void *ctx, bool streaming)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        if (streaming) {
+            rt->status.state = BT_CLASSIC_STREAMING;
+            rt->status.phase = BTC_PHASE_STREAMING;
+        } else if (rt->acl_up) {
+            rt->status.state = rt->avdtp_ready_flag ? BT_CLASSIC_READY : BT_CLASSIC_CONFIGURING;
+            rt->status.phase = rt->avdtp_ready_flag ? BTC_PHASE_AVDTP_OPEN : BTC_PHASE_AVDTP_CFG;
+        }
+    }
+    if (is_sink() && s_sink.ops.on_streaming) { /* local change */
+        s_sink.ops.on_streaming(s_sink.ops.ctx, streaming);
+    }
+    xSemaphoreGive(rt->setup_sem);
+}
+
+static void cb_on_avrcp_state(void *ctx, bool connected)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.avrcp_connected = connected;
+    }
+    if (connected) {
+        btc_upper_set_volume(&rt->upper, rt->volume.load());
+    }
+    if (is_sink() && s_sink.ops.on_avrcp) { /* local change */
+        s_sink.ops.on_avrcp(s_sink.ops.ctx, connected);
+    }
+}
+
+static void cb_on_media_cmd(void *ctx, bt_classic_media_cmd_t cmd)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    if (is_sink()) { /* local change: the source's volume keys, for the sink's own volume */
+        if (s_sink.ops.on_key) {
+            s_sink.ops.on_key(s_sink.ops.ctx, cmd);
+        }
+        return;
+    }
+    rt->media_cmd.store((int)cmd, std::memory_order_release);
+}
+
+static void cb_on_peer_volume(void *ctx, uint8_t vol_0_255)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    rt->volume.store(vol_0_255, std::memory_order_release);
+    if (is_sink() && s_sink.ops.on_volume) { /* local change: in AVRCP's 0..127 */
+        s_sink.ops.on_volume(s_sink.ops.ctx, (uint8_t)(((uint32_t)vol_0_255 * 127u + 127u) / 255u));
+    }
+}
+
+/* ---- Local change: the A2DP sink role (btc_host_sink.h). The link, LMP, the upper layer, the credits, the bonds and
+ * the status are the source's. What differs: there is no PCM ring, no encoder and no stream task; the stream's
+ * configuration, its media packets and the player's events go to the sink's callbacks. ---- */
+static void cb_sink_stream_config(void *ctx, const btc_stream_cfg_t *cfg)
+{
+    (void)ctx;
+    if (s_sink.ops.on_stream) {
+        s_sink.ops.on_stream(s_sink.ops.ctx, cfg);
+    }
+}
+
+static void cb_sink_media(void *ctx, const uint8_t *pkt, uint16_t len)
+{
+    (void)ctx;
+    if (s_sink.ops.on_media) {
+        s_sink.ops.on_media(s_sink.ops.ctx, pkt, len);
+    }
+}
+
+static void cb_sink_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
+{
+    (void)ctx;
+    if (s_sink.ops.on_avrcp_event) {
+        s_sink.ops.on_avrcp_event(s_sink.ops.ctx, ev);
+    }
+}
+
+static void cb_sink_avdtp_result(void *ctx, uint8_t sig_id, uint8_t error)
+{
+    (void)ctx;
+    if (error != 0u) {
+        ESP_LOGW(kTag, "Classic: the source answered AVDTP command 0x%02X with error 0x%02X", (unsigned)sig_id,
+                 (unsigned)error);
+    }
+}
+
+/* The stream went with its link. From the event task, or from the task that ended the link. */
+static void sink_link_end(void)
+{
+    if (!is_sink()) {
+        return;
+    }
+    if (s_sink.ops.on_streaming) {
+        s_sink.ops.on_streaming(s_sink.ops.ctx, false);
+    }
+    if (s_sink.ops.on_stream) {
+        s_sink.ops.on_stream(s_sink.ops.ctx, nullptr);
+    }
+    if (s_sink.ops.on_avrcp) {
+        s_sink.ops.on_avrcp(s_sink.ops.ctx, false);
+    }
+}
+
+/* ---- Local change: the voice role's callbacks (btc_host_voice.h) ---- */
+static void cb_voice_rfcomm_chan(void *ctx, bool open, bool ours, uint16_t mtu)
+{
+    (void)ctx;
+    if (s_voice.on_rfcomm_chan) {
+        s_voice.on_rfcomm_chan(s_voice.ctx, open, ours, mtu);
+    }
+}
+
+static void cb_voice_rfcomm_pdu(void *ctx, const uint8_t *p, uint16_t len)
+{
+    (void)ctx;
+    if (s_voice.on_rfcomm_pdu) {
+        s_voice.on_rfcomm_pdu(s_voice.ctx, p, len);
+    }
+}
+
+static void cb_voice_sdp_result(void *ctx, uint16_t uuid, const uint8_t *lists, uint16_t len)
+{
+    (void)ctx;
+    if (s_voice.on_sdp_result) {
+        s_voice.on_sdp_result(s_voice.ctx, uuid, lists, len);
+    }
+}
+
+static bool cb_sync_request(void *ctx, const btc_lmp_sync_t *p)
+{
+    (void)ctx;
+    return s_voice.sync_request ? s_voice.sync_request(s_voice.ctx, p) : true;
+}
+
+/* The engine reserves the slots (BR_VS_SCO_ADD). Not waited for: the event task must not block on a command whose
+ * answer shares the wait with the API's commands. LMP agrees only on what the engine takes (btc_lmp.cpp, sync_check);
+ * a refusal all the same (the link's state changed meanwhile) comes back on the receive thread, and the event task
+ * then removes the link at LMP level (btc_lmp_sync_add_failed, local change voice2). */
+static bool cb_sync_add(void *ctx, const btc_lmp_sync_t *p)
+{
+    (void)ctx;
+    /* the test of a central of another make that sends its ACL in the second free slot only (voice2) */
+    const bool second = vtest_get().acl_second && g_rt && !g_rt->lmp.is_slave_sim;
+    const uint8_t a[15] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SCO_ADD,
+                            (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)(BR_ACL_HANDLE_BASE >> 8),
+                            (uint8_t)(p->esco ? 1u : 0u), p->lt_addr, p->t_slots, p->d_slots, p->w_slots,
+                            (uint8_t)((p->init2 ? 0x02u : 0x00u) | (second ? BR_SCO_FLAG_ACL_SECOND : 0u)),
+                            (uint8_t)(p->len ? p->len : 30u), (uint8_t)(p->air_mode == 2u ? 0x55u : 0x00u) };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, a, sizeof(a));
+    ESP_LOGI(kTag, "Classic: %s link, T %u D %u W %u, %u bytes, LT_ADDR %u, air mode %u", p->esco ? "eSCO" : "SCO",
+             p->t_slots, p->d_slots, p->w_slots, p->len, p->lt_addr, p->air_mode);
+    return true;
+}
+
+static void cb_sync_remove(void *ctx)
+{
+    (void)ctx;
+    const uint8_t a[7] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SCO_REMOVE,
+                           (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)(BR_ACL_HANDLE_BASE >> 8) };
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, a, sizeof(a));
+}
+
+static void cb_on_sync(void *ctx, uint8_t status, const btc_lmp_sync_t *p)
+{
+    (void)ctx;
+    if (s_voice.on_sync) {
+        s_voice.on_sync(s_voice.ctx, status, p);
+    }
+}
+
+static void cb_on_sync_removed(void *ctx, uint8_t reason)
+{
+    (void)ctx;
+    if (s_voice.on_sync_removed) {
+        s_voice.on_sync_removed(s_voice.ctx, reason);
+    }
+}
+
+/* Local change, voice2: the event task's share of the voice role besides the callbacks.
+ * - A link LMP agreed on that the controller refused: removed at LMP level, the voice role told (on_sync_removed).
+ * - The hop map while a call is up: the stream task of a source does this for A2DP (afh_update), and a voice host has
+ *   none, so the map stayed as it was for the whole call. The controller counts the central's voice pairs per channel
+ *   too (br_sco.c), a window is judged when the audio link was up all through it, and the map goes out with an instant
+ *   (LMP_set_AFH) that the reserved slots of both sides take from the instant on (br_engine.c, br_i_afh_at).
+ * - Tests (btc_host_voice_set_test): L2CAP echo requests kept in flight, a new hop map every few seconds. */
+static void voice_work(BtcRuntime *rt, int64_t *last_chan_us, bool *window_ok, int64_t *last_flip_us)
+{
+    const uint8_t fail = s_sco_add_fail.exchange(0u, std::memory_order_acq_rel);
+    if (fail != 0u) {
+        ESP_LOGW(kTag, "Classic: the controller refused the audio link (0x%02X): removed", fail);
+        btc_lmp_sync_add_failed(&rt->lmp, fail);
+    }
+    if (s_vtest_new.exchange(false, std::memory_order_acq_rel)) {
+        *last_flip_us = esp_timer_get_time();
+    }
+    const btc_voice_test_t vt = vtest_get();
+    const int64_t now = esp_timer_get_time();
+    const bool audio = rt->acl_up && rt->lmp.sync_state == BTC_SYNC_ON;
+    if (!audio) {
+        *window_ok = false;
+    }
+    const bool flipping = vt.hop_flip_s != 0u;
+    if (rt->acl_up && now - *last_chan_us >= 10000000) {
+        *last_chan_us = now;
+        rt->afh_streamed = *window_ok; /* the window that ends here */
+        *window_ok       = audio;
+        const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                                 BR_VS_GET_CHAN_WINDOW };
+        send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
+    }
+    if (rt->afh_fresh.exchange(false, std::memory_order_acq_rel) && !flipping) {
+        afh_update(rt);
+    }
+    if (flipping && audio && rt->afh_on.load(std::memory_order_acquire) &&
+        now - *last_flip_us >= (int64_t)vt.hop_flip_s * 1000000) {
+        *last_flip_us = now;
+        /* every channel; a Wi-Fi network on 20..58 left out; the 40 even channels */
+        uint8_t map[10];
+        const uint32_t k = s_vtest_maps % 3u;
+        for (uint8_t ch = 0; ch < 80u; ch++) {
+            const bool in = ch < 79u && (k == 0u || (k == 1u && (ch < 20u || ch > 58u)) || (k == 2u && !(ch & 1u)));
+            if ((ch & 7u) == 0u) {
+                map[ch >> 3] = 0u;
+            }
+            map[ch >> 3] = (uint8_t)(map[ch >> 3] | (in ? (1u << (ch & 7u)) : 0u));
+        }
+        send_afh_map(map);
+        s_vtest_maps++;
+        s_hop_channels.store(k == 0u ? 79u : 40u, std::memory_order_relaxed);
+    }
+    if (rt->acl_up && vt.echo_bytes != 0u) {
+        btc_upper_t *u = &rt->upper;
+        for (uint8_t i = 0; i < 4u && u->echo_tx - u->echo_rx < vt.echo_in_flight; i++) {
+            (void)btc_upper_echo(u, vt.echo_bytes);
+        }
+    }
+}
+
+/* The link went. Event task (another task that ends the link sets s_voice_end). */
+static void voice_link_end(void)
+{
+    s_voice_end.store(false, std::memory_order_relaxed);
+    if (is_voice() && s_voice.on_link) {
+        s_voice.on_link(s_voice.ctx, false, false);
+    }
+}
+
+/* What other tasks asked for (kReqSink*), and the controller's counters once a second, which the source's stream
+ * task asks for. Event task. */
+static void sink_work(BtcRuntime *rt, uint8_t req)
+{
+    static int64_t last_diag_us = 0;
+    if (req & kReqSinkDelay) {
+        (void)btc_upper_send_delay_report(&rt->upper, s_sink_delay.load(std::memory_order_acquire));
+    }
+    if (!rt->acl_up) {
+        s_sink_keys.store(0u, std::memory_order_relaxed);
+        return;
+    }
+    if (req & kReqSinkKey) {
+        for (uint32_t keys = s_sink_keys.exchange(0u, std::memory_order_acq_rel); keys != 0u; keys >>= 8) {
+            (void)btc_upper_avrcp_key(&rt->upper, (bt_classic_media_cmd_t)(keys & 0xFFu));
+        }
+    }
+    if (req & kReqSinkTrack) {
+        (void)btc_upper_avrcp_get_track(&rt->upper);
+    }
+    const int64_t now = esp_timer_get_time();
+    if (now - last_diag_us >= 1000000) {
+        last_diag_us = now;
+        for (const uint8_t what : { (uint8_t)BR_VS_GET_DIAG, (uint8_t)BR_VS_GET_GAPS }) {
+            const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                                     what };
+            send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
+        }
+    }
+}
+
+/* Commands only Classic sends: their Command Complete and Command Status are not shown to the LE host. */
+static bool classic_only_opcode(uint16_t op)
+{
+    return op == BR_HCI_OP_VENDOR_BRC6 || op == BR_HCI_OP_INQUIRY || op == BR_HCI_OP_INQUIRY_CANCEL ||
+           op == BR_HCI_OP_CREATE_CONN || op == BR_HCI_OP_CREATE_CONN_CANCEL || op == BR_HCI_OP_REMOTE_NAME_REQ;
+}
+
+/* ---- HCI receive: every packet from the controller, in the transport's receive thread (4 kB stack). True: the
+ * packet is Classic's (its ACL handle, its events, the answers to its commands). The LE host gets the same packets
+ * through its own callback and ignores these. Short: counters are copied here, everything else is queued for the
+ * event task. ---- */
+static bool on_hci_rx(const uint8_t *data, uint32_t len)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !data || len < 3u) {
+        return false;
+    }
+
+    if (data[0] == BR_H4_SCO) { /* local change, voice: one packet per instance, straight to the voice role */
+        if (len < 4u || 4u + data[3] > len) return false;
+        const uint16_t h = (uint16_t)(((uint16_t)data[1] | ((uint16_t)data[2] << 8)) & 0x0FFFu);
+        if (h != BR_SCO_HANDLE) return false;
+        if (is_voice() && s_voice.on_sco) {
+            s_voice.on_sco(s_voice.ctx, &data[4], data[3], (uint8_t)((data[2] >> 4) & 0x03u));
+        }
+        return true;
+    }
+    if (data[0] == BR_H4_ACL) {
+        if (len < 5u) return false;
+        uint16_t h = (uint16_t)(((uint16_t)data[1] | ((uint16_t)data[2] << 8)) & 0x0FFFu);
+        if (h != BR_ACL_HANDLE_BASE) return false;
+    } else if (data[0] == BR_H4_EVT) {
+        uint8_t evt = data[1];
+        uint8_t plen = data[2];
+        if (3u + plen > len) return false;
+        const uint8_t *p = &data[3];
+
+        /* Synchronous Command_Complete / Command_Status wakeup */
+        uint16_t wop = rt->wait_opcode.load(std::memory_order_acquire);
+        if (evt == BR_HCI_EVT_CMD_COMPLETE && plen >= 4u) {
+            uint16_t op = (uint16_t)((uint16_t)p[1] | ((uint16_t)p[2] << 8));
+            if (op == BR_HCI_OP_VENDOR_BRC6 && plen >= 4u + 5u + sizeof(br_diag_stats_t) && p[8] == BR_VS_GET_DIAG) {
+                keep_c6_diag(rt, &p[9], (size_t)plen - 9u);
+                return true; /* asked for by the stream task once a second: nobody waits for it */
+            }
+            if (op == BR_HCI_OP_VENDOR_BRC6 && plen >= 4u + 5u + sizeof(br_sco_diag_t) &&
+                p[8] == BR_VS_GET_SCO_DIAG) { /* local change, voice: asked for by the event task once a second */
+                portENTER_CRITICAL(&rt->rx_spin);
+                memcpy(&s_sco_diag, &p[9], sizeof(s_sco_diag));
+                portEXIT_CRITICAL(&rt->rx_spin);
+                return true;
+            }
+            if (op == BR_HCI_OP_VENDOR_BRC6 && plen == 4u + 5u && p[8] == BR_VS_SCO_ADD) {
+                /* local change, voice2: nobody waits for it; a refusal goes to LMP on the event task */
+                if (p[3] != 0u) {
+                    s_sco_add_fail.store(p[3], std::memory_order_release);
+                    xSemaphoreGive(rt->rx_sem);
+                }
+                return true;
+            }
+            if (op == BR_HCI_OP_VENDOR_BRC6 && plen >= 4u + 5u + 3u && p[8] == BR_VS_GET_GAPS) {
+                keep_c6_gaps(rt, &p[9], (size_t)plen - 9u);
+                return true; /* the same */
+            }
+            if (op == BR_HCI_OP_VENDOR_BRC6 && plen >= 4u + 5u + 2u * BR_NUM_CHANNELS && p[8] == BR_VS_GET_CHAN_STATS) {
+                keep_c6_chan(rt, &p[9], &p[9 + BR_NUM_CHANNELS]);
+                return true; /* the same, every ten seconds */
+            }
+            if (op == BR_HCI_OP_VENDOR_BRC6 && plen >= 4u + 5u + 2u * BR_NUM_CHANNELS && p[8] == BR_VS_GET_CHAN_WINDOW) {
+                keep_chan_window(rt, &p[9], &p[9 + BR_NUM_CHANNELS]);
+                return true; /* the same */
+            }
+            if (wop != 0u && op == wop) {
+                rt->cmd_status  = p[3];
+                rt->cmd_ret_len = (uint8_t)std::min<size_t>(plen - 4u, sizeof(rt->cmd_ret));
+                if (rt->cmd_ret_len > 0u) {
+                    memcpy(rt->cmd_ret, &p[4], rt->cmd_ret_len);
+                }
+                rt->wait_opcode.store(0u, std::memory_order_release);
+                xSemaphoreGive(rt->cmd_sem);
+            }
+            /* HCI_Disconnect is sent by both hosts and its answer names no handle: the LE host looks at it too. */
+            return classic_only_opcode(op);
+        }
+        if (evt == BR_HCI_EVT_CMD_STATUS && plen >= 4u) {
+            uint16_t op = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+            if (wop != 0u && op == wop) {
+                rt->cmd_status  = p[0];
+                rt->cmd_ret_len = 0u;
+                rt->wait_opcode.store(0u, std::memory_order_release);
+                xSemaphoreGive(rt->cmd_sem);
+            }
+            return classic_only_opcode(op);
+        }
+        if (evt == BR_HCI_EVT_NUM_COMP_PKTS && plen >= 5u) {
+            uint16_t h = (uint16_t)(((uint16_t)p[1] | ((uint16_t)p[2] << 8)) & 0x0FFFu);
+            if (h != BR_ACL_HANDLE_BASE) {
+                return false;
+            }
+            uint16_t cnt = (uint16_t)((uint16_t)p[3] | ((uint16_t)p[4] << 8));
+            int cur = rt->acl_credits.fetch_add((int)cnt, std::memory_order_acq_rel) + (int)cnt;
+            if (cur > kMaxFlightCreds) {
+                rt->acl_credits.store(kMaxFlightCreds, std::memory_order_release);
+            }
+            if (cur >= kMaxFlightCreds) {
+                const int64_t since = s_link_busy_since_us.exchange(0, std::memory_order_relaxed);
+                if (since != 0) {
+                    s_link_busy_us.fetch_add((uint32_t)(esp_timer_get_time() - since), std::memory_order_relaxed);
+                }
+            }
+            rt->last_credit_us.store(esp_timer_get_time(), std::memory_order_release);
+            return true;
+        }
+        if (evt == BR_HCI_EVT_DISCONN_COMPLETE && plen >= 4u) {
+            uint16_t h = (uint16_t)(((uint16_t)p[1] | ((uint16_t)p[2] << 8)) & 0x0FFFu);
+            if (h != BR_ACL_HANDLE_BASE) return false;
+        } else if (evt == BR_HCI_EVT_VENDOR) {
+            if (plen < 5u || p[0] != BR_VENDOR_MAGIC_0 || p[1] != BR_VENDOR_MAGIC_1 ||
+                p[2] != BR_VENDOR_MAGIC_2 || p[3] != BR_VENDOR_MAGIC_3) {
+                return false;
+            }
+        } else if (evt != BR_HCI_EVT_INQUIRY_COMPLETE &&
+                   evt != BR_HCI_EVT_INQUIRY_RESULT_RSSI &&
+                   evt != BR_HCI_EVT_CONN_COMPLETE &&
+                   evt != BR_HCI_EVT_CONN_REQUEST &&
+                   evt != BR_HCI_EVT_ROLE_CHANGE) { /* local change: role switch */
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (len > sizeof(RxQueueItem::data)) {
+        return true;
+    }
+
+    bool queued = false;
+    portENTER_CRITICAL(&rt->rx_spin);
+    if (rt->rx_count < kRxQueueDepth) {
+        RxQueueItem &slot = rt->rx_q[rt->rx_tail];
+        slot.len = (uint16_t)len;
+        memcpy(slot.data, data, len);
+        rt->rx_tail = (rt->rx_tail + 1u) % kRxQueueDepth;
+        rt->rx_count++;
+        queued = true;
+    }
+    portEXIT_CRITICAL(&rt->rx_spin);
+
+    if (queued) {
+        xSemaphoreGive(rt->rx_sem);
+    }
+    return true;
+}
+
+/* Local change: the link is gone, whether the controller has said so or not (proto_mtx held). */
+static void link_reset(BtcRuntime *rt)
+{
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        if (rt->acl_up) {
+            rt->incoming = false; /* its DISCONN_COMPLETE did not come */
+        }
+        rt->acl_up = false;
+        btc_lmp_link_ended(&rt->lmp);
+        rt->setup_ok = false;
+        rt->avdtp_ready_flag = false;
+        rt->status.encrypted = false;
+        rt->status.avrcp_connected = false;
+        rt->status.state = BT_CLASSIC_IDLE;
+        rt->status.phase = BTC_PHASE_NONE;
+    }
+    upper_reset(rt);
+    sink_link_end();
+}
+
+/* Local change: what abort_and_disconnect_sync could not do, by whoever has proto_mtx next. */
+static void reset_if_due(BtcRuntime *rt)
+{
+    if (rt->reset_due.exchange(false, std::memory_order_acq_rel)) {
+        link_reset(rt);
+    }
+}
+
+/* Local change: event task, before anything of the next link: the end of the last one. */
+static void end_if_due(BtcRuntime *rt)
+{
+    reset_if_due(rt);
+    if (is_voice() && s_voice_end.load(std::memory_order_acquire)) {
+        voice_link_end();
+    }
+}
+
+/* Local change: a callback on the event task that connects, disconnects or scans would wait for what only this task
+ * brings, and hold proto_mtx against the order of the locks. */
+static bool on_event_task(const BtcRuntime *rt)
+{
+    if (xTaskGetCurrentTaskHandle() != rt->evt_task) {
+        return false;
+    }
+    ESP_LOGE(kTag, "Classic: not from a callback: connect, disconnect and scan from a task of your own");
+    return true;
+}
+
+/* ---- Protocol Event Worker Task (12 KB PSRAM stack) ---- */
+static void evt_worker_task(void *arg)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(arg);
+    RxQueueItem item;
+    int64_t last_lmp_tick_us = 0;
+    int64_t last_voice_diag_us = 0; /* local change */
+    int64_t last_voice_chan_us = 0; /* local change, voice2: the hop map's window */
+    bool    voice_window_ok = false; /* ... the audio link was up all through it */
+    int64_t last_flip_us = 0;       /* local change, voice2: the test's hop maps */
+
+    for (;;) {
+        xSemaphoreTake(rt->rx_sem, pdMS_TO_TICKS(100));
+        xSemaphoreTakeRecursive(rt->proto_mtx, portMAX_DELAY); /* local change: given back before the packets */
+        end_if_due(rt);
+        const uint8_t req = rt->upper_req.exchange(0u, std::memory_order_acq_rel);
+        if (rt->acl_up) {
+            if (req & kReqVolume) {
+                btc_upper_set_volume(&rt->upper, rt->volume.load(std::memory_order_acquire));
+            }
+            if (req & kReqSuspend) {
+                btc_upper_request_suspend(&rt->upper);
+            }
+            if (req & kReqStart) {
+                btc_upper_request_start(&rt->upper);
+            }
+        }
+        if (is_sink()) { /* local change */
+            sink_work(rt, req);
+        }
+        if (is_voice()) { /* local change */
+            if (s_voice.work) {
+                s_voice.work(s_voice.ctx);
+            }
+            if (rt->acl_up && esp_timer_get_time() - last_voice_diag_us >= 1000000) {
+                last_voice_diag_us = esp_timer_get_time(); /* the controller's counters, as sink_work asks for them */
+                for (const uint8_t what : { (uint8_t)BR_VS_GET_DIAG, (uint8_t)BR_VS_GET_GAPS,
+                                            (uint8_t)BR_VS_GET_SCO_DIAG }) {
+                    const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2,
+                                             BR_VENDOR_MAGIC_3, what };
+                    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
+                }
+            }
+            voice_work(rt, &last_voice_chan_us, &voice_window_ok, &last_flip_us); /* local change, voice2 */
+        }
+        if (rt->acl_up && esp_timer_get_time() - last_lmp_tick_us >= 500000) {
+            last_lmp_tick_us = esp_timer_get_time();
+            btc_lmp_on_tick(&rt->lmp);
+            if (rt->setup_ok && !rt->lmp.encrypted) { /* local change: off, and not only for a moment */
+                std::lock_guard<std::mutex> sl(rt->state_mtx);
+                rt->status.encrypted = cb_link_paused(rt);
+            }
+            if ((rt->incoming || rt->setup_ok) && btc_lmp_link_useless(&rt->lmp)) {
+                /* local change: a device connected to us and nothing comes of it, or a link's encryption went off and
+                 * stayed off: free the board's only link */
+                const uint8_t disc[3] = { (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu),
+                                          (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), 0x13u };
+                ESP_LOGW(kTag, "Classic: the link is not encrypted: ending it");
+                send_hci_cmd_fire_and_forget(BR_HCI_OP_DISCONNECT, disc, sizeof(disc));
+            }
+            btc_upper_on_tick(&rt->upper);
+            if (is_voice() && s_voice.tick) { /* local change */
+                s_voice.tick(s_voice.ctx);
+            }
+        }
+        xSemaphoreGiveRecursive(rt->proto_mtx);
+
+        for (;;) {
+            bool got = false;
+            portENTER_CRITICAL(&rt->rx_spin);
+            if (rt->rx_count > 0u) {
+                item = rt->rx_q[rt->rx_head];
+                rt->rx_head = (rt->rx_head + 1u) % kRxQueueDepth;
+                rt->rx_count--;
+                got = true;
+            }
+            portEXIT_CRITICAL(&rt->rx_spin);
+
+            if (!got) {
+                break;
+            }
+            const ProtoLock pl(rt, portMAX_DELAY); /* local change: a packet at a time */
+            end_if_due(rt);
+
+            if (item.data[0] == BR_H4_ACL && item.len >= 5u) {
+                if (!rt->acl_up) {
+                    continue; /* local change: of a link that has ended */
+                }
+                uint16_t dlen = (uint16_t)((uint16_t)item.data[3] | ((uint16_t)item.data[4] << 8));
+                if (5u + dlen <= item.len) {
+                    s_l2cap_rx.fetch_add(1u, std::memory_order_relaxed);
+                    btc_upper_on_l2cap_pdu(&rt->upper, &item.data[5], dlen);
+                }
+                continue;
+            }
+
+            if (item.data[0] != BR_H4_EVT || item.len < 3u) {
+                continue;
+            }
+            uint8_t evt = item.data[1];
+            uint8_t plen = item.data[2];
+            const uint8_t *p = &item.data[3];
+
+            if (evt == BR_HCI_EVT_INQUIRY_RESULT_RSSI && plen >= 15u) {
+                std::lock_guard<std::mutex> sl(rt->state_mtx);
+                if (!rt->scanning_active) continue;
+                const uint8_t *bd = &p[1];
+                uint8_t sr = p[7];
+                uint32_t cod = (uint32_t)p[9] | ((uint32_t)p[10] << 8) | ((uint32_t)p[11] << 16);
+                uint16_t clk_off = (uint16_t)((uint16_t)p[12] | ((uint16_t)p[13] << 8));
+                int8_t rssi = (int8_t)p[14];
+
+                int idx = -1;
+                for (int i = 0; i < rt->scan_count; i++) {
+                    if (memcmp(rt->scan_devs[i].addr, bd, 6u) == 0) {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (idx < 0 && rt->scan_count < kMaxScanDevices) {
+                    idx = rt->scan_count++;
+                    memset(&rt->scan_devs[idx], 0, sizeof(bt_classic_device_t));
+                    memcpy(rt->scan_devs[idx].addr, bd, 6u);
+                }
+                if (idx >= 0) {
+                    bt_classic_device_t &d = rt->scan_devs[idx];
+                    d.class_of_device = cod;
+                    d.clock_offset    = clk_off;
+                    d.page_scan_rep   = sr;
+                    d.rssi            = rssi;
+                    d.is_audio_sink   = is_cod_audio_sink(cod);
+                    const btc_bond_t *bond = bond_of(rt, bd);
+                    if (bond != nullptr && bond->name[0] != '\0') {
+                        copy_name(d.name, sizeof(d.name), bond->name);
+                    } else if (d.name[0] == '\0') {
+                        format_cod_fallback_name(bd, cod, d.name, sizeof(d.name));
+                    }
+                }
+            } else if (evt == BR_HCI_EVT_INQUIRY_COMPLETE) {
+                {
+                    std::lock_guard<std::mutex> sl(rt->state_mtx);
+                    rt->scanning_active = false;
+                }
+                xSemaphoreGive(rt->inq_sem);
+            } else if (evt == BR_HCI_EVT_CONN_REQUEST && plen >= 10u) {
+                /* local change: a central is opening a link to us; the controller accepts it by itself and
+                 * Connection_Complete follows */
+                std::lock_guard<std::mutex> sl(rt->state_mtx);
+                rt->incoming = true;
+                memcpy(rt->status.peer_addr, p, 6u);
+            } else if (evt == BR_HCI_EVT_CONN_COMPLETE && plen >= 11u) {
+                uint8_t st = p[0];
+                bool incoming_up = false;
+                {
+                    std::lock_guard<std::mutex> sl(rt->state_mtx);
+                    rt->conn_status = st;
+                    if (st == 0x00u) {
+                        btc_lmp_link_ended(&rt->lmp); /* local change: nothing of the link before this one counts */
+                    }
+                    rt->acl_up      = (st == 0x00u);
+                    rt->afh_on.store(false, std::memory_order_release); /* the new link's first map comes later */
+                    rt->acl_credits.store(kMaxFlightCreds, std::memory_order_release);
+                    rt->last_credit_us.store(esp_timer_get_time(), std::memory_order_release);
+                    if (rt->incoming && st == 0x00u) {
+                        incoming_up = true;
+                        memcpy(rt->status.peer_addr, &p[3], 6u);
+                        /* local change: its name, not that of the device before it (which a new bond would then keep) */
+                        const btc_bond_t *known = bond_of(rt, &p[3]);
+                        if (known != nullptr && known->name[0] != '\0') {
+                            copy_name(rt->status.peer_name, sizeof(rt->status.peer_name), known->name);
+                        } else {
+                            format_cod_fallback_name(&p[3], 0u, rt->status.peer_name, sizeof(rt->status.peer_name));
+                        }
+                        rt->setup_ok         = false;
+                        rt->avdtp_ready_flag = false;
+                        rt->status.state     = BT_CLASSIC_CONNECTING;
+                        rt->status.phase     = BTC_PHASE_LMP_SETUP;
+                    } else if (st != 0x00u) {
+                        rt->incoming = false;
+                    }
+                }
+                if (incoming_up) {
+                    ESP_LOGI(kTag, "Classic: link opened by %02X:%02X:%02X:%02X:%02X:%02X (we are its peripheral)",
+                             p[8], p[7], p[6], p[5], p[4], p[3]);
+                    upper_reset(rt);
+                    btc_upper_trace_clear(&rt->upper);
+                    if (btc_bond_t *bond = bond_of(rt, &p[3])) {
+                        btc_lmp_set_link_key(&rt->lmp, bond->link_key);
+                    } else {
+                        btc_lmp_clear_link_key(&rt->lmp);
+                    }
+                    /* local change: a stranger may pair only while we can be discovered */
+                    btc_lmp_set_pairable(&rt->lmp, (rt->scan_enable & 0x01u) != 0u);
+#ifdef BTC_PERIPHERAL_RX_BY_LAP
+                    /* local change: the radio takes 3-slot packets from a central whose sync word has a long enough
+                     * length byte at one of the offsets it can put the access address at (br_pick_offsets; port.cmake,
+                     * PORT_DEFS): most centrals, our own boards always */
+                    {
+                        br_offsets_t of;
+                        br_pick_offsets(br_syncword_from_lap((uint32_t)p[3] | ((uint32_t)p[4] << 8) |
+                                                             ((uint32_t)p[5] << 16)), &of);
+                        btc_lmp_set_peripheral_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
+                    }
+#endif
+                    {
+                        /* local change: ask to become the central when our radio receives better so: 3-slot packets
+                         * as the central (our own sync word), but only through the cut or not at all from this one */
+                        br_offsets_t rof;
+                        br_pick_offsets(br_syncword_from_lap((uint32_t)p[3] | ((uint32_t)p[4] << 8) |
+                                                             ((uint32_t)p[5] << 16)), &rof);
+                        bool periph3 = true; /* as btc_lmp_init has it */
+#ifdef BTC_PERIPHERAL_RX_BY_LAP
+                        periph3 = rof.has_long && !rof.cut_long;
+#endif
+                        bool central3 = false; /* the radio's own: 1-slot packets as the central (btc_lmp.cpp) */
+#ifdef BTC_CENTRAL_RX_BY_LAP
+                        br_offsets_t own;
+                        br_pick_offsets(br_syncword_from_lap((uint32_t)rt->local_bdaddr[0] |
+                                                             ((uint32_t)rt->local_bdaddr[1] << 8) |
+                                                             ((uint32_t)rt->local_bdaddr[2] << 16)), &own);
+                        central3 = own.has_long && !own.cut_long;
+#endif
+                        const bool ask = BTC_ROLE_SWITCH_ASK == 2 ||
+                                         (BTC_ROLE_SWITCH_ASK == 1 && central3 && !periph3);
+                        btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, ask);
+                    }
+                    btc_lmp_start_peripheral(&rt->lmp, &p[3]);
+                } else {
+                    xSemaphoreGive(rt->conn_sem); /* local change: only for the page connect_internal waits on */
+                }
+            } else if (evt == BR_HCI_EVT_DISCONN_COMPLETE && plen >= 4u) {
+                uint8_t reason = p[3];
+                ESP_LOGI(kTag, "Classic: connection ended (reason 0x%02X)", reason);
+                {
+                    std::lock_guard<std::mutex> sl(rt->state_mtx);
+                    rt->acl_up                   = false;
+                    btc_lmp_link_ended(&rt->lmp); /* local change */
+                    rt->setup_ok                 = false; /* local change */
+                    rt->incoming                 = false;
+                    rt->afh_on.store(false, std::memory_order_release);
+                    rt->avdtp_ready_flag         = false;
+                    rt->status.encrypted         = false;
+                    rt->status.avrcp_connected   = false;
+                    rt->status.last_disconnect_reason = reason;
+                    if (rt->status.state != BT_CLASSIC_SCANNING) {
+                        rt->status.state = BT_CLASSIC_IDLE;
+                        rt->status.phase = BTC_PHASE_NONE;
+                    }
+                }
+                upper_reset(rt);
+                sink_link_end(); /* local change */
+                voice_link_end(); /* local change */
+                xSemaphoreGive(rt->conn_sem);
+                xSemaphoreGive(rt->setup_sem);
+            } else if (evt == BR_HCI_EVT_ROLE_CHANGE && plen >= 8u) {
+                /* local change: the controller's report of a role switch (done, or failed and back as before) */
+                const uint8_t st      = p[0];
+                const bool    central = (p[7] == 0u);
+                ESP_LOGI(kTag, "Classic: role switch %s (0x%02X), we are the %s", st == 0u ? "done" : "failed", st,
+                         central ? "central" : "peripheral");
+                if (st == 0u && central) {
+#ifdef BTC_CENTRAL_RX_BY_LAP
+                    br_offsets_t of;
+                    br_pick_offsets(br_syncword_from_lap((uint32_t)rt->local_bdaddr[0] |
+                                                         ((uint32_t)rt->local_bdaddr[1] << 8) |
+                                                         ((uint32_t)rt->local_bdaddr[2] << 16)), &of);
+                    btc_lmp_set_central_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
+#endif
+                } else if (st == 0u) {
+                    rt->afh_on.store(false, std::memory_order_release); /* the new central's maps */
+#ifdef BTC_PERIPHERAL_RX_BY_LAP
+                    br_offsets_t of;
+                    br_pick_offsets(br_syncword_from_lap((uint32_t)rt->status.peer_addr[0] |
+                                                         ((uint32_t)rt->status.peer_addr[1] << 8) |
+                                                         ((uint32_t)rt->status.peer_addr[2] << 16)), &of);
+                    btc_lmp_set_peripheral_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
+#endif
+                }
+                btc_lmp_on_role_change(&rt->lmp, st, central);
+                if (st == 0u && central && rt->lmp.peer_afh_slave) {
+                    /* AFH is off on the new piconet: our map, over every channel at first (btc_afh.h) */
+                    btc_afh_reset(&rt->afh);
+                    send_afh_map(rt->afh.map);
+                    s_hop_channels.store(BTC_AFH_CHANNELS, std::memory_order_relaxed);
+                    rt->afh_on.store(true, std::memory_order_release);
+                }
+            } else if (evt == BR_HCI_EVT_VENDOR && plen >= 8u) {
+                uint8_t sub = p[4];
+                if (!rt->acl_up) {
+                    continue; /* local change: of a link that has ended */
+                }
+                if (sub == BR_VSEVT_LMP_RX && plen >= 8u + p[7]) {
+                    btc_lmp_on_pdu(&rt->lmp, &p[8], p[7]);
+                } else if (sub == BR_VSEVT_ENC_STATE && plen >= 9u) {
+                    btc_lmp_on_encryption_state(&rt->lmp, p[7], p[8] != 0u);
+                    if (rt->setup_ok) { /* local change: off or on again later */
+                        std::lock_guard<std::mutex> sl(rt->state_mtx);
+                        rt->status.encrypted = cb_link_encrypted(rt) || cb_link_paused(rt);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#ifdef BTC_PROFILE
+/* Time the stream task spends encoding and handing packets on, for finding its CPU use. */
+static std::atomic<uint32_t> s_prof_enc_us{0}, s_prof_send_us{0}, s_prof_frames{0};
+extern "C" void bt_classic_get_profile(uint32_t *enc_us, uint32_t *send_us, uint32_t *frames)
+{
+    *enc_us = s_prof_enc_us.load(std::memory_order_relaxed);
+    *send_us = s_prof_send_us.load(std::memory_order_relaxed);
+    *frames = s_prof_frames.load(std::memory_order_relaxed);
+}
+#define BTC_PROF_START() const int64_t prof_t0 = esp_timer_get_time()
+#define BTC_PROF_ADD(counter) (counter).fetch_add((uint32_t)(esp_timer_get_time() - prof_t0), std::memory_order_relaxed)
+#else
+#define BTC_PROF_START() do {} while (0)
+#define BTC_PROF_ADD(counter) do {} while (0)
+#endif
+
+/* Local change: how long the stream task waits for the event task; a packet waits in its queue meanwhile. */
+constexpr TickType_t kStreamProtoWait = pdMS_TO_TICKS(20) > 0 ? pdMS_TO_TICKS(20) : 1;
+
+/* Hands the waiting media packets on for as long as there is room for them. */
+static void send_waiting_media(BtcRuntime *rt, uint16_t spf)
+{
+    BTC_PROF_START();
+    for (const btc_media_pkt_t *p = btc_media_queue_front(rt->media_q); p != nullptr;
+         p = btc_media_queue_front(rt->media_q)) {
+        const ProtoLock pl(rt, kStreamProtoWait); /* local change */
+        if (!pl.held() || !btc_upper_send_media_packet(&rt->upper, p->data, p->len, p->frames, spf)) {
+            break;
+        }
+        rt->status.tx_frames++;
+        btc_media_queue_pop(rt->media_q);
+    }
+    s_media_waiting.store(rt->media_q->count, std::memory_order_relaxed);
+    BTC_PROF_ADD(s_prof_send_us);
+}
+
+/* The ring's contents, either kind (pcm_mtx held). */
+static void ring_clear(BtcRuntime *rt)
+{
+    rt->pcm_r = rt->pcm_w = rt->pcm_avail = 0u;
+    rt->sbc_r = rt->sbc_w = rt->sbc_bytes = 0u;
+    rt->resamp_has_prev = false;
+    rt->pcm_primed = false;
+}
+
+static inline uint8_t *ring_bytes(BtcRuntime *rt)
+{
+    return reinterpret_cast<uint8_t *>(rt->pcm_ring);
+}
+
+/* The samples a stored frame carries: blocks * 8 subbands, from its header. */
+static inline size_t sbc_frame_samples(const uint8_t *frame)
+{
+    return ((((size_t)frame[1] >> 4) & 0x03u) + 1u) * 4u * 8u;
+}
+
+/* Takes the oldest stored frame out of the ring into `out` (kSbcStoredMax bytes): its length, 0 if none (pcm_mtx
+ * held). */
+static uint16_t sbc_ring_take(BtcRuntime *rt, uint8_t *out)
+{
+    if (rt->sbc_bytes < 2u) {
+        return 0u;
+    }
+    uint8_t *ring = ring_bytes(rt);
+    const uint16_t len = (uint16_t)(ring[rt->sbc_r] | (ring[(rt->sbc_r + 1u) % kRingBytes] << 8));
+    rt->sbc_r = (rt->sbc_r + 2u) % kRingBytes;
+    const size_t first = std::min((size_t)len, kRingBytes - rt->sbc_r);
+    memcpy(out, &ring[rt->sbc_r], first);
+    memcpy(&out[first], ring, len - first);
+    rt->sbc_r = (rt->sbc_r + len) % kRingBytes;
+    rt->sbc_bytes -= 2u + (size_t)len;
+    const size_t n = sbc_frame_samples(out);
+    rt->pcm_avail = rt->pcm_avail > n ? rt->pcm_avail - n : 0u;
+    return len;
+}
+
+/* Drops the oldest samples down to `keep` (pcm_mtx held): whole frames when the ring holds SBC. */
+static void ring_drop_to(BtcRuntime *rt, size_t keep, uint8_t *scratch)
+{
+    if (!rt->src_sbc) {
+        if (rt->pcm_avail > keep) {
+            rt->pcm_r = (rt->pcm_r + (rt->pcm_avail - keep)) % kPcmRingFrames;
+            rt->pcm_avail = keep;
+        }
+        return;
+    }
+    while (rt->pcm_avail > keep && sbc_ring_take(rt, scratch) != 0u) {
+    }
+}
+
+static uint16_t rate_frame_bytes(void *ctx, uint8_t bitpool)
+{
+    sbc_params_t p = *static_cast<const sbc_params_t *>(ctx);
+    p.bitpool = bitpool;
+    return sbc_frame_length(&p);
+}
+
+/* The share of the last window, in percent, in which the controller held data; starts the next window. */
+static uint32_t take_link_busy_pct(int64_t window_start_us, int64_t now_us)
+{
+    uint32_t busy_us = s_link_busy_us.exchange(0u, std::memory_order_relaxed);
+    int64_t since = s_link_busy_since_us.load(std::memory_order_relaxed);
+    /* Still busy: count up to now and let the rest fall into the next window (unless it has just ended). */
+    if (since != 0 && s_link_busy_since_us.compare_exchange_strong(since, now_us, std::memory_order_relaxed)) {
+        busy_us += (uint32_t)(now_us - since);
+    }
+    const int64_t window_us = now_us - window_start_us;
+    if (window_us <= 0) {
+        return 0u;
+    }
+    const uint64_t pct = (uint64_t)busy_us * 100u / (uint64_t)window_us;
+    return pct > 100u ? 100u : (uint32_t)pct;
+}
+
+/* ---- Real-Time A2DP RTP+SBC Streamer Task (12 KB PSRAM stack) ---- */
+static void stream_worker_task(void *arg)
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(arg);
+    int64_t next_deadline_us = 0;
+    uint32_t frac_rem_ns     = 0u;
+    int16_t  frame_pcm[128 * 2];
+    uint8_t  sbc_pkt[BTC_MEDIA_PKT_MAX];
+    /* The bitpool follows the link (btc_rate.h): judged every kRateWindowUs while the stream runs. */
+    static constexpr int64_t kRateWindowUs = 2000000;
+    btc_rate_t rate           = {};
+    bool       rate_running   = false;
+    int64_t    rate_window_us = 0;
+    uint32_t   rate_lost_seen = 0;
+
+    int64_t last_diag_us = 0;
+    int64_t last_chan_us = 0;
+    bool    was_streaming = false;
+    bool    window_streamed = false; /* the stream has run all through the channel window being counted */
+    bool    last_from_sbc = false;
+    for (;;) {
+        if (rt->acl_up && esp_timer_get_time() - last_diag_us >= 1000000) {
+            last_diag_us = esp_timer_get_time();
+            const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                                     BR_VS_GET_DIAG };
+            send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
+            const uint8_t ask_gaps[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2,
+                                          BR_VENDOR_MAGIC_3, BR_VS_GET_GAPS };
+            send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask_gaps, sizeof(ask_gaps));
+        }
+        if (rt->acl_up && esp_timer_get_time() - last_chan_us >= 10000000) {
+            last_chan_us = esp_timer_get_time();
+            const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+                                     BR_VS_GET_CHAN_STATS };
+            send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
+            /* The window ends here: its counts come back to afh_update with whether the stream ran all through it,
+             * and the next one starts streamed if the stream runs now (the loop below clears it when it stops). */
+            rt->afh_streamed = window_streamed;
+            window_streamed  = true;
+            const uint8_t ask_window[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2,
+                                            BR_VENDOR_MAGIC_3, BR_VS_GET_CHAN_WINDOW };
+            send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask_window, sizeof(ask_window));
+        }
+        if (rt->afh_fresh.exchange(false, std::memory_order_acq_rel)) {
+            afh_update(rt);
+        }
+        bool can_send = false;
+        if (rt->acl_up) {
+            const ProtoLock pl(rt, kStreamProtoWait); /* local change */
+            if (!pl.held()) {
+                continue; /* the stream is as it was */
+            }
+            can_send = btc_upper_can_send_media(&rt->upper);
+        }
+        if (!can_send) {
+            next_deadline_us = 0;
+            frac_rem_ns = 0u;
+            rate_running = false;
+            was_streaming = false;
+            window_streamed = false;
+            btc_media_queue_reset(rt->media_q);
+            s_media_waiting.store(0u, std::memory_order_relaxed);
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        if (!was_streaming) {
+            /* What was written while the stream was being started is old by now: the newest target's worth
+             * stays, so that the sound is not later than it has to be. */
+            was_streaming = true;
+            std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+            ring_drop_to(rt, kPcmTargetFrames, reinterpret_cast<uint8_t *>(frame_pcm));
+            rt->pcm_primed = false;
+        }
+
+        uint32_t srate  = rt->status.sample_rate ? rt->status.sample_rate : 44100u;
+        uint16_t spf    = sbc_pcm_samples_per_frame(&rt->sbc_cfg);
+        if (rt->status.sbc_frame_bytes == 0u || spf == 0u) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        uint16_t mtu = s_media_mtu.load(std::memory_order_relaxed);
+        if (mtu == 0u || mtu > BTC_L2CAP_LOCAL_MTU) {
+            mtu = BTC_L2CAP_LOCAL_MTU;
+        }
+        if (!rate_running) {
+            /* A new stream starts where the configuration says, and may go as low and as high as the speaker
+             * allows. */
+            uint8_t bp_min = 0, bp_max = 0;
+            btc_upper_bitpool_range(&rt->upper, &bp_min, &bp_max);
+            btc_rate_init(&rate, rt->cfg.sbc_bitpool, bp_min < 10u ? 10u : bp_min, bp_max, BR_DEFAULT_DH3_CAP, mtu,
+                          rate_frame_bytes, &rt->sbc_cfg);
+            rate_running   = true;
+            rate_window_us = esp_timer_get_time();
+            rate_lost_seen = s_media_lost.load(std::memory_order_relaxed);
+            (void)take_link_busy_pct(rate_window_us, rate_window_us);
+        } else if (esp_timer_get_time() - rate_window_us >= kRateWindowUs) {
+            btc_rate_set_limits(&rate, s_rate_up_pct.load(std::memory_order_relaxed),
+                                s_rate_down_pct.load(std::memory_order_relaxed));
+            const int64_t  now      = esp_timer_get_time();
+            const uint32_t busy_pct = take_link_busy_pct(rate_window_us, now);
+            const uint32_t lost_now = s_media_lost.load(std::memory_order_relaxed);
+            (void)btc_rate_end_window(&rate, busy_pct, lost_now - rate_lost_seen);
+            s_busy_pct.store((uint8_t)busy_pct, std::memory_order_relaxed);
+            s_rate_windows.fetch_add(1u, std::memory_order_relaxed);
+            rate_window_us = now;
+            rate_lost_seen = lost_now;
+        }
+        if (rate.bitpool != rt->sbc_cfg.bitpool) {
+            std::lock_guard<std::mutex> sl(rt->state_mtx);
+            (rate.bitpool > rt->sbc_cfg.bitpool ? s_bitpool_up : s_bitpool_down)
+                .fetch_add(1u, std::memory_order_relaxed);
+            rt->sbc_cfg.bitpool        = rate.bitpool;
+            rt->sbc.params.bitpool     = rate.bitpool;
+            rt->status.sbc_bitpool     = rate.bitpool;
+            rt->status.sbc_frame_bytes = sbc_frame_length(&rt->sbc_cfg);
+        }
+
+        /* As many frames to a media packet as fill its 3-slot packets best (btc_rate.h). */
+        const uint16_t fbytes = rt->status.sbc_frame_bytes;
+        uint8_t frames_per_pkt = 1u, dh3_per_pkt = 1u;
+        if (!btc_rate_packing(fbytes, BR_DEFAULT_DH3_CAP, mtu, &frames_per_pkt, &dh3_per_pkt)) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        size_t needed_pcm_frames = (size_t)frames_per_pkt * (size_t)spf;
+
+        send_waiting_media(rt, spf);
+
+        int64_t now_us = esp_timer_get_time();
+        if (next_deadline_us == 0 || now_us - next_deadline_us > 60000) {
+            next_deadline_us = now_us;
+            frac_rem_ns = 0u;
+        } else if (now_us < next_deadline_us) {
+            int64_t sleep_us = next_deadline_us - now_us;
+            /* With packets waiting the controller is asked again every 2 ms: after a gap the link takes them
+             * faster than the stream makes them. */
+            if (rt->media_q->count > 0u && sleep_us > 2000) {
+                sleep_us = 2000;
+            }
+            /* Always a real sleep: at this priority a loop that only looks at the clock would keep core 1 from
+             * everything below it. Up to 1 ms late is nothing to a deadline counted from the one before. */
+            vTaskDelay(pdMS_TO_TICKS(sleep_us >= 1000 ? (uint32_t)(sleep_us / 1000) : 1u));
+            continue;
+        }
+
+        /* Advance exact fractional deadline (zero cumulative drift at 44100 Hz!) */
+        uint64_t total_ns = (uint64_t)needed_pcm_frames * 1000000000ULL + (uint64_t)frac_rem_ns;
+        uint64_t step_ns  = total_ns / (uint64_t)srate;
+        frac_rem_ns       = (uint32_t)(total_ns % (uint64_t)srate);
+        next_deadline_us += (int64_t)(step_ns / 1000ULL);
+        if (frac_rem_ns + (uint32_t)(step_ns % 1000ULL) * srate >= 1000u * srate) {
+            /* Sub-microsecond residual is < 0.01% */
+        }
+
+        uint16_t sbc_total_bytes = 0u;
+        /* A speaker that took SetAbsoluteVolume sets the level itself and gets the samples at full scale; for any
+         * other the samples are scaled here. */
+        const int32_t gain_q15 = btc_upper_peer_sets_volume(&rt->upper)
+                                     ? 32767 : (int32_t)s_soft_gain_q15.load(std::memory_order_relaxed);
+
+        /* The ring is read only once it holds its target. A packet it cannot fill goes out as silence and the
+         * ring fills up again first; what is left when the writer has stopped goes out followed by silence. */
+        size_t take = 0u;
+        {
+            std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+            const bool writer_gone = now_us - rt->pcm_last_write_us > 60000;
+            if (rt->pcm_avail >= needed_pcm_frames && (rt->pcm_primed || rt->pcm_avail >= kPcmTargetFrames)) {
+                rt->pcm_primed = true;
+                take = needed_pcm_frames;
+            } else {
+                if (rt->pcm_primed && !writer_gone) {
+                    s_pcm_underruns.fetch_add(1u, std::memory_order_relaxed);
+                }
+                rt->pcm_primed = false;
+                take = writer_gone ? std::min(rt->pcm_avail, needed_pcm_frames) : 0u;
+            }
+        }
+
+        for (uint8_t f = 0u; f < frames_per_pkt; f++) {
+            size_t enc_b = 0u;
+            /* Stored frames: one is re-encoded at the stream's bitpool (sbc_transcode_frame), out of the PCM frame's
+             * buffer. One that cannot be goes out as silence, counted as dropped. */
+            uint8_t *stored = reinterpret_cast<uint8_t *>(frame_pcm);
+            uint16_t stored_len = 0u;
+            bool     from_sbc = false;
+            {
+                std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+                from_sbc = rt->src_sbc;
+                if (from_sbc && take >= spf) {
+                    stored_len = sbc_ring_take(rt, stored);
+                    take -= spf;
+                }
+            }
+            if (from_sbc != last_from_sbc) {
+                /* The filter's history is of the other kind of sound: what is encoded from PCM next starts afresh. */
+                memset(rt->sbc.x, 0, sizeof(rt->sbc.x));
+                rt->sbc.x1_from_x0 = false;
+                last_from_sbc = from_sbc;
+            }
+            if (from_sbc) {
+                if (stored_len != 0u) {
+                    BTC_PROF_START();
+                    enc_b = sbc_transcode_frame(&rt->sbc, stored, stored_len, gain_q15, &sbc_pkt[sbc_total_bytes],
+                                                sizeof(sbc_pkt) - sbc_total_bytes);
+                    BTC_PROF_ADD(s_prof_enc_us);
+                    if (enc_b == 0u) {
+                        s_pcm_dropped.fetch_add(spf, std::memory_order_relaxed);
+                    }
+                }
+                if (enc_b == 0u) {
+                    memset(frame_pcm, 0, sizeof(frame_pcm));
+                }
+            } else {
+                std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+                for (uint16_t s = 0u; s < spf; s++) {
+                    if (take > 0u && rt->pcm_avail > 0u) {
+                        take--;
+                        int32_t l = rt->pcm_ring[rt->pcm_r * 2u];
+                        int32_t r = rt->pcm_ring[rt->pcm_r * 2u + 1u];
+                        rt->pcm_r = (rt->pcm_r + 1u) % kPcmRingFrames;
+                        rt->pcm_avail--;
+                        if (gain_q15 < 32767) {
+                            l = (l * gain_q15) >> 15;
+                            r = (r * gain_q15) >> 15;
+                        }
+                        frame_pcm[s * 2u]     = (int16_t)l;
+                        frame_pcm[s * 2u + 1u] = (int16_t)r;
+                    } else {
+                        frame_pcm[s * 2u]     = 0;
+                        frame_pcm[s * 2u + 1u] = 0;
+                    }
+                }
+            }
+
+            if (enc_b == 0u) {
+                BTC_PROF_START();
+                enc_b = sbc_encode_frame(&rt->sbc, frame_pcm, 2,
+                                         &sbc_pkt[sbc_total_bytes], sizeof(sbc_pkt) - sbc_total_bytes);
+                BTC_PROF_ADD(s_prof_enc_us);
+            }
+#ifdef BTC_PROFILE
+            s_prof_frames.fetch_add(1u, std::memory_order_relaxed);
+#endif
+            sbc_total_bytes = (uint16_t)(sbc_total_bytes + enc_b);
+        }
+
+        if (sbc_total_bytes > 0u) {
+            /* The packet waits for its turn; one is lost only when the queue is full (then the oldest) or when it
+             * does not fit a queue slot at all. The receiver is shown the loss. */
+            const uint32_t lost_before = rt->media_q->dropped;
+            const bool taken = btc_media_queue_push(rt->media_q, sbc_pkt, sbc_total_bytes, frames_per_pkt);
+            if (!taken || rt->media_q->dropped != lost_before) {
+                rt->status.tx_drops++;
+                s_media_lost.fetch_add(1u, std::memory_order_relaxed);
+                const ProtoLock pl(rt, kStreamProtoWait); /* local change; not held: the timestamp runs on late */
+                if (pl.held()) {
+                    btc_upper_skip_media_packet(&rt->upper, frames_per_pkt, spf);
+                }
+            }
+            if (rt->media_q->count > s_media_most.load(std::memory_order_relaxed)) {
+                s_media_most.store(rt->media_q->count, std::memory_order_relaxed);
+            }
+            send_waiting_media(rt, spf);
+        }
+    }
+}
+
+static bool probe_c6_soft_br(BtcRuntime *rt)
+{
+    if (!esp_hosted_cyberdeck_transport_up()) {
+        if (esp_hosted_cyberdeck_connect(12000) != ESP_OK) {
+            ESP_LOGW(kTag, "ESP-Hosted SDIO transport not up yet");
+            return false;
+        }
+    }
+
+    uint8_t ping[5] = {
+        BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_PING
+    };
+    uint8_t st = 0xFFu;
+    uint8_t ret[32] = {};
+    uint8_t rlen = 0u;
+
+    if (send_hci_cmd_sync(rt, BR_HCI_OP_VENDOR_BRC6, ping, sizeof(ping), 800u, &st, ret, &rlen) &&
+        rlen >= 12u && ret[0] == 'B' && ret[1] == 'R' && ret[2] == 'C' && ret[3] == '6') {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        memcpy(rt->local_bdaddr, &ret[6], 6u);
+        memcpy(rt->lmp.local_bdaddr, &ret[6], 6u);
+        rt->c6_ready = true;
+        rt->status.c6_soft_br_ready = true;
+        ESP_LOGI(kTag, "Classic: the C6 coprocessor has Soft-BR");
+        return true;
+    }
+
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    rt->c6_ready = false;
+    rt->status.c6_soft_br_ready = false;
+    ESP_LOGW(kTag, "Classic: the C6 coprocessor has no Soft-BR (status 0x%02X) - it needs firmware 1.5.x", st);
+    return false;
+}
+
+static void abort_and_disconnect_sync(BtcRuntime *rt)
+{
+    /* local change: no scan until the state is reset: a device that connects as soon as the link is gone would have its
+     * new link reset with it */
+    const uint8_t scan = rt->scan_enable, no_scan = 0u;
+    if (scan != 0u) {
+        send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &no_scan, 1u, 500u);
+    }
+    if (rt->acl_up) {
+        uint8_t disc[3] = {
+            (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu),
+            (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu),
+            0x13u /* Remote User Terminated Connection */
+        };
+        xSemaphoreTake(rt->conn_sem, 0);
+        send_hci_cmd_sync(rt, BR_HCI_OP_DISCONNECT, disc, sizeof(disc), 500u);
+        xSemaphoreTake(rt->conn_sem, pdMS_TO_TICKS(600));
+    }
+    uint8_t ab[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_ABORT_ALL };
+    send_hci_cmd_sync(rt, BR_HCI_OP_VENDOR_BRC6, ab, sizeof(ab), 500u);
+    if (is_voice()) { /* local change: the voice link is the event task's; it ends it there */
+        s_voice_end.store(true, std::memory_order_release);
+        xSemaphoreGive(rt->rx_sem);
+    }
+
+    /* local change: under proto_mtx; if a callback keeps the event task that long, the event task does it after it */
+    {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+        if (pl.held()) {
+            rt->reset_due.store(false, std::memory_order_release);
+            link_reset(rt);
+        } else {
+            rt->reset_due.store(true, std::memory_order_release);
+            xSemaphoreGive(rt->rx_sem);
+        }
+    }
+    if (scan != 0u && !send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &scan, 1u, 500u) &&
+        !send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &scan, 1u, 500u)) {
+        ESP_LOGW(kTag, "Classic: could not turn scanning on again");
+    }
+}
+
+/* Local change, fix-voice: a link a device opened to us (we are its peripheral) is up. An outgoing connect neither
+ * starts over it nor closes it: such a link ends the attempt (it may come in between two pages), and stays. */
+static bool inbound_up(BtcRuntime *rt)
+{
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    return rt->acl_up && rt->incoming;
+}
+
+/* Between two pages the controller scans again (when connectable): this long, so that a device that pages us at the
+ * same time (a phone after a sink's own page of its last source) can come in, and that ends the attempt. 5.2 s: the
+ * four subtrains of our own engine's pager at R1 (1.28 s each), twice both trains of a pager of the Core Spec. With
+ * 1.6 s our pager's ID was answered at the window's end twice and the next page cut its FHS (bench, 2026-12-22); in
+ * sim_duplex it got in 1.6 to 2.6 s and more into the window, as its subtrains came round. */
+static constexpr uint32_t kInboundWindowMs = 5200u;
+
+static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_t clk_off,
+                                  uint8_t sr, const char *known_name)
+{
+    if (on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> al(rt->api_mtx);
+    if (!rt->c6_ready && !probe_c6_soft_br(rt)) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (inbound_up(rt)) {
+        ESP_LOGI(kTag, "Classic: a device has connected to us: that link stays, no page");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    abort_and_disconnect_sync(rt);
+
+    {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* local change */
+        if (!pl.held()) {
+            return ESP_ERR_TIMEOUT;
+        }
+        reset_if_due(rt);
+        if (rt->acl_up && rt->incoming) {
+            ESP_LOGI(kTag, "Classic: a device has connected to us: that link stays, no page");
+            return ESP_ERR_INVALID_STATE;
+        }
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.state = BT_CLASSIC_CONNECTING;
+        rt->status.phase = BTC_PHASE_PAGING;
+        memcpy(rt->status.peer_addr, addr, 6u);
+        if (known_name && known_name[0] != '\0') {
+            std::snprintf(rt->status.peer_name, sizeof(rt->status.peer_name), "%s", known_name);
+        } else if (bond_of(rt, addr) != nullptr && bond_of(rt, addr)->name[0] != '\0') {
+            copy_name(rt->status.peer_name, sizeof(rt->status.peer_name), bond_of(rt, addr)->name);
+        } else {
+            format_cod_fallback_name(addr, 0u, rt->status.peer_name, sizeof(rt->status.peer_name));
+        }
+
+        if (btc_bond_t *bond = bond_of(rt, addr)) {
+            btc_lmp_set_link_key(&rt->lmp, bond->link_key);
+            if (clk_off == 0u) {
+                /* Called by address alone (a remembered device picked from the list): what the last page of it
+                 * needed is the best guess for this one. */
+                clk_off = bond->clock_offset;
+                sr      = bond->page_scan_rep;
+            } else {
+                bond->clock_offset  = clk_off;
+                bond->page_scan_rep = sr;
+            }
+        } else {
+            btc_lmp_clear_link_key(&rt->lmp);
+        }
+    }
+
+    /* 1. Baseband Page (HCI_Create_Connection) */
+    uint8_t cc[13];
+    memcpy(&cc[0], addr, 6u);
+    cc[6]  = 0x18u; /* DM1 | DH1 | DM3 | DH3 */
+    cc[7]  = 0xCCu;
+    cc[8]  = (sr <= 2u) ? sr : 1u;
+    cc[9]  = 0x00u;
+    uint16_t coff_valid = (clk_off != 0u) ? (uint16_t)(clk_off | 0x8000u) : 0x0000u;
+    cc[10] = (uint8_t)(coff_valid & 0xFFu);
+    cc[11] = (uint8_t)((coff_valid >> 8) & 0xFFu);
+    cc[12] = 0x00u; /* Allow_Role_Switch = 0 (we remain Master) */
+
+    /* One page lasts 5.5 s and meets a speaker that scans every 1.28 s about four times; with a third of the
+     * exchanges lost on this radio that is not always enough (sound trial 9: two timeouts in a row). */
+    /* Local change: adjustable (bt_classic_set_page_attempts; bt pair <n> [attempts], bt sweep uses 1). */
+    const unsigned kPageAttempts = s_page_attempts;
+    for (unsigned attempt = 1u;; attempt++) {
+        xSemaphoreTake(rt->conn_sem, 0);
+        xSemaphoreTake(rt->setup_sem, 0);
+
+        if (!send_hci_cmd_sync(rt, BR_HCI_OP_CREATE_CONN, cc, sizeof(cc), 1000u)) {
+            if (inbound_up(rt)) { /* local change: refused because a device has just connected to us */
+                ESP_LOGI(kTag, "Classic: a device connected to us before page %u: that link stays", attempt);
+                return ESP_ERR_INVALID_STATE;
+            }
+            abort_and_disconnect_sync(rt);
+            return ESP_FAIL;
+        }
+        /* Local change: the engine pages an R2 device for 10.6 s (2.56 s per subtrain), an R0/R1 one for 5.5 s. */
+        const uint32_t page_wait_ms = (cc[8] >= 2u) ? 11600u : 6500u;
+        if (xSemaphoreTake(rt->conn_sem, pdMS_TO_TICKS(page_wait_ms)) == pdTRUE && rt->acl_up && !rt->incoming) {
+            break;
+        }
+        if (inbound_up(rt)) {
+            ESP_LOGI(kTag, "Classic: a device connected to us during page %u: that link stays", attempt);
+            return ESP_ERR_INVALID_STATE;
+        }
+        ESP_LOGW(kTag, "Classic: page %u of %u unanswered (status 0x%02X)", attempt, kPageAttempts,
+                 rt->conn_status);
+        abort_and_disconnect_sync(rt);
+        if (attempt == kPageAttempts) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (rt->scan_enable & 0x02u) {
+            /* local change: connectable: a window for a device that pages us meanwhile (kInboundWindowMs) */
+            const int64_t until = esp_timer_get_time() + (int64_t)kInboundWindowMs * 1000;
+            while (esp_timer_get_time() < until && !inbound_up(rt)) {
+                xSemaphoreTake(rt->conn_sem, pdMS_TO_TICKS(100));
+            }
+            if (inbound_up(rt)) {
+                ESP_LOGI(kTag, "Classic: a device connected to us after page %u: that link stays", attempt);
+                return ESP_ERR_INVALID_STATE;
+            }
+        }
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.state = BT_CLASSIC_CONNECTING;
+        rt->status.phase = BTC_PHASE_PAGING;
+    }
+
+    portENTER_CRITICAL(&rt->diag_spin);
+    rt->c6 = {};
+    portEXIT_CRITICAL(&rt->diag_spin);
+    s_media_lost.store(0u, std::memory_order_relaxed);
+    s_media_most.store(0u, std::memory_order_relaxed);
+    s_rate_windows.store(0u, std::memory_order_relaxed);
+    s_bitpool_up.store(0u, std::memory_order_relaxed);
+    s_bitpool_down.store(0u, std::memory_order_relaxed);
+    s_l2cap_rx.store(0u, std::memory_order_relaxed);
+    s_pcm_underruns.store(0u, std::memory_order_relaxed);
+    s_pcm_dropped.store(0u, std::memory_order_relaxed);
+
+    /* 2. LMP Setup + Authentication/Pairing + E0 Encryption + SDP + AVDTP OPEN */
+    bool started = false;
+    {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* local change */
+        /* local change: still the link we paged: it may be gone, and another device in its place */
+        started = pl.held() && rt->acl_up && !rt->incoming;
+        if (started) {
+            {
+                std::lock_guard<std::mutex> sl(rt->state_mtx);
+                rt->status.tx_frames = 0u;
+                rt->status.tx_drops  = 0u;
+                rt->setup_ok = false;
+                rt->avdtp_ready_flag = false;
+                rt->status.state = rt->lmp.has_link_key ? BT_CLASSIC_CONNECTING : BT_CLASSIC_PAIRING;
+                rt->status.phase = BTC_PHASE_LMP_SETUP;
+            }
+            upper_reset(rt);
+            btc_upper_trace_clear(&rt->upper);
+            rt->incoming = false;
+            btc_lmp_set_peripheral(&rt->lmp, false);
+            /* local change: as the central we do not ask */
+            btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, false);
+#ifdef BTC_CENTRAL_RX_BY_LAP
+            /* local change: the access code of the link is ours, so a radio that receives as far as a length byte of
+             * the sync word says takes 3-slot packets of any peripheral when our own LAP has a long one (port.cmake,
+             * PORT_DEFS) */
+            {
+                br_offsets_t of;
+                br_pick_offsets(br_syncword_from_lap((uint32_t)rt->local_bdaddr[0] |
+                                                     ((uint32_t)rt->local_bdaddr[1] << 8) |
+                                                     ((uint32_t)rt->local_bdaddr[2] << 16)), &of);
+                btc_lmp_set_central_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
+            }
+#endif
+            btc_lmp_start(&rt->lmp, addr, BTC_LMP_GOAL_CONNECT);
+        }
+    }
+    if (!started) {
+        if (inbound_up(rt)) {
+            ESP_LOGI(kTag, "Classic: the link was lost and a device has connected to us: that link stays");
+            return ESP_ERR_INVALID_STATE;
+        }
+        abort_and_disconnect_sync(rt);
+        return ESP_FAIL;
+    }
+
+    /* Wait up to 12 seconds for LMP + SSP/PIN + E0 + SDP + AVDTP OPEN */
+    int64_t deadline = esp_timer_get_time() + 12000000LL;
+    while (esp_timer_get_time() < deadline) {
+        if (!rt->acl_up) {
+            return ESP_FAIL;
+        }
+        if (inbound_up(rt)) {
+            /* local change: ours was lost and the device (or another) has connected to us at once: that link stays */
+            ESP_LOGI(kTag, "Classic: the link was lost and a device has connected to us: that link stays");
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (rt->avdtp_ready_flag || (is_voice() && rt->setup_ok)) { /* local change: voice opens no AVDTP */
+            /* AFH on, over every channel at first, if the speaker takes it; the stream task then leaves out the
+             * channels that answer poorly (btc_afh.h). */
+            if (rt->lmp.peer_afh_slave) {
+                btc_afh_reset(&rt->afh);
+                send_afh_map(rt->afh.map);
+                s_hop_channels.store(BTC_AFH_CHANNELS, std::memory_order_relaxed);
+                rt->afh_on.store(true, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> sl(rt->state_mtx);
+                if (btc_bonds_find(&rt->bonds, addr) > 0) {
+                    (void)btc_bonds_touch(&rt->bonds, addr); /* now the most recently used */
+                    save_bonds_locked(rt);
+                }
+            }
+            return ESP_OK;
+        }
+        bool failed = false;
+        {
+            /* local change: not between the event task's setting of the one and of the other */
+            const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+            failed = pl.held() && rt->acl_up && !rt->incoming && rt->lmp.setup_finished && !rt->setup_ok;
+        }
+        if (failed) {
+            ESP_LOGW(kTag, "Classic: pairing or authentication failed (code 0x%02X)", rt->setup_err);
+            abort_and_disconnect_sync(rt);
+            return ESP_FAIL;
+        }
+        xSemaphoreTake(rt->setup_sem, pdMS_TO_TICKS(250));
+    }
+
+    /* Read next to the event task that writes it: one 16-bit value, and the link is about to be closed anyway. */
+    const uint16_t refusal = btc_upper_audio_refusal(&rt->upper);
+    if (refusal != 0u) {
+        ESP_LOGW(kTag, "Classic: the device refused the audio channel (L2CAP result 0x%04X)", (unsigned)refusal);
+        abort_and_disconnect_sync(rt);
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    ESP_LOGW(kTag, "Classic: the device did not open the audio channel within 12 s");
+    abort_and_disconnect_sync(rt);
+    return ESP_ERR_TIMEOUT;
+}
+
+/* esp_hosted hands every HCI packet to every registered callback; what on_hci_rx says about ownership is for a
+ * transport with one receiver and is not needed here. */
+static void on_hci_rx_cb(const uint8_t *data, uint32_t len)
+{
+    (void)on_hci_rx(data, len);
+}
+
+} /* namespace */
+
+/* =========================================================================
+ * Public C API (`bt_classic.h`)
+ * ========================================================================= */
+extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
+{
+    if (g_rt && g_rt->initialized) {
+        return ESP_OK;
+    }
+
+    if (!g_rt) {
+        void *mem = runtime_calloc(1, sizeof(BtcRuntime));
+        if (!mem) {
+            return ESP_ERR_NO_MEM;
+        }
+        g_rt = new (mem) BtcRuntime();
+    }
+    /* The two largest buffers live apart from the runtime: three blocks fit a fragmented heap where one would not. */
+    if (!g_rt->rx_q) {
+        g_rt->rx_q = static_cast<RxQueueItem *>(runtime_calloc(kRxQueueDepth, sizeof(RxQueueItem)));
+    }
+    if (!g_rt->pcm_ring && !no_stream()) { /* local change: a sink has its own buffer (btc_host_sink.h), voice none */
+        g_rt->pcm_ring = static_cast<int16_t *>(runtime_calloc(kPcmRingFrames * 2u, sizeof(int16_t)));
+    }
+    if (!g_rt->media_q && !no_stream()) { /* local change: likewise */
+        g_rt->media_q = static_cast<btc_media_queue_t *>(runtime_calloc(1, sizeof(btc_media_queue_t)));
+    }
+    if (!g_rt->rx_q || ((!g_rt->pcm_ring || !g_rt->media_q) && !no_stream())) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    BtcRuntime *rt = g_rt;
+    if (cfg) {
+        rt->cfg = *cfg;
+    }
+    if (rt->cfg.device_name && rt->cfg.device_name[0]) {
+        std::snprintf(rt->dev_name, sizeof(rt->dev_name), "%s", rt->cfg.device_name);
+    }
+    if (rt->cfg.legacy_pin && rt->cfg.legacy_pin[0]) {
+        std::snprintf(rt->pin_str, sizeof(rt->pin_str), "%s", rt->cfg.legacy_pin);
+    }
+    /* Where a stream starts; the rate control (btc_rate.h) goes no lower than 10. */
+    if (rt->cfg.sbc_bitpool < 10u || rt->cfg.sbc_bitpool > 53u) {
+        rt->cfg.sbc_bitpool = 35u;
+    }
+
+    rt->proto_mtx = xSemaphoreCreateRecursiveMutex(); /* local change */
+    rt->rx_sem    = xSemaphoreCreateBinary();
+    rt->cmd_sem   = xSemaphoreCreateBinary();
+    rt->inq_sem   = xSemaphoreCreateBinary();
+    rt->conn_sem  = xSemaphoreCreateBinary();
+    rt->setup_sem = xSemaphoreCreateBinary();
+
+    btc_lmp_ops_t lmp_ops = {
+        .ctx              = rt,
+        .send_lmp         = cb_send_lmp,
+        .start_encryption = cb_start_encryption,
+        .random_bytes     = cb_random_bytes,
+        .on_remote_name   = cb_on_remote_name,
+        .on_link_key      = cb_on_link_key,
+        .on_setup_done    = cb_on_setup_done,
+        .on_peer_max_slots = cb_on_peer_max_slots,
+        .peripheral_encryption = cb_peripheral_encryption,
+        .on_rx_slots    = cb_on_rx_slots,
+        .send_slot_offset = cb_send_slot_offset,
+        .request_switch   = cb_request_switch,
+        .role_switch      = cb_role_switch,
+        .stop_encryption  = cb_stop_encryption,
+        /* local change, voice (btc_host_voice.h): used when btc_lmp_set_voice is on */
+        .sync_request     = cb_sync_request,
+        .sync_add         = cb_sync_add,
+        .sync_remove      = cb_sync_remove,
+        .on_sync          = cb_on_sync,
+        .on_sync_removed  = cb_on_sync_removed,
+    };
+    btc_lmp_init(&rt->lmp, &lmp_ops, rt->local_bdaddr, rt->dev_name, rt->pin_str);
+    btc_lmp_set_voice(&rt->lmp, is_voice()); /* local change */
+    btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, false); /* local change */
+
+    btc_upper_ops_t up_ops = {
+        .ctx            = rt,
+        .send_l2cap_pdu = cb_send_l2cap_pdu,
+        .on_avdtp_ready = cb_on_avdtp_ready,
+        .on_stream_state = cb_on_stream_state,
+        .on_avrcp_state = cb_on_avrcp_state,
+        .on_media_cmd   = cb_on_media_cmd,
+        .on_peer_volume = cb_on_peer_volume,
+        /* the sink role's callbacks (btc_upper_set_role): not used by the source runtime */
+        .on_stream_config = nullptr,
+        .on_media_rx      = nullptr,
+        .on_delay_report  = nullptr,
+        .on_avdtp_result  = nullptr,
+        .on_avrcp_event   = nullptr,
+        /* local change, voice: set below for the voice role */
+        .on_rfcomm_chan   = nullptr,
+        .on_rfcomm_pdu    = nullptr,
+        .on_sdp_result    = nullptr,
+        .link_encrypted   = cb_link_encrypted, /* local change */
+        .link_paused      = cb_link_paused,    /* local change */
+    };
+    if (is_sink()) { /* local change */
+        up_ops.on_stream_config = cb_sink_stream_config;
+        up_ops.on_media_rx      = cb_sink_media;
+        up_ops.on_avdtp_result  = cb_sink_avdtp_result;
+        up_ops.on_avrcp_event   = cb_sink_avrcp_event;
+    }
+    if (is_voice()) { /* local change */
+        up_ops.on_rfcomm_chan = cb_voice_rfcomm_chan;
+        up_ops.on_rfcomm_pdu  = cb_voice_rfcomm_pdu;
+        up_ops.on_sdp_result  = cb_voice_sdp_result;
+    }
+    btc_upper_init(&rt->upper, &up_ops, rt->cfg.sbc_bitpool, rt->cfg.prefer_44k1);
+    if (is_voice()) { /* local change: kept by upper_reset */
+        btc_upper_set_voice(&rt->upper, s_voice_recs);
+    }
+    if (is_sink()) { /* local change: kept by upper_reset */
+        btc_upper_set_role(&rt->upper, BTC_UPPER_SINK);
+        btc_upper_set_sink_bitpool_max(&rt->upper, s_sink.max_bitpool);
+        btc_upper_set_scms_t(&rt->upper, s_sink.scms_t);
+        (void)btc_upper_send_delay_report(&rt->upper, s_sink_delay.load(std::memory_order_acquire));
+    }
+    btc_upper_set_prefer_32k(&rt->upper, s_prefer_32k.load(std::memory_order_relaxed));
+    sbc_enc_init(&rt->sbc, nullptr);
+
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        load_bonds_locked(rt);
+    }
+
+    /* The stream task has a packet to hand over every 15 to 23 ms: the priority and the core of the LE Audio
+     * stream thread (19, core 1; le_stream.cpp), above whatever produces the samples. The event task answers the
+     * peer's LMP and signalling, where tenths of a second do not matter but seconds do. */
+#if BTC_SINGLE_CHIP
+    /* Single-chip build (one core, no PSRAM): both stacks in internal RAM, no core pinning.
+     * Sizes from BTC_EVT_STACK / BTC_SBC_STACK (the component's CMakeLists.txt, or the defaults above). */
+    if (xTaskCreate(evt_worker_task, "btc_evt", BTC_EVT_STACK, rt, 10, &rt->evt_task) != pdPASS ||
+        (!no_stream() && /* local change: a sink sends no stream, nor does voice */
+         xTaskCreate(stream_worker_task, "btc_sbc", BTC_SBC_STACK, rt, 19, &rt->stream_task) != pdPASS)) {
+        ESP_LOGE(kTag, "Classic: no memory for the host tasks");
+        return ESP_ERR_NO_MEM;
+    }
+#else
+    xTaskCreatePinnedToCoreWithCaps(evt_worker_task, "btc_evt", 12288, rt, 10,
+                                    &rt->evt_task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!no_stream()) { /* local change */
+        xTaskCreatePinnedToCoreWithCaps(stream_worker_task, "btc_sbc", 12288, rt, 19,
+                                        &rt->stream_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+#endif
+
+    esp_hosted_cyberdeck_add_hci_rx_cb(on_hci_rx_cb);
+    rt->initialized = true;
+
+    probe_c6_soft_br(rt);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t bt_classic_set_scan(bool discoverable, bool connectable, uint32_t class_of_device)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> al(rt->api_mtx);
+    if (class_of_device != 0u) {
+        const uint8_t cod[3] = { (uint8_t)class_of_device, (uint8_t)(class_of_device >> 8),
+                                 (uint8_t)(class_of_device >> 16) };
+        if (!send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_COD, cod, sizeof(cod), 500u)) {
+            return ESP_FAIL;
+        }
+    }
+    const uint8_t se = (uint8_t)((discoverable ? 1u : 0u) | (connectable ? 2u : 0u));
+    if (!send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &se, 1u, 500u)) {
+        return ESP_FAIL;
+    }
+    rt->scan_enable = se;
+    {
+        /* local change: also for a stranger that is connected already */
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+        if (pl.held() && rt->acl_up && rt->incoming) {
+            btc_lmp_set_pairable(&rt->lmp, discoverable);
+        }
+    }
+    return ESP_OK;
+}
+
+extern "C" bool bt_classic_c6_supported(void)
+{
+    if (!g_rt || !g_rt->initialized) {
+        return false;
+    }
+    if (g_rt->c6_ready) {
+        return true;
+    }
+    return probe_c6_soft_br(g_rt);
+}
+
+extern "C" int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t duration_ms, bool resolve_names)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !out || max_out <= 0) {
+        return -1;
+    }
+    if (on_event_task(rt)) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> al(rt->api_mtx);
+    if (!rt->c6_ready && !probe_c6_soft_br(rt)) {
+        return -1;
+    }
+
+    abort_and_disconnect_sync(rt);
+
+    uint32_t units = (duration_ms + 640u) / 1280u;
+    if (units < 2u) units = 2u;
+    if (units > 12u) units = 12u;
+
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->scan_count      = 0;
+        rt->scanning_active = true;
+        rt->status.state    = BT_CLASSIC_SCANNING;
+        rt->status.phase    = BTC_PHASE_INQUIRY;
+    }
+
+    xSemaphoreTake(rt->inq_sem, 0);
+    uint8_t inq[5] = { 0x33u, 0x8Bu, 0x9Eu /* GIAC 0x9E8B33 */, (uint8_t)units, 0u };
+    if (!send_hci_cmd_sync(rt, BR_HCI_OP_INQUIRY, inq, sizeof(inq), 1000u)) {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->scanning_active = false;
+        rt->status.state    = BT_CLASSIC_IDLE;
+        rt->status.phase    = BTC_PHASE_NONE;
+        return -1;
+    }
+
+    xSemaphoreTake(rt->inq_sem, pdMS_TO_TICKS(units * 1280u + 1500u));
+    if (rt->scanning_active) {
+        send_hci_cmd_sync(rt, BR_HCI_OP_INQUIRY_CANCEL, nullptr, 0u, 500u);
+    }
+
+    /* Sort Audio Sinks first, then strongest RSSI */
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->scanning_active = false;
+        std::sort(rt->scan_devs, rt->scan_devs + rt->scan_count,
+                  [](const bt_classic_device_t &a, const bt_classic_device_t &b) {
+                      if (a.is_audio_sink != b.is_audio_sink) return a.is_audio_sink > b.is_audio_sink;
+                      return a.rssi > b.rssi;
+                  });
+        count = rt->scan_count;
+    }
+
+    /* Optional fast Page + LMP_name_req for top Audio Sink candidates without cached names */
+    if (resolve_names && count > 0) {
+        {
+            std::lock_guard<std::mutex> sl(rt->state_mtx);
+            rt->status.phase = BTC_PHASE_NAME_RESOLVE;
+        }
+        int resolved = 0;
+        for (int i = 0; i < count && resolved < 4; i++) {
+            bt_classic_device_t dev = rt->scan_devs[i];
+            if (!dev.is_audio_sink) continue;
+            {
+                std::lock_guard<std::mutex> sl(rt->state_mtx);
+                const btc_bond_t *bond = bond_of(rt, dev.addr);
+                if (bond != nullptr && bond->name[0] != '\0') continue;
+            }
+
+            uint8_t cc[13];
+            memcpy(&cc[0], dev.addr, 6u);
+            cc[6] = 0x18u; cc[7] = 0xCCu;
+            cc[8] = (dev.page_scan_rep <= 2u) ? dev.page_scan_rep : 1u;
+            cc[9] = 0u;
+            uint16_t coff = (uint16_t)(dev.clock_offset | 0x8000u);
+            cc[10] = (uint8_t)(coff & 0xFFu);
+            cc[11] = (uint8_t)((coff >> 8) & 0xFFu);
+            cc[12] = 0u;
+
+            xSemaphoreTake(rt->conn_sem, 0);
+            xSemaphoreTake(rt->setup_sem, 0);
+            if (send_hci_cmd_sync(rt, BR_HCI_OP_CREATE_CONN, cc, sizeof(cc), 600u) &&
+                xSemaphoreTake(rt->conn_sem, pdMS_TO_TICKS(1800)) == pdTRUE && rt->acl_up) {
+                bool asked = false;
+                {
+                    const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* local change */
+                    asked = pl.held() && rt->acl_up && !rt->incoming;
+                    if (asked) {
+                        btc_lmp_set_peripheral(&rt->lmp, false); /* the link before may have been theirs */
+                        btc_lmp_start(&rt->lmp, dev.addr, BTC_LMP_GOAL_NAME_ONLY);
+                    }
+                }
+                if (asked) {
+                    xSemaphoreTake(rt->setup_sem, pdMS_TO_TICKS(900));
+                }
+                const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+                if (asked && pl.held() && rt->lmp.remote_name[0] != '\0') {
+                    std::lock_guard<std::mutex> sl(rt->state_mtx);
+                    std::snprintf(rt->scan_devs[i].name, sizeof(rt->scan_devs[i].name), "%.63s", rt->lmp.remote_name);
+                }
+            }
+            abort_and_disconnect_sync(rt);
+            resolved++;
+        }
+    }
+
+    int n = std::min(count, max_out);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        for (int i = 0; i < n; i++) {
+            out[i] = rt->scan_devs[i];
+        }
+        rt->status.state = BT_CLASSIC_IDLE;
+        rt->status.phase = BTC_PHASE_NONE;
+    }
+    return n;
+}
+
+extern "C" esp_err_t bt_classic_connect_device(const bt_classic_device_t *dev)
+{
+    if (!g_rt || !g_rt->initialized || !dev) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return connect_internal(g_rt, dev->addr, dev->clock_offset, dev->page_scan_rep, dev->name);
+}
+
+extern "C" esp_err_t bt_classic_connect_addr(const uint8_t addr[6], uint16_t clock_offset, uint8_t page_scan_rep)
+{
+    if (!g_rt || !g_rt->initialized || !addr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return connect_internal(g_rt, addr, clock_offset, page_scan_rep, nullptr);
+}
+
+extern "C" esp_err_t bt_classic_connect_bonded(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    btc_bond_t rec;
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        if (rt->bonds.count == 0u) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        rec = rt->bonds.items[0];
+    }
+    return connect_internal(rt, rec.addr, rec.clock_offset, rec.page_scan_rep, rec.name);
+}
+
+extern "C" esp_err_t bt_classic_start(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !rt->acl_up || !rt->avdtp_ready_flag) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (rt->status.state == BT_CLASSIC_STREAMING) {
+        return ESP_OK;
+    }
+    xSemaphoreTake(rt->setup_sem, 0);
+    rt->upper_req.fetch_or(kReqStart, std::memory_order_acq_rel);
+    xSemaphoreGive(rt->rx_sem);
+    int64_t deadline = esp_timer_get_time() + 3000000LL;
+    while (esp_timer_get_time() < deadline) {
+        if (rt->status.state == BT_CLASSIC_STREAMING) {
+            return ESP_OK;
+        }
+        if (!rt->acl_up) {
+            return ESP_FAIL;
+        }
+        xSemaphoreTake(rt->setup_sem, pdMS_TO_TICKS(100));
+    }
+    return (rt->status.state == BT_CLASSIC_STREAMING) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+extern "C" esp_err_t bt_classic_stop(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    {
+        std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+        ring_clear(rt);
+    }
+    if (rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING) {
+        rt->upper_req.fetch_or(kReqSuspend, std::memory_order_acq_rel);
+        xSemaphoreGive(rt->rx_sem);
+    }
+    return ESP_OK;
+}
+
+extern "C" esp_err_t bt_classic_disconnect(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> al(rt->api_mtx);
+    abort_and_disconnect_sync(rt);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t bt_classic_forget_bonds(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* local change */
+    if (!pl.held()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    rt->bonds = {};
+    btc_lmp_clear_link_key(&rt->lmp);
+    save_bonds_locked(rt);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t bt_classic_forget(const uint8_t addr[6])
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !addr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* local change */
+    if (!pl.held()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    if (!btc_bonds_remove(&rt->bonds, addr)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (memcmp(rt->status.peer_addr, addr, 6u) == 0) {
+        btc_lmp_clear_link_key(&rt->lmp);
+    }
+    save_bonds_locked(rt);
+    return ESP_OK;
+}
+
+extern "C" int bt_classic_saved(bt_classic_saved_t *out, int max_out)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !out || max_out <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    int n = 0;
+    for (; n < (int)rt->bonds.count && n < max_out; n++) {
+        memcpy(out[n].addr, rt->bonds.items[n].addr, 6u);
+        std::snprintf(out[n].name, sizeof(out[n].name), "%s", rt->bonds.items[n].name);
+    }
+    return n;
+}
+
+extern "C" bool bt_classic_ready(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return false;
+    }
+    return rt->acl_up && (rt->status.state == BT_CLASSIC_READY || rt->status.state == BT_CLASSIC_STREAMING);
+}
+
+/* A producer that can run ahead waits here until the stream task has read the ring down to its working level: the
+ * ring then stays where the reader wants it and nothing is dropped. Only while a stream is reading. */
+static void wait_for_room(BtcRuntime *rt, int timeout_ms)
+{
+    if (timeout_ms <= 0) {
+        return;
+    }
+    const int64_t wait_until = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
+    while (esp_timer_get_time() < wait_until) {
+        {
+            std::lock_guard<std::mutex> wl(rt->pcm_mtx);
+            if (rt->pcm_avail <= kPcmTargetFrames) {
+                break;
+            }
+        }
+        if (!rt->acl_up || rt->status.state != BT_CLASSIC_STREAMING) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+extern "C" size_t bt_classic_write_sbc(const uint8_t *sbc, size_t len, int timeout_ms)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !sbc || len == 0u || !rt->pcm_ring) { /* local change: a sink has no ring */
+        return 0u;
+    }
+    wait_for_room(rt, timeout_ms);
+
+    std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    rt->pcm_last_write_us = esp_timer_get_time();
+    if (!rt->src_sbc) {
+        ring_clear(rt);
+        rt->src_sbc = true;
+    }
+    uint8_t *ring = ring_bytes(rt);
+    size_t pos = 0u;
+    while (len - pos >= 4u) {
+        /* The header gives the length; only the header is read until the whole frame is here. */
+        sbc_params_t fp;
+        const uint16_t fl = sbc_parse_header(&sbc[pos], SIZE_MAX, &fp);
+        if (fl == 0u || fl > kSbcStoredMax) {
+            pos++; /* not a frame (or one too large to re-encode): the next one is looked for byte by byte */
+            continue;
+        }
+        if (len - pos < fl || rt->sbc_bytes + 2u + fl > kRingBytes) {
+            break; /* the rest of the frame comes with the next write, or there is no room */
+        }
+        ring[rt->sbc_w] = (uint8_t)(fl & 0xFFu);
+        ring[(rt->sbc_w + 1u) % kRingBytes] = (uint8_t)(fl >> 8);
+        rt->sbc_w = (rt->sbc_w + 2u) % kRingBytes;
+        const size_t first = std::min((size_t)fl, kRingBytes - rt->sbc_w);
+        memcpy(&ring[rt->sbc_w], &sbc[pos], first);
+        memcpy(ring, &sbc[pos + first], fl - first);
+        rt->sbc_w = (rt->sbc_w + fl) % kRingBytes;
+        rt->sbc_bytes += 2u + (size_t)fl;
+        rt->pcm_avail += (size_t)fp.blocks * fp.subbands;
+        pos += fl;
+    }
+    return pos;
+}
+
+/* bt_classic_write_pcm's way from 44.1 or 48 kHz down to a 32 kHz stream (pcm_mtx held): every input frame passes
+ * the low-pass, then the same linear steps and ring steering as below. */
+static size_t write_pcm_lowpass(BtcRuntime *rt, const int16_t *pcm, size_t frames, uint32_t input_sample_rate,
+                                uint32_t out_rate, int channels)
+{
+    uint32_t step_q16 = (uint32_t)(((uint64_t)input_sample_rate << 16) / (uint64_t)out_rate);
+    if (rt->pcm_primed) {
+        const int32_t off = ((int32_t)rt->pcm_avail - (int32_t)kPcmTargetFrames) / 64;
+        const int32_t lim = (int32_t)(step_q16 / 1000u);
+        step_q16 = (uint32_t)((int32_t)step_q16 + std::clamp(off, -lim, lim));
+    }
+    if (!rt->resamp_has_prev) {
+        btc_lowpass_reset(rt->lp_hist, &rt->lp_pos);
+        rt->lp_pending       = false;
+        rt->resamp_prev_l    = 0; /* the filter starts from silence too */
+        rt->resamp_prev_r    = 0;
+        rt->resamp_has_prev  = true;
+        rt->resamp_phase_q16 = 0u;
+    }
+    size_t in_idx = 0u;
+    while (in_idx < frames && rt->pcm_avail < kPcmRingFrames) {
+        if (!rt->lp_pending) {
+            rt->lp_l = (channels == 1) ? pcm[in_idx] : pcm[in_idx * 2u];
+            rt->lp_r = (channels == 1) ? pcm[in_idx] : pcm[in_idx * 2u + 1u];
+            btc_lowpass_step(rt->lp_hist, &rt->lp_pos, &rt->lp_l, &rt->lp_r);
+            rt->lp_pending = true;
+        }
+        while (rt->resamp_phase_q16 < 65536u && rt->pcm_avail < kPcmRingFrames) {
+            const int32_t frac = (int32_t)(rt->resamp_phase_q16 & 0xFFFFu);
+            rt->pcm_ring[rt->pcm_w * 2u] =
+                (int16_t)(rt->resamp_prev_l + (((int32_t)(rt->lp_l - rt->resamp_prev_l) * frac) >> 16));
+            rt->pcm_ring[rt->pcm_w * 2u + 1u] =
+                (int16_t)(rt->resamp_prev_r + (((int32_t)(rt->lp_r - rt->resamp_prev_r) * frac) >> 16));
+            rt->pcm_w = (rt->pcm_w + 1u) % kPcmRingFrames;
+            rt->pcm_avail++;
+            rt->resamp_phase_q16 += step_q16;
+        }
+        if (rt->resamp_phase_q16 < 65536u) {
+            break; /* the ring is full: this frame waits in lp_l/lp_r */
+        }
+        rt->resamp_prev_l = rt->lp_l;
+        rt->resamp_prev_r = rt->lp_r;
+        rt->resamp_phase_q16 -= 65536u;
+        rt->lp_pending = false;
+        in_idx++;
+    }
+    s_pcm_dropped.fetch_add((uint32_t)(frames - in_idx), std::memory_order_relaxed);
+    return in_idx;
+}
+
+extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32_t input_sample_rate, int channels,
+                                       int timeout_ms)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !pcm || frames == 0u || channels < 1 || !rt->pcm_ring) { /* local change */
+        return 0u;
+    }
+    uint32_t out_rate = rt->status.sample_rate ? rt->status.sample_rate : 44100u;
+    if (input_sample_rate == 0u) {
+        input_sample_rate = out_rate;
+    }
+
+    wait_for_room(rt, timeout_ms);
+
+    std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    rt->pcm_last_write_us = esp_timer_get_time();
+    if (rt->src_sbc) {
+        ring_clear(rt);
+        rt->src_sbc = false;
+    }
+    if (out_rate == 32000u && input_sample_rate > out_rate) {
+        return write_pcm_lowpass(rt, pcm, frames, input_sample_rate, out_rate, channels);
+    }
+    if (input_sample_rate == out_rate) {
+        size_t i = 0u;
+        for (; i < frames && rt->pcm_avail < kPcmRingFrames; i++) {
+            int16_t l = (channels == 1) ? pcm[i] : pcm[i * 2u];
+            int16_t r = (channels == 1) ? pcm[i] : pcm[i * 2u + 1u];
+            rt->pcm_ring[rt->pcm_w * 2u]     = l;
+            rt->pcm_ring[rt->pcm_w * 2u + 1u] = r;
+            rt->pcm_w = (rt->pcm_w + 1u) % kPcmRingFrames;
+            rt->pcm_avail++;
+        }
+        s_pcm_dropped.fetch_add((uint32_t)(frames - i), std::memory_order_relaxed);
+        return i;
+    }
+
+    /* Stateful Q16.16 fractional linear resampler (e.g. 48000 Hz -> 44100 Hz) */
+    /* The writer runs on the codec's clock and the reader on the system timer's. While the ring is being read
+     * it is steered to its target by reading the input up to 0.1 % faster or slower: far below what can be heard,
+     * far above what two clocks differ by. */
+    uint32_t step_q16 = (uint32_t)(((uint64_t)input_sample_rate << 16) / (uint64_t)out_rate);
+    if (rt->pcm_primed) {
+        const int32_t off = ((int32_t)rt->pcm_avail - (int32_t)kPcmTargetFrames) / 64;
+        const int32_t lim = (int32_t)(step_q16 / 1000u);
+        step_q16 = (uint32_t)((int32_t)step_q16 + std::clamp(off, -lim, lim));
+    }
+    size_t in_idx = 0u;
+
+    if (!rt->resamp_has_prev) {
+        rt->resamp_prev_l = (channels == 1) ? pcm[0] : pcm[0];
+        rt->resamp_prev_r = (channels == 1) ? pcm[0] : pcm[1];
+        rt->resamp_has_prev = true;
+        rt->resamp_phase_q16 = 0u;
+    }
+
+    while (in_idx < frames && rt->pcm_avail < kPcmRingFrames) {
+        int16_t cur_l = (channels == 1) ? pcm[in_idx] : pcm[in_idx * 2u];
+        int16_t cur_r = (channels == 1) ? pcm[in_idx] : pcm[in_idx * 2u + 1u];
+
+        while (rt->resamp_phase_q16 < 65536u && rt->pcm_avail < kPcmRingFrames) {
+            int32_t frac = (int32_t)(rt->resamp_phase_q16 & 0xFFFFu);
+            int32_t out_l = rt->resamp_prev_l + (((int32_t)(cur_l - rt->resamp_prev_l) * frac) >> 16);
+            int32_t out_r = rt->resamp_prev_r + (((int32_t)(cur_r - rt->resamp_prev_r) * frac) >> 16);
+            rt->pcm_ring[rt->pcm_w * 2u]     = (int16_t)out_l;
+            rt->pcm_ring[rt->pcm_w * 2u + 1u] = (int16_t)out_r;
+            rt->pcm_w = (rt->pcm_w + 1u) % kPcmRingFrames;
+            rt->pcm_avail++;
+            rt->resamp_phase_q16 += step_q16;
+        }
+
+        while (rt->resamp_phase_q16 >= 65536u && in_idx < frames) {
+            rt->resamp_prev_l = (channels == 1) ? pcm[in_idx] : pcm[in_idx * 2u];
+            rt->resamp_prev_r = (channels == 1) ? pcm[in_idx] : pcm[in_idx * 2u + 1u];
+            rt->resamp_phase_q16 -= 65536u;
+            in_idx++;
+        }
+    }
+    s_pcm_dropped.fetch_add((uint32_t)(frames - in_idx), std::memory_order_relaxed);
+    return in_idx;
+}
+
+extern "C" esp_err_t bt_classic_set_volume(uint8_t volume)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    rt->volume.store(volume, std::memory_order_release);
+    /* 40 dB over the range, silence at 0. */
+    const float pct = (float)volume * 100.0f / 255.0f;
+    const float gain = volume == 0u ? 0.0f : std::pow(10.0f, (pct - 100.0f) * 0.4f / 20.0f);
+    s_soft_gain_q15.store((uint16_t)std::lround(gain * 32767.0f), std::memory_order_relaxed);
+    if (rt->acl_up && rt->status.avrcp_connected) {
+        rt->upper_req.fetch_or(kReqVolume, std::memory_order_acq_rel);
+        xSemaphoreGive(rt->rx_sem);
+    }
+    return ESP_OK;
+}
+
+extern "C" uint8_t bt_classic_get_volume(void)
+{
+    return g_rt ? g_rt->volume.load(std::memory_order_acquire) : 200u;
+}
+
+extern "C" void bt_classic_get_status(bt_classic_status_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return;
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    *out = rt->status;
+    if (rt->bonds.count > 0u) {
+        std::snprintf(out->bond_name, sizeof(out->bond_name), "%s", rt->bonds.items[0].name);
+    }
+}
+
+extern "C" bt_classic_media_cmd_t bt_classic_take_media_command(void)
+{
+    if (!g_rt) {
+        return BTC_MEDIA_CMD_NONE;
+    }
+    return (bt_classic_media_cmd_t)g_rt->media_cmd.exchange((int)BTC_MEDIA_CMD_NONE, std::memory_order_acq_rel);
+}
+
+extern "C" size_t bt_classic_lmp_trace_text(char *out, size_t size)
+{
+    BtcRuntime *rt = g_rt;
+    if (!out || size == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (!rt || !rt->initialized) {
+        return 0u;
+    }
+    /* Read while the event task may be writing: a record can come out half new. Good enough for a diagnosis, and
+     * a lock here would be held across the peer's messages. */
+    btc_lmp_rec_t *rec = rt->lmp_trace_copy;
+    const uint8_t  n   = btc_lmp_trace_read(&rt->lmp, rec, BTC_LMP_TRACE);
+    size_t at = 0u;
+    for (uint8_t i = 0; i < n && at + 20u < size; i++) {
+        at += (size_t)std::snprintf(out + at, size - at, "%c%u:%02x%02x%02x%02x%02x/%u ", rec[i].dir ? 'R' : 'S',
+                                    (unsigned)rec[i].tick, rec[i].d[0], rec[i].d[1], rec[i].d[2], rec[i].d[3],
+                                    rec[i].d[4], (unsigned)rec[i].len);
+    }
+    return at;
+}
+
+extern "C" size_t bt_classic_l2cap_trace_text(char *out, size_t size)
+{
+    BtcRuntime *rt = g_rt;
+    if (!out || size == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (!rt || !rt->initialized) {
+        return 0u;
+    }
+    /* Read while the event task may be writing, as in bt_classic_lmp_trace_text. */
+    btc_upper_rec_t *rec = rt->l2cap_trace_copy;
+    const uint8_t    n   = btc_upper_trace_read(&rt->upper, rec, BTC_UPPER_TRACE);
+    size_t at = 0u;
+    for (uint8_t i = 0; i < n && at + 72u < size; i++) { /* an item is 65 characters at most */
+        const btc_upper_rec_t &r = rec[i];
+        at += (size_t)std::snprintf(out + at, size - at, "%c%u:%04x:", r.dir == 0u ? 'S' : (r.dir == 1u ? 'R' : 'X'),
+                                    (unsigned)r.tick, (unsigned)r.cid);
+        const size_t shown = r.len < sizeof(r.d) ? r.len : sizeof(r.d);
+        for (size_t b = 0; b < shown; b++) {
+            at += (size_t)std::snprintf(out + at, size - at, "%02x", r.d[b]);
+        }
+        at += (size_t)std::snprintf(out + at, size - at, "/%u ", (unsigned)r.len);
+    }
+    return at;
+}
+
+extern "C" void bt_classic_get_diag(bt_classic_diag_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized) {
+        return;
+    }
+    portENTER_CRITICAL(&rt->diag_spin);
+    *out = rt->c6;
+    portEXIT_CRITICAL(&rt->diag_spin);
+    out->media_sent    = rt->status.tx_frames;
+    out->media_lost    = s_media_lost.load(std::memory_order_relaxed);
+    out->media_waiting = s_media_waiting.load(std::memory_order_relaxed);
+    out->media_most    = s_media_most.exchange(0u, std::memory_order_relaxed);
+    out->link_busy_pct = s_busy_pct.load(std::memory_order_relaxed);
+    out->bitpool       = rt->status.sbc_bitpool;
+    out->rate_windows  = s_rate_windows.load(std::memory_order_relaxed);
+    out->bitpool_up    = s_bitpool_up.load(std::memory_order_relaxed);
+    out->bitpool_down  = s_bitpool_down.load(std::memory_order_relaxed);
+    out->l2cap_rx      = s_l2cap_rx.load(std::memory_order_relaxed);
+    out->pcm_underruns = s_pcm_underruns.load(std::memory_order_relaxed);
+    out->pcm_dropped_frames = s_pcm_dropped.load(std::memory_order_relaxed);
+    out->peer_sets_volume   = btc_upper_peer_sets_volume(&rt->upper);
+    out->rate_up_pct        = s_rate_up_pct.load(std::memory_order_relaxed);
+    out->rate_down_pct      = s_rate_down_pct.load(std::memory_order_relaxed);
+    out->hop_channels       = s_hop_channels.load(std::memory_order_relaxed);
+    out->hop_changes        = s_hop_changes.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+    out->pcm_fill_frames = (uint16_t)rt->pcm_avail;
+}
+
+extern "C" void bt_classic_set_prefer_32k(bool on)
+{
+    s_prefer_32k.store(on, std::memory_order_relaxed);
+}
+
+extern "C" void bt_classic_set_link_limits(uint8_t up_pct, uint8_t down_pct)
+{
+    btc_rate_t r = {};
+    btc_rate_set_limits(&r, up_pct, down_pct); /* brings them into range */
+    s_rate_up_pct.store(r.up_pct, std::memory_order_relaxed);
+    s_rate_down_pct.store(r.down_pct, std::memory_order_relaxed);
+}
+
+/* ---- Local change: the A2DP sink role (btc_host_sink.h) ---- */
+extern "C" esp_err_t btc_host_sink_setup(const btc_host_sink_cfg_t *cfg)
+{
+#if BTC_SINK
+    if (!cfg) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (g_rt && g_rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_sink      = *cfg;
+    s_sink_role = true;
+    s_sink_delay.store(cfg->delay_100us, std::memory_order_release);
+    return ESP_OK;
+#else
+    (void)cfg;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+extern "C" bool btc_host_is_sink(void)
+{
+    return is_sink();
+}
+
+static esp_err_t sink_request(uint8_t req)
+{
+    BtcRuntime *rt = g_rt;
+    if (!is_sink() || !rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    rt->upper_req.fetch_or(req, std::memory_order_acq_rel);
+    xSemaphoreGive(rt->rx_sem);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t btc_host_sink_key(bt_classic_media_cmd_t key)
+{
+    if (key <= BTC_MEDIA_CMD_NONE || key > BTC_MEDIA_CMD_VOL_DOWN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!is_sink() || !g_rt || !g_rt->status.avrcp_connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t cur = s_sink_keys.load(std::memory_order_relaxed), next = 0u;
+    do {
+        unsigned n = 0u;
+        while (n < 4u && ((cur >> (8u * n)) & 0xFFu) != 0u) {
+            n++;
+        }
+        if (n == 4u) {
+            return ESP_ERR_NO_MEM; /* four keys wait already */
+        }
+        next = cur | ((uint32_t)key << (8u * n));
+    } while (!s_sink_keys.compare_exchange_weak(cur, next, std::memory_order_acq_rel));
+    return sink_request(kReqSinkKey);
+}
+
+extern "C" esp_err_t btc_host_sink_get_track(void)
+{
+    if (!is_sink() || !g_rt || !g_rt->status.avrcp_connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return sink_request(kReqSinkTrack);
+}
+
+extern "C" esp_err_t btc_host_sink_set_delay(uint16_t delay_100us)
+{
+    const bool changed = s_sink_delay.exchange(delay_100us, std::memory_order_acq_rel) != delay_100us;
+    if (is_sink() && g_rt && xTaskGetCurrentTaskHandle() == g_rt->evt_task) {
+        /* From on_stream: the upper layer reports this value right after it, once it has the configuration, so it
+         * is not asked to report it a second time. */
+        g_rt->upper.sink_delay = delay_100us;
+        return ESP_OK;
+    }
+    return changed ? sink_request(kReqSinkDelay) : ESP_OK;
+}
+
+/* ---- Local change: the voice role (btc_host_voice.h) ---- */
+extern "C" esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint8_t records)
+{
+    if (!ops) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if ((g_rt && g_rt->initialized) || is_sink()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_voice      = *ops;
+    s_voice_recs = records;
+    s_voice_role = true;
+    return ESP_OK;
+}
+
+extern "C" bool btc_host_is_voice(void)
+{
+    return is_voice();
+}
+
+extern "C" void btc_host_voice_wake(void)
+{
+    if (is_voice() && g_rt && g_rt->initialized) {
+        xSemaphoreGive(g_rt->rx_sem);
+    }
+}
+
+static bool voice_evt_task(void)
+{
+    return is_voice() && g_rt && g_rt->initialized && xTaskGetCurrentTaskHandle() == g_rt->evt_task;
+}
+
+extern "C" bool btc_host_voice_sdp_query(uint16_t uuid)
+{
+    return voice_evt_task() && g_rt->acl_up && btc_upper_sdp_query(&g_rt->upper, uuid);
+}
+
+extern "C" bool btc_host_voice_rfcomm_open(void)
+{
+    return voice_evt_task() && g_rt->acl_up && btc_upper_rfcomm_open(&g_rt->upper);
+}
+
+extern "C" bool btc_host_voice_rfcomm_send(const uint8_t *p, uint16_t len)
+{
+    return voice_evt_task() && g_rt->acl_up && btc_upper_rfcomm_send(&g_rt->upper, p, len);
+}
+
+extern "C" void btc_host_voice_rfcomm_close(void)
+{
+    if (voice_evt_task()) {
+        btc_upper_rfcomm_close(&g_rt->upper);
+    }
+}
+
+extern "C" bool btc_host_voice_sync_open(bool esco, uint8_t air_mode)
+{
+    return voice_evt_task() && g_rt->acl_up && btc_lmp_sync_open(&g_rt->lmp, esco, air_mode);
+}
+
+extern "C" bool btc_host_voice_sync_open2(uint8_t types, uint8_t air_mode)
+{
+    return voice_evt_task() && g_rt->acl_up && btc_lmp_sync_open2(&g_rt->lmp, types, air_mode);
+}
+
+extern "C" bool btc_host_voice_peer_esco(void)
+{
+    return !g_rt || !g_rt->lmp.peer_feat_rcvd || g_rt->lmp.peer_feat_esco;
+}
+
+extern "C" void btc_host_voice_set_test(const btc_voice_test_t *t)
+{
+    btc_voice_test_t v = t ? *t : btc_voice_test_t{};
+    if (v.echo_bytes > 120u) {
+        v.echo_bytes = 120u;
+    }
+    portENTER_CRITICAL(&s_vtest_spin); /* the event task reads it whole (vtest_get) */
+    s_vtest = v;
+    portEXIT_CRITICAL(&s_vtest_spin);
+    s_vtest_new.store(true, std::memory_order_release);
+    btc_host_voice_wake();
+}
+
+extern "C" void btc_host_voice_test_counts(btc_voice_test_counts_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!g_rt || !g_rt->initialized) {
+        return;
+    }
+    out->echo_tx    = g_rt->upper.echo_tx;
+    out->echo_rx    = g_rt->upper.echo_rx;
+    out->echo_bytes = g_rt->upper.echo_rx_bytes;
+    out->hop_maps   = s_vtest_maps;
+    out->lmp_sco_fallbacks = g_rt->lmp.sync_fallbacks;
+    out->lmp_add_fails     = g_rt->lmp.sync_add_fails;
+}
+
+extern "C" bool btc_host_voice_sync_close(uint8_t reason)
+{
+    return voice_evt_task() && btc_lmp_sync_close(&g_rt->lmp, reason);
+}
+
+extern "C" bool btc_host_voice_link_up(void)
+{
+    return g_rt && g_rt->acl_up;
+}
+
+extern "C" void btc_host_voice_local_addr(uint8_t out[6])
+{
+    if (!g_rt || !g_rt->initialized) {
+        memset(out, 0, 6u);
+        return;
+    }
+    std::lock_guard<std::mutex> sl(g_rt->state_mtx);
+    memcpy(out, g_rt->local_bdaddr, 6u);
+}
+
+extern "C" void btc_host_voice_sco_diag(br_sco_diag_t *out)
+{
+    if (!out) {
+        return;
+    }
+    if (!g_rt || !g_rt->initialized) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    portENTER_CRITICAL(&g_rt->rx_spin);
+    *out = s_sco_diag;
+    portEXIT_CRITICAL(&g_rt->rx_spin);
+}
+
+extern "C" bool btc_host_voice_sco_send(const uint8_t *p, uint8_t len)
+{
+    if (!is_voice() || !g_rt || !g_rt->acl_up || !p || len == 0u || len > 60u) {
+        return false;
+    }
+    uint8_t h4[4 + 60];
+    h4[0] = BR_H4_SCO;
+    h4[1] = (uint8_t)(BR_SCO_HANDLE & 0xFFu);
+    h4[2] = (uint8_t)(BR_SCO_HANDLE >> 8);
+    h4[3] = len;
+    memcpy(&h4[4], p, len);
+    return esp_hosted_cyberdeck_hci_tx(h4, (uint16_t)(4u + len)) == 0;
+}
+
+#endif /* ESP_PLATFORM */

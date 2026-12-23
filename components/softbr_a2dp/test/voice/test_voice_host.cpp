@@ -1,0 +1,344 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * Voice over the Classic host: two hosts of ours (btc_upper_t with voice records, voice_link_t) joined by an
+ * in-memory L2CAP link. SDP finds the peer's record and RFCOMM channel, RFCOMM opens, HFP or HSP comes up; both
+ * sides, either side starting, both at once, a small SDP MTU (continuation), an AG with HSP only, and the link
+ * going away.
+ */
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "btc_l2cap_avdtp.h"
+#include "voice_link.h"
+
+static int g_fail;
+#define CHECK(c, ...)                                                                                                  \
+    do {                                                                                                               \
+        if (!(c)) {                                                                                                    \
+            std::printf("FAIL [%s:%d] ", __FILE__, __LINE__);                                                          \
+            std::printf(__VA_ARGS__);                                                                                  \
+            std::printf("\n");                                                                                         \
+            g_fail++;                                                                                                  \
+        }                                                                                                              \
+    } while (0)
+
+using Bytes = std::vector<uint8_t>;
+
+struct VHost {
+    btc_upper_t  up{};
+    voice_link_t v{};
+    VHost       *peer = nullptr;
+    int          connected = 0, failed = 0, audio_up = 0, audio_down = 0;
+    uint8_t      audio_codec = 0;
+    int          sdp_answers = 0;
+    std::vector<int> events;
+};
+
+struct Wire {
+    std::deque<std::pair<VHost *, Bytes>> q;
+    uint16_t sdp_mtu = 0; /* > 0: the SDP channels' MTU is set to this once open */
+    bool     cut = false; /* the link is gone: frames are dropped */
+    int      frames = 0;
+};
+static Wire g_wire;
+
+static void pump(int limit = 100000)
+{
+    int guard = 0;
+    while (!g_wire.q.empty() && guard++ < limit) {
+        auto item = std::move(g_wire.q.front());
+        g_wire.q.pop_front();
+        if (g_wire.cut) {
+            continue;
+        }
+        g_wire.frames++;
+        btc_upper_on_l2cap_pdu(&item.first->up, item.second.data(), (uint16_t)item.second.size());
+        if (g_wire.sdp_mtu) {
+            for (VHost *h : { item.first, item.first->peer }) {
+                for (auto &c : h->up.chans) {
+                    if ((c.role == BTC_CHAN_ROLE_SDP_CLIENT || c.role == BTC_CHAN_ROLE_SDP_SERVER) &&
+                        c.state == BTC_CHAN_OPEN) {
+                        c.remote_mtu = g_wire.sdp_mtu;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void ticks(VHost &a, VHost &b, int n)
+{
+    for (int i = 0; i < n; i++) {
+        btc_upper_on_tick(&a.up);
+        btc_upper_on_tick(&b.up);
+        voice_link_tick(&a.v);
+        voice_link_tick(&b.v);
+        pump();
+    }
+}
+
+static btc_upper_ops_t upper_ops(VHost *h)
+{
+    btc_upper_ops_t o = {};
+    o.ctx            = h;
+    o.send_l2cap_pdu = [](void *c, const uint8_t *p, uint16_t n) {
+        VHost *x = static_cast<VHost *>(c);
+        g_wire.q.emplace_back(x->peer, Bytes(p, p + n));
+        return true;
+    };
+    o.on_rfcomm_chan = [](void *c, bool open, bool ours, uint16_t mtu) {
+        voice_link_on_l2cap(&static_cast<VHost *>(c)->v, open, ours, mtu);
+    };
+    o.on_rfcomm_pdu = [](void *c, const uint8_t *p, uint16_t n) { voice_link_on_pdu(&static_cast<VHost *>(c)->v, p, n); };
+    o.on_sdp_result = [](void *c, uint16_t uuid, const uint8_t *l, uint16_t n) {
+        VHost *x = static_cast<VHost *>(c);
+        x->sdp_answers++;
+        voice_link_on_sdp(&x->v, uuid, l, n);
+    };
+    return o;
+}
+
+static voice_link_ops_t link_ops(VHost *h)
+{
+    voice_link_ops_t o = {};
+    o.ctx       = h;
+    o.sdp_query = [](void *c, uint16_t uuid) { return btc_upper_sdp_query(&static_cast<VHost *>(c)->up, uuid); };
+    o.l2cap_open = [](void *c) { return btc_upper_rfcomm_open(&static_cast<VHost *>(c)->up); };
+    o.l2cap_send = [](void *c, const uint8_t *p, uint16_t n) {
+        return btc_upper_rfcomm_send(&static_cast<VHost *>(c)->up, p, n);
+    };
+    o.l2cap_close = [](void *c) { btc_upper_rfcomm_close(&static_cast<VHost *>(c)->up); };
+    o.audio       = [](void *c, bool up, uint8_t codec) {
+        VHost *x = static_cast<VHost *>(c);
+        if (up) {
+            x->audio_up++;
+            x->audio_codec = codec;
+        } else {
+            x->audio_down++;
+        }
+    };
+    o.event = [](void *c, hfp_event_t e, int value, const char *) {
+        VHost *x = static_cast<VHost *>(c);
+        x->events.push_back((int)e);
+        if (e == HFP_EV_CONNECTED) {
+            (value < 0 ? x->failed : x->connected)++;
+        }
+    };
+    return o;
+}
+
+static uint8_t records_of(voice_side_t side, bool hsp_only)
+{
+    if (side == VOICE_SIDE_AG) {
+        return hsp_only ? BTC_VOICE_REC_HSP_AG : (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG);
+    }
+    return hsp_only ? BTC_VOICE_REC_HSP_HS : (BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS);
+}
+
+static void setup(VHost &a, voice_side_t sa, bool hsp_a, VHost &b, voice_side_t sb, bool hsp_b)
+{
+    g_wire = Wire{};
+    for (auto [h, side, hsp, peer] : { std::make_tuple(&a, sa, hsp_a, &b), std::make_tuple(&b, sb, hsp_b, &a) }) {
+        *h      = VHost{};
+        h->peer = peer;
+        h->up.ops = upper_ops(h);
+        btc_upper_reset(&h->up);
+        btc_upper_set_voice(&h->up, records_of(side, hsp));
+        btc_upper_reset(&h->up); /* the setting is kept */
+        const voice_link_ops_t lo = link_ops(h);
+        voice_link_init(&h->v, side, &lo);
+        voice_link_set_hsp_only(&h->v, hsp);
+    }
+}
+
+static int count_open(const VHost *h);
+
+/* Our records as a peer's SDP client sees them. */
+static void test_records()
+{
+    VHost ag, hf;
+    setup(ag, VOICE_SIDE_AG, false, hf, VOICE_SIDE_HF, false);
+    struct Q {
+        VHost   *asker;
+        uint16_t uuid;
+        uint8_t  ch;
+        uint16_t ver, feat;
+    } qs[] = {
+        { &hf, VOICE_UUID_HFP_AG, VOICE_CH_HFP_AG, 0x0108, 0x0020 },
+        { &hf, VOICE_UUID_HSP_AG, VOICE_CH_HSP_AG, 0x0102, 0 },
+        { &ag, VOICE_UUID_HFP_HF, VOICE_CH_HFP_HF, 0x0108, 0x0034 },
+        { &ag, VOICE_UUID_HSP_HS, VOICE_CH_HSP_HS, 0x0102, 0 },
+    };
+    for (uint16_t mtu : { (uint16_t)0, (uint16_t)48 }) {
+        g_wire.sdp_mtu = mtu;
+        for (const Q &q : qs) {
+            static uint8_t got[BTC_SDP_ANSWER_MAX];
+            static uint16_t got_n;
+            static bool got_any;
+            got_any = false;
+            q.asker->up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
+                got_any = l != nullptr;
+                got_n   = n;
+                if (l) {
+                    std::memcpy(got, l, n);
+                }
+            };
+            const int before = g_wire.frames;
+            CHECK(btc_upper_sdp_query(&q.asker->up, q.uuid), "query %04X", q.uuid);
+            pump();
+            uint8_t ch = 0;
+            uint16_t ver = 0, feat = 0;
+            CHECK(got_any && voice_sdp_find(got, got_n, q.uuid, &ch, &ver, &feat), "record %04X found", q.uuid);
+            CHECK(ch == q.ch && ver == q.ver && feat == q.feat, "%04X: channel %u version %04X features %04X", q.uuid,
+                  ch, ver, feat);
+            if (mtu) {
+                CHECK(g_wire.frames - before > 10, "%04X: in parts (%d frames)", q.uuid, g_wire.frames - before);
+            }
+            CHECK(count_open(q.asker) == 0, "SDP channel closed");
+        }
+    }
+    /* a question for a class the side does not serve: an empty answer, nothing found */
+    static bool empty;
+    hf.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
+        empty = l != nullptr && !voice_sdp_find(l, n, VOICE_UUID_HFP_HF, nullptr, nullptr, nullptr);
+    };
+    g_wire.sdp_mtu = 0;
+    CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_HF), "query");
+    pump();
+    CHECK(empty, "no HF record at the AG");
+    std::printf("SDP: the AG's HFP (channel 1, 1.8, wide band) and HSP (2, 1.2) records, the HF's (3, features 0x34) "
+                "and HSP headset's (4), whole and in 48-byte MTU parts\n");
+}
+
+static int count_open(const VHost *h)
+{
+    int n = 0;
+    for (const auto &c : h->up.chans) {
+        n += (c.state != BTC_CHAN_CLOSED && (c.role == BTC_CHAN_ROLE_SDP_CLIENT || c.role == BTC_CHAN_ROLE_SDP_SERVER))
+                 ? 1
+                 : 0;
+    }
+    return n;
+}
+
+/* One side connects; the profile comes up; the HF asks for audio; the link ends. */
+static void test_connect(voice_side_t starter, bool ag_hsp_only, bool hf_hsp_only, bool both)
+{
+    VHost ag, hf;
+    setup(ag, VOICE_SIDE_AG, ag_hsp_only, hf, VOICE_SIDE_HF, hf_hsp_only);
+    VHost &s = starter == VOICE_SIDE_AG ? ag : hf;
+    CHECK(voice_link_connect(&s.v), "connect");
+    if (both) {
+        CHECK(voice_link_connect(&(starter == VOICE_SIDE_AG ? hf : ag).v), "connect other");
+    }
+    pump();
+    ticks(ag, hf, 10);
+    const bool hsp = ag_hsp_only || hf_hsp_only;
+    CHECK(ag.connected == 1 && hf.connected == 1, "connected AG %d HF %d (failed %d %d)", ag.connected, hf.connected,
+          ag.failed, hf.failed);
+    CHECK(voice_link_slc(&ag.v) && voice_link_slc(&hf.v), "SLC");
+    const uint8_t want_ag = hsp ? HFP_ROLE_HSP_AG : HFP_ROLE_AG, want_hf = hsp ? HFP_ROLE_HSP_HS : HFP_ROLE_HF;
+    CHECK(ag.v.hfp.role == want_ag && hf.v.hfp.role == want_hf, "profiles %u %u", ag.v.hfp.role, hf.v.hfp.role);
+    int rf = 0;
+    for (const auto &c : ag.up.chans) {
+        rf += (c.role == BTC_CHAN_ROLE_RFCOMM && c.state == BTC_CHAN_OPEN) ? 1 : 0;
+    }
+    CHECK(rf == 1, "one RFCOMM L2CAP channel (%d)", rf);
+    /* audio: the HF asks */
+    CHECK(hfp_audio_connect(&hf.v.hfp), "audio request");
+    pump();
+    CHECK(ag.audio_up == 1 && ag.audio_codec == (hsp ? HFP_CODEC_CVSD : HFP_CODEC_MSBC), "AG sets up audio %d codec %u",
+          ag.audio_up, ag.audio_codec);
+    voice_link_audio_state(&ag.v, true);
+    voice_link_audio_state(&hf.v, true);
+    if (hsp) {
+        /* HSP has no call apart from the audio connection: released first */
+        CHECK(hfp_audio_disconnect(&ag.v.hfp) && ag.audio_down == 1, "HSP audio released");
+        voice_link_audio_state(&ag.v, false);
+        voice_link_audio_state(&hf.v, false);
+    }
+    /* a call at the AG, answered at the HF */
+    CHECK(hfp_ag_incoming(&ag.v.hfp, "1"), "incoming");
+    pump();
+    CHECK(hfp_hf_answer(&hf.v.hfp), "answer");
+    pump();
+    CHECK(ag.v.hfp.call == HFP_CALL_ACTIVE, "call active");
+    /* the starter ends it: DLC, session, L2CAP */
+    voice_link_disconnect(&s.v);
+    pump();
+    ticks(ag, hf, 12);
+    CHECK(ag.failed == 1 && hf.failed == 1, "ended on both sides %d %d", ag.failed, hf.failed);
+    int left = 0;
+    for (const VHost *h : { &ag, &hf }) {
+        for (const auto &c : h->up.chans) {
+            left += c.state != BTC_CHAN_CLOSED ? 1 : 0;
+        }
+    }
+    CHECK(left == 0, "every channel closed (%d left)", left);
+    /* again, then the ACL link goes away under it */
+    CHECK(voice_link_connect(&s.v), "connect again");
+    pump();
+    ticks(ag, hf, 4);
+    CHECK(voice_link_slc(&ag.v) && voice_link_slc(&hf.v), "SLC again");
+    g_wire.cut = true;
+    for (VHost *h : { &ag, &hf }) {
+        btc_upper_reset(&h->up);
+        voice_link_down(&h->v);
+    }
+    CHECK(ag.failed == 2 && hf.failed == 2 && !voice_link_slc(&ag.v), "link lost: %d %d", ag.failed, hf.failed);
+    std::printf("voice link: %s starts%s, %s%s: SDP, RFCOMM, %s, audio (%s), a call, closed by the starter, the link "
+                "lost\n",
+                starter == VOICE_SIDE_AG ? "the AG" : "the HF", both ? " (and the other at once)" : "",
+                ag_hsp_only ? "AG with HSP only" : "AG with HFP", hf_hsp_only ? ", HS with HSP only" : "",
+                hsp ? "HSP" : "HFP SLC", hsp ? "CVSD" : "mSBC");
+}
+
+/* An SDP answer from another stack's AG: 128-bit UUIDs, the RFCOMM channel after other protocols, two records. */
+static void test_sdp_foreign()
+{
+    /* a record of another class (Serial Port) on channel 9, then the HFP AG with a 128-bit class UUID, a 32-bit
+     * RFCOMM UUID and channel 13 */
+    const uint8_t lists[] = {
+        0x35, 0x5C, 0x35, 0x19, 0x09, 0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x01, 0x09, 0x00, 0x04, 0x35, 0x0C, 0x35,
+        0x03, 0x19, 0x01, 0x00, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, 0x09, 0x35, 0x3F, 0x09, 0x00, 0x01, 0x35, 0x14,
+        0x1C, 0x00, 0x00, 0x11, 0x1F, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB, 0x19,
+        0x12, 0x03, 0x09, 0x00, 0x04, 0x35, 0x0E, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35, 0x07, 0x1A, 0x00, 0x00, 0x00,
+        0x03, 0x08, 0x0D, 0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x1E, 0x09, 0x01, 0x07, 0x09, 0x03,
+        0x11, 0x09, 0x00, 0x2F,
+    };
+    static_assert(sizeof(lists) == 94, "lengths");
+    uint8_t ch = 0;
+    uint16_t ver = 0, feat = 0;
+    CHECK(voice_sdp_find(lists, sizeof(lists), VOICE_UUID_HFP_AG, &ch, &ver, &feat), "found");
+    CHECK(ch == 13 && ver == 0x0107 && feat == 0x002F, "channel %u version %04X features %04X", ch, ver, feat);
+    CHECK(!voice_sdp_find(lists, sizeof(lists), VOICE_UUID_HSP_AG, &ch, nullptr, nullptr), "no HSP AG");
+    /* cut short anywhere: no read beyond the end, nothing found or the first record */
+    for (uint16_t n = 0; n < sizeof(lists); n++) {
+        (void)voice_sdp_find(lists, n, VOICE_UUID_HFP_AG, &ch, &ver, &feat);
+    }
+    std::printf("SDP answer of another stack: 128-bit and 32-bit UUIDs, the second record, channel 13; cut short "
+                "safely\n");
+}
+
+int main()
+{
+    test_records();
+    test_sdp_foreign();
+    test_connect(VOICE_SIDE_HF, false, false, false);
+    test_connect(VOICE_SIDE_AG, false, false, false);
+    test_connect(VOICE_SIDE_HF, true, false, false);
+    test_connect(VOICE_SIDE_AG, false, true, false);
+    test_connect(VOICE_SIDE_HF, false, false, true);
+    if (g_fail) {
+        std::printf("%d FAILED\n", g_fail);
+        return 1;
+    }
+    std::printf("voice host: all passed\n");
+    return 0;
+}

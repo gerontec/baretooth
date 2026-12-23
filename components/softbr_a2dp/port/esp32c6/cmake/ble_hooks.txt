@@ -1,0 +1,5 @@
+# Adapted from esp32-p4-c6-le-audio v0.2.1 c6_firmware/cmake (MIT, see third_party/softbr/LICENSE).
+# Soft-BR hook in the copy of libble_app.a (ESP-IDF 5.5.5, esp32c6): <object in the archive> <symbol>.
+# The patch_ble_lib.cmake step weakens the symbol and adds an alias orig_<symbol>.
+# Definition: third_party/softbr/c6/main/br_c6_radio.c.
+ble_lll_sched.c.o r_ble_lll_sched_pop_executed_sch

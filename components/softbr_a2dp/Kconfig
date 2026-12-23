@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
+menu "Soft-BR A2DP"
+
+    config SOFTBR_A2DP_SINK
+        bool "A2DP sink (softbr_a2dp_sink.h)"
+        default y
+        help
+            Lets the board be a speaker: a phone, a computer or another board streams to it. Turn it off in a
+            source-only application to leave out the sink's side of the Classic host (about 5 KB of flash). The
+            rest of the sink only takes flash and RAM in an application that calls softbr_a2dp_sink_init.
+
+    config SOFTBR_VOICE
+        bool "Voice: HFP and HSP, SCO and eSCO (softbr_voice.h)"
+        default y
+        help
+            Lets the board be a hands-free unit or headset, or an audio gateway, with CVSD and mSBC voice. Turn it
+            off to leave its sources out of the build; it only takes flash and RAM in an application that calls
+            softbr_voice_init.
+
+    config ESP_DEFAULT_TASK_PRIO
+        int "Priority of Soft-BR's host TX task (br_host)"
+        range 1 24
+        default 22
+        depends on IDF_TARGET_ESP32C6
+        help
+            Upstream br_c6_core.c starts its "br_host" task (engine events to the host) at this priority; on the
+            C6 coprocessor esp_hosted's Kconfig sets it to 22.
+
+    config SOFTBR_RW_POOL_PAIRS
+        int "ESP32-C3/S3: TX/RX pairs the radio holds at once"
+        range 1 3
+        default 2
+        depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+        help
+            More pairs in flight let paging run near full rate (simulator: 2-3 pairs page N=1 headsets that one pair
+            never reaches). 2 pairs streamed on hardware on both chips (a C3 and an S3 board,
+            2026-12-09). On the C3 (2026-12-05) 3 pairs asserted sch_prog.c 560/563 as soon as paging started: an
+            item that started late missed its end abort and blocked the controller's schedule ring. The end timer
+            now aborts again while an item is still on air (docs/c3-baseband-re.md), but 3 pairs have not run on
+            hardware since. The fourth pair's TX slot is the peripheral role's answer item, so 3 is the most.
+
+    config SOFTBR_RW_PROG_TRACE
+        bool "ESP32-C3/S3: trace the radio schedule and dump it at the first controller assert"
+        default n
+        depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+        help
+            Records the last 64 schedule events (pushes, frame callbacks, aborts, reaps, arbiter inserts and
+            cancels) with the controller's ring state, and prints them, the ring and every exchange-table status
+            when the controller first asserts. For debugging the radio pool; costs a little time in every radio
+            interrupt.
+
+endmenu

@@ -1,0 +1,176 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * softbr_voice: Bluetooth Classic voice on chips whose radio is BLE-only (ESP32-C6, ESP32-C3, ESP32-S3): the
+ * Hands-Free Profile 1.8 and the Headset Profile 1.2, as the Audio Gateway (a phone's part) or as the Hands-Free unit
+ * or Headset (a headset's part), with SCO (HV3) or eSCO (EV3) links and the CVSD and mSBC (wide band) codecs.
+ * Typical use, a headset:
+ *   softbr_voice_config_t cfg = SOFTBR_VOICE_CONFIG_DEFAULT();
+ *   cfg.side = SOFTBR_VOICE_HF;
+ *   softbr_voice_set_mic_cb(fill_from_microphone, NULL);   (8 or 16 kHz mono, called for every packet)
+ *   softbr_voice_set_speaker_cb(play, NULL);
+ *   ESP_ERROR_CHECK(softbr_voice_init(&cfg));
+ *   softbr_voice_set_scan(true, true);        (or softbr_voice_connect_addr / softbr_voice_connect_last)
+ * then softbr_voice_answer, softbr_voice_hangup, softbr_voice_audio and the events. One link at a time. The library
+ * is an A2DP source, an A2DP sink or a voice device for a boot (softbr_a2dp.h, softbr_a2dp_sink.h). docs/voice.md.
+ *
+ * Voice on the ESP32-C3 and S3 needs them to be the central: they page (connect). When a phone or gateway connects to
+ * them instead, the link comes up but no voice is sent (docs/peripheral-role.md). A C6 does both. As the central a C3
+ * or S3 gives the ACL a voice instance now and then (a lost packet each, docs/hardware-hacks.md 88).
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    SOFTBR_VOICE_AG = 0, /* Audio Gateway: serves HFP AG and HSP AG, asks for the audio connection */
+    SOFTBR_VOICE_HF,     /* Hands-Free unit and Headset: serves HFP HF and HSP HS */
+} softbr_voice_side_t;
+
+/* Where the received audio goes (bits): the callback (softbr_voice_set_speaker_cb), the USB port (blocks that
+ * tools/sink_capture.py records, as the A2DP sink's), I2S (mono, 16-bit, at the codec's rate). */
+#define SOFTBR_VOICE_OUT_CB  0x01u
+#define SOFTBR_VOICE_OUT_USB 0x02u
+#define SOFTBR_VOICE_OUT_I2S 0x04u
+
+typedef struct {
+    const char *device_name;  /* our Classic name, NULL: "softbr-voice" */
+    const char *legacy_pin;   /* NULL: "0000" */
+    bool store_bonds;         /* keep pairing keys in NVS */
+    softbr_voice_side_t side;
+    bool hsp_only;            /* HSP only (no HFP records, no HFP asked for) */
+    bool wide_band;           /* offer mSBC (HFP codec negotiation); CVSD always */
+    bool sco;                 /* the AG asks for SCO with HV3 for CVSD instead of eSCO with EV3 (mSBC needs eSCO) */
+    uint8_t outputs;          /* SOFTBR_VOICE_OUT_* */
+    struct {
+        int bclk, ws, dout;   /* I2S pins (SOFTBR_VOICE_OUT_I2S) */
+    } i2s;
+    uint32_t class_of_device; /* shown when discoverable, 0: by side (0x200404 headset, 0x5A020C phone) */
+} softbr_voice_config_t;
+
+#define SOFTBR_VOICE_CONFIG_DEFAULT() { \
+    .device_name = "softbr-voice",      \
+    .legacy_pin = "0000",               \
+    .store_bonds = true,                \
+    .side = SOFTBR_VOICE_HF,            \
+    .hsp_only = false,                  \
+    .wide_band = true,                  \
+    .sco = false,                       \
+    .outputs = SOFTBR_VOICE_OUT_CB,     \
+    .i2s = { -1, -1, -1 },              \
+    .class_of_device = 0,               \
+}
+
+typedef enum {
+    SOFTBR_VOICE_EVT_LINK = 0,   /* value 1: the link is up (encrypted), 0: gone */
+    SOFTBR_VOICE_EVT_CONNECTED,  /* value 1: the service level connection is up (HFP or HSP), 0: it ended */
+    SOFTBR_VOICE_EVT_CODEC,      /* value: 1 CVSD, 2 mSBC, agreed for the next audio connection */
+    SOFTBR_VOICE_EVT_AUDIO,      /* value: the codec of the audio connection that is up (1 CVSD, 2 mSBC), 0: down */
+    SOFTBR_VOICE_EVT_CALL,       /* value: 0 none, 1 incoming, 2 dialing, 3 alerting, 4 active */
+    SOFTBR_VOICE_EVT_RING,       /* HF: the AG rings */
+    SOFTBR_VOICE_EVT_CLIP,       /* HF: the caller's number (text) */
+    SOFTBR_VOICE_EVT_DIAL,       /* AG: the HF dials (text, empty: the last number again) */
+    SOFTBR_VOICE_EVT_BUTTON,     /* AG: an HSP headset pressed its button */
+    SOFTBR_VOICE_EVT_SPEAKER,    /* value 0..15: the speaker gain the peer set */
+    SOFTBR_VOICE_EVT_MIC,        /* value 0..15: the microphone gain */
+} softbr_voice_event_t;
+
+/* From the library's tasks; keep them short. text may be NULL. Connect, disconnect and set_scan return
+ * ESP_ERR_INVALID_STATE in an event callback: call them from a task of your own. */
+typedef void (*softbr_voice_event_cb_t)(softbr_voice_event_t ev, int value, const char *text, void *ctx);
+/* The microphone: fill n samples at rate (8000 for CVSD, 16000 for mSBC), called once per voice packet. Not set:
+ * silence. */
+typedef void (*softbr_voice_mic_cb_t)(int16_t *pcm, size_t n, uint32_t rate, void *ctx);
+/* The speaker: n samples at rate, with the losses concealed. */
+typedef void (*softbr_voice_speaker_cb_t)(const int16_t *pcm, size_t n, uint32_t rate, void *ctx);
+
+typedef struct {
+    bool link, slc, audio;
+    uint8_t codec;            /* of the audio connection, 0 none */
+    bool esco;
+    uint8_t call;             /* as SOFTBR_VOICE_EVT_CALL */
+    uint8_t peer_addr[6];
+    uint8_t local_addr[6];    /* ours (little-endian: [5] is the most significant byte) */
+    uint32_t packets_rx, packets_lost, packets_tx, tx_dropped;
+    uint32_t frames_concealed; /* mSBC frames (or CVSD packets) lost or damaged, concealed */
+    uint32_t samples_out;
+    uint32_t usb_dropped;      /* USB blocks the port could not take */
+    uint32_t rx_overflow;      /* packets the audio task was too late for */
+    uint32_t rx_late;          /* packets dropped unplayed: the audio task was more than 6 behind (short of time) */
+    uint32_t codec_us;         /* time spent in the codecs and the concealment (callbacks not counted), us; wraps */
+    uint32_t codec_min_us;     /* the same for one packet each way, the least of the last 256 (no interruptions) */
+    struct {                   /* the controller's counters of the audio link (since it started, as of the last second) */
+        uint32_t instances, rx_ok, rx_window, rx_bad, rx_none;
+        uint32_t tx, tx_retx, tx_acked, missed, underruns, overruns;
+        uint32_t miss_late, miss_busy, miss_refused; /* why instances were missed: too near, taken, refused */
+        uint32_t yielded;      /* central on the ESP32-C3/S3: instances given to the ACL */
+        uint32_t lead_us;      /* peripheral: the lead of its last instance */
+        /* ACL next to voice: central, pairs sent in the first and the second free central slot of an instance;
+         * peripheral, its exchanges there; and the central's packets heard there */
+        uint32_t acl_first, acl_second, acl_heard_first, acl_heard_second;
+    } air;
+    struct {                   /* softbr_voice_set_test, and what LMP had to do on this link */
+        uint32_t echo_tx, echo_rx, echo_bytes; /* L2CAP echo requests sent, answers, their bytes */
+        uint32_t hop_maps;     /* the test's hop maps sent */
+        uint8_t  sco_fallbacks; /* SCO asked for after eSCO failed (CVSD) */
+        uint8_t  add_fails;    /* audio links the controller refused after LMP agreed */
+        bool     acl_second;   /* the audio link runs with acl_second */
+    } test;
+} softbr_voice_status_t;
+
+/* Tests, all off by default (a bench, not a product). acl_second: as the central, the ACL goes in the second free
+ * central slot of an instance only, as a central of another make may do, from the next audio connection on (an
+ * ESP32-C3/S3 central then loses two instances for each ACL exchange instead of one). echo_bytes: L2CAP echo requests
+ * of 1..120 bytes, echo_in_flight of them unanswered at most, a load for the ACL next to voice. hop_flip_s: as the
+ * central, while audio is up, a new hop map every this many seconds (every channel; 20 to 58 left out; the even ones),
+ * the adaptive map waiting meanwhile. NULL turns them off. */
+typedef struct {
+    bool acl_second;
+    uint8_t echo_bytes;
+    uint8_t echo_in_flight;
+    uint16_t hop_flip_s;
+} softbr_voice_test_t;
+esp_err_t softbr_voice_set_test(const softbr_voice_test_t *t);
+
+/* Starts the radio, Soft-BR and the host as a voice device. Call once. ESP_ERR_INVALID_STATE: the library runs in
+ * another role this boot. */
+esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg);
+void softbr_voice_set_event_cb(softbr_voice_event_cb_t cb, void *ctx);
+void softbr_voice_set_mic_cb(softbr_voice_mic_cb_t cb, void *ctx);
+void softbr_voice_set_speaker_cb(softbr_voice_speaker_cb_t cb, void *ctx);
+
+/* Found by other devices and taken from them (without voice on the ESP32-C3 and S3, see above). A new device can pair
+ * only while discoverable is on, and pairing asks nobody: leave it off outside a pairing window, or anyone in range can
+ * open the microphone. */
+esp_err_t softbr_voice_set_scan(bool discoverable, bool connectable);
+/* Page the device and set the link up (blocks up to about 30 s); the service level connection follows by itself
+ * (SOFTBR_VOICE_EVT_CONNECTED). ESP_ERR_INVALID_STATE: a device has connected to us before or during the attempt;
+ * that link stays. */
+esp_err_t softbr_voice_connect_addr(const uint8_t addr[6]);
+esp_err_t softbr_voice_connect_last(void);
+esp_err_t softbr_voice_disconnect(void);
+
+/* The audio connection: on (AG: codec negotiation, then the link; HF: asks the AG) or off. */
+esp_err_t softbr_voice_audio(bool on);
+/* AG: an incoming call that rings until answered (number may be NULL), an outgoing one, answered, ended. HF: answer,
+ * hang up or refuse. HS: softbr_voice_answer presses the button. */
+esp_err_t softbr_voice_ring(const char *number);
+esp_err_t softbr_voice_dial(void);
+esp_err_t softbr_voice_answer(void);
+esp_err_t softbr_voice_hangup(void);
+/* Gains 0..15 (AG: told to the HF; HF: told to the AG). */
+esp_err_t softbr_voice_set_gains(uint8_t speaker, uint8_t mic);
+
+void softbr_voice_get_status(softbr_voice_status_t *out);
+
+#ifdef __cplusplus
+}
+#endif

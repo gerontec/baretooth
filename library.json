@@ -1,0 +1,66 @@
+{
+  "name": "SoftbrA2dp",
+  "version": "0.2.0",
+  "description": "Bluetooth Classic A2DP audio source and sink (SBC), AVRCP, and HFP/HSP voice on the BLE-only ESP32-C3/S3 radio, through Soft-BR. PlatformIO builds the C3/S3 port; the ESP32-C6 port needs the ESP-IDF build.",
+  "keywords": ["bluetooth", "a2dp", "avrcp", "hfp", "sbc", "audio", "esp32c3", "esp32s3"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pcider/softbr-a2dp.git"
+  },
+  "homepage": "https://github.com/pcider/softbr-a2dp",
+  "license": "AGPL-3.0-or-later",
+  "frameworks": ["arduino", "espidf"],
+  "platforms": ["espressif32"],
+  "export": {
+    "include": ["components/softbr_a2dp", "LICENSE", "ADDITIONAL-PERMISSION.md", "NOTICE", "README.md", "library.json"],
+    "exclude": [
+      "components/softbr_a2dp/test/**",
+      "components/softbr_a2dp/third_party/softbr/br_ll/test/**",
+      "components/softbr_a2dp/third_party/softbr/br_ll/sim/**",
+      "components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/**",
+      "components/softbr_a2dp/third_party/softbr/c6/test/**",
+      "**/build/**",
+      "**/build-*/**"
+    ]
+  },
+  "build": {
+    "includeDir": "components/softbr_a2dp/include",
+    "srcDir": "components/softbr_a2dp",
+    "srcFilter": [
+      "-<*>",
+      "+<src/*.c>",
+      "+<port/rwbt/*.c>",
+      "+<third_party/softbr/br_ll/br_proto.c>",
+      "+<third_party/softbr/br_ll/br_hop.c>",
+      "+<third_party/softbr/br_ll/br_air.c>",
+      "+<third_party/softbr/br_ll/br_fast.c>",
+      "+<third_party/softbr/br_ll/br_crypto.c>",
+      "+<third_party/softbr/br_ll/br_engine.c>",
+      "+<third_party/softbr/br_ll/br_slave.c>",
+      "+<third_party/softbr/br_ll/br_sco.c>",
+      "+<third_party/softbr/p4_bt_classic/src/sbc_enc.c>",
+      "+<third_party/softbr/p4_bt_classic/src/*.cpp>",
+      "+<third_party/oi_sbc/srce/*.c>"
+    ],
+    "flags": [
+      "-O2",
+      "-fwrapv",
+      "-Icomponents/softbr_a2dp/src",
+      "-Icomponents/softbr_a2dp/port/common",
+      "-Icomponents/softbr_a2dp/port/rwbt",
+      "-Icomponents/softbr_a2dp/third_party/softbr/br_ll",
+      "-Icomponents/softbr_a2dp/third_party/softbr/p4_bt_classic/include",
+      "-Icomponents/softbr_a2dp/third_party/softbr/p4_bt_classic/src",
+      "-Icomponents/softbr_a2dp/third_party/oi_sbc/shim",
+      "-Icomponents/softbr_a2dp/third_party/oi_sbc/include",
+      "-DBTC_SINGLE_CHIP=1",
+      "-DBTC_EVT_STACK=12288",
+      "-DBTC_SBC_STACK=12288",
+      "-DSBC_ENC_FIXED=1",
+      "-DBTC_SINK=1",
+      "-DBTC_CENTRAL_RX_BY_LAP=1",
+      "-DBTC_PERIPHERAL_RX_BY_LAP=1",
+      "-DBTC_RX_HOLDS_NEXT_SLOT=1"
+    ]
+  }
+}

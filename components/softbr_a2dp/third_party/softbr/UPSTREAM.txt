@@ -1,0 +1,199 @@
+br_ll/ (Soft-BR portable engine, unit tests, simulator), p4_bt_classic/ (Bluetooth Classic host: LMP, L2CAP,
+AVDTP, AVRCP, SBC encoder) and c6/ (ESP32-C6 link-layer adapter and its controller hook) are based on
+https://github.com/ernimen7/esp32-p4-c6-le-audio, commit 0fafdd428ea26f8bb700d67d72e2dcf12241f4c5 (tag v0.2.1).
+License of what comes from there: MIT (LICENSE). NOTICE lists upstream's third-party parts; none of them is in this
+folder (no esp-hosted, fatfs, LVGL or liblc3 code). The radio ports in ../../port have a few functions adapted from
+upstream's esp-hosted copy, see ../../NOTICE.
+License of the larger local changes and of the files added here: AGPL-3.0-or-later with an additional permission
+(../../LICENSE and ../../ADDITIONAL-PERMISSION.md). The SPDX line at the top of each file says which apply to it:
+- "MIT": upstream's file, unchanged or with a few lines changed (those are MIT too);
+- "AGPL-3.0-or-later AND MIT": upstream's file with larger local changes;
+- "AGPL-3.0-or-later": a file added here.
+c6/cmake/ble_hooks.cmake is upstream's and contains a function copied from ESP-IDF, hence "MIT AND Apache-2.0".
+
+Earlier local changes: a single-chip build (one core, no PSRAM, integer SBC encoder), the bond store, the
+speculative N=1 FHS, fast FHS window, blind POLL, engine knobs and page counters. Marked "Local change" in the
+sources.
+
+Local changes, marked "Local change" (with the M number where there is one):
+- br_engine.c, br_engine_on_rx_done: a speculative-FHS hit while still in PAGE (no ID answer heard) sets
+  blind_active, so 16 unanswered POLLs page again instead of failing the connection. Found with host/sim_c3.c
+  --n1: a device in page scan that answers the FHS's access code as an ID looks exactly like an FHS ack.
+- M5: after BR_SPEC_ALIAS_LIMIT (2) such blind rounds go unanswered, the page attempt goes on without the
+  speculative FHS (spec_suspended). Counters spec_unconfirmed / spec_alias_fails / spec_suspended.
+- M2 (knob page_ahead, default on): a page ID without a speculative FHS after it gets the next ID queued in the
+  following frame right away (the "ahead" pair, tracked like the shadow pair), so the ID rate doesn't wait for
+  reports. Needs a radio that holds 2 pairs (ID + ahead) or 3 (with a shadow in flight). Counters ahead_*.
+  page_id_build / page_id_answer factor out the page ID pair and the ID-answer transition.
+- knob spec_adaptive (default off, no port turns it on; host/sim_c3.c --adaptive runs it with spec_fhs off): page at
+  full rate without the speculative FHS; once a device answers an ID but takes none of the FHS packets at N >= 2,
+  turn the speculative FHS on for the rest of the attempt, only on the train position that reached it (focus), and
+  keep that for the next attempt on the same device. docs/stage3-paging.md: 3 attempts, +600 us radio latency, R1
+  speakers: 38/38 normal, 33/38 N=1-only (speculative FHS always on: 22/38 and 20/38).
+- sim/sim_br.c turns page_ahead off (it holds one pair at a time), as it already did with spec_fhs.
+- M1 (knob ks_ahead, default on): the E0 keystream for the predicted next slot is computed while the pair is on the
+  air, so an encrypted build after the answer skips it. Counters ks_hits / ks_misses.
+- M3 (knob fast_pick, default on, needs ks_ahead): a build whose keystream is ready picks its slot with its own
+  build-time allowance (build class 2), and takes the keystream's slot when it is 0 to 4 ticks after the pick.
+  br_engine_get_turnaround reports how many slots after the answer each pair went and the allowance.
+- BR_VS_GET_CHAN_WINDOW (0x0D, br_proto.h): per-channel pair and answer counts since the last call, cleared on
+  read, halving together at 255; the host's hop map (p4_bt_classic/src/btc_afh.h) reads them every ten seconds.
+- BR_VS_SET_AFH sets its instant 320 slots ahead (was 160).
+
+Local changes to p4_bt_classic: btc_afh.h (the hop map), btc_lowpass.h (the 32 kHz low-pass), btc_upper
+prefer_32k, stored-SBC re-encoding (sbc_transcode_frame), the GET_DIAG reply's turnaround bytes.
+
+The A2DP sink role (btc_upper_set_role), marked "Local change" in btc_l2cap_avdtp.h/.cpp:
+- AVDTP rewritten: one stream end point of either type with the states and error codes of AVDTP 1.3, acceptor and
+  initiator of every signal (GET_CONFIGURATION, RECONFIGURE, CLOSE, ABORT, SECURITY_CONTROL and DELAYREPORT are new),
+  one command answered at a time, signalling messages in fragments both ways; capability checks with A2DP's error codes;
+  delay reporting and SCMS-T. The source's own setup sends what upstream's did (test/sink/test_source_unchanged.cpp
+  compares every frame); GET_ALL_CAPABILITIES and delay reporting only with btc_upper_set_delay_reporting.
+- The side that set up the link sets up the stream and opens AVRCP; the other waits for the peer, about 2 s.
+- SDP: the records of a sink (AudioSink, AVRCP controller and target), selected by the role; the client asks a sink's
+  question (AudioSource).
+- L2CAP: one AVCTP channel (a crossing request taken, ours closed), "no resources" for a third AVDTP channel, unknown
+  configuration options and commands refused, Command Reject for a disconnection of an unknown channel.
+- Received media packets are left out of the trace.
+New files: btc_avrcp.h/.cpp (AVRCP of a sink: controller, and target for the absolute volume), btc_media_rx.h/.cpp
+(RTP and the SBC payload header of received media). test/host/run.sh builds btc_avrcp.cpp.
+- The runtime's sink role, new file btc_host_sink.h: btc_host_sink_setup before bt_classic_init makes the host a
+  sink, without the PCM ring, the media queue (now allocated apart from the runtime), the encoder and the stream
+  task; the stream's configuration, its media packets, the player's events and the source's volume go to callbacks
+  (src/softbr_a2dp_sink.c), and keys, track requests and delay reports come back through the event task (btc_host.cpp,
+  marked "Local change"; sink_work also asks for the controller's counters once a second, as the stream task does in
+  the source role).
+- BTC_SINK (CONFIG_SOFTBR_A2DP_SINK, default 1): 0 makes the role test constant (local_is_sink in btc_l2cap_avdtp.cpp,
+  is_sink in btc_host.cpp), so the sink's code and SDP records stay out of a source-only image.
+
+Local changes to c6/: br_c6_set_fast_pick (the M3 knob for the ESP32-C6 port).
+
+Voice (HFP and HSP, docs/voice.md), marked "Local change" in btc_l2cap_avdtp.h/.cpp:
+- btc_upper_set_voice: the SDP records of the AG side (HFP Audio Gateway on RFCOMM channel 1, HSP Audio Gateway on
+  2) or the HF side (HFP Hands-Free on 3, HSP Headset on 4) instead of the A2DP ones; AVDTP and AVCTP refused, one
+  L2CAP channel for RFCOMM (PSM 0x0003) taken; two requests that cross keep the hands-free side's channel.
+- btc_upper_sdp_query: an SDP client for one UUID (ServiceClassIDList, ProtocolDescriptorList, profile descriptor,
+  SupportedFeatures), the answer put together from its parts; a second question on the same channel.
+- btc_upper_rfcomm_open/send/close and the ops on_rfcomm_chan, on_rfcomm_pdu, on_sdp_result; l2cap channels record
+  whether we asked for them (outgoing).
+- test/host/test_bt_classic.cpp names the new ops in its initialisers.
+
+Voice in the engine (SCO with HV3, eSCO with EV3, both roles; docs/voice.md), marked "Local change":
+- br_ll/br_sco.c (new): the reserved slots, the voice items of either role queued before the ACL, the ACL's room
+  (br_sco_acl_room, br_sco_periph_acl_room), the eSCO window, one H4 packet an instance to the host, the radio
+  interrupt's part for the peripheral (br_sco_peek, br_sco_pick_reply), diagnostics.
+- br_proto.h: BR_PKT_HV3/BR_PKT_EV3, BR_SCO_PKT_BYTES, BR_SCO_HANDLE (0x0B01), BR_VS_SCO_ADD (0x14),
+  BR_VS_SCO_REMOVE (0x15), BR_VS_GET_SCO_DIAG (0x16).
+- br_air.c/.h: br_air_build_sync_tx and br_air_extract_sync (type 7: a fixed payload, no payload header, a CRC for
+  EV3); build_packet_tx and br_air_extract_rx wrap the shared code.
+- br_fast.c/.h: br_fast_rx_set_sync, type 7 of a fixed length in the interrupt's decode.
+- br_engine.c/.h, br_engine_int.h: br_engine_get_sco_diag; the voice slots first in the step (schedule_step, then
+  br_sco_fill_after_acl), the ACL pair in the room they leave and capped to it (acl_slot_cap, also for the L2CAP
+  flush rule), conn_timer (the timer no later than the guards of what is in flight), the vendor commands, H4 type
+  0x03; the reports and the timer go to br_sco first.
+- br_slave.c: the voice deadlines in the timer, the exchange in the ACL's room with one-slot answers, the radio
+  interrupt's peek and pick for voice items first, a voice item overdue cancels like an exchange.
+- sim/sim_duplex.c: --voice sco | esco | esco-w and --pool N; in the voice runs the radio pool is enforced and the
+  peripheral has 8 items; the radio models keep EV3 windows (42 bytes) short and the C6 model's early look waits
+  for 42 bytes. Engine storage 24576 bytes in sim_duplex.c, sim_br.c, test_engine.c and host/sim_c3.c.
+  --audio cvsd | msbc (built with SIM_VOICE_AUDIO=1 and the library's src/voice_audio.c, as host/Makefile does):
+  tones both ways through the voice codec and its concealment, the SNR fitted and checked; SIM_AUDIO_DEBUG=1 in the
+  environment prints the blocks that are off. Without SIM_VOICE_AUDIO the file builds as before.
+- br_sco.c in every build list: CMakeLists.txt, library.json, host/Makefile, br_ll/test/run.sh, br_ll/sim/run.sh.
+
+Voice in LMP, marked "Local change" in btc_lmp.h/.cpp: btc_lmp_set_voice (feature bits SCO, HV3, EV3, CVSD,
+transparent data), btc_lmp_sync_open/close, LMP_SCO_link_req, LMP_remove_SCO_link_req, LMP_eSCO_link_req and
+LMP_remove_eSCO_link_req of either side with accept, refusal and counter proposals, the ops sync_request, sync_add,
+sync_remove, on_sync and on_sync_removed (NULL in btc_host.cpp for now). test/host/test_bt_classic.cpp:
+test_lmp_voice_links, and the positional initialisers of btc_lmp_ops_t name the new ops.
+
+Voice on the boards (docs/voice.md), marked "Local change":
+- p4_bt_classic/src/btc_host_voice.h (new) and btc_host.cpp: the runtime's voice role (btc_host_voice_setup before
+  bt_classic_init): no PCM ring, media queue or stream task; the voice records, the RFCOMM and SDP ops to the
+  library's voice link (src/softbr_voice.c), the LMP sync ops to BR_VS_SCO_ADD/REMOVE, H4 0x03 packets both ways on
+  BR_SCO_HANDLE, the controller's counters (GET_DIAG, GET_GAPS, GET_SCO_DIAG) once a second while the link is up; a
+  link counts as set up once LMP is through when there is no stream to wait for.
+- btc_lmp.cpp: BTC_RX_HOLDS_NEXT_SLOT (port/rwbt/port.cmake): no eSCO window offered or kept, and the peer held to
+  1-slot packets (LMP_max_slot 1) while a synchronous link is up, on a radio that cannot start anything in the slot
+  after a reception; test/host/run.sh builds and runs the LMP tests with it too.
+- br_ll/br_platform.h: br_radio_caps_t rx_holds_next_slot. br_sco.c: a central with it queues no windows, refuses
+  SCO_ADD with a window or a T other than 6, and gives the ACL a whole instance now and then (central_yield, at most
+  one in 4 while the ACL has work, one in 128 for its polls); the ACL room is that instance's (br_sco_acl_room), and
+  what is still queued at removal is followed by a free central slot. br_engine.c: br_i_acl_work, the ACL's first
+  slot in such an instance.
+- br_sco.c: instances never queued (missed, given to the ACL) go to the host in order, after those still in flight
+  (flush_lost); each instance takes its packet of the host once (inst_payload); a peripheral instance the radio
+  refuses is tried again at the next report while it can still be reached; the next instance is found from the last
+  one queued. br_sco_diag_t: yielded, miss_late, miss_busy, miss_refused, lead_us, refusals.
+- br_ll/br_hop.c/.h: the EV3 offsets (k_ev3, len_ev3, cut_ev3: a length byte of 42 or more at some offset of the
+  sync word). c6/main/br_c6_radio.c: EV3 windows at that offset, the early look waits for 42 bytes; no_slot counter.
+  c6/main/br_c6_core.c: H4 0x03 from the host goes to the engine; the peripheral text shows no_slot and slot_linked.
+- port/rwbt/br_c3_radio.c (the library's C3/S3 port): C3_RX_LEN_1SLOT 42 (an EV3 in a 1-slot window),
+  rx_holds_next_slot.
+- sim/sim_duplex.c: --c3 in the voice runs also models the C3's schedule (a reception that took a packet holds the
+  radio 84 us past its length byte; an item pipelined behind it that would be pre-fetched meanwhile is counted and
+  fails the run), checks the share of instances given to the ACL, and expects a window refused.
+
+Voice with devices that are not ours (voice2, docs/voice.md), marked "Local change":
+- btc_lmp.cpp/.h: SCO and eSCO negotiation per Core Spec Vol 2 Part C 4.6: only links the engine takes (EV3 with 30
+  bytes at Tesco 6, the rate of CVSD and mSBC; a window of 0 or 2, none as a central whose radio holds the slot after
+  a reception: voice_hold, btc_lmp_set_voice_radio, default BTC_RX_HOLDS_NEXT_SLOT); counter proposals keep the peer's
+  values where possible, negotiation state 4 for unsupported values; a central answers a peripheral's request with its
+  own; btc_lmp_sync_open2 (eSCO, then SCO HV3 for CVSD when eSCO fails); btc_lmp_sync_add_failed (the controller
+  refused after LMP agreed: removed at LMP level, 0x0D); LMP_accepted(_ext) checked against the transaction's TID;
+  no SCO/eSCO request taken (0x2A) or made during a role switch, and no switch while voice is asked for or up.
+- btc_host.cpp, btc_host_voice.h: BR_VS_SCO_ADD's answer read (a refusal goes to LMP); the hop map updated during a
+  call (the channel window every 10 s, afh_update on the event task); tests: btc_host_voice_set_test (ACL in the
+  second free slot, L2CAP echo load, hop maps every few seconds) and btc_host_voice_test_counts; sync_open2,
+  peer_esco. btc_l2cap_avdtp.cpp/.h: btc_upper_echo and the echo counters.
+- br_ll/br_engine.c, br_slave.c, br_sco.c, br_engine_int.h: the hop of a slot takes the map in force at that slot's
+  clock (br_i_afh_at returns the state, br_i_afh_pend keeps the next map ready); BR_VS_SET_AFH refused (0x0C) before
+  the last map's instant; the central's voice pairs count in the channel statistics (br_i_chan_count);
+  BR_SCO_FLAG_ACL_SECOND (a test, br_proto.h) and the counters of where the ACL went next to voice (br_sco_diag_t
+  acl_first, acl_second, acl_heard_first, acl_heard_second, test_acl_second); BR_VS_SCO_ADD answers with its sub-opcode.
+- sim/sim_duplex.c: --lmp-peer (our LMP on node 0 against a scripted peer: insist-w2, offer-t12, refuse-esco, race;
+  built with SIM_LMP=1 and btc_lmp.cpp by host/Makefile), --afh-change, --acl-second.
+- test/host/test_bt_classic.cpp: test_lmp_voice_negotiation; voice E and L follow the new rules.
+
+Encryption keys, marked "local change" in btc_lmp.cpp: a key of 7 to 16 bytes only (upstream took 1 to 16), a shorter
+one ends the setup with 0x2F; as the central an accepted counter-proposal is followed by the start of encryption;
+LMP_start_encryption_req refused without a link key (0x06) or as the central (0x24); an LMP_accepted for a key size we
+did not ask for starts nothing.
+
+Links that others open, marked "local change": btc_lmp_set_pairable (btc_host.cpp: on while discoverable) refuses a
+central's LMP_in_rand and LMP_io_capability_req with 0x18, and a refusal of an LMP_au_rand we did not send no longer
+clears the link key and starts pairing; SCO and eSCO refused on an unencrypted link (0x0E); btc_upper_ops_t
+link_encrypted: only SDP on an unencrypted link, other channels get "security block" (0x0003); btc_lmp_link_useless: the
+host ends a link another device opened when its setup failed or after about 45 s without encryption.
+
+Encrypted means proven, marked "local change": as the peripheral br_slave.c reports BR_VSEVT_ENC_STATE when the first
+encrypted payload of the central has come through, not when BR_VS_SLAVE_ENC turns E0 on, and btc_lmp.cpp counts the link
+as encrypted from then (after LMP_start_encryption_req it asks the central for its name, whose answer counts only
+encrypted, so that there is such a payload); as the central br_engine.c does not take an LMP_accepted for our
+LMP_start_encryption_req in clear (accepts_enc_in_clear). LMP_setup_complete in clear is answered but ends no setup;
+LMP_stop_encryption_req only from the central, and no end of encryption while a synchronous link is up (0x24, 0x25);
+btc_lmp_link_ended clears the state with the link. btc_l2cap_avdtp.cpp: the check of link_encrypted also for frames in
+both directions on channels that are open. An exchange remembers whether it was prepared for an encrypted packet
+(br_xchg_t rx_enc), because the host turns encryption on or off while one is armed, and an FHS or a payload without a
+proper header proves nothing (sl_has_data). While encryption is off for a moment (ops.link_paused) a stream goes on and
+its packets, the AVDTP commands and the volume wait for it. Tests: run_impostor in sim/sim_duplex.c,
+test_lmp_encrypted_means_proven, test_upper_review.
+
+Answers nobody asked for, marked "local change" in btc_lmp.cpp: LMP_not_accepted for LMP_in_rand or LMP_sres counts only
+in a PIN pairing we started, and the second PIN ("1234") is for that link only; LMP_name_res only for the part we asked
+for (ask_name); who opened the link decides whether it may pair, whatever the role is now (peer_opened). btc_host.cpp: a
+bond's name is written from an encrypted link, when it changed.
+
+Other limits, marked "local change": sbc_enc.c keeps the bitpool within what the channel mode has bits for (128 for mono
+and dual channel, 250), and btc_l2cap_avdtp.cpp refuses a configuration that asks for more; a media channel only after
+AVDTP_OPEN; an SDP answer with a continuation and no bytes ends the question; br_engine.c checks an L2CAP length before
+adding to it. btc_host.cpp: proto_mtx (ProtoLock) around what the API's tasks and the stream task do to the LMP and upper
+layer states of the event task, and packets of a link that has ended are dropped; what an API task cannot reset because
+a callback keeps the event task is reset by that task (reset_if_due), and connect, disconnect and scan are refused on it
+(on_event_task). While it ends a link, abort_and_disconnect_sync has scanning turned off, so that a device that connects
+at that moment does not have its new link reset. Test: test_upper_review.
+
+The end of a link, marked "local change": HCI_Disconnect sends LMP_detach and ends the link when the peer has
+acknowledged it, after 200 ms at the latest (start_detach, br_i_detach_step in br_engine.c, called from br_slave.c too);
+a peer's LMP_detach ends the link with its reason once it has had time to hear our acknowledgement. Upstream dropped the
+link without a word. Test: run_detach in sim/sim_duplex.c.
