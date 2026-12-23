@@ -34,6 +34,7 @@ jobs:
           components/softbr_a2dp/third_party/softbr/br_ll/sim/run.sh
           components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/host/run.sh
           components/softbr_a2dp/third_party/softbr/c6/test/run.sh
+          examples/a2dp_aac/test/run.sh
           python3 tools/test_br_sniff.py
 
   firmware:
@@ -43,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        example: [a2dp_tone, a2dp_wav, a2dp_sink, voice_bench]
+        example: [a2dp_tone, a2dp_wav, a2dp_aac, a2dp_sink, voice_bench]
         target: [esp32c3, esp32s3, esp32c6]
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +103,39 @@ jobs:
               --map "build/$EXAMPLE.map" \
               --hooks "$repo/components/softbr_a2dp/port/esp32c6/cmake/ble_hooks.txt" \
               --orig-lib "$IDF_PATH/components/bt/controller/lib_esp32c6/esp32c6-bt-lib/esp32c6/libble_app.a"
+          fi
+
+  features:
+    runs-on: ubuntu-24.04
+    container:
+      image: espressif/idf:v5.5.5
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32c3, esp32c6]
+        set:
+          - name: everything
+            features: SOFTBR_AAC=y;SOFTBR_ROLE_SWITCH=y
+          - name: source only, low memory
+            features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_AAC=y;SOFTBR_MEMORY_LOW=y
+          - name: the least
+            features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_INCOMING=n;SOFTBR_SCAN=n;SOFTBR_BONDS=n;SOFTBR_PIN=n;SOFTBR_HOP_MAP=n;SOFTBR_AVRCP=n;SOFTBR_SBC_INPUT=n;SOFTBR_32K=n;SOFTBR_DIAG=n
+    steps:
+      - uses: actions/checkout@v4
+      - name: Link every public function there is with ${{ matrix.set.name }} on ${{ matrix.target }}
+        shell: bash
+        env:
+          FEATURES: ${{ matrix.set.features }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if ! command -v idf.py >/dev/null 2>&1; then
+            . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          fi
+          cd components/softbr_a2dp/test/features
+          idf.py -B build -DIDF_TARGET="$TARGET" "-DFEATURES=$FEATURES" build 2>&1 | tee build.log
+          if grep -E 'components/softbr_a2dp/.*warning:' build.log; then
+            exit 1
           fi
 
   fuzz:

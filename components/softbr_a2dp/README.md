@@ -17,7 +17,7 @@ What it is:
 What it is not:
 - Source, sink and voice at once: the library is one of the three for a boot.
 - One link at a time.
-- A2DP is SBC only (no AAC, aptX, or LDAC); voice uses CVSD and mSBC.
+- A2DP encodes SBC only. AAC files can be sent as they are to headphones that take AAC ([AAC](#aac)); no aptX or LDAC. Voice uses CVSD and mSBC.
 - No LE Audio (no CIS or BIS).
 - Equal on every chip when others connect to the board: that has run on the ESP32-C6 and ESP32-C3 and is only built for the ESP32-S3, and an ESP32-C3 or S3 sends no voice then ([docs/peripheral-role.md](../../docs/peripheral-role.md) has the state of each). A sink can also page its source itself.
 - Not a Bluetooth-qualified controller or host.
@@ -211,29 +211,66 @@ The component combines four layers inside one firmware image:
 
 **ESP32-C3 and ESP32-S3 (`port/rwbt`)**: Targets the RivieraWaves BLE controller (`libbtdm_app.a` and ROM). `br_c3_radio.c` submits Soft-BR TX items (BLE connection format 2) and RX items (DTM RX test format 29) through the controller's own arbiter using Exchange Memory control structures and ROM function tables, counting baseband errors instead of asserting. `softbr_port_rw.c` runs the Soft-BR engine in a dedicated FreeRTOS task (`softbr_rw`) that drains an H2C queue and calls `br_c3_radio_poll(1)` every millisecond. The ESP32-S3 has the same controller and shares this port; [docs/s3-rwbt-map.md](../../docs/s3-rwbt-map.md) maps every constant it uses.
 
-## Build-time settings
+## Features
 
-Besides Kconfig, these macros size buffers and tasks. Define them for the component (`target_compile_definitions` in ESP-IDF, `build_flags` in PlatformIO). The low-RAM column is what one ESP32-C3 application with little free heap uses; the task stacks there were sized for that application, so keep the defaults unless you have checked your own.
+Everything but the role switch and AAC is built in unless you turn it off, in `idf.py menuconfig` under "Soft-BR A2DP" > "Features" or, with PlatformIO, with `-DSOFTBR_WITH_...=0` in `build_flags`. The functions of a feature that is off do not exist, so an application that calls one fails to link instead of failing at run time.
 
-| Macro | Default | Low-RAM example | What it sizes |
+The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settings, one feature at a time; on other chips and in other combinations they differ somewhat.
+
+| Kconfig option | PlatformIO macro | What goes when it is off | Saves about |
 |---|---|---|---|
-| `BR_CONST_TABLES` | `0` | `1` | `1`: Soft-BR's CRC, whitening and cipher tables (5.9 KB) as const data in flash, from `br_*_tables.h` (`tools/gen_br_tables.sh` makes them) |
-| `BTC_RX_QUEUE_DEPTH` | `24` | `8` | incoming HCI packets queued for the host |
-| `BTC_PCM_RING_FRAMES` | `8192` | `3328` | stereo PCM ring between `softbr_a2dp_write` and the encoder |
-| `BTC_MEDIA_QUEUE_DEPTH` | `32` | `12` | SBC media packets waiting for the link |
-| `BTC_LMP_TRACE`, `BTC_UPPER_TRACE` | `64` | `4` | records in the LMP and L2CAP/AVDTP trace rings (`softbr_a2dp_diag_text`) |
-| `BTC_MAX_SCAN_DEVICES` | `24` | `8` | devices one inquiry keeps |
-| `SOFTBR_C3_EVT_Q_LEN` | `16` | `10` | C3/S3: radio events queued for the engine task (2 pairs have at most 4 in flight) |
-| `BTC_EVT_STACK`, `BTC_SBC_STACK` | `12288` | | host event and stream task stacks |
-| `SOFTBR_RW_ENG_STACK` | `6144` | | C3/S3 engine task stack |
-| `SOFTBR_A2DP_EVT_STACK`, `SBR_STORE_STACK` | `3072` | | event callback task and bond store task stacks |
-| `SOFTBR_A2DP_SINK_OUT_STACK` | `4096` | | sink: output task stack (it runs the PCM callback and the I2S write) |
+| `SOFTBR_A2DP_SOURCE` | `SOFTBR_WITH_SOURCE` | playing to headphones and speakers | not measured alone |
+| `SOFTBR_A2DP_SINK` | `SOFTBR_WITH_SINK` | being a speaker | 5.7 KB in an application that does not use it (the linker drops the rest) |
+| `SOFTBR_VOICE` | `SOFTBR_WITH_VOICE` | calls | 20.0 KB in an application that does not use it |
+| `SOFTBR_VOICE_HANDS_FREE` | `SOFTBR_WITH_HANDS_FREE` | the hands-free unit and headset | 5.5 KB |
+| `SOFTBR_VOICE_GATEWAY` | `SOFTBR_WITH_GATEWAY` | the audio gateway | 4.9 KB |
+| `SOFTBR_VOICE_MSBC` | `SOFTBR_WITH_MSBC` | wideband speech; calls use CVSD | 23.5 KB |
+| `SOFTBR_INCOMING` | `SOFTBR_WITH_INCOMING` | being found and connected to: headphones that connect back by themselves do not get through | 24.9 KB |
+| `SOFTBR_SCAN` | `SOFTBR_WITH_SCAN` | searching: connect by address or to the device used last | 6.6 KB |
+| `SOFTBR_BONDS` | `SOFTBR_WITH_BONDS` | pairings kept over a restart | 4.5 KB, and 2.5 KB of RAM |
+| `SOFTBR_PIN` | `SOFTBR_WITH_PIN` | devices from before Bluetooth 2.1 | 1.1 KB |
+| `SOFTBR_HOP_MAP` | `SOFTBR_WITH_HOP_MAP` | leaving out channels a Wi-Fi network blocks | 1.2 KB |
+| `SOFTBR_AVRCP` | `SOFTBR_WITH_AVRCP` | buttons, shared volume, track titles | 2.2 KB as a source, 5.0 KB as a sink |
+| `SOFTBR_SBC_INPUT` | `SOFTBR_WITH_SBC_INPUT` | `softbr_a2dp_write_sbc` | 4.1 KB |
+| `SOFTBR_32K` | `SOFTBR_WITH_32K` | 32 kHz streams | 0.7 KB |
+| `SOFTBR_I2S` | `SOFTBR_WITH_I2S` | I2S output of the sink and voice | 31.9 KB (ESP-IDF's driver) |
+| `SOFTBR_USB_PCM` | `SOFTBR_WITH_USB_PCM` | received sound over USB | 10.2 KB |
+| `SOFTBR_DIAG` | `SOFTBR_WITH_DIAG` | `softbr_a2dp_diag_text` | 5.0 KB |
+| `SOFTBR_AAC` (off) | `SOFTBR_WITH_AAC` | on: `softbr_a2dp_write_aac` | costs 11.3 KB |
+| `SOFTBR_ROLE_SWITCH` (off) | `SOFTBR_WITH_ROLE_SWITCH` | on: swapping central and peripheral | costs 7.6 KB |
+
+A program that uses every feature takes 670,560 bytes on the C3, one with the least 489,344. `test/features` is that program; it must link with any selection.
+
+### AAC
+
+This library has no AAC encoder. With `SOFTBR_AAC` on, AAC-LC from a file goes to headphones that take AAC as it is, without being decoded and encoded again (`softbr_a2dp_use_aac`, `softbr_a2dp_write_aac`; `examples/a2dp_aac` plays `.m4a`, `.m4b` and `.aac`).
+
+- The file's bitrate is what the link has to carry. SBC gets smaller when the link is weak; an AAC file cannot, and frames that do not get through in time are left out. `softbr_a2dp_aac_link_load` says how many packets a second a file needs: about 73 at 64 kbit/s, 99 at 96 and 121 at 128 (44.1 kHz).
+- Use 96 kbit/s or less. A C3 played 96 kbit/s to a pair of headphones without losing a frame, with little to spare.
+- Not every pair of headphones takes AAC: `softbr_a2dp_use_aac` then returns `ESP_ERR_NOT_SUPPORTED` and the stream stays SBC.
+
+## Memory
+
+"Soft-BR A2DP" > "Memory" has three settings: standard, low and custom (each size by itself). With PlatformIO, `-DSOFTBR_MEMORY_LOW=1`, or the macros below one by one.
+
+| Macro | Standard | Low | What a smaller one costs |
+|---|---|---|---|
+| `BTC_PCM_RING_FRAMES` | `8192` (186 ms) | `3328` (75 ms) | the application may be away for a shorter time between two writes |
+| `BTC_MEDIA_QUEUE_DEPTH` | `32` | `12` | a shorter silence of the headphones is covered before sound is lost: at least 105 ms instead of 279 |
+| `BTC_RX_QUEUE_DEPTH` | `24` | `8`, or `16` with the sink or voice | a sink can lose packets while the host is busy |
+| `BR_CONST_TABLES` | `0` | `1` | CRC, whitening and cipher tables (5.9 KB) are read from flash instead of RAM |
+| `BTC_LMP_TRACE`, `BTC_UPPER_TRACE` | `64` | `4` | `softbr_a2dp_diag_text` shows less of what went before |
+| `BTC_MAX_SCAN_DEVICES` | `24` | `8` | a search keeps fewer devices |
+| `SOFTBR_C3_EVT_Q_LEN` | `16` | `10` | nothing with the two TX/RX pairs in use, which have at most 4 events in flight (C3/S3) |
+| `BTC_EVT_STACK`, `BTC_SBC_STACK` | `12288` | `8192` | less room for your callbacks, which run on these tasks |
+
+Static RAM with every feature on: 15.6 KB standard and 9.7 KB low on a C3, 17.3 KB and 11.4 KB on a C6. The ring, the queues and the stacks are on the heap and come on top of that. **The low setting builds for every chip but has not run on hardware yet.** The line "stack never used" of `softbr_a2dp_diag_text` shows what the tasks need in your application; the other stacks can be set as well (`SOFTBR_RW_ENG_STACK` 6144, `SOFTBR_A2DP_EVT_STACK` and `SBR_STORE_STACK` 3072, `SOFTBR_A2DP_SINK_OUT_STACK` 4096).
 
 ## Limitations and coexistence
 
 - **Wi-Fi coexistence**: Wi-Fi shares the 2.4 GHz radio. Both chip ports schedule Soft-BR items through the controller's scheduler or arbiter so Wi-Fi keeps air turns, and the host adapts SBC bitpool to link load. While a stream runs, the host also leaves channels that a nearby Wi-Fi network blocks out of the hop map (adaptive frequency hopping, `p4_bt_classic/src/btc_afh.h`): every ten seconds it reads per-channel answer counts from the controller, drops a channel that, like a neighbouring channel, answered less than half as often as the good ones, in two readings in a row (Wi-Fi blocks a band of neighbouring channels; chance misses are scattered), keeps at least 20, and tries a dropped channel again after a minute, twice as long each time it fails again (up to 8 minutes). Heavy Wi-Fi traffic still reduces available A2DP bandwidth and can lower bitpool or cause packet drops.
 - **BLE coexistence**: Concurrent BLE use by the application is not supported. `softbr_a2dp` initializes and owns the BLE controller in `ESP_BT_MODE_BLE` for Soft-BR operation.
-- **Radio and protocol scope**: one link at a time, as an A2DP source or sink (SBC) or for voice (HFP or HSP, CVSD and mSBC); no LE Audio.
+- **Radio and protocol scope**: one link at a time, as an A2DP source (SBC, or AAC files as they are) or sink (SBC) or for voice (HFP or HSP, CVSD and mSBC); no LE Audio.
 - **ESP-IDF coupling**: Tied to ESP-IDF v5.5.5 because of the C6 binary hook and the C3/S3 ROM/register offsets.
 
 ## Credits and licences

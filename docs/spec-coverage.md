@@ -164,7 +164,8 @@ Audio Distribution Profile 1.3 (`p4_bt_classic/src/sbc_enc.c`, `p4_bt_classic/sr
 | Stored SBC re-encoding (subband transcoding) | `softbr_a2dp_write_sbc` (`sbc_transcode_frame`, 8 subbands) | not applicable | host tests | `p4_bt_classic/src/sbc_enc.c:sbc_transcode_frame`; `test/test_sbc_transcode.c`, `components/softbr_a2dp/README.md` "Status per chip" |
 | RTP packetisation and fragmented SBC media frames | sends RTP v2 with whole frames (1..15 per packet); does not fragment | parses RTP v2 (CSRCs, extension, padding), reassembles fragmented SBC frames up to 524 B | on hardware | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:btc_upper_send_media_packet`, `p4_bt_classic/src/btc_media_rx.cpp:btc_media_rx_feed`; `README.md` "Status" (whole frames on commercial headset and board-to-board; fragmented RX in `test/sink/test_sink_host.cpp:test_media_rx`) |
 | Content protection: SCMS-T (`0x0002`) | not offered or sent | optional (`cfg.scms_t`), strips 1-byte CP header | host tests | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:avdtp_local_caps`, `p4_bt_classic/src/btc_media_rx.cpp:btc_media_rx_set_scms_t`; `test/sink/test_sink_host.cpp:test_scms_t_stream` |
-| Other codecs: MPEG-1/2 Audio, MPEG-2/4 AAC, ATRAC, aptX, LDAC | none | rejected (`0xC2` Not Supported Codec Type) | not implemented | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:avdtp_parse_cfg`, `components/softbr_a2dp/README.md` "Scope" |
+| MPEG-2/4 AAC | AAC-LC files sent unchanged as LATM (A2DP 1.4.1 section 4.5), opt-in (`SOFTBR_AAC`); no encoder | rejected (`0xC2` Not Supported Codec Type) | on hardware (C3 to one pair of headphones, 2026-12-24) | `p4_bt_classic/src/btc_aac.cpp`, `btc_l2cap_avdtp.cpp`; `p4_bt_classic/test/host/test_aac.cpp`, `examples/a2dp_aac/test` |
+| Other codecs: MPEG-1/2 Audio, ATRAC, aptX, LDAC | none | rejected (`0xC2` Not Supported Codec Type) | not implemented | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:avdtp_parse_cfg`, `components/softbr_a2dp/README.md` "Scope" |
 
 ## AVRCP
 

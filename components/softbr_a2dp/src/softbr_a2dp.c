@@ -669,13 +669,14 @@ size_t softbr_a2dp_diag_text(char *out, size_t size)
     bt_classic_get_diag(&d);
     n = snprintf(out + len, size - len,
                  "link: slots tx %lu rx %lu skipped %lu | sync %lu hec %lu/%lu crc %lu/%lu | ack %lu nak %lu "
-                 "retx %lu\nmedia sent %lu lost %lu, bitpool %u, busy %u%%, underruns %lu, dropped %lu\nchannels %s "
-                 "(hop map %u, changed %u times)\n",
+                 "retx %lu\nmedia sent %lu lost %lu, confirmed by the peer %lu (with signaling), bitpool %u, busy %u%%, "
+                 "underruns %lu, dropped %lu\nchannels %s (hop map %u, changed %u times)\n",
                  (unsigned long)d.slots_tx, (unsigned long)d.slots_rx, (unsigned long)d.slots_skipped,
                  (unsigned long)d.rx_sync_ok, (unsigned long)d.rx_hec_ok, (unsigned long)d.rx_hec_err,
                  (unsigned long)d.rx_crc_ok, (unsigned long)d.rx_crc_err, (unsigned long)d.tx_acks,
                  (unsigned long)d.tx_naks, (unsigned long)d.tx_retrans, (unsigned long)d.media_sent,
-                 (unsigned long)d.media_lost, (unsigned)d.bitpool, (unsigned)d.link_busy_pct,
+                 (unsigned long)d.media_lost, (unsigned long)d.acl_sdu_tx, (unsigned)d.bitpool,
+                 (unsigned)d.link_busy_pct,
                  (unsigned long)d.pcm_underruns, (unsigned long)d.pcm_dropped_frames, d.chan_row,
                  (unsigned)d.hop_channels, (unsigned)d.hop_changes);
     if (n > 0) {

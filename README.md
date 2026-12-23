@@ -104,6 +104,7 @@ A phone, computer, headset or speaker is named here once it has been tried by ha
 |---|---|---|---|
 | Baseus Bass BH1 Lite (headphones) | ESP32-C3, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 45 s and 24 s, no packet lost, bitpool 28 |
 | Baseus Bass BH1 Lite (headphones) | ESP32-C6, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 24 s and 46 s; crackles in the first 15 s (162 packets lost) while the bitpool came down from 35 to 16, clean after that |
+| Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, AAC | after 0.2.0, 2026-12-24 | AAC-LC 96 kbit/s, 44.1 kHz stereo, a track of 45 s: no frame lost, one short dropout heard |
 
 Both boards reconnected from a saved pairing. The other runs with headphones in these documents are from earlier
 versions, so they give no names.
@@ -120,7 +121,10 @@ versions, so they give no names.
 
 ### Limits
 
-- One link, A2DP is SBC only (voice uses CVSD and mSBC), no LE Audio, not Bluetooth-qualified.
+- One link, no LE Audio, not Bluetooth-qualified. A2DP encodes SBC; AAC-LC files can go out as they are to headphones
+  that take AAC (`examples/a2dp_aac`, off by default). Voice uses CVSD and mSBC.
+- What you do not need can be left out to save flash, and the buffers made smaller
+  ([Features and Memory](components/softbr_a2dp/README.md#features)).
 - Tied to **ESP-IDF v5.5.5** (the C6 hook and the C3/S3 ROM offsets are checked against it).
 - The library owns the LE controller, so the application cannot use BLE at the same time.
 
@@ -218,6 +222,8 @@ All build with `examples/<name>/build.sh esp32c3|esp32s3|esp32c6 [AA:BB:CC:DD:EE
 `~/.espressif`; the optional address is a device to page first). Output goes to `examples/<name>/build-<target>/`.
 
 - [`a2dp_tone`](examples/a2dp_tone): streams a 440 Hz tone to the device used last, or the nearest one in pairing mode.
+- [`a2dp_aac`](examples/a2dp_aac): plays an AAC-LC file (`.m4a`, `.m4b`, `.aac`) from flash as it is, on headphones
+  that take AAC. Its `build.sh` takes the file after the chip: `build.sh esp32c3 track.m4a [AA:BB:CC:DD:EE:FF]`.
 - [`a2dp_wav`](examples/a2dp_wav): plays audio sent from a computer over the board's USB port.
   [`tools/play_wav.py`](tools/play_wav.py) converts any file `afconvert` (macOS) or `ffmpeg` reads and sends it
   (`pip install pyserial`; `--port`, or it finds the one Espressif USB board).

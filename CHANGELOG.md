@@ -3,6 +3,21 @@
 Notable changes to `softbr-a2dp`. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project uses semantic versioning (`library.json`, `idf_component.yml`).
 
+## [Unreleased]
+
+### Added
+- **Features can be left out to save flash**: options under "Soft-BR A2DP" > "Features", or `SOFTBR_WITH_...` macros
+  with PlatformIO. What each one saves is in the [component's README](components/softbr_a2dp/README.md#features).
+- **Memory sizes** standard, low or custom, with what each one trades. The low setting has not run on hardware yet.
+- **AAC files as they are** (`softbr_a2dp_use_aac`, `softbr_a2dp_write_aac`, `examples/a2dp_aac`), for headphones that
+  take AAC; off by default.
+- `softbr_a2dp_diag_text` shows how many frames the other side has confirmed.
+
+### Fixed
+- **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent
+  again and again until the link went back to 1-slot packets. In 0.2.0 as well.
+- The bitrate answers a link that falls behind at once, from the packets that wait and the measured rate.
+
 ## [0.2.0] - 2026-12-23
 
 First public release. What runs on which chip, and what has only been simulated, is listed feature by feature in

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
 # A program that refers to every public function that is there with the chosen features: it must link with any
-# selection, and its size shows what a feature takes (sizes.py). It is not meant to run.
+# selection, and its size shows what a feature takes. It is not meant to run.
 #   idf.py -DIDF_TARGET=esp32c3 "-DFEATURES=SOFTBR_VOICE=n;SOFTBR_SCAN=n" -DROLES=source build
 # ROLES: source, sink, voice (one or more, separated by ;): whose functions it refers to. Default: all that are built.
 cmake_minimum_required(VERSION 3.16)

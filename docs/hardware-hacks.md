@@ -100,6 +100,7 @@ Evidence tags used throughout:
   - [99. Peripheral: the listening grid moved at random after empty windows (radios that skip central slots)](#99-peripheral-the-listening-grid-moved-at-random-after-empty-windows-radios-that-skip-central-slots)
   - [100. C3/S3 answers cancelled through their payload bytes after the pre-fetch](#100-c3s3-answers-cancelled-through-their-payload-bytes-after-the-pre-fetch)
   - [101. C3/S3 the answer item's slot kept out of the pool (3 pairs at most)](#101-c3s3-the-answer-items-slot-kept-out-of-the-pool-3-pairs-at-most)
+  - [102. C6 central: the search for an answer counts from the end of the packet before it](#102-c6-central-the-search-for-an-answer-counts-from-the-end-of-the-packet-before-it)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -1101,6 +1102,23 @@ Evidence tags used throughout:
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`br_c3_radio_init`, `br_c3_radio_set_pool_pairs`,
   `rep_tx_reaped`), `components/softbr_a2dp/Kconfig`
 - **Status**: in use
+
+### 102. C6 central: the search for an answer counts from the end of the packet before it
+- **Chips**: C6
+- **Origin**: local change (2026-12-24)
+- **Problem**: An RX item with bit 22 of word 0 set starts to look for the access code as soon as the item before it is
+  over, and word 7 counts from there, not from the item's own start. The search was as long as the item (723 us), so it
+  had to begin within about 0.77 ms of the answer. A full 3-slot packet ends 0.35 ms before the answer's slot, one of 60
+  bytes 1.2 ms before: the answer to a 3-slot packet of less than about 120 bytes was never heard, and the packet went
+  out again and again until the engine gave 3-slot packets up for a while. SBC packets are cut to fill 3-slot packets,
+  which hid it; AAC frames are of any length.
+- **What was done**: The search lasts at least until 250 us after the answer's slot begins, counted from the end of the
+  packet (`br_c6_search_us`). Page and inquiry windows are as they were.
+- **Evidence**: **hardware measured**, C6 to C3 with a chosen packet length: before, 0 answers to 3,700 packets of 112 to
+  119 bytes, while full ones were answered; after, every length from 40 to 175 bytes is answered, 97 % of the time at 40
+  bytes and 54 to 63 % at 168. `c6/test/test_br_c6_timing.c` goes through all lengths.
+- **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_timing.h`, `br_c6_radio.c` `insert_rx_item()`
+- **Status**: in use; not yet run with headphones
 
 ## Voice
 
