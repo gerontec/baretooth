@@ -61,42 +61,8 @@ jobs:
           repo="$(pwd)"
           cd "examples/$EXAMPLE"
           idf.py -B build -DIDF_TARGET="$TARGET" build 2>&1 | tee build.log
-          python3 - "$repo" "$PWD/build" build.log <<'PY'
-          import os, re, sys
-
-          repo = os.path.realpath(sys.argv[1])
-          build_dir = os.path.realpath(sys.argv[2])
-          ex_dir = os.path.dirname(build_dir)
-          ansi = re.compile(r"\x1b\[[0-9;]*m")
-          rx = re.compile(r"^(.+?):\d+(?::\d+)?:\s*warning:\s*(.*)$")
-          hits = []
-          with open(sys.argv[3], encoding="utf-8", errors="replace") as f:
-              for raw in f:
-                  line = ansi.sub("", raw).rstrip("\r\n")
-                  m = rx.match(line)
-                  if not m:
-                      continue
-                  p = m.group(1)
-                  if os.path.isabs(p):
-                      cand = os.path.realpath(p)
-                  else:
-                      cand = os.path.realpath(os.path.join(build_dir, p))
-                      if not os.path.exists(cand):
-                          for base in (ex_dir, repo):
-                              alt = os.path.realpath(os.path.join(base, p))
-                              if os.path.exists(alt):
-                                  cand = alt
-                                  break
-                  in_repo = cand == repo or cand.startswith(repo + os.sep)
-                  in_build = cand == build_dir or cand.startswith(build_dir + os.sep)
-                  if in_repo and not in_build:
-                      hits.append(line)
-          if hits:
-              print("Compiler warnings in repository files:", file=sys.stderr)
-              for h in hits:
-                  print("  " + h, file=sys.stderr)
-              sys.exit(1)
-          PY
+          python3 "$repo/tools/check_warnings.py" "$repo" "$PWD/build" build.log
+          python3 "$repo/tools/check_iram.py" "build/$EXAMPLE.elf" "$TARGET"
           if [ "$TARGET" = "esp32c6" ]; then
             python3 "$repo/components/softbr_a2dp/port/esp32c6/cmake/verify_hooks.py" \
               --elf "build/$EXAMPLE.elf" \
@@ -118,6 +84,10 @@ jobs:
             features: SOFTBR_AAC=y;SOFTBR_ROLE_SWITCH=y
           - name: source only, low memory
             features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_AAC=y;SOFTBR_MEMORY_LOW=y
+          - name: sink only
+            features: SOFTBR_A2DP_SOURCE=n;SOFTBR_VOICE=n;SOFTBR_USB_PCM=n;SOFTBR_MEMORY_CUSTOM=y
+          - name: a gateway without wideband speech
+            features: SOFTBR_A2DP_SOURCE=n;SOFTBR_A2DP_SINK=n;SOFTBR_VOICE_HANDS_FREE=n;SOFTBR_VOICE_MSBC=n
           - name: the least
             features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_INCOMING=n;SOFTBR_SCAN=n;SOFTBR_BONDS=n;SOFTBR_PIN=n;SOFTBR_HOP_MAP=n;SOFTBR_AVRCP=n;SOFTBR_SBC_INPUT=n;SOFTBR_32K=n;SOFTBR_DIAG=n
     steps:
@@ -132,10 +102,17 @@ jobs:
           if ! command -v idf.py >/dev/null 2>&1; then
             . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           fi
+          repo="$(pwd)"
           cd components/softbr_a2dp/test/features
           idf.py -B build -DIDF_TARGET="$TARGET" "-DFEATURES=$FEATURES" build 2>&1 | tee build.log
-          if grep -E 'components/softbr_a2dp/.*warning:' build.log; then
-            exit 1
+          python3 "$repo/tools/check_warnings.py" "$repo" "$PWD/build" build.log
+          python3 "$repo/tools/check_iram.py" build/features.elf "$TARGET"
+          if [ "$TARGET" = "esp32c6" ]; then
+            python3 "$repo/components/softbr_a2dp/port/esp32c6/cmake/verify_hooks.py" \
+              --elf build/features.elf \
+              --map build/features.map \
+              --hooks "$repo/components/softbr_a2dp/port/esp32c6/cmake/ble_hooks.txt" \
+              --orig-lib "$IDF_PATH/components/bt/controller/lib_esp32c6/esp32c6-bt-lib/esp32c6/libble_app.a"
           fi
 
   fuzz:

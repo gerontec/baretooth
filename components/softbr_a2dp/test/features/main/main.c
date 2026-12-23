@@ -32,6 +32,12 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_set_volume),
     F(softbr_a2dp_get_volume),
     F(softbr_a2dp_get_status),
+    F(softbr_a2dp_sbc_encoder_new),
+    F(softbr_a2dp_sbc_encoder_free),
+    F(softbr_a2dp_sbc_encoder_frame_bytes),
+    F(softbr_a2dp_sbc_encode),
+    F(softbr_a2dp_lowpass_reset),
+    F(softbr_a2dp_lowpass),
 #if CONFIG_SOFTBR_SCAN
     F(softbr_a2dp_scan),
     F(softbr_a2dp_connect_nearest),

@@ -14,7 +14,7 @@ OI="$W/third_party/oi_sbc"
 B="$T/build"
 
 INC="-I$W/src -I$BTC/src -I$BTC/include -I$BR -I$OI/shim -I$OI/include"
-DEFS="-DSBC_ENC_FIXED=1"
+DEFS="-DSBC_ENC_FIXED=1 -DSOFTBR_WITH_ROLE_SWITCH=1"
 TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_l2cap fuzz_avrcp fuzz_media"
 
 # Build one target. $1 target, $2 output binary, $3 fuzz|replay.

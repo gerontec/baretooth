@@ -63,7 +63,7 @@ target_setup() {
         libsrc="$BR/br_air.c $BR/br_proto.c"
         ;;
     engine)
-        defs=
+        defs="-DSOFTBR_WITH_ROLE_SWITCH=1"
         inc="-I$BR"
         libsrc="$BR/br_proto.c $BR/br_hop.c $BR/br_air.c $BR/br_fast.c $BR/br_crypto.c \
                 $BR/br_engine.c $BR/br_slave.c $BR/br_sco.c"
