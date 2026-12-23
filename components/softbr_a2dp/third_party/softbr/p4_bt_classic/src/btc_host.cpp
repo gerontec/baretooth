@@ -30,6 +30,7 @@
 #include "btc_l2cap_avdtp.h"
 #include "btc_lmp.h"
 #include "btc_media_queue.h"
+#include "btc_player.h"
 #include "btc_afh.h"
 #include "btc_lowpass.h"
 #include "btc_rate.h"
@@ -98,6 +99,7 @@ constexpr size_t kSbcStoredMax = 128u * 2u * sizeof(int16_t);
 #endif
 constexpr int    kMaxScanDevices = SOFTBR_WITH_SCAN != 0 ? BTC_MAX_SCAN_DEVICES : 1;
 constexpr int    kMaxFlightCreds = 8;     /* Leaves 4 credits in C6 Soft-BR (12 total) for signaling */
+constexpr int    kSignalCreds    = 4;     /* local change: those four, which media does not get */
 constexpr uint8_t kReqStart   = 1u << 0; /* BtcRuntime::upper_req */
 constexpr uint8_t kReqSuspend = 1u << 1;
 constexpr uint8_t kReqVolume  = 1u << 2;
@@ -105,6 +107,7 @@ constexpr uint8_t kReqSinkKey   = 1u << 3; /* local change: the sink role's (sin
 constexpr uint8_t kReqSinkTrack = 1u << 4;
 constexpr uint8_t kReqSinkDelay = 1u << 5;
 constexpr uint8_t kReqCodec     = 1u << 6; /* local change: AAC pass-through (BtcRuntime::codec_want) */
+constexpr uint8_t kReqPlayer    = 1u << 7; /* local change: a source's player changed; a sink's battery did */
 
 struct BtcRuntime {
     /* Local change: `lmp` and `upper` are the event task's; what another task does to them (the stream task's media
@@ -164,7 +167,7 @@ struct BtcRuntime {
 
     /* Live status & media command */
     bt_classic_status_t  status           = {};
-    std::atomic<int>     media_cmd{BTC_MEDIA_CMD_NONE};
+    std::atomic<uint32_t> media_cmd{0}; /* local change: up to four of them (cmd_push) */
     std::atomic<uint8_t> volume{200}; /* 0..255 (~78%) */
     /* What other tasks want from the upper layer (kReq*): the event task, which runs everything else in that
      * layer, does it. */
@@ -253,7 +256,8 @@ BtcRuntime *g_rt = nullptr;
  * test is constant and the role's code goes. */
 static btc_host_sink_cfg_t   s_sink = {};
 static bool                  s_sink_role = false;
-static std::atomic<uint32_t> s_sink_keys{0}; /* keys waiting for the event task, oldest in the low byte */
+static std::atomic<uint32_t> s_sink_keys{0}; /* what waits for the event task (cmd_push) */
+static std::atomic<uint8_t>  s_sink_battery{0xFFu};
 static std::atomic<uint16_t> s_sink_delay{0}; /* what btc_host_sink_set_delay set last: written from any task */
 static inline __attribute__((always_inline)) bool is_sink(void)
 {
@@ -869,9 +873,11 @@ static bool cb_send_l2cap_pdu(void *ctx, const uint8_t *l2cap_sdu, uint16_t sdu_
         return false;
     }
 
-    /* Check/consume ACL credit (with 600 ms stall-recovery guard) */
+    /* Check/consume ACL credit (with 600 ms stall-recovery guard). Local change: a stream keeps the queue full, and
+     * what is not media goes into the engine's other slots instead of being lost. */
+    const bool media = btc_upper_is_media(&rt->upper, (uint16_t)(l2cap_sdu[2] | (l2cap_sdu[3] << 8)));
     int creds = rt->acl_credits.load(std::memory_order_acquire);
-    if (creds <= 0) {
+    if (creds <= (media ? 0 : -kSignalCreds)) {
         int64_t now_us = esp_timer_get_time();
         int64_t prev_us = rt->last_credit_us.load(std::memory_order_acquire);
         if (now_us - prev_us > 600000) {
@@ -938,6 +944,9 @@ static void cb_on_avdtp_ready(void *ctx, const sbc_params_t *negotiated_sbc, uin
 static void cb_on_stream_state(void *ctx, bool streaming)
 {
     BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+#if SOFTBR_WITH_TRACK_INFO
+    btc_player_streaming(streaming); /* local change */
+#endif
     {
         std::lock_guard<std::mutex> sl(rt->state_mtx);
         if (streaming) {
@@ -969,6 +978,31 @@ static void cb_on_avrcp_state(void *ctx, bool connected)
     }
 }
 
+/* Local change: up to four commands in one word, the oldest in the low byte. */
+static bool cmd_push(std::atomic<uint32_t> &q, bt_classic_media_cmd_t cmd)
+{
+    uint32_t cur = q.load(std::memory_order_relaxed), next = 0u;
+    do {
+        unsigned n = 0u;
+        while (n < 4u && ((cur >> (8u * n)) & 0xFFu) != 0u) {
+            n++;
+        }
+        if (n == 4u) {
+            return false;
+        }
+        next = cur | (((uint32_t)cmd & 0xFFu) << (8u * n));
+    } while (!q.compare_exchange_weak(cur, next, std::memory_order_acq_rel));
+    return true;
+}
+
+static bt_classic_media_cmd_t cmd_pop(std::atomic<uint32_t> &q)
+{
+    uint32_t cur = q.load(std::memory_order_acquire);
+    while (cur != 0u && !q.compare_exchange_weak(cur, cur >> 8, std::memory_order_acq_rel)) {
+    }
+    return (bt_classic_media_cmd_t)(cur & 0xFFu);
+}
+
 static void cb_on_media_cmd(void *ctx, bt_classic_media_cmd_t cmd)
 {
     BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
@@ -978,7 +1012,7 @@ static void cb_on_media_cmd(void *ctx, bt_classic_media_cmd_t cmd)
         }
         return;
     }
-    rt->media_cmd.store((int)cmd, std::memory_order_release);
+    (void)cmd_push(rt->media_cmd, cmd);
 }
 
 static void cb_on_peer_volume(void *ctx, uint8_t vol_0_255)
@@ -1192,6 +1226,9 @@ static void voice_link_end(void)
 static void sink_work(BtcRuntime *rt, uint8_t req)
 {
     static int64_t last_diag_us = 0;
+    if (SOFTBR_WITH_TRACK_INFO != 0 && (req & kReqPlayer)) {
+        (void)btc_upper_avrcp_battery(&rt->upper, s_sink_battery.load(std::memory_order_acquire));
+    }
     if (req & kReqSinkDelay) {
         (void)btc_upper_send_delay_report(&rt->upper, s_sink_delay.load(std::memory_order_acquire));
     }
@@ -1200,8 +1237,13 @@ static void sink_work(BtcRuntime *rt, uint8_t req)
         return;
     }
     if (SOFTBR_WITH_AVRCP != 0 && (req & kReqSinkKey)) {
-        for (uint32_t keys = s_sink_keys.exchange(0u, std::memory_order_acq_rel); keys != 0u; keys >>= 8) {
-            (void)btc_upper_avrcp_key(&rt->upper, (bt_classic_media_cmd_t)(keys & 0xFFu));
+        for (bt_classic_media_cmd_t c; (c = cmd_pop(s_sink_keys)) != BTC_MEDIA_CMD_NONE;) {
+            if (BTC_MEDIA_CMD_IS_MODE(c)) {
+                (void)btc_upper_avrcp_set_mode(&rt->upper, (uint8_t)((((unsigned)c >> 3) & 3u) + 1u),
+                                               (uint8_t)((unsigned)c & 7u));
+            } else {
+                (void)btc_upper_avrcp_key(&rt->upper, c);
+            }
         }
     }
     if (SOFTBR_WITH_AVRCP != 0 && (req & kReqSinkTrack)) {
@@ -1497,6 +1539,9 @@ static void evt_worker_task(void *arg)
         if (rt->acl_up) {
             if (req & kReqVolume) {
                 btc_upper_set_volume(&rt->upper, rt->volume.load(std::memory_order_acquire));
+            }
+            if (SOFTBR_WITH_TRACK_INFO != 0 && (req & kReqPlayer) && !is_sink()) { /* local change */
+                btc_upper_player_changed(&rt->upper);
             }
             if (req & kReqSuspend) {
                 btc_upper_request_suspend(&rt->upper);
@@ -2811,6 +2856,13 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         .on_delay_report  = nullptr,
         .on_avdtp_result  = nullptr,
         .on_avrcp_event   = nullptr,
+#if SOFTBR_WITH_TRACK_INFO
+        .player_take      = btc_player_take,
+        .player_give      = btc_player_give,
+#else
+        .player_take      = nullptr,
+        .player_give      = nullptr,
+#endif
         /* local change, voice: set below for the voice role */
         .on_rfcomm_chan   = nullptr,
         .on_rfcomm_pdu    = nullptr,
@@ -3474,7 +3526,17 @@ extern "C" bt_classic_media_cmd_t bt_classic_take_media_command(void)
     if (!g_rt) {
         return BTC_MEDIA_CMD_NONE;
     }
-    return (bt_classic_media_cmd_t)g_rt->media_cmd.exchange((int)BTC_MEDIA_CMD_NONE, std::memory_order_acq_rel);
+    return cmd_pop(g_rt->media_cmd);
+}
+
+/* Local change: what btc_player.h's functions set has changed. */
+extern "C" void btc_host_player_changed(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (rt && rt->initialized) {
+        rt->upper_req.fetch_or(kReqPlayer, std::memory_order_acq_rel);
+        xSemaphoreGive(rt->rx_sem);
+    }
 }
 
 #if SOFTBR_WITH_DIAG
@@ -3770,24 +3832,19 @@ static esp_err_t sink_request(uint8_t req)
 
 extern "C" esp_err_t btc_host_sink_key(bt_classic_media_cmd_t key)
 {
-    if (key <= BTC_MEDIA_CMD_NONE || key > BTC_MEDIA_CMD_VOL_DOWN) {
-        return ESP_ERR_INVALID_ARG;
-    }
     if (!is_sink() || !g_rt || !g_rt->status.avrcp_connected) {
         return ESP_ERR_INVALID_STATE;
     }
-    uint32_t cur = s_sink_keys.load(std::memory_order_relaxed), next = 0u;
-    do {
-        unsigned n = 0u;
-        while (n < 4u && ((cur >> (8u * n)) & 0xFFu) != 0u) {
-            n++;
-        }
-        if (n == 4u) {
-            return ESP_ERR_NO_MEM; /* four keys wait already */
-        }
-        next = cur | ((uint32_t)key << (8u * n));
-    } while (!s_sink_keys.compare_exchange_weak(cur, next, std::memory_order_acq_rel));
-    return sink_request(kReqSinkKey);
+    return cmd_push(s_sink_keys, key) ? sink_request(kReqSinkKey) : ESP_ERR_NO_MEM; /* four wait already */
+}
+
+extern "C" esp_err_t btc_host_sink_battery(uint8_t level)
+{
+    if (level > BTC_BATTERY_MAX) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_sink_battery.store(level, std::memory_order_release);
+    return sink_request(kReqPlayer);
 }
 
 extern "C" esp_err_t btc_host_sink_get_track(void)

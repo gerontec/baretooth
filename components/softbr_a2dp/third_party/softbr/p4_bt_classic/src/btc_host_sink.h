@@ -47,11 +47,13 @@ typedef struct {
 esp_err_t btc_host_sink_setup(const btc_host_sink_cfg_t *cfg);
 bool      btc_host_is_sink(void);
 
-/* A key for the source's player (PLAY, PAUSE, STOP, NEXT, PREV, VOL_UP, VOL_DOWN), and the playing track's title and
- * the rest (on_avrcp_event, BTC_AVRCP_EVT_ATTRIBUTE; the host also asks by itself whenever the track changes). Done
- * by the event task. ESP_ERR_INVALID_STATE: no remote control channel. */
+/* A key for the source's player, a held key's release or a mode of the player (BTC_MEDIA_CMD_MODE), and the playing
+ * track's title and the rest (on_avrcp_event, BTC_AVRCP_EVT_ATTRIBUTE; the host also asks by itself whenever the track
+ * changes). Done by the event task. ESP_ERR_INVALID_STATE: no remote control channel; ESP_ERR_NO_MEM: four wait. */
 esp_err_t btc_host_sink_key(bt_classic_media_cmd_t key);
 esp_err_t btc_host_sink_get_track(void);
+/* Our battery (0..BTC_BATTERY_MAX) for this source and those to come. */
+esp_err_t btc_host_sink_battery(uint8_t level);
 /* The delay to report from now on: at once when a stream is configured with delay reporting, else with the next. */
 esp_err_t btc_host_sink_set_delay(uint16_t delay_100us);
 

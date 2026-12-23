@@ -83,7 +83,7 @@ jobs:
           - name: everything
             features: SOFTBR_AAC=y;SOFTBR_ROLE_SWITCH=y
           - name: source only, low memory
-            features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_AAC=y;SOFTBR_MEMORY_LOW=y
+            features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_AAC=y;SOFTBR_TRACK_INFO=n;SOFTBR_MEMORY_LOW=y
           - name: sink only
             features: SOFTBR_A2DP_SOURCE=n;SOFTBR_VOICE=n;SOFTBR_USB_PCM=n;SOFTBR_MEMORY_CUSTOM=y
           - name: a gateway without wideband speech

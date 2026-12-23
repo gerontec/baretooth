@@ -162,13 +162,15 @@ typedef struct {
 
 /* What the source's player says (AVRCP); strings are UTF-8, cut to fit at a character. */
 typedef struct {
-    char     title[64];
-    char     artist[64];
-    char     album[64];
+    char     title[128];
+    char     artist[128];
+    char     album[128];
+    char     genre[32];
     uint32_t track_number, tracks;
     uint32_t duration_ms;
     uint32_t position_ms;  /* 0xFFFFFFFF: unknown */
     uint8_t  play_status;  /* 0 stopped, 1 playing, 2 paused, 3 seeking forward, 4 back, 0xFF error */
+    uint8_t  mode[4];      /* the value of mode n (softbr_a2dp_mode_t) in [n - 1]; 0: the source did not tell it */
 } softbr_a2dp_sink_track_t;
 
 typedef enum {
@@ -180,6 +182,8 @@ typedef enum {
     SOFTBR_A2DP_SINK_EVT_PLAY_STATUS, /* arg = play_status as in softbr_a2dp_sink_track_t */
     SOFTBR_A2DP_SINK_EVT_TRACK,       /* another track, or its title and the rest came: softbr_a2dp_sink_get_track */
     SOFTBR_A2DP_SINK_EVT_POSITION,    /* arg = position in ms, about once a second while playing */
+    SOFTBR_A2DP_SINK_EVT_PLAYER_MODE, /* the source's player has a mode, or changed it: arg = mode << 8 | value */
+    SOFTBR_A2DP_SINK_EVT_BATTERY,     /* the source told its battery: arg = softbr_a2dp_battery_t */
 } softbr_a2dp_sink_event_t;
 
 typedef void (*softbr_a2dp_sink_event_cb_t)(softbr_a2dp_sink_event_t event, uint32_t arg, void *ctx);
@@ -226,10 +230,18 @@ esp_err_t softbr_a2dp_sink_connect_addr(const uint8_t addr[6]);
 esp_err_t softbr_a2dp_sink_connect_last(void);
 esp_err_t softbr_a2dp_sink_disconnect(void);
 
-/* A key for the source's player: PLAY, PAUSE, STOP, NEXT, PREV, VOL_UP, VOL_DOWN (AVRCP PASS THROUGH). At most four
- * wait to go out. ESP_ERR_INVALID_STATE: no remote control channel; ESP_ERR_NO_MEM: four wait already. Needs
- * SOFTBR_AVRCP. */
+/* A key for the source's player (AVRCP PASS THROUGH): pressed and released; FAST_FORWARD and REWIND stay pressed until
+ * this is called again with SOFTBR_A2DP_KEY_RELEASED added. At most four wait to go out. ESP_ERR_INVALID_STATE: no
+ * remote control channel; ESP_ERR_NO_MEM: four wait already. Needs SOFTBR_AVRCP. */
 esp_err_t softbr_a2dp_sink_key(softbr_a2dp_key_t key);
+
+/* Asks the source's player for another repeat, shuffle or the like (values: softbr_a2dp_mode_t). It may refuse; when it
+ * has changed, SOFTBR_A2DP_SINK_EVT_PLAYER_MODE comes. Return values as for softbr_a2dp_sink_key. Needs
+ * SOFTBR_TRACK_INFO. */
+esp_err_t softbr_a2dp_sink_set_player_mode(softbr_a2dp_mode_t mode, uint8_t value);
+
+/* The battery of this board, told to the source now and to those that connect later. Needs SOFTBR_TRACK_INFO. */
+esp_err_t softbr_a2dp_sink_set_battery(softbr_a2dp_battery_t level);
 
 /* Our volume, 0..127: scales the PCM (40 dB over the range, silence at 0, on top of volume_cap_db) and is told to a
  * source that follows it (absolute volume). */
@@ -243,7 +255,7 @@ esp_err_t softbr_a2dp_sink_set_output_delay(uint16_t delay_ms);
 esp_err_t softbr_a2dp_sink_start(void);
 esp_err_t softbr_a2dp_sink_suspend(void);
 
-/* Title, artist and the like, as far as the source tells them. Needs SOFTBR_AVRCP. */
+/* Title, artist and the like, as far as the source tells them. Needs SOFTBR_TRACK_INFO. */
 esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out);
 void      softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out);
 

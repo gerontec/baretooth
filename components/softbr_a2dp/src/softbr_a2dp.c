@@ -14,6 +14,7 @@
 #include "sdkconfig.h"
 #include "bt_classic.h"
 #include "btc_lowpass.h"
+#include "btc_player.h"
 #include "sbc_enc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -139,7 +140,14 @@ static void evt_task(void *arg)
         }
         bt_classic_media_cmd_t key;
         while (SOFTBR_WITH_AVRCP != 0 && (key = bt_classic_take_media_command()) != BTC_MEDIA_CMD_NONE) {
-            deliver_event(SOFTBR_A2DP_EVT_MEDIA_KEY, (uint32_t)key); /* same numbering as softbr_a2dp_key_t */
+            const uint32_t k = (uint32_t)key;
+            if (BTC_MEDIA_CMD_IS_MODE(key)) {
+                deliver_event(SOFTBR_A2DP_EVT_PLAYER_MODE, ((((k >> 3) & 3u) + 1u) << 8) | (k & 7u));
+            } else if (BTC_MEDIA_CMD_IS_BATTERY(key)) {
+                deliver_event(SOFTBR_A2DP_EVT_BATTERY, k & 0x1Fu);
+            } else {
+                deliver_event(SOFTBR_A2DP_EVT_MEDIA_KEY, k); /* same numbering as softbr_a2dp_key_t */
+            }
         }
         const uint8_t vol = vol_from_host(bt_classic_get_volume());
         if (vol != last_vol) {
@@ -545,6 +553,37 @@ esp_err_t softbr_a2dp_set_volume(uint8_t volume)
     }
     return bt_classic_set_volume(vol_to_host(volume > 127u ? 127u : volume));
 }
+
+#if SOFTBR_WITH_TRACK_INFO
+static esp_err_t player(esp_err_t err)
+{
+    if (err == ESP_OK) {
+        btc_host_player_changed();
+    }
+    return err;
+}
+
+esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *t)
+{
+    return player(t ? btc_player_track(t->title, t->artist, t->album, t->genre, t->track, t->tracks, t->duration_ms)
+                    : btc_player_no_track());
+}
+
+esp_err_t softbr_a2dp_set_play_status(softbr_a2dp_play_status_t status, uint32_t position_ms)
+{
+    return player(btc_player_status((uint8_t)status, position_ms)); /* the same numbering */
+}
+
+esp_err_t softbr_a2dp_set_player_mode(softbr_a2dp_mode_t mode, uint8_t value, uint8_t allowed)
+{
+    return player(btc_player_mode((uint8_t)mode, value, allowed));
+}
+
+esp_err_t softbr_a2dp_set_battery(softbr_a2dp_battery_t level)
+{
+    return player(btc_player_battery((uint8_t)level));
+}
+#endif
 
 uint8_t softbr_a2dp_get_volume(void)
 {

@@ -120,6 +120,7 @@ Evidence tags used throughout:
   - [53. Software 40 dB volume attenuation when peer rejects AVRCP SetAbsoluteVolume](#53-software-40-db-volume-attenuation-when-peer-rejects-avrcp-setabsolutevolume)
   - [54. RTP sequence and timestamp advance only when a media packet is accepted](#54-rtp-sequence-and-timestamp-advance-only-when-a-media-packet-is-accepted)
   - [55. Credit-paced USB-Serial-JTAG intake in a2dp_wav](#55-credit-paced-usb-serial-jtag-intake-in-a2dp_wav)
+  - [107. Signalling keeps four transmit slots that music does not get](#107-signalling-keeps-four-transmit-slots-that-music-does-not-get)
 - [Memory](#memory)
   - [56. C6 HP-SRAM allocation from controller global pool with user_blk[20] = 0x02](#56-c6-hp-sram-allocation-from-controller-global-pool-with-user_blk20--0x02)
   - [57. C6 two-crash RTC/NVS safety fuse with 180 s forgiveness](#57-c6-two-crash-rtcnvs-safety-fuse-with-180-s-forgiveness)
@@ -1422,8 +1423,10 @@ Evidence tags used throughout:
   without it (120 ms), the peripheral gives half of the instances to the ACL, picked by a hash of their number so that no
   poll rhythm fits (`sco_given`). The first voice packet heard ends it. The host still gets one packet per instance.
 - **Evidence**: **simulator** (`sim_duplex --voice-late 6000`: the peripheral 6 s ahead of an idle central, at each of the
-  three offsets): the link was lost in 48 of 48 runs before and held in 48 of 48 after. **Hardware**: a call whose link
-  ended like this once (5 s after "audio up" on the C6 alone, 1,200 instances without a packet).
+  three offsets): the link was lost in 48 of 48 runs before and held in 48 of 48 after. **Hardware** (C3 gateway, C6
+  hands-free, mSBC, both restarted before each call, 2026-12-24): before, 8 calls, 3 with the link lost (0x08) and 2 with
+  the C3's controller stopped by its own assert (`sch_prog.c` 563) as voice started; after, 24 calls on three pairs of
+  builds, among them the old C6 firmware against the new C3, without a lost link or an assert.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_sco.c` (`sco_given`, `periph_fill`,
   `br_sco_periph_acl_room`)
 - **Status**: in use
@@ -1458,6 +1461,23 @@ Evidence tags used throughout:
 - **Status**: in use (example app)
 
 ---
+
+### 107. Signalling keeps four transmit slots that music does not get
+- **Chips**: all (host)
+- **Origin**: local change (2026-12-24)
+- **Problem**: The engine holds 12 frames to send. The host counted on eight of them, "leaving four for signalling", but
+  media and signalling both took from the eight, and a frame that finds none free is dropped by the sender. While music
+  plays, the eight are usually taken. Lost that way: AVRCP notifications (each registration is good for one, so the
+  event never came again), questions of the controller, volume changes. In 0.2.0 as well.
+- **What was done**: Only the media channel stops at eight; every other frame may take the last four
+  (`kSignalCreds`). AVRCP keeps what it still could not send, or was not answered, for a later tick (`ct_tick`,
+  `tg_poll`), and a volume that did not go out is sent again (`vol_due`).
+- **Evidence**: **hardware measured** (C3 to C6 and back, a new track every 5 s): one play position in 45 s before, 58 in
+  40 s after; repeat and shuffle changes missing on the C3 before, all there after. **Host tests** with 5, 10 and 20 % of
+  the AVRCP frames lost on both sides (`test_avrcp.cpp:test_lost_frames`).
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (`cb_send_l2cap_pdu`),
+  `btc_avrcp.cpp`
+- **Status**: in use
 
 ## Memory
 

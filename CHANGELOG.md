@@ -12,6 +12,16 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **AAC files as they are** (`softbr_a2dp_use_aac`, `softbr_a2dp_write_aac`, `examples/a2dp_aac`), for headphones that
   take AAC; off by default.
 - `softbr_a2dp_diag_text` shows how many frames the other side has confirmed.
+- **Track information from a source**: title, artist, album, genre, length and position, repeat and shuffle, play status
+  and battery, for car radios and speakers that show them (`softbr_a2dp_set_track`, `softbr_a2dp_set_play_status`,
+  `softbr_a2dp_set_player_mode`, `softbr_a2dp_set_battery`). A source now also hears of the volume buttons on the
+  headphones when they only offer it as a notification.
+- **More from the source on a sink**: titles of up to 127 bytes (63 before), also from players that send them in parts,
+  the genre, repeat and shuffle (`softbr_a2dp_sink_set_player_mode`), the source's battery and ours.
+- Keys: fast forward and rewind, which are held, and mute.
+
+### Changed
+- `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
 
 ### Fixed
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent
@@ -22,6 +32,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   sends every second slot was the central: no channel opened, or the sound stopped. In 0.2.0 as well.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
   In 0.2.0 as well.
+- **Button presses, volume and track changes could be lost while music played**, as they competed with it for the same
+  transmit slots. In 0.2.0 as well.
 - The bitrate answers a link that falls behind at once, from the packets that wait and the measured rate, and comes down
   when a short queue keeps losing packets.
 

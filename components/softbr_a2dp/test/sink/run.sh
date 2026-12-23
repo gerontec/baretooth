@@ -4,7 +4,7 @@
 # Host tests of the A2DP sink: the SBC decoder (test_sbc_dec.c), the jitter buffer with its drift correction
 # (test_sink_jbuf.c), the whole path from a source to the output (test_sink_pipeline.cpp), the PCM over USB through
 # tools/sink_capture.py (test_sink_usbpcm.c, needs python3), the Classic host's sink role (test_sink_host.cpp) and its
-# source role against upstream's frames (test_source_unchanged.cpp). Everything of this library is built with -Wall
+# source role against upstream's frames (test_source_unchanged.cpp), AVRCP (test_avrcp.cpp). Everything of this library is built with -Wall
 # -Wextra -Werror, ASan and UBSan, and with the integer encoder, as in the firmware. With ffmpeg installed the decoder
 # and the encoder are also compared with ffmpeg's.
 set -eu
@@ -77,6 +77,11 @@ PY
 $CXX $CXXFLAGS $DEFS $INC "$T/test_sink_host.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
     "$BTC/src/btc_media_rx.cpp" $OBJ -lm -o "$B/test_sink_host"
 "$B/test_sink_host"
+
+# AVRCP of both roles: the source's player, the sink's controller, in parts and with bad frames.
+$CXX $CXXFLAGS $DEFS $INC "$T/test_avrcp.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
+    "$BTC/src/btc_player.cpp" "$BTC/src/btc_media_rx.cpp" $OBJ -lm -o "$B/test_avrcp"
+"$B/test_avrcp"
 
 # The source sends what upstream's sent, frame for frame.
 $CXX $CXXFLAGS $INC "$T/test_source_unchanged.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \

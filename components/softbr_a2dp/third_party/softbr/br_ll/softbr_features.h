@@ -45,7 +45,10 @@
 
 /* Audio */
 #ifndef SOFTBR_WITH_AVRCP
-#define SOFTBR_WITH_AVRCP 1      /* buttons, volume and, as a sink, title and artist */
+#define SOFTBR_WITH_AVRCP 1      /* buttons and volume */
+#endif
+#ifndef SOFTBR_WITH_TRACK_INFO
+#define SOFTBR_WITH_TRACK_INFO SOFTBR_WITH_AVRCP /* title, position, repeat and shuffle, battery, over AVRCP */
 #endif
 #ifndef SOFTBR_WITH_SBC_INPUT
 #define SOFTBR_WITH_SBC_INPUT 1  /* softbr_a2dp_write_sbc: play stored SBC */
@@ -84,6 +87,9 @@
 #endif
 #if SOFTBR_WITH_AAC && !SOFTBR_WITH_SOURCE
 #error "softbr_a2dp: SOFTBR_WITH_AAC needs SOFTBR_WITH_SOURCE"
+#endif
+#if SOFTBR_WITH_TRACK_INFO && !SOFTBR_WITH_AVRCP
+#error "softbr_a2dp: SOFTBR_WITH_TRACK_INFO needs SOFTBR_WITH_AVRCP"
 #endif
 #if SOFTBR_WITH_ROLE_SWITCH && !SOFTBR_WITH_INCOMING
 #error "softbr_a2dp: SOFTBR_WITH_ROLE_SWITCH needs SOFTBR_WITH_INCOMING"

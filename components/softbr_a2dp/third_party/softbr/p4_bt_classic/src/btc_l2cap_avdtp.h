@@ -143,6 +143,33 @@ typedef struct {
 #endif
 } btc_stream_cfg_t;
 
+/* The player of a source, for the AVRCP target (btc_upper_ops_t.player_take). Texts are UTF-8 and terminated. */
+#if SOFTBR_WITH_TRACK_INFO
+#define BTC_TRACK_TEXT  128u
+#define BTC_TRACK_GENRE 32u
+#else
+#define BTC_TRACK_TEXT  1u
+#define BTC_TRACK_GENRE 1u
+#endif
+#define BTC_PLAYER_AUTO  0xFEu /* btc_player_t.status: playing while the stream runs, else paused */
+#define BTC_PLAYER_MODES 4u    /* AVRCP's equalizer 1, repeat 2, shuffle 3, scan 4; each has a value of 1 (off) up */
+#define BTC_BATTERY_MAX  4u    /* 0 normal, 1 warning, 2 critical, 3 external power, 4 full */
+typedef struct {
+    uint8_t  status;                    /* 0 stopped, 1 playing, 2 paused, 3 seeking forward, 4 back, or _AUTO */
+    uint8_t  battery;                   /* of this device; 0xFF: not told */
+    uint8_t  mode[BTC_PLAYER_MODES];    /* mode n in [n - 1] */
+    uint8_t  allowed[BTC_PLAYER_MODES]; /* bit v: the mode takes value v; 0: the player does not have it */
+    uint8_t  track_serial;              /* counts the tracks, and the jumps within one */
+    uint8_t  jump_serial;
+    bool     has_track;
+    uint32_t position_ms;               /* now; 0xFFFFFFFF: unknown */
+    uint32_t track, tracks, duration_ms; /* 0: unknown */
+    char     title[BTC_TRACK_TEXT];
+    char     artist[BTC_TRACK_TEXT];
+    char     album[BTC_TRACK_TEXT];
+    char     genre[BTC_TRACK_GENRE];
+} btc_player_t;
+
 /* What the AVRCP controller of a sink learns from the target (btc_upper_ops_t.on_avrcp_event). */
 typedef enum {
     BTC_AVRCP_EVT_EVENTS = 1,   /* value: the events the target can notify, bit n for event n */
@@ -153,6 +180,9 @@ typedef enum {
                                  * 7 playing time in ms; text and len (not terminated), charset (0x006A UTF-8) */
     BTC_AVRCP_EVT_KEY,          /* the answer to btc_upper_avrcp_key: attr the key (bt_classic_media_cmd_t),
                                  * value 1 accepted, 0 not */
+    BTC_AVRCP_EVT_DURATION,     /* value: the track's playing time in ms */
+    BTC_AVRCP_EVT_MODE,         /* attr: the player's mode (1 equalizer, 2 repeat, 3 shuffle, 4 scan), value: its value */
+    BTC_AVRCP_EVT_BATTERY,      /* value: the target's battery (BTC_BATTERY_MAX) */
 } btc_avrcp_event_id_t;
 
 typedef struct {
@@ -184,6 +214,9 @@ typedef struct {
     void (*on_avdtp_result)(void *ctx, uint8_t sig_id, uint8_t error);
     /* Sink: what the AVRCP target reported. */
     void (*on_avrcp_event)(void *ctx, const btc_avrcp_event_t *ev);
+    /* Source: the player, which stays as it is until player_give; NULL: play status only, from the stream. */
+    const btc_player_t *(*player_take)(void *ctx);
+    void (*player_give)(void *ctx);
     /* Local change, voice (btc_upper_set_voice): the RFCOMM channel (PSM 0x0003) opened (ours: we asked for it; mtu:
      * the peer's) or closed; a frame on it; the answer to btc_upper_sdp_query: the attribute lists of the matching
      * records (an SDP data element sequence, valid until the next question, which may be asked from this call) or
@@ -342,7 +375,7 @@ typedef struct btc_upper {
     bool             cfg_next_delay;
     bool             cfg_next_cp;
     uint16_t         peer_delay;
-    bool             vol_due;          /* our volume changed while encryption was off: told when it is on again */
+    bool             vol_due;          /* our volume could not be told (encryption off, queue full): on the next tick */
     uint8_t          cmd_sig;          /* the command waiting for its answer, 0 none */
     uint8_t          cmd_ticks;
     uint8_t          cmd_n;
@@ -353,9 +386,41 @@ typedef struct btc_upper {
     uint8_t          frag_left;
     uint16_t         frag_len;
     uint8_t          frag[BTC_AVDTP_REASSEMBLY];
-    /* AVRCP of a sink: the events the target notifies (bit n: event n) and those registered for. */
+    /* AVRCP (btc_avrcp.cpp). The controller: the events the target notifies (bit n: event n) and those registered
+     * for, now and ever; the questions without an answer yet, the ticks since they were asked and how often; a new
+     * track whose registration is not renewed yet; the key held down; a source has set the volume; our battery (kept
+     * by btc_upper_reset, 0xFF: not told); the track's attributes as they come, maybe in parts. */
     uint16_t         avrcp_events;
     uint16_t         avrcp_regs;
+    uint16_t         ct_seen;
+    uint8_t          ct_want, ct_wait, ct_tries;
+    bool             ct_track_told;
+    uint8_t          ct_held;
+    uint8_t          ct_held_ticks;
+    bool             ct_volume_set;
+    uint8_t          ct_battery;
+    struct {
+        uint8_t  left;    /* attributes still to come */
+        uint8_t  parts;
+        uint8_t  head_n;
+        uint8_t  head[8]; /* the present one's ID, character set and length */
+        uint16_t rest;    /* of its text: to come, and kept */
+        uint16_t have;
+        uint8_t  text[BTC_TRACK_TEXT];
+    } ct_text;
+    /* The target: the events a controller registered for, those it has yet to be told and those it ever asked for,
+     * each one's label; the player as last looked at; the position told last and how often it wants it; the key held
+     * down there. */
+    struct {
+        uint16_t regs, due, seen;
+        uint8_t  label[9];
+        uint8_t  status, battery, track_serial, jump_serial;
+        uint8_t  mode[BTC_PLAYER_MODES];
+        bool     ended;
+        uint8_t  held, held_ticks;
+        uint16_t interval_s;
+        uint32_t told_ms;
+    } tg;
 
     /* Local change, voice. voice_recs: the records served (BTC_VOICE_REC_*, 0: A2DP's), a setting kept by
      * btc_upper_reset; with it the AVDTP and AVCTP channels are refused and PSM 0x0003 is taken. The SDP question
@@ -416,6 +481,9 @@ void btc_upper_reset(btc_upper_t *u);
 /* The layer's clock, to be called about twice a second while the link is up: it times the request for the audio
  * channel that is sent again and the records of the trace. */
 void btc_upper_on_tick(btc_upper_t *u);
+
+/* Local change: whether a frame to this channel of the peer's is the stream's. */
+bool btc_upper_is_media(const btc_upper_t *u, uint16_t remote_cid);
 
 /* The L2CAP result with which the peer refused the audio signalling channel (0x0004 "no resources": it is busy,
  * as headphones that play from another device are), or 0 when it has not refused or the channel is open since. */
@@ -505,11 +573,17 @@ bool btc_upper_aac_caps(const btc_upper_t *u, uint8_t caps[BTC_AAC_IE_LEN], bool
 bool btc_upper_send_rtp(btc_upper_t *u, const uint8_t *pkt, uint16_t len);
 #endif
 
-/* AVRCP controller (btc_avrcp.cpp): a key pressed and released (PLAY, PAUSE, STOP, NEXT, PREV, VOL_UP, VOL_DOWN), and
- * the title and the rest of the playing track (BTC_AVRCP_EVT_ATTRIBUTE). The sink also asks for the track by itself
- * whenever it changes. False: no AVRCP channel. */
+/* AVRCP controller (btc_avrcp.cpp): a key pressed and released, or FAST_FORWARD and REWIND held until the same key
+ * with BTC_MEDIA_CMD_RELEASED; and the title and the rest of the playing track (BTC_AVRCP_EVT_ATTRIBUTE), its length
+ * and position. The sink also asks for the track by itself whenever it changes. False: no AVRCP channel. */
 bool btc_upper_avrcp_key(btc_upper_t *u, bt_classic_media_cmd_t key);
 bool btc_upper_avrcp_get_track(btc_upper_t *u);
+/* Sink: asks the player for a mode (1 equalizer, 2 repeat, 3 shuffle, 4 scan); BTC_AVRCP_EVT_MODE when it has changed.
+ * Our battery (0..BTC_BATTERY_MAX) for the source, also told on each new link. */
+bool btc_upper_avrcp_set_mode(btc_upper_t *u, uint8_t mode, uint8_t value);
+bool btc_upper_avrcp_battery(btc_upper_t *u, uint8_t level);
+/* Source: what player_take gives has changed; a controller that wants to know is told at once, else within 0.5 s. */
+void btc_upper_player_changed(btc_upper_t *u);
 
 /* ==== Local change: voice (HFP and HSP over RFCOMM) ==== */
 

@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * libFuzzer target for the sink's AVRCP controller and absolute-volume target (btc_avrcp.cpp).
+ * libFuzzer target for AVRCP (btc_avrcp.cpp): the sink's controller and volume target, and the source's player target
+ * and volume controller, with a player whose fields the input fills.
  *
- * Caller contract (from btc_l2cap_avdtp.cpp handle_avctp_pdu and btc_host.cpp):
- *  - btc_avrcp_sink_opened(u), btc_avrcp_sink_on_pdu(u, p, len) and btc_avrcp_sink_volume_changed(u) are called
- *    when u->role == BTC_UPPER_SINK and an L2CAP AVCTP channel (PSM 0x0017) is BTC_CHAN_OPEN.
+ * Caller contract (from btc_l2cap_avdtp.cpp and btc_host.cpp):
+ *  - btc_avrcp_opened(u), btc_avrcp_on_pdu(u, p, len), btc_avrcp_tick(u) and btc_avrcp_volume_changed(u) are called
+ *    while an L2CAP AVCTP channel (PSM 0x0017) is BTC_CHAN_OPEN.
+ *  - btc_player_t: texts terminated, status and mode values as btc_player.cpp lets them be set, or anything.
  *  - p is non-NULL; len is the L2CAP payload length, at most BTC_L2CAP_LOCAL_MTU (668 bytes, from btc_host.cpp
  *    kRxItemMax).
- *  - Each peer PDU is copied into an exact-sized heap buffer before passing to btc_avrcp_sink_on_pdu() so ASan
+ *  - Each peer PDU is copied into an exact-sized heap buffer before passing to btc_avrcp_on_pdu() so ASan
  *    catches any out-of-bounds read.
  *  - No mutable static state exists in btc_avrcp.cpp or btc_l2cap_avdtp.cpp.
  */
@@ -76,6 +78,8 @@ struct Reader {
 struct FuzzCtx {
     bool             send_fail = false;
     uint8_t          last_ident = 0u;
+    int              taken      = 0; /* player_take without its player_give */
+    btc_player_t     player     = {};
     volatile uint8_t sink      = 0u;
 };
 
@@ -120,6 +124,49 @@ void cb_media_cmd(void *ctx, bt_classic_media_cmd_t cmd)
     static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(cmd);
 }
 
+const btc_player_t *cb_player_take(void *ctx)
+{
+    FuzzCtx *f = static_cast<FuzzCtx *>(ctx);
+    if (f->taken++ != 0) {
+        std::abort(); /* a mutex in the firmware */
+    }
+    return &f->player;
+}
+
+void cb_player_give(void *ctx)
+{
+    if (--static_cast<FuzzCtx *>(ctx)->taken != 0) {
+        std::abort();
+    }
+}
+
+/* Another player: numbers, modes and texts of any length that fits. */
+void change_player(btc_player_t *p, Reader *r)
+{
+    static const uint8_t kStatus[8] = { 0u, 1u, 2u, 3u, 4u, BTC_PLAYER_AUTO, 0xFFu, 7u };
+    const uint8_t what = r->u8();
+    p->status  = kStatus[what & 7u];
+    p->battery = (what & 8u) ? static_cast<uint8_t>(r->u8() % 5u) : 0xFFu;
+    for (uint32_t i = 0u; i < BTC_PLAYER_MODES; i++) {
+        p->allowed[i] = r->u8();
+        p->mode[i]    = r->u8();
+    }
+    p->track_serial = static_cast<uint8_t>(p->track_serial + ((what >> 4) & 1u));
+    p->jump_serial  = static_cast<uint8_t>(p->jump_serial + ((what >> 5) & 1u));
+    p->has_track    = (what & 0x40u) != 0u;
+    p->position_ms  = (what & 0x80u) ? 0xFFFFFFFFu : static_cast<uint32_t>(r->u16_le()) * 1000u;
+    p->track        = r->u16_le() * 65537u;
+    p->tracks       = r->u8();
+    p->duration_ms  = r->u16_le() * 65537u;
+    char *const  text[4] = { p->title, p->artist, p->album, p->genre };
+    const size_t cap[4]  = { sizeof(p->title), sizeof(p->artist), sizeof(p->album), sizeof(p->genre) };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const size_t n = r->u8() % cap[i];
+        std::memset(text[i], 'a' + static_cast<int>(i), n);
+        text[i][n] = '\0';
+    }
+}
+
 void open_avctp_channel(btc_upper_t *u, FuzzCtx *fctx)
 {
     /* Open an incoming L2CAP AVCTP channel via the real L2CAP signalling frames. */
@@ -141,9 +188,11 @@ void init_state(btc_upper_t *u, FuzzCtx *fctx, uint8_t mode)
     ops.on_avrcp_event  = cb_avrcp_event;
     ops.on_peer_volume  = cb_peer_vol;
     ops.on_media_cmd    = cb_media_cmd;
+    ops.player_take     = cb_player_take;
+    ops.player_give     = cb_player_give;
 
     btc_upper_init(u, &ops, 53u, true);
-    btc_upper_set_role(u, BTC_UPPER_SINK);
+    btc_upper_set_role(u, (mode & 4u) ? BTC_UPPER_SOURCE : BTC_UPPER_SINK);
     open_avctp_channel(u, fctx);
 
     const uint8_t m = static_cast<uint8_t>(mode % 4u);
@@ -153,7 +202,7 @@ void init_state(btc_upper_t *u, FuzzCtx *fctx, uint8_t mode)
             0x02u, 0x11u, 0x0Eu, 0x0Cu, 0x48u, 0x00u, 0x00u, 0x19u, 0x58u,
             0x10u, 0x00u, 0x00u, 0x06u, 0x03u, 0x04u, 0x01u, 0x02u, 0x05u, 0x0Du,
         };
-        btc_avrcp_sink_on_pdu(u, kCapsRsp, sizeof(kCapsRsp));
+        btc_avrcp_on_pdu(u, kCapsRsp, sizeof(kCapsRsp));
     }
     if (m >= 2u) {
         /* Peer controller registers for EVENT_VOLUME_CHANGED on our volume target. */
@@ -161,7 +210,7 @@ void init_state(btc_upper_t *u, FuzzCtx *fctx, uint8_t mode)
             0x60u, 0x11u, 0x0Eu, 0x03u, 0x48u, 0x00u, 0x00u, 0x19u, 0x58u,
             0x31u, 0x00u, 0x00u, 0x05u, 0x0Du, 0x00u, 0x00u, 0x00u, 0x00u,
         };
-        btc_avrcp_sink_on_pdu(u, kVolReg, sizeof(kVolReg));
+        btc_avrcp_on_pdu(u, kVolReg, sizeof(kVolReg));
     }
     if (m == 3u) {
         fctx->send_fail = true;
@@ -198,19 +247,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             if (!buf.ok) {
                 return 0;
             }
-            btc_avrcp_sink_on_pdu(&u, buf.data(), static_cast<uint16_t>(len));
+            btc_avrcp_on_pdu(&u, buf.data(), static_cast<uint16_t>(len));
             continue;
         }
 
         switch (op) {
         case 10u:
-            btc_avrcp_sink_opened(&u);
+            btc_avrcp_opened(&u);
             break;
         case 11u:
             btc_upper_set_volume(&u, r.u8());
             break;
         case 12u:
-            (void)btc_upper_avrcp_key(&u, static_cast<bt_classic_media_cmd_t>(r.u8() & 7u));
+            (void)btc_upper_avrcp_key(&u, static_cast<bt_classic_media_cmd_t>(r.u8()));
             break;
         case 13u:
             (void)btc_upper_avrcp_get_track(&u);
@@ -219,7 +268,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             fctx.send_fail = !fctx.send_fail;
             break;
         default:
-            btc_avrcp_sink_volume_changed(&u);
+            switch (r.u8() & 7u) {
+            case 0u:
+                btc_avrcp_volume_changed(&u);
+                break;
+            case 1u:
+                change_player(&fctx.player, &r);
+                btc_upper_player_changed(&u);
+                break;
+            case 2u:
+                (void)btc_upper_avrcp_set_mode(&u, r.u8(), r.u8());
+                break;
+            case 3u:
+                (void)btc_upper_avrcp_battery(&u, r.u8());
+                break;
+            case 4u:
+                u.avdtp_streaming = !u.avdtp_streaming;
+                break;
+            default:
+                btc_upper_on_tick(&u);
+                break;
+            }
             break;
         }
     }

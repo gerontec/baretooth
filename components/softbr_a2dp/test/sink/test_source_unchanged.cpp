@@ -5,6 +5,10 @@
  * and a speaker that configures it without answering its DISCOVER (flow 2). Uses upstream's API only, so it builds
  * against upstream's btc_l2cap_avdtp.cpp too: source_upstream_frames.txt is what that one printed (the initial
  * release, before the sink role), and run.sh compares the present code's output with it.
+ *
+ * Not compared, as the present code does more than upstream's: its question which events the speaker notifies (left
+ * out, and not counted in the labels of the commands after it), its answers to GetCapabilities and
+ * GetElementAttributes, and to a short command for another profile (test_avrcp.cpp has them).
  */
 #include <cstdio>
 #include <cstring>
@@ -17,10 +21,21 @@ static std::deque<Bytes> q;
 static btc_upper_t src;
 static int step;
 
+static int left_out;
 static bool snd(void *, const uint8_t *p, uint16_t n)
 {
+    const bool avctp = n >= 5 && p[2] == 0x64 && p[3] == 0, vendor = avctp && n >= 14 && p[9] == 0x00;
+    const bool ours  = avctp && (p[4] & 2) == 0;
+    if (vendor && (p[13] == 0x10 || p[13] == 0x20)) {
+        left_out += ours ? 1 : 0;
+        q.emplace_back(p, p + n);
+        return true;
+    }
+    if (avctp && n == 7 && (p[4] & 3) == 3) {
+        return true;
+    }
     std::printf("%3d S", step);
-    for (uint16_t i = 0; i < n; i++) std::printf(" %02x", p[i]);
+    for (uint16_t i = 0; i < n; i++) std::printf(" %02x", i == 4 && ours ? p[i] - 0x10 * left_out : p[i]);
     std::printf("\n");
     q.emplace_back(p, p + n);
     return true;
@@ -130,6 +145,7 @@ int main()
     pump();
 
     std::printf("== flow 2: the speaker configures the source itself\n");
+    left_out = 0;
     q.clear();
     std::memset(cid_of, 0, sizeof(cid_of));
     answer_avdtp = false;

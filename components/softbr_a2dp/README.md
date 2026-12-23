@@ -9,10 +9,10 @@ Full API reference: [docs/api.md](docs/api.md).
 ## Scope
 
 What it is:
-- Bluetooth Classic A2DP 1.3 audio source using SBC (44.1 kHz or 48 kHz, or 32 kHz when asked for with `softbr_a2dp_set_sample_rate` and the sink offers it) with AVRCP volume and media keys.
+- Bluetooth Classic A2DP 1.3 audio source using SBC (44.1 kHz or 48 kHz, or 32 kHz when asked for with `softbr_a2dp_set_sample_rate` and the sink offers it) with AVRCP volume, media keys and track information.
 - Single-chip implementation: link layer, host stack, and application share one ESP32.
 - A source connects outbound to Classic speakers or headphones (the central of the link).
-- Or an A2DP 1.3 sink (`softbr_a2dp_sink.h`; runs between two of these boards, not yet tested with a phone): a phone, a computer or another board streams to the board, which plays it on an I2S DAC, hands the PCM to a callback or sends it over USB; with AVRCP keys, track information and absolute volume, delay reporting, and SCMS-T when asked for. See [Sink](#sink).
+- Or an A2DP 1.3 sink (`softbr_a2dp_sink.h`; runs between two of these boards, not yet tested with a phone): a phone, a computer or another board streams to the board, which plays it on an I2S DAC, hands the PCM to a callback or sends it over USB; with AVRCP keys, track information, repeat and shuffle, battery and absolute volume, delay reporting, and SCMS-T when asked for. See [Sink](#sink).
 
 What it is not:
 - Source, sink and voice at once: the library is one of the three for a boot.
@@ -229,7 +229,8 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_BONDS` | `SOFTBR_WITH_BONDS` | pairings kept over a restart | 4.5 KB, and 2.5 KB of RAM |
 | `SOFTBR_PIN` | `SOFTBR_WITH_PIN` | devices from before Bluetooth 2.1 | 1.1 KB |
 | `SOFTBR_HOP_MAP` | `SOFTBR_WITH_HOP_MAP` | leaving out channels a Wi-Fi network blocks | 1.2 KB |
-| `SOFTBR_AVRCP` | `SOFTBR_WITH_AVRCP` | buttons, shared volume, track titles | 2.2 KB as a source, 5.0 KB as a sink |
+| `SOFTBR_AVRCP` | `SOFTBR_WITH_AVRCP` | buttons, shared volume, track information | 13.2 KB as a source, 13.8 KB as a sink |
+| `SOFTBR_TRACK_INFO` | `SOFTBR_WITH_TRACK_INFO` | titles, position, repeat and shuffle, battery | 7.1 KB as a source, 6.6 KB as a sink |
 | `SOFTBR_SBC_INPUT` | `SOFTBR_WITH_SBC_INPUT` | `softbr_a2dp_write_sbc` | 4.1 KB |
 | `SOFTBR_32K` | `SOFTBR_WITH_32K` | 32 kHz streams | 0.7 KB |
 | `SOFTBR_I2S` | `SOFTBR_WITH_I2S` | I2S output of the sink and voice | 31.9 KB (ESP-IDF's driver) |

@@ -7,7 +7,7 @@
  *     again with the signalling channel's MTU so small that every longer message goes in fragments
  *  2. AVDTP error paths and states against a scripted peer, fragmented messages received
  *  3. the SDP records of a sink, with continuation
- *  4. AVRCP controller and volume target against a scripted peer
+ *  4. AVRCP controller and volume target against a scripted peer (the rest of AVRCP: test_avrcp.cpp)
  *  5. the media path: RTP, SBC payload header, fragmented frames, gaps
  *  6. L2CAP as acceptor
  */
@@ -693,14 +693,6 @@ static int test_sdp_sink(void)
  * 4. AVRCP of a sink against a scripted peer
  * ======================================================================================================== */
 
-static Bytes vendor(uint8_t hdr, uint8_t ctype, uint8_t pdu, const Bytes &params, uint8_t packet = 0)
-{
-    Bytes b = { hdr, 0x11, 0x0E, ctype, 0x48, 0x00, 0x00, 0x19, 0x58, pdu, packet, (uint8_t)(params.size() >> 8),
-                (uint8_t)params.size() };
-    b.insert(b.end(), params.begin(), params.end());
-    return b;
-}
-
 static int test_avrcp_sink(void)
 {
     Wire w;
@@ -758,14 +750,18 @@ static int test_avrcp_sink(void)
     CHECK(r.size() == 1 && r[0][9] == 0x31 && r[0][13] == 0x01, "and it registers for the next change");
     to_host(h, cid, vendor(l_track | 0x02, 0x0D, 0x31, { 0x02, 0, 0, 0, 0, 0, 0, 0, 7 }));
     r = take(kTheirAvctp);
-    CHECK(r.size() == 2 && r[0][9] == 0x20 && r[1][9] == 0x31 && r[1][13] == 0x02,
-          "a new track: its attributes asked for and the registration renewed");
+    CHECK(r.size() == 1 && r[0][9] == 0x31 && r[0][13] == 0x02 && h.avrcp_evs.size() == 2 &&
+              h.avrcp_evs[1].id == BTC_AVRCP_EVT_TRACK && h.avrcp_evs[1].value == 7,
+          "a new track: told, and the registration renewed");
+    to_host(h, cid, vendor((uint8_t)(r[0][0] & 0xF0) | 0x02, 0x0F, 0x31, { 0x02, 0, 0, 0, 0, 0, 0, 0, 7 }));
+    r = take(kTheirAvctp);
+    CHECK(r.size() == 1 && r[0][9] == 0x20 && h.avrcp_evs.size() == 2, "then its attributes asked for, and not told twice");
     to_host(h, cid, vendor((uint8_t)(r[0][0] & 0xF0) | 0x02, 0x0C, 0x20, attrs, 1 /* start of several parts */));
     r = take(kTheirAvctp);
     CHECK(r.size() == 1 && r[0][9] == 0x41 && r[0][13] == 0x20, "a split answer: the rest is declined");
     to_host(h, cid, vendor(l_pos | 0x02, 0x0A, 0x31, { 0x05 }));
     CHECK((h.up.avrcp_regs & (1u << 5)) == 0, "a rejected registration is forgotten");
-    CHECK(btc_upper_avrcp_get_track(&h.up) && take(kTheirAvctp).size() == 1, "the track asked for on request");
+    CHECK(btc_upper_avrcp_get_track(&h.up) && take(kTheirAvctp).size() == 2, "the track and its position asked for");
     h.avrcp_evs.clear();
     CHECK(btc_upper_avrcp_key(&h.up, BTC_MEDIA_CMD_NEXT), "a key");
     r = take(kTheirAvctp);

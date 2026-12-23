@@ -45,13 +45,24 @@ static void on_event(softbr_a2dp_sink_event_t evt, uint32_t arg, void *ctx)
     case SOFTBR_A2DP_SINK_EVT_VOLUME:
         ESP_LOGI(TAG, "volume %lu/127", (unsigned long)arg);
         break;
+#if CONFIG_SOFTBR_TRACK_INFO
     case SOFTBR_A2DP_SINK_EVT_TRACK: {
-        softbr_a2dp_sink_track_t t;
+        static softbr_a2dp_sink_track_t t; /* 440 bytes: more than this task's stack should give */
         if (softbr_a2dp_sink_get_track(&t) == ESP_OK && t.title[0]) {
-            ESP_LOGI(TAG, "track: %s - %s", t.artist, t.title);
+            ESP_LOGI(TAG, "track: %s - %s, %lu s", t.artist, t.title, (unsigned long)(t.duration_ms / 1000u));
         }
         break;
     }
+#endif
+    case SOFTBR_A2DP_SINK_EVT_PLAY_STATUS:
+        ESP_LOGI(TAG, "player: %s", arg == SOFTBR_A2DP_PLAY_PLAYING ? "playing" : "not playing");
+        break;
+    case SOFTBR_A2DP_SINK_EVT_PLAYER_MODE:
+        ESP_LOGI(TAG, "player: mode %lu is %lu", (unsigned long)(arg >> 8), (unsigned long)(arg & 0xFFu));
+        break;
+    case SOFTBR_A2DP_SINK_EVT_BATTERY:
+        ESP_LOGI(TAG, "the source's battery: %lu", (unsigned long)arg);
+        break;
     default:
         break;
     }

@@ -55,7 +55,8 @@ The A2DP sink role (btc_upper_set_role), marked "Local change" in btc_l2cap_avdt
 - L2CAP: one AVCTP channel (a crossing request taken, ours closed), "no resources" for a third AVDTP channel, unknown
   configuration options and commands refused, Command Reject for a disconnection of an unknown channel.
 - Received media packets are left out of the trace.
-New files: btc_avrcp.h/.cpp (AVRCP of a sink: controller, and target for the absolute volume), btc_media_rx.h/.cpp
+New files: btc_avrcp.h/.cpp (AVRCP of both roles, controller and target; the source's target was in
+btc_l2cap_avdtp.cpp), btc_player.h/.cpp (the source's track, position and modes for it), btc_media_rx.h/.cpp
 (RTP and the SBC payload header of received media). test/host/run.sh builds btc_avrcp.cpp.
 - The runtime's sink role, new file btc_host_sink.h: btc_host_sink_setup before bt_classic_init makes the host a
   sink, without the PCM ring, the media queue (now allocated apart from the runtime), the encoder and the stream

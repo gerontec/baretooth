@@ -94,8 +94,12 @@ typedef struct {
 
 typedef enum {
     SOFTBR_A2DP_EVT_STATE = 0,   /* state changed: arg = (softbr_a2dp_state_t) new state */
-    SOFTBR_A2DP_EVT_MEDIA_KEY,   /* the device sent a remote-control key: arg = softbr_a2dp_key_t */
+    SOFTBR_A2DP_EVT_MEDIA_KEY,   /* the device sent a remote-control key: arg = softbr_a2dp_key_t; for FAST_FORWARD
+                                  * and REWIND also when it is let go, then with SOFTBR_A2DP_KEY_RELEASED added */
     SOFTBR_A2DP_EVT_VOLUME,      /* the device changed the volume: arg = 0..127 */
+    SOFTBR_A2DP_EVT_PLAYER_MODE, /* the device wants another mode (softbr_a2dp_set_player_mode): arg = mode << 8 |
+                                  * value. Nothing has changed until the application calls that function again. */
+    SOFTBR_A2DP_EVT_BATTERY,     /* the device told its battery: arg = softbr_a2dp_battery_t */
 } softbr_a2dp_event_t;
 
 typedef enum {
@@ -106,7 +110,27 @@ typedef enum {
     SOFTBR_A2DP_KEY_PREV,
     SOFTBR_A2DP_KEY_VOL_UP,
     SOFTBR_A2DP_KEY_VOL_DOWN,
+    SOFTBR_A2DP_KEY_FAST_FORWARD, /* held: until it comes again with SOFTBR_A2DP_KEY_RELEASED */
+    SOFTBR_A2DP_KEY_REWIND,
+    SOFTBR_A2DP_KEY_MUTE,
+    SOFTBR_A2DP_KEY_RELEASED = 0x80,
 } softbr_a2dp_key_t;
+
+/* A player's modes and their values, as in AVRCP. */
+typedef enum {
+    SOFTBR_A2DP_MODE_EQUALIZER = 1, /* 1 off, 2 on */
+    SOFTBR_A2DP_MODE_REPEAT,        /* 1 off, 2 this track, 3 all tracks, 4 the group */
+    SOFTBR_A2DP_MODE_SHUFFLE,       /* 1 off, 2 all tracks, 3 the group */
+    SOFTBR_A2DP_MODE_SCAN,          /* play a few seconds of each: 1 off, 2 all tracks, 3 the group */
+} softbr_a2dp_mode_t;
+
+typedef enum {
+    SOFTBR_A2DP_BATTERY_NORMAL = 0,
+    SOFTBR_A2DP_BATTERY_LOW,
+    SOFTBR_A2DP_BATTERY_CRITICAL,
+    SOFTBR_A2DP_BATTERY_EXTERNAL, /* on external power */
+    SOFTBR_A2DP_BATTERY_FULL,
+} softbr_a2dp_battery_t;
 
 /* Called from the library's own task (never from an interrupt); keep it short. */
 typedef void (*softbr_a2dp_event_cb_t)(softbr_a2dp_event_t event, uint32_t arg, void *ctx);
@@ -237,6 +261,36 @@ void softbr_a2dp_set_sample_rate(uint32_t hz);
 
 /* 0..127, sent to the device over AVRCP when it allows; without SOFTBR_AVRCP it scales the sound here only */
 esp_err_t softbr_a2dp_set_volume(uint8_t volume);
+
+/* ---- The player, for a device that shows it: a car radio, a speaker with a display (AVRCP) ----
+ * May be called at any time, before a connection too. Without any of these the device sees a player without a track,
+ * playing while the stream runs. Needs SOFTBR_TRACK_INFO. */
+#define SOFTBR_A2DP_POSITION_KEEP 0xFFFFFFFFu
+typedef struct {
+    const char *title, *artist, *album, *genre; /* UTF-8, or NULL; copied, cut at 127 bytes, the genre at 31 */
+    uint32_t    track, tracks;                  /* its number and how many there are; 0: unknown */
+    uint32_t    duration_ms;                    /* 0: unknown */
+} softbr_a2dp_track_t;
+/* Another track, from its start; NULL: none. The position then runs by itself while the player plays. */
+esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *track);
+
+typedef enum {
+    SOFTBR_A2DP_PLAY_STOPPED = 0,
+    SOFTBR_A2DP_PLAY_PLAYING,
+    SOFTBR_A2DP_PLAY_PAUSED,
+    SOFTBR_A2DP_PLAY_SEEK_FORWARD,
+    SOFTBR_A2DP_PLAY_SEEK_BACK,
+    SOFTBR_A2DP_PLAY_AUTO = 0xFE, /* as the stream: playing or paused (from the start) */
+} softbr_a2dp_play_status_t;
+/* What the player does, and where in the track it is (SOFTBR_A2DP_POSITION_KEEP: no jump). */
+esp_err_t softbr_a2dp_set_play_status(softbr_a2dp_play_status_t status, uint32_t position_ms);
+
+/* The player has this mode, at `value`, and takes the values of `allowed` (bit n: value n); allowed 0: it does not.
+ * The device can then ask for another value: SOFTBR_A2DP_EVT_PLAYER_MODE. */
+esp_err_t softbr_a2dp_set_player_mode(softbr_a2dp_mode_t mode, uint8_t value, uint8_t allowed);
+
+/* The battery of this board. */
+esp_err_t softbr_a2dp_set_battery(softbr_a2dp_battery_t level);
 uint8_t softbr_a2dp_get_volume(void);
 
 void softbr_a2dp_get_status(softbr_a2dp_status_t *out);

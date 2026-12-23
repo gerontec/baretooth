@@ -303,7 +303,6 @@ static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c);
 static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role);
 static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len);
 static void handle_avdtp_sig_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len);
-static void handle_avctp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len);
 static void sdp_voice_query(btc_upper_t *u, const btc_l2cap_chan_t *c, const uint8_t *state, uint8_t state_len);
 static void sdp_voice_result(btc_upper_t *u, bool ok);
 
@@ -747,9 +746,7 @@ static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c)
         if (u->ops.on_avrcp_state) {
             u->ops.on_avrcp_state(u->ops.ctx, true);
         }
-        if (local_is_sink(u)) {
-            btc_avrcp_sink_opened(u); /* Local change: the controller asks what the target notifies */
-        }
+        btc_avrcp_opened(u); /* Local change: the controller asks what the target notifies */
         break;
     }
 
@@ -794,6 +791,8 @@ static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
         if (!find_open_chan(u, BTC_CHAN_ROLE_AVCTP)) {
             u->avrcp_events = 0u;
             u->avrcp_regs   = 0u;
+            u->ct_volume_set      = false;
+            u->vol_notify_pending = false;
             if (u->ops.on_avrcp_state) {
                 u->ops.on_avrcp_state(u->ops.ctx, false);
             }
@@ -1148,11 +1147,14 @@ static const uint8_t kAvrcpProtocol[] = { 0x35, 0x10,
                                           0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17,   /* L2CAP, PSM 0x0017 */
                                           0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 }; /* AVCTP 1.4 */
 static const uint8_t kAvrcpProfile[]  = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x05 };
+/* Local change: SupportedFeatures. Categories 1 (the player) and 2 (volume, both ways), and the player's settings. */
+static const uint8_t kAvrcpFeatures[] = { 0x09, 0x00, SOFTBR_WITH_TRACK_INFO ? 0x13 : 0x03 };
 static const SdpAttr kAvrcpAttrs[] = {
     { 0x0000u, kAvrcpHandle, sizeof(kAvrcpHandle) },
     { 0x0001u, kAvrcpClasses, sizeof(kAvrcpClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
     { 0x0009u, kAvrcpProfile, sizeof(kAvrcpProfile) },
+    { 0x0311u, kAvrcpFeatures, sizeof(kAvrcpFeatures) },
 };
 static const uint16_t kAvrcpUuids[] = { 0x110Eu, 0x110Cu, 0x0100u, 0x0017u };
 
@@ -2894,146 +2896,6 @@ static void handle_avdtp_sig_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint
     avdtp_message(u, c, u->frag_hdr, u->frag_sig, u->frag, u->frag_len);
 }
 
-/* ==== AVRCP 1.5 over AVCTP (`PSM 0x0017`) ==== */
-static void handle_avctp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len)
-{
-    if (local_is_sink(u)) {
-        btc_avrcp_sink_on_pdu(u, p, len); /* Local change: a sink's controller and volume target */
-        return;
-    }
-    if (len < 6u) {
-        return;
-    }
-    uint8_t avctp_hdr = p[0];
-    uint8_t label     = (uint8_t)((avctp_hdr >> 4) & 0x0Fu);
-    uint8_t cr        = (uint8_t)((avctp_hdr >> 1) & 0x01u); /* 0 = Command, 1 = Response */
-    uint16_t pid      = rd_be16(&p[1]);
-    if (pid != 0x110Eu) {
-        if (cr == 0u) {
-            uint8_t ipid_rsp[3] = { (uint8_t)((label << 4) | 0x03u /* Response + IPID=1 */), p[1], p[2] };
-            send_l2cap_frame(u, c->remote_cid, ipid_rsp, 3u);
-        }
-        return;
-    }
-    if (cr == 1u) {
-        /* Response from speaker (e.g. SetAbsoluteVolume acknowledgement or volume notification) */
-        if (len >= 11u && p[5] == 0x00u && p[9] == 0x31u /* RegisterNotification */ &&
-            (p[3] == 0x0Du /* CHANGED */ || p[3] == 0x0Fu /* INTERIM */) && len >= 15u && p[13] == 0x0Du) {
-            uint8_t v7 = p[14] & 0x7Fu;
-            u->current_vol_7bit = v7;
-            if (u->ops.on_peer_volume) {
-                u->ops.on_peer_volume(u->ops.ctx, (uint8_t)(((uint16_t)v7 * 255u) / 127u));
-            }
-        }
-        /* The answer to our SetAbsoluteVolume: ACCEPTED (0x9) from a speaker that sets the level itself, anything
-         * else (NOT_IMPLEMENTED, REJECTED) from one that leaves it to the source. */
-        if (len >= 10u && p[5] == 0x00u && p[9] == 0x50u /* SetAbsoluteVolume */) {
-            u->peer_abs_volume = ((p[3] & 0x0Fu) == 0x09u);
-        }
-        return;
-    }
-
-    uint8_t ctype  = (uint8_t)(p[3] & 0x0Fu);
-    uint8_t sub    = p[4];
-    uint8_t opcode = p[5];
-
-    if (opcode == 0x30u /* UNIT INFO */) {
-        uint8_t rsp[11] = {
-            (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-            0x0Cu /* Implemented/Stable */, 0xFFu, 0x30u,
-            0x07u, 0x48u /* Panel */, 0x00u, 0x19u, 0x58u /* BT SIG */
-        };
-        send_l2cap_frame(u, c->remote_cid, rsp, sizeof(rsp));
-    } else if (opcode == 0x31u /* SUBUNIT INFO */) {
-        uint8_t rsp[11] = {
-            (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-            0x0Cu, 0xFFu, 0x31u,
-            0x07u, 0x48u, 0xFFu, 0xFFu, 0xFFu
-        };
-        send_l2cap_frame(u, c->remote_cid, rsp, sizeof(rsp));
-    } else if (opcode == 0x7Cu /* PASSTHROUGH */ && len >= 8u) {
-        uint8_t op_id   = (uint8_t)(p[6] & 0x7Fu);
-        bool    pressed = (p[6] & 0x80u) == 0u;
-
-        /* Reply Accepted (0x09) echoing exact command payload */
-        uint8_t rsp[16];
-        uint16_t rlen = (len > sizeof(rsp)) ? (uint16_t)sizeof(rsp) : len;
-        memcpy(rsp, p, rlen);
-        rsp[0] = (uint8_t)((label << 4) | 0x02u);
-        rsp[3] = 0x09u; /* Accepted */
-        send_l2cap_frame(u, c->remote_cid, rsp, rlen);
-
-        if (pressed && ctype == 0x00u && u->ops.on_media_cmd) {
-            bt_classic_media_cmd_t cmd = BTC_MEDIA_CMD_NONE;
-            switch (op_id) {
-            case 0x44u: cmd = BTC_MEDIA_CMD_PLAY;     break;
-            case 0x46u: cmd = BTC_MEDIA_CMD_PAUSE;    break;
-            case 0x45u: cmd = BTC_MEDIA_CMD_STOP;     break;
-            case 0x4Bu: cmd = BTC_MEDIA_CMD_NEXT;     break;
-            case 0x4Cu: cmd = BTC_MEDIA_CMD_PREV;     break;
-            case 0x41u: cmd = BTC_MEDIA_CMD_VOL_UP;   break;
-            case 0x42u: cmd = BTC_MEDIA_CMD_VOL_DOWN; break;
-            default: break;
-            }
-            if (cmd != BTC_MEDIA_CMD_NONE) {
-                u->ops.on_media_cmd(u->ops.ctx, cmd);
-            }
-        }
-    } else if (opcode == 0x00u /* VENDOR DEPENDENT */ && len >= 13u &&
-               p[6] == 0x00u && p[7] == 0x19u && p[8] == 0x58u) {
-        uint8_t pdu_id = p[9];
-        if (pdu_id == 0x10u /* GetCapabilities */ && len >= 14u && p[13] == 0x03u /* Events */) {
-            uint8_t rsp[17] = {
-                (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-                0x0Cu /* Stable */, sub, 0x00u, 0x00, 0x19, 0x58,
-                0x10u, 0x00u, 0x00, 0x04,
-                0x03u, 0x02u, 0x01u /* PLAYBACK_STATUS */, 0x0Du /* VOLUME_CHANGED */
-            };
-            send_l2cap_frame(u, c->remote_cid, rsp, sizeof(rsp));
-        } else if (pdu_id == 0x31u /* RegisterNotification */ && len >= 14u && p[13] == 0x01u /* PLAYBACK_STATUS */) {
-            /* GetCapabilities above lists this event, so its registration is answered and not rejected: INTERIM
-             * with the present status (0x01 playing, 0x02 paused). No CHANGED follows: the stream's own state
-             * (AVDTP START and SUSPEND) tells the speaker the same. */
-            uint8_t rsp[15] = {
-                (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-                0x0Fu /* INTERIM */, sub, 0x00u, 0x00, 0x19, 0x58,
-                0x31u, 0x00u, 0x00, 0x02,
-                0x01u, (uint8_t)(u->avdtp_streaming ? 0x01u : 0x02u)
-            };
-            send_l2cap_frame(u, c->remote_cid, rsp, sizeof(rsp));
-        } else if (pdu_id == 0x31u /* RegisterNotification */ && len >= 14u && p[13] == 0x0Du /* VOLUME_CHANGED */) {
-            u->vol_notify_pending = true;
-            u->vol_notify_label   = label;
-            uint8_t rsp[15] = {
-                (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-                0x0Fu /* INTERIM */, sub, 0x00u, 0x00, 0x19, 0x58,
-                0x31u, 0x00u, 0x00, 0x02,
-                0x0Du, u->current_vol_7bit
-            };
-            send_l2cap_frame(u, c->remote_cid, rsp, sizeof(rsp));
-        } else if (pdu_id == 0x50u /* SetAbsoluteVolume */ && len >= 14u) {
-            uint8_t v7 = p[13] & 0x7Fu;
-            u->current_vol_7bit = v7;
-            uint8_t rsp[14] = {
-                (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-                0x09u /* Accepted */, sub, 0x00u, 0x00, 0x19, 0x58,
-                0x50u, 0x00u, 0x00, 0x01, v7
-            };
-            send_l2cap_frame(u, c->remote_cid, rsp, sizeof(rsp));
-            if (u->ops.on_peer_volume) {
-                u->ops.on_peer_volume(u->ops.ctx, (uint8_t)(((uint16_t)v7 * 255u) / 127u));
-            }
-        } else {
-            uint8_t rej[14] = {
-                (uint8_t)((label << 4) | 0x02u), 0x11, 0x0E,
-                0x0Au /* Rejected */, sub, 0x00u, 0x00, 0x19, 0x58,
-                pdu_id, 0x00u, 0x00, 0x01, 0x00u /* Invalid Command */
-            };
-            send_l2cap_frame(u, c->remote_cid, rej, sizeof(rej));
-        }
-    }
-}
-
 } /* namespace */
 
 extern "C" void btc_upper_init(btc_upper_t *u, const btc_upper_ops_t *ops, uint8_t preferred_bitpool, bool prefer_44k1)
@@ -3053,6 +2915,7 @@ extern "C" void btc_upper_init(btc_upper_t *u, const btc_upper_ops_t *ops, uint8
     /* Local change: the settings of the roles (btc_upper_set_role and the setters below). */
     u->role              = BTC_UPPER_SOURCE;
     u->sink_bitpool_max  = 53u;
+    u->ct_battery        = 0xFFu;
     u->sink_delay        = 1500u; /* 150 ms until the sink's owner says otherwise */
 }
 
@@ -3069,7 +2932,7 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
     const uint8_t  role = u->role, sink_bp = u->sink_bitpool_max;
     const bool     scms = u->offer_scms_t, delay = u->delay_reporting;
     const uint16_t sink_delay = u->sink_delay;
-    const uint8_t  voice = voice_recs(u);
+    const uint8_t  voice = voice_recs(u), battery = u->ct_battery;
     /* Everything but the trace, which is read after the link has ended and is the struct's tail. prefer_32k is the
      * caller's to set again (btc_upper_set_prefer_32k). */
     memset(u, 0, offsetof(btc_upper_t, trace));
@@ -3084,6 +2947,7 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
     u->delay_reporting   = delay;
     u->sink_delay        = sink_delay;
     u->voice_recs        = voice;
+    u->ct_battery        = battery;
 }
 
 extern "C" void btc_upper_set_prefer_32k(btc_upper_t *u, bool on)
@@ -3104,6 +2968,7 @@ extern "C" void btc_upper_trace_clear(btc_upper_t *u)
 }
 
 static void volume_out(btc_upper_t *u);
+static bool avctp_ready(btc_upper_t *u);
 
 extern "C" void btc_upper_on_tick(btc_upper_t *u)
 {
@@ -3138,6 +3003,9 @@ extern "C" void btc_upper_on_tick(btc_upper_t *u)
     if (kAvrcp && u->avrcp_wait != 0u && --u->avrcp_wait == 0u && !find_chan_by_role(u, BTC_CHAN_ROLE_AVCTP)) {
         u->avrcp_opened_once = true;
         open_outgoing_chan(u, BTC_L2CAP_PSM_AVCTP, BTC_CHAN_ROLE_AVCTP);
+    }
+    if (kAvrcp && avctp_ready(u)) {
+        btc_avrcp_tick(u);
     }
 }
 
@@ -3210,7 +3078,7 @@ extern "C" void btc_upper_on_l2cap_pdu(btc_upper_t *u, const uint8_t *sdu, uint1
         break;
     case BTC_CHAN_ROLE_AVCTP:
         if (kAvrcp) {
-            handle_avctp_pdu(u, c, payload, plen);
+            btc_avrcp_on_pdu(u, payload, plen); /* Local change: both roles' AVRCP */
         }
         break;
     case BTC_CHAN_ROLE_RFCOMM:
@@ -3340,39 +3208,15 @@ extern "C" void btc_upper_set_volume(btc_upper_t *u, uint8_t vol_0_255)
 /* Local change: btc_upper_set_volume's second half, also for a volume set while encryption was off. */
 static void volume_out(btc_upper_t *u)
 {
-    const uint8_t v7 = u->current_vol_7bit;
     btc_l2cap_chan_t *c = find_open_chan(u, BTC_CHAN_ROLE_AVCTP); /* Local change: the open one of two */
     u->vol_due = c != nullptr && !psm_allowed(u, c->psm);
     if (!c || u->vol_due) {
         return;
     }
-    if (local_is_sink(u)) {
-        /* Local change: a sink is the volume's target: it notifies a controller that registered, and that is all. */
-        btc_avrcp_sink_volume_changed(u);
-        return;
-    }
-
-    /* 1. If speaker registered for EVENT_VOLUME_CHANGED, complete CHANGED notification */
-    if (u->vol_notify_pending) {
-        u->vol_notify_pending = false;
-        uint8_t chg[15] = {
-            (uint8_t)((u->vol_notify_label << 4) | 0x02u), 0x11, 0x0E,
-            0x0Du /* CHANGED */, 0x48u, 0x00u, 0x00, 0x19, 0x58,
-            0x31u, 0x00u, 0x00, 0x02, 0x0Du, v7
-        };
-        send_l2cap_frame(u, c->remote_cid, chg, sizeof(chg));
-    }
-
-    /* 2. Also send AVRCP SetAbsoluteVolume command (0x50) for Absolute Volume sinks */
-    uint8_t lbl = (uint8_t)(u->avctp_tx_label & 0x0Fu);
-    u->avctp_tx_label = (uint8_t)((u->avctp_tx_label + 1u) & 0x0Fu);
-    uint8_t cmd[14] = {
-        (uint8_t)(lbl << 4), 0x11, 0x0E,
-        0x00u /* Control */, 0x48u /* Panel */, 0x00u /* Vendor Dependent */,
-        0x00, 0x19, 0x58,
-        0x50u /* SetAbsoluteVolume */, 0x00u, 0x00, 0x01, v7
-    };
-    send_l2cap_frame(u, c->remote_cid, cmd, sizeof(cmd));
+    /* A controller that registered for the volume is told; a source also sets it on a speaker that follows it. */
+    const bool told = btc_avrcp_volume_changed(u);
+    const bool set  = local_is_sink(u) || btc_avrcp_set_absolute_volume(u);
+    u->vol_due = !told || !set;
 }
 
 extern "C" bool btc_upper_peer_sets_volume(const btc_upper_t *u)
@@ -3382,10 +3226,62 @@ extern "C" bool btc_upper_peer_sets_volume(const btc_upper_t *u)
 
 /* ==== Local change: the sink role and the rest of AVDTP and AVRCP ==== */
 
+extern "C" bool btc_upper_is_media(const btc_upper_t *u, uint16_t remote_cid)
+{
+    const btc_l2cap_chan_t *m = kA2dp ? media_chan(u) : nullptr;
+    return m != nullptr && m->remote_cid == remote_cid;
+}
+
+/* A frame longer than the peer takes, in AVCTP fragments. */
+static __attribute__((noinline)) bool avctp_fragments(btc_upper_t *u, const btc_l2cap_chan_t *c, const uint8_t *p,
+                                                      uint16_t len)
+{
+    uint8_t        f[512];
+    const uint16_t first = (uint16_t)(c->remote_mtu - 4u); /* header, count and PID; then the header alone */
+    const uint16_t each  = (uint16_t)(c->remote_mtu - 1u);
+    if (len > sizeof(f)) {
+        return false;
+    }
+    const uint16_t rest = (uint16_t)(len - 3u - first);
+    f[0] = (uint8_t)((p[0] & 0xF3u) | 0x04u);
+    f[1] = (uint8_t)(1u + (rest + each - 1u) / each);
+    memcpy(&f[2], &p[1], 2u + first);
+    if (!send_l2cap_frame(u, c->remote_cid, f, c->remote_mtu)) {
+        return false;
+    }
+    for (uint16_t at = (uint16_t)(3u + first); at < len;) {
+        const uint16_t n = (uint16_t)(len - at < each ? len - at : each);
+        f[0] = (uint8_t)((p[0] & 0xF3u) | (at + n < len ? 0x08u : 0x0Cu));
+        memcpy(&f[1], &p[at], n);
+        if (!send_l2cap_frame(u, c->remote_cid, f, (uint16_t)(1u + n))) {
+            return false;
+        }
+        at = (uint16_t)(at + n);
+    }
+    return true;
+}
+
 bool btc_upper_avctp_send(btc_upper_t *u, const uint8_t *p, uint16_t len)
 {
     const btc_l2cap_chan_t *c = find_open_chan(u, BTC_CHAN_ROLE_AVCTP);
-    return c != nullptr && psm_allowed(u, c->psm) && send_l2cap_frame(u, c->remote_cid, p, len);
+    if (c == nullptr || !psm_allowed(u, c->psm)) {
+        return false;
+    }
+    return len <= c->remote_mtu ? send_l2cap_frame(u, c->remote_cid, p, len) : avctp_fragments(u, c, p, len);
+}
+
+/* The AVCTP channel can carry something now. */
+static bool avctp_ready(btc_upper_t *u)
+{
+    const btc_l2cap_chan_t *c = kAvrcp ? find_open_chan(u, BTC_CHAN_ROLE_AVCTP) : nullptr;
+    return c != nullptr && psm_allowed(u, c->psm);
+}
+
+extern "C" void btc_upper_player_changed(btc_upper_t *u)
+{
+    if (u && avctp_ready(u)) {
+        btc_avrcp_player_changed(u);
+    }
 }
 
 extern "C" void btc_upper_set_role(btc_upper_t *u, btc_upper_role_t role)

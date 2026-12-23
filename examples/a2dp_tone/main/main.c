@@ -214,6 +214,11 @@ void app_main(void)
     ESP_LOGI(TAG, "Classic modulation index on (trim -8, filter 0x40)");
 #endif
     softbr_a2dp_set_event_cb(on_event, NULL);
+#if CONFIG_SOFTBR_TRACK_INFO
+    /* for a device that shows what plays */
+    const softbr_a2dp_track_t track = {.title = "440 Hz", .artist = "softbr_a2dp", .album = "Test tones"};
+    softbr_a2dp_set_track(&track);
+#endif
 #if defined(SOFTBR_C6_PROBE) && CONFIG_IDF_TARGET_ESP32C6
     br_c6_probe_main(); /* does not return */
 #endif

@@ -61,6 +61,12 @@ static const fn_t s_used[] = {
 #if CONFIG_SOFTBR_32K
     F(softbr_a2dp_set_sample_rate),
 #endif
+#if CONFIG_SOFTBR_TRACK_INFO
+    F(softbr_a2dp_set_track),
+    F(softbr_a2dp_set_play_status),
+    F(softbr_a2dp_set_player_mode),
+    F(softbr_a2dp_set_battery),
+#endif
 #endif
 #if APP_SINK && CONFIG_SOFTBR_A2DP_SINK
     F(softbr_a2dp_sink_init),
@@ -81,7 +87,11 @@ static const fn_t s_used[] = {
 #endif
 #if CONFIG_SOFTBR_AVRCP
     F(softbr_a2dp_sink_key),
+#endif
+#if CONFIG_SOFTBR_TRACK_INFO
     F(softbr_a2dp_sink_get_track),
+    F(softbr_a2dp_sink_set_player_mode),
+    F(softbr_a2dp_sink_set_battery),
 #endif
 #endif
 #if APP_VOICE && CONFIG_SOFTBR_VOICE

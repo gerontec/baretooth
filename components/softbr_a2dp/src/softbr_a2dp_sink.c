@@ -117,6 +117,7 @@ typedef struct {
 
     SemaphoreHandle_t track_mtx;
     softbr_a2dp_sink_track_t track;
+    uint8_t           peer_battery; /* 0xFF: not told */
 } sink_t;
 
 static sink_t *s_sink; /* set once softbr_a2dp_sink_init has succeeded */
@@ -418,21 +419,23 @@ static void copy_utf8(char *dst, size_t cap, const uint8_t *src, size_t len)
     dst[n] = '\0';
 }
 
+/* The player's own state stays. */
 static void clear_track(softbr_a2dp_sink_track_t *t)
 {
-    const uint8_t status = t->play_status;
-    memset(t, 0, sizeof(*t));
-    t->play_status = status;
-    t->position_ms = POS_UNKNOWN;
+    softbr_a2dp_sink_track_t none = { .play_status = t->play_status, .position_ms = POS_UNKNOWN };
+    memcpy(none.mode, t->mode, sizeof(none.mode));
+    *t = none;
 }
 
 static void on_avrcp(void *ctx, bool up)
 {
     sink_t *s = (sink_t *)ctx;
+    s->peer_battery = 0xFFu;
     if (!up) {
         xSemaphoreTake(s->track_mtx, portMAX_DELAY);
-        clear_track(&s->track);
         s->track.play_status = 0u;
+        memset(s->track.mode, 0, sizeof(s->track.mode));
+        clear_track(&s->track);
         xSemaphoreGive(s->track_mtx);
     }
 }
@@ -443,17 +446,21 @@ static void on_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
     xSemaphoreTake(s->track_mtx, portMAX_DELAY);
     softbr_a2dp_sink_track_t *t = &s->track;
     switch (ev->id) {
-    case BTC_AVRCP_EVT_PLAY_STATUS:
-        t->play_status = (uint8_t)ev->value;
-        post(s, SOFTBR_A2DP_SINK_EVT_PLAY_STATUS, t->play_status);
+    case BTC_AVRCP_EVT_PLAY_STATUS: /* comes twice: the change, and the answer to the next registration */
+        if (t->play_status != (uint8_t)ev->value) {
+            t->play_status = (uint8_t)ev->value;
+            post(s, SOFTBR_A2DP_SINK_EVT_PLAY_STATUS, t->play_status);
+        }
         break;
     case BTC_AVRCP_EVT_TRACK: /* its title and the rest come next: the host asks for them */
         clear_track(t);
         atomic_store(&s->track_new, true);
         break;
     case BTC_AVRCP_EVT_POSITION:
-        t->position_ms = (uint32_t)ev->value;
-        post(s, SOFTBR_A2DP_SINK_EVT_POSITION, t->position_ms);
+        if (t->position_ms != (uint32_t)ev->value) {
+            t->position_ms = (uint32_t)ev->value;
+            post(s, SOFTBR_A2DP_SINK_EVT_POSITION, t->position_ms);
+        }
         break;
     case BTC_AVRCP_EVT_ATTRIBUTE: {
         char num[16];
@@ -465,12 +472,31 @@ static void on_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
         case 3u: copy_utf8(t->album, sizeof(t->album), ev->text, ev->len); break;
         case 4u: t->track_number = n; break;
         case 5u: t->tracks = n; break;
+        case 6u: copy_utf8(t->genre, sizeof(t->genre), ev->text, ev->len); break;
         case 7u: t->duration_ms = n; break;
         default: break;
         }
         atomic_store(&s->track_new, true); /* delivered once for all the attributes of one answer */
         break;
     }
+    case BTC_AVRCP_EVT_DURATION:
+        if (t->duration_ms != (uint32_t)ev->value) {
+            t->duration_ms = (uint32_t)ev->value;
+            atomic_store(&s->track_new, true);
+        }
+        break;
+    case BTC_AVRCP_EVT_MODE:
+        if (ev->attr >= 1u && ev->attr <= sizeof(t->mode) && t->mode[ev->attr - 1u] != (uint8_t)ev->value) {
+            t->mode[ev->attr - 1u] = (uint8_t)ev->value;
+            post(s, SOFTBR_A2DP_SINK_EVT_PLAYER_MODE, (ev->attr << 8) | (uint32_t)(uint8_t)ev->value);
+        }
+        break;
+    case BTC_AVRCP_EVT_BATTERY:
+        if (s->peer_battery != (uint8_t)ev->value) {
+            s->peer_battery = (uint8_t)ev->value;
+            post(s, SOFTBR_A2DP_SINK_EVT_BATTERY, s->peer_battery);
+        }
+        break;
     default:
         break;
     }
@@ -936,10 +962,31 @@ esp_err_t softbr_a2dp_sink_key(softbr_a2dp_key_t key)
     if (!s_sink) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (key < SOFTBR_A2DP_KEY_PLAY || key > SOFTBR_A2DP_KEY_VOL_DOWN) {
+    const bool released = ((unsigned)key & SOFTBR_A2DP_KEY_RELEASED) != 0u;
+    const unsigned k = (unsigned)key & ~(unsigned)SOFTBR_A2DP_KEY_RELEASED;
+    if (k < SOFTBR_A2DP_KEY_PLAY || k > SOFTBR_A2DP_KEY_MUTE ||
+        (released && k != SOFTBR_A2DP_KEY_FAST_FORWARD && k != SOFTBR_A2DP_KEY_REWIND)) {
         return ESP_ERR_INVALID_ARG;
     }
     return btc_host_sink_key((bt_classic_media_cmd_t)key); /* the same numbering */
+}
+#endif
+
+#if SOFTBR_WITH_TRACK_INFO
+esp_err_t softbr_a2dp_sink_set_player_mode(softbr_a2dp_mode_t mode, uint8_t value)
+{
+    if (!s_sink) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (mode < SOFTBR_A2DP_MODE_EQUALIZER || mode > SOFTBR_A2DP_MODE_SCAN || value < 1u || value > 7u) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return btc_host_sink_key(BTC_MEDIA_CMD_MODE((unsigned)mode, value));
+}
+
+esp_err_t softbr_a2dp_sink_set_battery(softbr_a2dp_battery_t level)
+{
+    return s_sink ? btc_host_sink_battery((uint8_t)level) : ESP_ERR_INVALID_STATE;
 }
 #endif
 
@@ -983,7 +1030,7 @@ esp_err_t softbr_a2dp_sink_suspend(void)
     return s_sink ? bt_classic_stop() : ESP_ERR_INVALID_STATE;
 }
 
-#if SOFTBR_WITH_AVRCP
+#if SOFTBR_WITH_TRACK_INFO
 esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out)
 {
     sink_t *s = s_sink;

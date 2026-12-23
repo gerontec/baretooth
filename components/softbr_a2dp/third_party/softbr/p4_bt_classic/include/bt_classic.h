@@ -122,7 +122,18 @@ typedef enum {
     BTC_MEDIA_CMD_PREV,
     BTC_MEDIA_CMD_VOL_UP,
     BTC_MEDIA_CMD_VOL_DOWN,
+    /* Local change. The first two are held keys: each comes again with BTC_MEDIA_CMD_RELEASED. */
+    BTC_MEDIA_CMD_FAST_FORWARD,
+    BTC_MEDIA_CMD_REWIND,
+    BTC_MEDIA_CMD_MUTE,
+    BTC_MEDIA_CMD_RELEASED = 0x80, /* with one of the held keys */
 } bt_classic_media_cmd_t;
+/* Local change: the other requests of a remote control, through the same queue: a mode of the player (1 equalizer,
+ * 2 repeat, 3 shuffle, 4 scan) to a value (below 8), and the state of the remote's battery (0 to 4). */
+#define BTC_MEDIA_CMD_MODE(mode, value) ((bt_classic_media_cmd_t)(0x40u | (((mode) - 1u) << 3) | (value)))
+#define BTC_MEDIA_CMD_BATTERY(level)    ((bt_classic_media_cmd_t)(0x60u | (level)))
+#define BTC_MEDIA_CMD_IS_MODE(cmd)      (((unsigned)(cmd) & 0xE0u) == 0x40u)
+#define BTC_MEDIA_CMD_IS_BATTERY(cmd)   (((unsigned)(cmd) & 0xE0u) == 0x60u)
 
 esp_err_t bt_classic_init(const bt_classic_config_t *cfg);
 
@@ -199,6 +210,8 @@ uint8_t bt_classic_get_volume(void);
 
 void bt_classic_get_status(bt_classic_status_t *out);
 bt_classic_media_cmd_t bt_classic_take_media_command(void);
+/* Local change: tells the remote control what the player (btc_player.h) has now. */
+void btc_host_player_changed(void);
 
 /* Counters of the link and of the stream since the link came up, for diagnostics. */
 typedef struct {

@@ -90,6 +90,8 @@ Event identifier passed to `softbr_a2dp_event_cb_t`.
 | `SOFTBR_A2DP_EVT_STATE` | `0` | New state cast from `softbr_a2dp_state_t`. |
 | `SOFTBR_A2DP_EVT_MEDIA_KEY` | `1` | Remote-control key cast from `softbr_a2dp_key_t`. |
 | `SOFTBR_A2DP_EVT_VOLUME` | `2` | Updated volume in `0..127`. |
+| `SOFTBR_A2DP_EVT_PLAYER_MODE` | `3` | The device wants another mode: `mode << 8 \| value` (`softbr_a2dp_mode_t`). Nothing has changed until the application calls `softbr_a2dp_set_player_mode`. |
+| `SOFTBR_A2DP_EVT_BATTERY` | `4` | The device told its battery, a `softbr_a2dp_battery_t`. |
 
 ### `softbr_a2dp_key_t`
 
@@ -104,6 +106,12 @@ AVRCP pass-through media key values delivered with `SOFTBR_A2DP_EVT_MEDIA_KEY`.
 | `SOFTBR_A2DP_KEY_PREV` | `5` |
 | `SOFTBR_A2DP_KEY_VOL_UP` | `6` |
 | `SOFTBR_A2DP_KEY_VOL_DOWN` | `7` |
+| `SOFTBR_A2DP_KEY_FAST_FORWARD` | `8` |
+| `SOFTBR_A2DP_KEY_REWIND` | `9` |
+| `SOFTBR_A2DP_KEY_MUTE` | `10` |
+| `SOFTBR_A2DP_KEY_RELEASED` | `0x80` |
+
+Fast forward and rewind are held: they come once when pressed, and once more with `SOFTBR_A2DP_KEY_RELEASED` added when they are let go.
 
 ### `softbr_a2dp_event_cb_t`
 
@@ -457,6 +465,17 @@ Parameters:
 Return values:
 - Number of characters written, excluding the terminating NUL (`0..size - 1`). Returns `0` if `out` is `NULL` or `size == 0`.
 
+## Player (`softbr_a2dp.h`)
+
+What a car radio or a speaker with a display shows of a source. The functions may be called at any time, before a connection too. Without any of them the device sees a player without a track, playing while the stream runs. They need `SOFTBR_TRACK_INFO` and return `ESP_ERR_NO_MEM` when there is no memory for the player (about 0.5 KB, taken with the first call), `ESP_ERR_INVALID_ARG` for a value out of range.
+
+| Function | |
+|---|---|
+| `softbr_a2dp_set_track(track)` | Another track, from its start: `title`, `artist`, `album`, `genre` (UTF-8, copied, cut at 127 bytes, the genre at 31), `track` of `tracks`, `duration_ms`; `NULL`: none. |
+| `softbr_a2dp_set_play_status(status, position_ms)` | `SOFTBR_A2DP_PLAY_AUTO` (from the start): playing or paused as the stream is. Or stopped, playing, paused, seeking. A position is a jump there; `SOFTBR_A2DP_POSITION_KEEP`: none. The position then runs by itself. |
+| `softbr_a2dp_set_player_mode(mode, value, allowed)` | The player has this mode (equalizer, repeat, shuffle, scan), at `value`, and takes the values of `allowed` (bit n: value n). The device can then ask for another one: `SOFTBR_A2DP_EVT_PLAYER_MODE`. |
+| `softbr_a2dp_set_battery(level)` | The battery of this board: normal, low, critical, external power, full. |
+
 ## Sink (`softbr_a2dp_sink.h`)
 
 Public header: `components/softbr_a2dp/include/softbr_a2dp_sink.h`; its comments are the full reference. The library is a source, a sink or a voice device for a boot: `softbr_a2dp_sink_init` after `softbr_a2dp_init` or `softbr_voice_init` (or the other way round) returns `ESP_ERR_INVALID_STATE`. `softbr_a2dp_bonds`, `softbr_a2dp_forget`, `softbr_a2dp_forget_all` and `softbr_a2dp_diag_text` work in both source and sink roles.
@@ -485,15 +504,17 @@ Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
 | Function | |
 |---|---|
 | `softbr_a2dp_sink_init(cfg)` | Starts the radio, the host and the outputs. Neither discoverable nor connectable yet. |
-| `softbr_a2dp_sink_set_event_cb(cb, ctx)` | Events: state, stream configured, volume set by the source, play status, track, position. |
+| `softbr_a2dp_sink_set_event_cb(cb, ctx)` | Events: state, stream configured, volume set by the source, play status, track, position, player mode, the source's battery. |
 | `softbr_a2dp_sink_set_pcm_cb(cb, ctx)` | 256 frames of 16-bit stereo at a time, after the jitter buffer, the drift correction and the volume. |
 | `softbr_a2dp_sink_set_sbc_cb(cb, ctx)` | The SBC frames as received instead, without decoding. |
 | `softbr_a2dp_sink_set_scan(discoverable, connectable)` | Whether a phone can find and connect to the board. A new device can pair only while `discoverable` is on; `(false, true)` lets known devices back in and nobody else. See [`docs/peripheral-role.md`](../../../docs/peripheral-role.md) for per-chip support. |
 | `softbr_a2dp_sink_connect_addr(addr)`, `softbr_a2dp_sink_connect_last()` | Page a source and open its stream; block up to about 30 s. |
 | `softbr_a2dp_sink_disconnect()` | |
 | `softbr_a2dp_sink_start()`, `softbr_a2dp_sink_suspend()` | Start and pause the stream from this side. |
-| `softbr_a2dp_sink_key(key)` | A key for the source's player. |
+| `softbr_a2dp_sink_key(key)` | A key for the source's player. Fast forward and rewind stay pressed until called again with `SOFTBR_A2DP_KEY_RELEASED` added. |
+| `softbr_a2dp_sink_set_player_mode(mode, value)` | Asks the source's player for another repeat, shuffle or the like. |
+| `softbr_a2dp_sink_set_battery(level)` | The battery of this board, told to the source. |
 | `softbr_a2dp_sink_set_volume(v)`, `softbr_a2dp_sink_get_volume()` | `0..127`; told to a source that follows it. |
 | `softbr_a2dp_sink_set_output_delay(ms)` | `output_delay_ms` while running. |
-| `softbr_a2dp_sink_get_track(out)` | Title, artist, album, duration, position, play status. |
+| `softbr_a2dp_sink_get_track(out)` | Title, artist, album, genre, number, duration, position, play status, modes. 440 bytes: not on a small stack. |
 | `softbr_a2dp_sink_get_status(out)` | State, format, volume, packets and losses, the buffer's average fill, the drift correction, underruns. |

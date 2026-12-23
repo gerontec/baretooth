@@ -94,8 +94,17 @@ menu "Soft-BR A2DP"
             bool "Remote control (AVRCP)"
             default y
             help
-                Play, pause and the other buttons, the volume shared with the other side and, as a sink, title and
-                artist. Off: the volume functions only change the level on this board.
+                Play, pause and the other buttons, and the volume shared with the other side. Off: the volume
+                functions only change the level on this board.
+
+        config SOFTBR_TRACK_INFO
+            bool "Track information over the remote control"
+            default y
+            depends on SOFTBR_AVRCP
+            help
+                Title, artist, length and position, repeat and shuffle, and the battery: a source tells them to
+                headphones and car radios that show them (softbr_a2dp_set_track and the functions after it), a sink
+                reads the source's (softbr_a2dp_sink_get_track). Off: buttons, play status and volume only.
 
         config SOFTBR_SBC_INPUT
             bool "Play stored SBC (softbr_a2dp_write_sbc)"
