@@ -181,8 +181,9 @@ softbr_a2dp_sink_connect_last();                   /* or the board pages the sou
 ```
 
 Any device in range can pair while the board is discoverable, so a product turns that on for a pairing window (a button
-press) and then calls `softbr_a2dp_sink_set_scan(false, true)`: known devices still connect, strangers cannot. See
-[SECURITY.md](SECURITY.md).
+press) and then calls `softbr_a2dp_sink_set_scan(false, true)`: known devices still connect, strangers cannot. A board
+with a button or a display can also ask before each new pairing, with the six digits that the phone shows as well
+(`softbr_a2dp_set_pairing`). See [SECURITY.md](SECURITY.md).
 
 The library is a source, a sink or a voice device for a boot, one of the three. A sink:
 

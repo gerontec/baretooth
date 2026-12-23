@@ -28,6 +28,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
   search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.
 
+- **Pairing with a person's yes** (`softbr_a2dp_set_pairing`): a button on the board, or a display on which the same six
+  digits appear as on the phone. For sources, sinks and calls; without a call to it a device pairs by itself, as before.
+
 ### Changed
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
 - **How long a silent link is kept** follows the specification: the side that connected says 5 s to the other one, which
@@ -41,6 +44,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   simulator a board is found in 0.07 s to 0.3 s on average instead of 1 s. In 0.2.0 as well.
 - A board that is searched for answers the first time it is asked, not after a random wait first.
 - Asking for a call's audio while it was already up negotiated the codec again.
+- A pairing that the other device calls off half way ends at once, where the board waited for up to 45 s; messages of a
+  pairing that come twice or out of order are refused.
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent
   again and again until the link went back to 1-slot packets. In 0.2.0 as well.
 - **ESP32-C3 and S3: a crash ("Cache error") when a device that connected to the board was answered while a pairing was

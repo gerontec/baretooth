@@ -159,6 +159,14 @@ int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t duration_ms,
 esp_err_t bt_classic_connect_device(const bt_classic_device_t *dev);
 esp_err_t bt_classic_connect_addr(const uint8_t addr[6], uint16_t clock_offset, uint8_t page_scan_rep);
 
+/* Local change: the user's say in a pairing (btc_lmp_set_confirm, whose values these are). cb runs on the event task: what
+ * is BTC_PAIR_*, `number` 0..999999, `ok` of BTC_PAIR_DONE. May be set before bt_classic_init. Needs
+ * SOFTBR_WITH_PAIRING_CONFIRM. */
+typedef void (*bt_classic_pairing_cb_t)(void *ctx, uint8_t what, const uint8_t addr[6], uint32_t number, bool ok);
+void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *ctx);
+/* The answer, from any task, the callback included. ESP_ERR_INVALID_STATE: this device is not asking. */
+esp_err_t bt_classic_answer_pairing(const uint8_t addr[6], bool yes);
+
 /* Local change: discoverable (inquiry scan) and connectable (page scan), so a phone or another board can open the
  * link; we are then its peripheral. class_of_device: 0 leaves it as it is (default 0x2C041C). Needs a radio port
  * with the peripheral role (docs/peripheral-role.md); on one without it the setting is kept and does nothing. A device

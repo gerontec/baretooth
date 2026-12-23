@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <string>
 #include <deque>
 #include <utility>
@@ -307,9 +308,9 @@ static int test_lmp_ssp_and_legacy(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_init(&h.slave, &s_ops, slave_bd, spk_name, "0000");
@@ -408,8 +409,8 @@ static int test_lmp_keeps_a_trace_of_the_link(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_init(&h.slave, &s_ops, slave_bd, "Speaker", "0000");
     h.slave.is_slave_sim = true;
@@ -495,7 +496,7 @@ static int test_lmp_pairing_request_refused_at_first_is_sent_again(void)
 
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_start(&h.master, peer_bd, BTC_LMP_GOAL_CONNECT);
     feed_xm3_until_pairing_starts(h);
@@ -520,7 +521,7 @@ static int test_lmp_pairing_request_refused_at_first_is_sent_again(void)
     /* Any other refusal ends the setup at once: 0x18, the peer does not allow pairing (not in pairing mode). */
     LmpTestHarness h2;
     btc_lmp_ops_t m2_ops = { &h2, harness_send_master, harness_start_enc_master, harness_rand,
-                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h2.master, &m2_ops, master_bd, "Tab5 Classic", "0000");
     btc_lmp_start(&h2.master, peer_bd, BTC_LMP_GOAL_CONNECT);
     feed_xm3_until_pairing_starts(h2);
@@ -537,7 +538,7 @@ static int test_lmp_peer_stays_on_one_slot_without_a_loop(void)
     const uint8_t master_bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, master_bd, "Tab5 Classic", "0000");
 
     const uint8_t tid_peer = 1u; /* the Peripheral started the transaction */
@@ -1672,9 +1673,9 @@ static int test_lmp_as_peripheral(void)
     LmpTestHarness h;
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Sink", "0000");
 
@@ -1708,9 +1709,9 @@ static int test_lmp_peripheral_refuses_three_slots(void)
     LmpTestHarness h;
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, nullptr, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Sink", "0000");
     CHECK(h.slave.peripheral_rx_slots == 3u, "three slots by default");
@@ -1768,9 +1769,9 @@ static int test_lmp_central_lets_the_peripheral_send_three_slots(void)
     g_per = PeriphSide();
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
                             harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr,
-                            central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p_ops = { &h, harness_send_slave, nullptr, harness_rand,
-                            nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &p_ops, periph_bd, "Source", "0000");
     CHECK(h.master.central_rx_slots < 3u, "one slot by default");
@@ -1807,9 +1808,9 @@ static int test_lmp_central_lets_the_peripheral_send_three_slots(void)
     g_per_slots = 1u;
     btc_lmp_ops_t m1_ops = { &h1, harness_send_master, harness_start_enc_master, harness_rand,
                              harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr,
-                             central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             central_on_rx_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_ops_t p1_ops = { &h1, harness_send_slave, nullptr, harness_rand,
-                             nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                             nullptr, per_on_lk, per_on_done, per_on_slots, per_on_enc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h1.master, &m1_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h1.slave, &p1_ops, periph_bd, "Source", "0000");
     const int calls1 = g_rx_slots_calls;
@@ -2993,8 +2994,8 @@ static int enc_key_size_case(uint8_t size, bool *ok, uint8_t *err, int *starts, 
     const uint8_t periph_bd[6]  = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
     LmpTestHarness h;
     btc_lmp_ops_t m_ops = { &h, harness_send_master, harness_start_enc_master, harness_rand,
-                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+                            harness_on_name, harness_on_lk, harness_on_done, harness_on_slots, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.master, &m_ops, central_bd, "Central", "0000");
     btc_lmp_init(&h.slave, &s_ops, periph_bd, "Peripheral", "0000");
     h.slave.is_slave_sim = true;
@@ -3055,7 +3056,7 @@ static int test_lmp_encryption_key_size(void)
     const uint8_t central_bd[6] = {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD};
     const uint8_t periph_bd[6]  = {0x99, 0x88, 0x77, 0x66, 0x55, 0x44};
     LmpTestHarness h;
-    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    btc_lmp_ops_t s_ops = { &h, harness_send_slave, nullptr, harness_rand, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
     btc_lmp_init(&h.slave, &s_ops, periph_bd, "Peripheral", "0000");
     btc_lmp_start_peripheral(&h.slave, central_bd);
     h.wire.clear();
@@ -3613,6 +3614,489 @@ static int test_lmp_supervision_and_qos(void)
     return 0;
 }
 
+/* Local change: pairing with the user (btc_lmp_set_confirm): numeric comparison, a plain yes, passkey entry against a
+ * peer with keys only (written here from the specification, not with the module), and peers that break the order. */
+struct PairUser {
+    std::vector<std::array<uint32_t, 3>> asked; /* what, number, ok */
+    bool    lk = false, done = false, ok = false;
+    uint8_t key[16] = {};
+    uint8_t err = 0;
+};
+struct PairSideCtx {
+    std::deque<LmpPkt> *wire;
+    btc_lmp_t          *self;
+    bool                central;
+    PairUser            u;
+    uint32_t            prng;
+};
+static void ps_send(void *ctx, const uint8_t *pdu, uint8_t len)
+{
+    auto *s = static_cast<PairSideCtx *>(ctx);
+    s->wire->push_back({ s->central, std::vector<uint8_t>(pdu, pdu + len) });
+}
+static void ps_enc(void *ctx, const uint8_t en_rand[16], const uint8_t kc[16])
+{
+    (void)kc;
+    uint8_t p[17] = { (uint8_t)(17u << 1) };
+    std::memcpy(&p[1], en_rand, 16u);
+    ps_send(ctx, p, 17u);
+}
+static void ps_periph_enc(void *ctx, bool on, const uint8_t kc[16])
+{
+    (void)kc;
+    btc_lmp_on_encryption_state(static_cast<PairSideCtx *>(ctx)->self, 0x00u, on);
+}
+static void ps_rand(void *ctx, uint8_t *out, size_t len)
+{
+    auto *s = static_cast<PairSideCtx *>(ctx);
+    for (size_t i = 0; i < len; i++) {
+        s->prng = s->prng * 1103515245u + 12345u;
+        out[i]  = (uint8_t)(s->prng >> 16);
+    }
+}
+static void ps_key(void *ctx, const uint8_t bd[6], const uint8_t lk[16])
+{
+    (void)bd;
+    auto *s = static_cast<PairSideCtx *>(ctx);
+    s->u.lk = true;
+    std::memcpy(s->u.key, lk, 16u);
+}
+static void ps_done(void *ctx, bool ok, uint8_t err)
+{
+    auto *s = static_cast<PairSideCtx *>(ctx);
+    s->u.done = true;
+    s->u.ok   = ok;
+    s->u.err  = err;
+}
+static void ps_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
+{
+    static_cast<PairSideCtx *>(ctx)->u.asked.push_back({ what, number, ok ? 1u : 0u });
+}
+
+static const uint8_t kPairA[6] = { 0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD };
+static const uint8_t kPairB[6] = { 0x99, 0x88, 0x77, 0x66, 0x55, 0x44 };
+
+struct PairBench {
+    std::deque<LmpPkt> wire;
+    btc_lmp_t          a = {}, b = {}; /* a: the central, connects; b: the peripheral */
+    PairSideCtx        ca, cb;
+    bool               b_has_ssp = true;
+    PairBench(uint8_t confirm_a, uint8_t confirm_b, uint32_t seed)
+        : ca{ &wire, &a, true, {}, seed }, cb{ &wire, &b, false, {}, seed ^ 0xA5A5A5A5u }
+    {
+        for (PairSideCtx *s : { &ca, &cb }) {
+            btc_lmp_ops_t o = {};
+            o.ctx = s;
+            o.send_lmp = ps_send;
+            o.start_encryption = ps_enc;
+            o.random_bytes = ps_rand;
+            o.on_link_key = ps_key;
+            o.on_setup_done = ps_done;
+            o.on_pairing = ps_pairing;
+            if (!s->central) {
+                o.peripheral_encryption = ps_periph_enc;
+            }
+            btc_lmp_init(s->self, &o, s->central ? kPairA : kPairB, s->central ? "A" : "B", "0000");
+        }
+        btc_lmp_set_confirm(&a, confirm_a);
+        btc_lmp_set_confirm(&b, confirm_b);
+    }
+    void start()
+    {
+        btc_lmp_start_peripheral(&b, kPairA);
+        btc_lmp_start(&a, kPairB, BTC_LMP_GOAL_CONNECT);
+        pump();
+    }
+    void pump()
+    {
+        for (int guard = 0; !wire.empty() && guard < 2000; guard++) {
+            LmpPkt p = std::move(wire.front());
+            wire.pop_front();
+            if (!p.from_master && !b_has_ssp && (p.bytes[0] >> 1) == 40u && p.bytes.size() >= 9u) {
+                p.bytes[7] = p.bytes[8] = 0u; /* a device from before 2.1 */
+            }
+            if (!p.from_master && p.bytes.size() >= 2u && (p.bytes[0] >> 1) == 3u && p.bytes[1] == 17u) {
+                btc_lmp_on_encryption_state(&a, 0x00u, true);
+            }
+            btc_lmp_on_pdu(p.from_master ? &b : &a, p.bytes.data(), (uint8_t)p.bytes.size());
+        }
+    }
+    bool paired() const
+    {
+        return ca.u.lk && cb.u.lk && std::memcmp(ca.u.key, cb.u.key, 16) == 0 && a.encrypted && b.encrypted && ca.u.ok &&
+               cb.u.ok;
+    }
+    bool failed() const { return !ca.u.lk && !cb.u.lk && !a.encrypted && !b.encrypted; }
+};
+static bool last_is(const PairUser &u, size_t n, uint32_t what, uint32_t ok)
+{
+    return u.asked.size() == n && u.asked.back()[0] == what && u.asked.back()[2] == ok;
+}
+
+static int test_pairing_with_the_user(void)
+{
+    enum { NONE = BTC_CONFIRM_NONE, ASK = BTC_CONFIRM_ASK, DISPLAY = BTC_CONFIRM_DISPLAY };
+    /* two displays: the same number on both, the key only after both have said yes, whoever is first */
+    uint32_t numbers[4] = {};
+    for (int i = 0; i < 4; i++) {
+        PairBench h(DISPLAY, DISPLAY, 77u + (uint32_t)i);
+        h.start();
+        CHECK(last_is(h.ca.u, 1u, BTC_PAIR_COMPARE, 0u) && last_is(h.cb.u, 1u, BTC_PAIR_COMPARE, 0u), "both are asked");
+        numbers[i] = h.ca.u.asked[0][1];
+        CHECK(numbers[i] == h.cb.u.asked[0][1] && numbers[i] < 1000000u, "both see the same six digits");
+        CHECK(btc_lmp_pairing_waits(&h.a) && btc_lmp_pairing_waits(&h.b), "the host has to be patient");
+        btc_lmp_t *first = (i & 1) ? &h.a : &h.b, *second = (i & 1) ? &h.b : &h.a;
+        CHECK(btc_lmp_confirm(first, true), "one yes");
+        h.pump();
+        CHECK(h.failed() && !h.ca.u.done && !h.cb.u.done, "one yes is not enough");
+        CHECK(!btc_lmp_confirm(first, true), "answered already");
+        CHECK(btc_lmp_confirm(second, true), "the other yes");
+        h.pump();
+        CHECK(h.paired(), "paired after two");
+        CHECK(last_is(h.ca.u, 2u, BTC_PAIR_DONE, 1u) && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 1u), "both hear that it is over");
+        CHECK(!btc_lmp_confirm(&h.a, false) && !btc_lmp_pairing_waits(&h.a), "and nothing more is asked");
+        /* a key from before: no questions */
+        h.ca.u = {};
+        h.cb.u = {};
+        h.start();
+        CHECK(h.a.encrypted && h.b.encrypted && h.ca.u.asked.empty() && h.cb.u.asked.empty(), "bonded: not asked again");
+    }
+    CHECK(numbers[0] != numbers[1] && numbers[1] != numbers[2] && numbers[2] != numbers[3], "a number for each pairing");
+
+    /* a no: from the one that connects, from the other before and after the first one's yes, and no answer at all */
+    for (int i = 0; i < 5; i++) {
+        PairBench h(DISPLAY, DISPLAY, 200u + (uint32_t)i);
+        h.start();
+        switch (i) {
+        case 0: btc_lmp_confirm(&h.a, false); h.pump(); break;
+        case 1: btc_lmp_confirm(&h.b, false); h.pump();
+            CHECK(!h.cb.u.done, "the peripheral's no waits for the central's check");
+            btc_lmp_confirm(&h.a, true); h.pump(); break;
+        case 2: btc_lmp_confirm(&h.a, true); h.pump(); btc_lmp_confirm(&h.b, false); h.pump(); break;
+        case 3:
+            for (unsigned t = 0; t + 1u < BTC_LMP_PAIR_TICKS; t++) { btc_lmp_on_tick(&h.a); }
+            h.pump();
+            CHECK(!h.ca.u.done, "time to think");
+            btc_lmp_on_tick(&h.a); h.pump(); break;
+        default: /* the peripheral says no, the central never says anything: over all the same */
+            btc_lmp_confirm(&h.b, false);
+            for (unsigned t = 0; t < BTC_LMP_PAIR_TICKS; t++) { btc_lmp_on_tick(&h.b); }
+            h.wire.clear();
+            btc_lmp_link_ended(&h.a);
+            break;
+        }
+        CHECK(h.failed(), "a no: no key");
+        CHECK(last_is(h.ca.u, 2u, BTC_PAIR_DONE, 0u) && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 0u), "both hear that it failed");
+        CHECK(h.cb.u.done && !h.cb.u.ok && btc_lmp_link_useless(&h.b), "the peripheral's setup is over");
+        CHECK(i == 4 || (h.ca.u.done && !h.ca.u.ok && h.ca.u.err == 0x05u), "the central's as well");
+        CHECK(!h.a.ssp_active && !h.b.ssp_active, "no pairing left");
+    }
+
+    /* who is asked when one of them has no display: only the one the other came to */
+    static const struct { uint8_t a, b; int asks_a, asks_b; } kWho[] = {
+        { NONE, NONE, 0, 0 }, { DISPLAY, NONE, 0, 0 }, { ASK, NONE, 0, 0 }, { NONE, ASK, 0, 1 },
+        { NONE, DISPLAY, 0, 1 }, { ASK, ASK, 0, 1 }, { DISPLAY, ASK, 0, 1 }, { ASK, DISPLAY, 0, 1 },
+    };
+    for (const auto &w : kWho) {
+        for (int yes = 0; yes < 2; yes++) {
+            PairBench h(w.a, w.b, 300u);
+            h.start();
+            CHECK((int)h.ca.u.asked.size() == w.asks_a && (int)h.cb.u.asked.size() == w.asks_b, "who is asked");
+            if (w.asks_b) {
+                CHECK(h.cb.u.asked[0][0] == BTC_PAIR_ASK && h.failed(), "a plain question, and nothing before it");
+                btc_lmp_confirm(&h.b, yes != 0);
+                h.pump();
+            }
+            CHECK((!w.asks_b || yes) ? h.paired() : h.failed(), "as the user said");
+        }
+    }
+
+    /* a PIN, from a central that says the peripheral is from before 2.1: the same question */
+    for (int yes = 0; yes < 2; yes++) {
+        PairBench h(NONE, DISPLAY, 400u);
+        h.b_has_ssp = false;
+        h.start();
+        CHECK(h.cb.u.asked.size() == 1u && h.cb.u.asked[0][0] == BTC_PAIR_ASK && h.failed(), "a PIN: asked first");
+        CHECK(btc_lmp_pairing_waits(&h.b), "the PIN waits");
+        btc_lmp_confirm(&h.b, yes != 0);
+        h.pump();
+        CHECK(yes ? h.paired() : h.failed() && btc_lmp_link_useless(&h.b), "the PIN as the user said");
+        CHECK(last_is(h.cb.u, 2u, BTC_PAIR_DONE, (uint32_t)yes), "the question about the PIN is over");
+    }
+
+    /* the link goes while the question is out */
+    {
+        PairBench h(DISPLAY, DISPLAY, 500u);
+        h.start();
+        btc_lmp_link_ended(&h.a);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        CHECK(last_is(h.ca.u, 2u, BTC_PAIR_DONE, 0u) && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 0u), "off the display");
+        CHECK(!btc_lmp_confirm(&h.a, true) && !btc_lmp_confirm(&h.b, true), "a late answer is for nothing");
+    }
+    std::printf("PASS: pairing with the user's yes (numeric comparison, plain question, PIN)\n");
+    return 0;
+}
+
+/* A peer with keys and no display, by the text of Vol 2 Part C 4.2.7 and Part H 7.7. `typed`: the number its user enters. */
+struct KeyboardPeer {
+    btc_lmp_t *l;
+    std::deque<LmpPkt> *wire;
+    bool     central, initiator;
+    uint32_t typed = 0u;
+    uint8_t  d[24], pk[48], their_pk[48] = {}, dh[24], n[16] = {}, their_n[16] = {}, their_c[16] = {};
+    uint8_t  their_cap[3] = {}, cap[3] = { 0x02u, 0x00u, 0x03u };
+    unsigned got_pk = 0u, sent_pk = 0u, round = 0u, seq = 1u;
+    bool     key = false, refused = false, waiting = false, bad = false;
+    bool     cheats = false; /* takes whatever we commit to, to get as far as it can without the number */
+    uint8_t  lk[16] = {};
+    const uint8_t *me() const { return central ? kPairA : kPairB; }
+    const uint8_t *them() const { return central ? kPairB : kPairA; }
+    KeyboardPeer(btc_lmp_t *lmp, std::deque<LmpPkt> *w, bool is_central, bool starts)
+        : l(lmp), wire(w), central(is_central), initiator(starts)
+    {
+        uint8_t seed[24];
+        for (int i = 0; i < 24; i++) { seed[i] = (uint8_t)(i * 7 + 3); }
+        btc_p192_gen_keypair(seed, d, pk);
+    }
+    void tx(std::vector<uint8_t> p)
+    {
+        p[0] = (uint8_t)((p[0] << 1) | (central ? 0u : 1u));
+        btc_lmp_on_pdu(l, p.data(), (uint8_t)p.size());
+    }
+    void tx16(uint8_t op, const uint8_t *v)
+    {
+        std::vector<uint8_t> p(17, op);
+        std::memcpy(&p[1], v, 16u);
+        tx(p);
+    }
+    uint8_t z() const { return (uint8_t)(0x80u | ((typed >> round) & 1u)); }
+    void commit()
+    {
+        for (auto &x : n) { x = (uint8_t)(seq * 31u + round * 5u); seq++; }
+        uint8_t c[16];
+        br_ssp_f1(pk, their_pk, n, z(), c);
+        tx16(63u, c);
+    }
+    void check()
+    {
+        uint8_t r[16] = {}, e[16];
+        for (int i = 0; i < 4; i++) { r[i] = (uint8_t)(typed >> (8 * i)); }
+        br_ssp_f3(dh, n, their_n, r, cap, me(), them(), e);
+        tx16(65u, e);
+    }
+    void chunk() { tx16(62u, &pk[16u * sent_pk++]); }
+    void enter(uint32_t number) /* the user has typed it */
+    {
+        typed = number;
+        waiting = false;
+        if (initiator || their_c[0] || their_c[1] || their_c[2]) { commit(); }
+        run();
+    }
+    void run()
+    {
+        for (int guard = 0; !wire->empty() && guard < 2000; guard++) {
+            LmpPkt p = std::move(wire->front());
+            wire->pop_front();
+            on(p.bytes);
+        }
+    }
+    void on(const std::vector<uint8_t> &p)
+    {
+        const uint8_t op = (uint8_t)(p[0] >> 1);
+        if (op == 127u && p[1] == 25u) { std::memcpy(their_cap, &p[2], 3u); tx({ 127u, 26u, cap[0], cap[1], cap[2] }); return; }
+        if (op == 127u && p[1] == 26u) { std::memcpy(their_cap, &p[2], 3u); tx({ 61u, 1u, 1u, 48u }); return; }
+        if (op == 127u && p[1] == 28u) { refused = true; return; }
+        if (op == 61u) { got_pk = 0u; tx({ 3u, 61u }); return; }
+        if (op == 62u) {
+            std::memcpy(&their_pk[16u * got_pk++], &p[1], 16u);
+            const bool all = got_pk == 3u;
+            if (all) { bad |= !btc_p192_compute_dhkey(d, their_pk, dh); }
+            tx({ 3u, 62u });
+            if (all && !initiator) { tx({ 61u, 1u, 1u, 48u }); }
+            if (all && initiator) { waiting = true; }
+            return;
+        }
+        if (op == 63u) { std::memcpy(their_c, &p[1], 16u);
+            if (initiator) { tx16(64u, n); } else if (round == 0u) { waiting = true; } else { commit(); }
+            return; }
+        if (op == 64u) {
+            uint8_t c[16];
+            std::memcpy(their_n, &p[1], 16u);
+            br_ssp_f1(their_pk, pk, their_n, z(), c);
+            if (std::memcmp(c, their_c, 16) != 0 && !cheats) { refused = true; tx({ 4u, 64u, 5u }); return; }
+            if (!initiator) { tx({ 3u, 64u }); tx16(64u, n); return; } /* the round is over with its LMP_accepted */
+            round++;
+            tx({ 3u, 64u });
+            if (round < 20u) { commit(); } else { check(); }
+            return;
+        }
+        if (op == 65u) {
+            uint8_t r[16] = {}, e[16];
+            for (int i = 0; i < 4; i++) { r[i] = (uint8_t)(typed >> (8 * i)); }
+            br_ssp_f3(dh, their_n, n, r, their_cap, them(), me(), e);
+            if (std::memcmp(e, &p[1], 16) != 0) { bad = true; tx({ 4u, 65u, 5u }); return; }
+            const uint8_t *na = initiator ? n : their_n, *nb = initiator ? their_n : n;
+            br_ssp_f2_btlk(dh, na, nb, initiator ? me() : them(), initiator ? them() : me(), lk);
+            key = true;
+            tx({ 3u, 65u });
+            if (!initiator) { check(); }
+            return;
+        }
+        if (op == 3u) {
+            if (p[1] == 61u || (p[1] == 62u && sent_pk < 3u)) { chunk(); }
+            if (p[1] == 64u && !initiator) { round++; }
+            return;
+        }
+        if (op == 4u && p[1] >= 61u && p[1] <= 65u) { refused = true; }
+    }
+};
+
+static int test_pairing_with_a_keyboard(void)
+{
+    for (int turn = 0; turn < 10; turn++) {
+        const bool we_start = (turn & 1) != 0, right = (turn & 2) == 0 && turn < 8, cancel = (turn & 4) != 0;
+        std::deque<LmpPkt> wire;
+        btc_lmp_t l = {};
+        PairSideCtx c{ &wire, &l, we_start, {}, 900u + (uint32_t)turn };
+        btc_lmp_ops_t o = {};
+        o.ctx = &c;
+        o.send_lmp = ps_send;
+        o.random_bytes = ps_rand;
+        o.on_link_key = ps_key;
+        o.on_setup_done = ps_done;
+        o.on_pairing = ps_pairing;
+        btc_lmp_init(&l, &o, we_start ? kPairA : kPairB, "D", "0000");
+        btc_lmp_set_confirm(&l, BTC_CONFIRM_DISPLAY);
+        KeyboardPeer k(&l, &wire, !we_start, !we_start);
+        k.cheats = turn >= 8;
+        if (we_start) {
+            btc_lmp_start(&l, kPairB, BTC_LMP_GOAL_CONNECT);
+            wire.clear();
+            l.peer_ssp_ctrl = l.peer_ssp_host = true;
+            k.tx({ 4u, 51u, 6u }); /* LMP_host_connection_req: authentication first */
+        } else {
+            btc_lmp_start_peripheral(&l, kPairA);
+            wire.clear();
+            k.tx({ 127u, 25u, k.cap[0], k.cap[1], k.cap[2] });
+        }
+        k.run();
+        CHECK(c.u.asked.size() == 1u && c.u.asked[0][0] == BTC_PAIR_SHOW, "a peer with keys: we show the number");
+        CHECK(k.waiting && !c.u.lk && !k.key, "and wait until it is typed");
+        const uint32_t number = c.u.asked[0][1];
+        CHECK(number < 1000000u, "six digits");
+        CHECK(btc_lmp_confirm(&l, true) && c.u.asked.size() == 1u, "a yes says nothing here");
+        for (int t = 0; t < 45; t++) { btc_lmp_on_tick(&l); }
+        k.tx({ 127u, 30u, 1u }); /* LMP_keypress_notification */
+        for (int t = 0; t < 30; t++) { btc_lmp_on_tick(&l); }
+        CHECK(c.u.asked.size() == 1u && !c.u.done, "keys being pressed: more time");
+        if (cancel) {
+            CHECK(btc_lmp_confirm(&l, false), "called off here");
+        }
+        k.enter(right ? number : number ^ (1u << 13));
+        if (right && !cancel) {
+            CHECK(k.key && c.u.lk && std::memcmp(k.lk, c.u.key, 16) == 0 && !k.bad, "the right number: the same key");
+            CHECK(last_is(c.u, 2u, BTC_PAIR_DONE, 1u) && k.round == 20u, "after 20 rounds");
+        } else {
+            CHECK(!k.key && !c.u.lk && k.refused && c.u.done && !c.u.ok, "a wrong number, or called off: no key");
+            CHECK(last_is(c.u, 2u, BTC_PAIR_DONE, 0u), "and the number goes off the display");
+            CHECK(cancel || k.round == 13u, "at the bit that is wrong");
+        }
+    }
+    std::printf("PASS: pairing with a number typed on the other device\n");
+    return 0;
+}
+
+/* Peers that send the PDUs of a pairing in another order, or twice: what a man in the middle would need. */
+static int test_pairing_keeps_the_order(void)
+{
+    auto refused = [](const std::deque<LmpPkt> &w, uint8_t op) {
+        return w.size() == 1u && (w[0].bytes[0] >> 1) == 4u && w[0].bytes[1] == op && w[0].bytes[2] == 0x24u;
+    };
+    for (int central = 0; central < 2; central++) {
+        PairBench h(BTC_CONFIRM_DISPLAY, BTC_CONFIRM_DISPLAY, 600u);
+        btc_lmp_t &l = central ? h.a : h.b;
+        const uint8_t tid = central ? 1u : 0u;
+        const std::vector<uint8_t> hdr = { (uint8_t)((61u << 1) | tid), 1u, 1u, 48u };
+        std::vector<uint8_t> confirm(17, 0x11), number(17, 0x22), check(17, 0x33);
+        confirm[0] = (uint8_t)((63u << 1) | tid);
+        number[0]  = (uint8_t)((64u << 1) | tid);
+        check[0]   = (uint8_t)((65u << 1) | tid);
+        auto put = [&](const std::vector<uint8_t> &p) {
+            h.wire.clear();
+            btc_lmp_on_pdu(&l, p.data(), (uint8_t)p.size());
+        };
+        h.start(); /* up to the question: keys and nonces are exchanged */
+        CHECK(l.pair_answer == BTC_ANSWER_WAIT, "at the question");
+        uint8_t pk[48], nonce[16];
+        std::memcpy(pk, l.peer_pk_le, 48u);
+        std::memcpy(nonce, l.peer_nonce_le, 16u);
+        put(hdr);
+        CHECK(refused(h.wire, 61u), "no second key");
+        put(confirm);
+        CHECK(refused(h.wire, 63u), "no second commitment");
+        put(number);
+        CHECK(refused(h.wire, 64u), "no second nonce");
+        CHECK(std::memcmp(pk, l.peer_pk_le, 48) == 0 && std::memcmp(nonce, l.peer_nonce_le, 16) == 0, "both as they were");
+        put(check);
+        CHECK(!h.ca.u.lk && !h.cb.u.lk, "no key out of a wrong check");
+        CHECK(central ? refused(h.wire, 65u) : (h.wire.size() == 1u && h.wire[0].bytes[2] == 0x05u && h.cb.u.done),
+              "before ours it is not due; as the responder it is wrong");
+
+        /* right after the keys: a nonce nobody committed to, a check without nonces */
+        PairBench g(BTC_CONFIRM_DISPLAY, BTC_CONFIRM_DISPLAY, 601u);
+        btc_lmp_t &m = central ? g.a : g.b;
+        btc_lmp_start_peripheral(&g.b, kPairA);
+        btc_lmp_start(&g.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        for (int i = 0; i < 2000 && !g.wire.empty(); i++) {
+            LmpPkt p = std::move(g.wire.front());
+            g.wire.pop_front();
+            if ((p.bytes[0] >> 1) == 63u) {
+                break; /* the commitment is lost */
+            }
+            btc_lmp_on_pdu(p.from_master ? &g.b : &g.a, p.bytes.data(), (uint8_t)p.bytes.size());
+        }
+        CHECK(m.ssp_active && m.dhkey_ready, "the keys are exchanged");
+        g.wire.clear();
+        btc_lmp_on_pdu(&m, check.data(), 17u);
+        CHECK(refused(g.wire, 65u), "a check before the nonces");
+        if (central) {
+            g.wire.clear();
+            btc_lmp_on_pdu(&m, number.data(), 17u);
+            CHECK(refused(g.wire, 64u) && g.ca.u.asked.empty(), "a nonce without a commitment to it");
+        }
+    }
+    /* a nonce that is not the one committed to */
+    {
+        PairBench g(BTC_CONFIRM_DISPLAY, BTC_CONFIRM_DISPLAY, 650u);
+        btc_lmp_start_peripheral(&g.b, kPairA);
+        btc_lmp_start(&g.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        for (int i = 0; i < 2000 && !g.wire.empty(); i++) {
+            LmpPkt p = std::move(g.wire.front());
+            g.wire.pop_front();
+            if (!p.from_master && (p.bytes[0] >> 1) == 64u) {
+                p.bytes[9] ^= 0x10u;
+            }
+            btc_lmp_on_pdu(p.from_master ? &g.b : &g.a, p.bytes.data(), (uint8_t)p.bytes.size());
+        }
+        CHECK(g.ca.u.asked.empty() && g.ca.u.done && !g.ca.u.ok && g.ca.u.err == 0x05u, "another nonce than promised");
+        CHECK(g.failed() && last_is(g.cb.u, 2u, BTC_PAIR_DONE, 0u), "both give up");
+    }
+    /* our own key as the peer's */
+    PairBench h(BTC_CONFIRM_NONE, BTC_CONFIRM_NONE, 700u);
+    btc_lmp_start_peripheral(&h.b, kPairA);
+    const std::vector<uint8_t> cap = { (uint8_t)(127u << 1), 25u, 0x03u, 0x00u, 0x02u }, hdr = { (uint8_t)(61u << 1), 1u, 1u, 48u };
+    btc_lmp_on_pdu(&h.b, cap.data(), 5u);
+    btc_lmp_on_pdu(&h.b, hdr.data(), 4u);
+    for (unsigned i = 0; i < 3u; i++) {
+        std::vector<uint8_t> p(17, (uint8_t)(62u << 1));
+        std::memcpy(&p[1], &h.b.local_pk_le[16u * i], 16u);
+        btc_lmp_on_pdu(&h.b, p.data(), 17u);
+    }
+    CHECK(h.cb.u.done && !h.cb.u.ok && !h.b.ssp_active && !h.b.dhkey_ready, "our own public key is refused");
+    std::printf("PASS: a pairing keeps its order\n");
+    return 0;
+}
+
 int main(void)
 {
     std::printf("=== p4_bt_classic host tests ===\n");
@@ -3634,6 +4118,9 @@ int main(void)
     if (test_lmp_role_switch() != 0) return 1;
     if (test_lmp_supervision_and_qos() != 0) return 1; /* local change */
     if (test_lmp_encryption_key_size() != 0) return 1; /* local change */
+    if (test_pairing_with_the_user() != 0) return 1; /* local change */
+    if (test_pairing_with_a_keyboard() != 0) return 1; /* local change */
+    if (test_pairing_keeps_the_order() != 0) return 1; /* local change */
     if (test_strangers_get_nothing() != 0) return 1; /* local change */
     if (test_lmp_encrypted_means_proven() != 0) return 1; /* local change */
     if (test_lmp_unasked_answers() != 0) return 1; /* local change */

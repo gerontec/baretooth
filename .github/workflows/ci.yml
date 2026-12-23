@@ -89,7 +89,7 @@ jobs:
           - name: a gateway without wideband speech
             features: SOFTBR_A2DP_SOURCE=n;SOFTBR_A2DP_SINK=n;SOFTBR_VOICE_HANDS_FREE=n;SOFTBR_VOICE_MSBC=n;SOFTBR_VOICE_CALL_OPTIONS=n;SOFTBR_EIR=n
           - name: the least
-            features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_INCOMING=n;SOFTBR_SCAN=n;SOFTBR_BONDS=n;SOFTBR_PIN=n;SOFTBR_HOP_MAP=n;SOFTBR_AVRCP=n;SOFTBR_SBC_INPUT=n;SOFTBR_32K=n;SOFTBR_DIAG=n
+            features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_INCOMING=n;SOFTBR_SCAN=n;SOFTBR_BONDS=n;SOFTBR_PIN=n;SOFTBR_PAIRING_CONFIRM=n;SOFTBR_HOP_MAP=n;SOFTBR_AVRCP=n;SOFTBR_SBC_INPUT=n;SOFTBR_32K=n;SOFTBR_DIAG=n
     steps:
       - uses: actions/checkout@v4
       - name: Link every public function there is with ${{ matrix.set.name }} on ${{ matrix.target }}

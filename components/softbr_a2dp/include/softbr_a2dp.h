@@ -162,7 +162,8 @@ void softbr_a2dp_set_event_cb(softbr_a2dp_event_cb_t cb, void *ctx);
  * Needs SOFTBR_SCAN. */
 int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_ms, bool resolve_names);
 
-/* Connect and open the audio channel; blocks until it is open or failed (up to about 30 s).
+/* Connect and open the audio channel; blocks until it is open or failed (up to about 30 s, longer while somebody
+ * thinks a pairing over: softbr_a2dp_set_pairing).
  * ESP_ERR_TIMEOUT: no answer. ESP_ERR_NOT_ALLOWED: the device refused the audio channel (it is busy with another
  * phone or computer). ESP_FAIL: pairing failed or the link was lost. ESP_ERR_INVALID_STATE: a device has connected to
  * us (when connectable) before or during the attempt; that link stays. */
@@ -308,6 +309,36 @@ void softbr_a2dp_get_status(softbr_a2dp_status_t *out);
  * A device we have no bond with can pair only while we are discoverable; set_scan(false, true) lets known devices back
  * in and nobody else. Needs SOFTBR_INCOMING. */
 esp_err_t softbr_a2dp_set_scan(bool discoverable, bool connectable);
+
+/* ---- Pairing with a person's yes, for sources, sinks and calls alike ----
+ * Without this a new device pairs by itself whenever it is allowed to at all (softbr_a2dp_set_scan): fine for a speaker
+ * that is made discoverable with a button, but it does not show who is at the other end. Needs SOFTBR_PAIRING_CONFIRM. */
+typedef enum {
+    SOFTBR_A2DP_PAIRING_AUTO = 0, /* no questions; the default */
+    SOFTBR_A2DP_PAIRING_BUTTON,   /* the board has a button: a device that comes to us pairs after a yes */
+    SOFTBR_A2DP_PAIRING_DISPLAY,  /* ... and a display: both devices show a number, which tells that nobody sits between */
+} softbr_a2dp_pairing_mode_t;
+typedef enum {
+    SOFTBR_A2DP_PAIRING_COMPARE = 0, /* does the other device show `number` too? Wants an answer */
+    SOFTBR_A2DP_PAIRING_ASK,         /* may this device pair? One of the two has no display, so nothing shows who is at
+                                      * the other end. Wants an answer */
+    SOFTBR_A2DP_PAIRING_SHOW,        /* show `number`, to be typed on the other device; only a no is an answer */
+    SOFTBR_A2DP_PAIRING_DONE,        /* over, `ok`: paired. Comes once for every question: clear the display */
+} softbr_a2dp_pairing_event_t;
+typedef struct {
+    softbr_a2dp_pairing_event_t event;
+    uint8_t  addr[6];
+    uint32_t number; /* 0..999999: always show six digits ("%06u") */
+    bool     ok;
+} softbr_a2dp_pairing_t;
+/* On the library's own task: keep it short, and answer from it or later from any other. */
+typedef void (*softbr_a2dp_pairing_cb_t)(const softbr_a2dp_pairing_t *pairing, void *ctx);
+/* May be called before softbr_a2dp_init, or softbr_a2dp_sink_init or softbr_voice_init. Devices already paired are not
+ * asked about again. A device that we connect to and that has no display (headphones) pairs without a question: it was
+ * picked already. ESP_ERR_INVALID_ARG: a mode other than AUTO needs a callback. */
+esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_pairing_cb_t cb, void *ctx);
+/* No answer within 25 s is a no. ESP_ERR_INVALID_STATE: this device is not asking (any more). */
+esp_err_t softbr_a2dp_answer_pairing(const uint8_t addr[6], bool yes);
 
 /* Remembered (paired) devices, most recent first (up to four). Without SOFTBR_BONDS they last until the restart. */
 typedef struct {

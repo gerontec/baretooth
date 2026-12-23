@@ -702,6 +702,50 @@ static void cb_on_supervision_timeout(void *ctx, uint16_t slots)
     send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
 }
 
+#if SOFTBR_WITH_PAIRING_CONFIRM
+/* Local change: the application's say in a pairing. The answer comes from any task and is taken by the event task. */
+static struct {
+    std::atomic<uint8_t>    confirm{BTC_CONFIRM_NONE};
+    std::mutex              mtx; /* a leaf: the four below */
+    bt_classic_pairing_cb_t cb  = nullptr;
+    void                   *ctx = nullptr;
+    bool                    asking = false;
+    uint8_t                 addr[6] = {};
+    std::atomic<uint8_t>    answer{BTC_ANSWER_NONE};
+} s_pairing;
+
+static void cb_on_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
+{
+    auto *rt = static_cast<BtcRuntime *>(ctx);
+    bt_classic_pairing_cb_t cb = nullptr;
+    void *cb_ctx = nullptr;
+    uint8_t addr[6];
+    memcpy(addr, rt->lmp.peer_bdaddr, sizeof(addr));
+    {
+        std::lock_guard<std::mutex> l(s_pairing.mtx);
+        cb     = s_pairing.cb;
+        cb_ctx = s_pairing.ctx;
+        s_pairing.asking = what != BTC_PAIR_DONE;
+        memcpy(s_pairing.addr, addr, sizeof(addr));
+        s_pairing.answer.store(BTC_ANSWER_NONE, std::memory_order_release); /* one meant for the question before */
+    }
+    if (cb) {
+        cb(cb_ctx, what, addr, number, ok);
+    } else if (what != BTC_PAIR_DONE) {
+        s_pairing.answer.store(BTC_ANSWER_NO, std::memory_order_release); /* nobody to ask */
+    }
+}
+#endif
+
+static inline void lmp_confirm_setting(BtcRuntime *rt)
+{
+#if SOFTBR_WITH_PAIRING_CONFIRM
+    btc_lmp_set_confirm(&rt->lmp, s_pairing.confirm.load(std::memory_order_acquire));
+#else
+    (void)rt;
+#endif
+}
+
 /* Local change, role switch (btc_lmp.h; Core Spec Vol 2 Part B 8.6.5): with SOFTBR_WITH_ROLE_SWITCH; BTC_ROLE_SWITCH 0
  * leaves it built in but refuses LMP_switch_req as before. BTC_ROLE_SWITCH_ASK: 0
  * never ask, 1 ask as the peripheral of a link the peer opened when our radio receives better as the central (it takes
@@ -1549,6 +1593,12 @@ static void evt_worker_task(void *arg)
         xSemaphoreTakeRecursive(rt->proto_mtx, portMAX_DELAY); /* local change: given back before the packets */
         end_if_due(rt);
         const uint8_t req = rt->upper_req.exchange(0u, std::memory_order_acq_rel);
+#if SOFTBR_WITH_PAIRING_CONFIRM
+        const uint8_t answer = s_pairing.answer.exchange(BTC_ANSWER_NONE, std::memory_order_acq_rel);
+        if (answer != BTC_ANSWER_NONE && rt->acl_up) {
+            (void)btc_lmp_confirm(&rt->lmp, answer == BTC_ANSWER_YES);
+        }
+#endif
         if (rt->acl_up) {
             if (req & kReqVolume) {
                 btc_upper_set_volume(&rt->upper, rt->volume.load(std::memory_order_acquire));
@@ -1591,6 +1641,7 @@ static void evt_worker_task(void *arg)
         }
         if (rt->acl_up && esp_timer_get_time() - last_lmp_tick_us >= 500000) {
             last_lmp_tick_us = esp_timer_get_time();
+            lmp_confirm_setting(rt);
             btc_lmp_on_tick(&rt->lmp);
             if (rt->setup_ok && !rt->lmp.encrypted) { /* local change: off, and not only for a moment */
                 std::lock_guard<std::mutex> sl(rt->state_mtx);
@@ -1785,6 +1836,7 @@ static void evt_worker_task(void *arg)
                                          (BTC_ROLE_SWITCH_ASK == 1 && central3 && !periph3);
                         btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, ask);
                     }
+                    lmp_confirm_setting(rt);
                     btc_lmp_start_peripheral(&rt->lmp, &p[3]);
                 } else {
                     xSemaphoreGive(rt->conn_sem); /* local change: only for the page connect_internal waits on */
@@ -2716,6 +2768,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
                 btc_lmp_set_central_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
             }
 #endif
+            lmp_confirm_setting(rt);
             btc_lmp_start(&rt->lmp, addr, BTC_LMP_GOAL_CONNECT);
         }
     }
@@ -2730,6 +2783,8 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
 
     /* Wait up to 12 seconds for LMP + SSP/PIN + E0 + SDP + AVDTP OPEN */
     int64_t deadline = esp_timer_get_time() + 12000000LL;
+    /* local change: longer while a user, ours or the device's, may be thinking a pairing over (30 s each at most) */
+    const int64_t latest = deadline + 60000000LL;
     while (esp_timer_get_time() < deadline) {
         if (!rt->acl_up) {
             return ESP_FAIL;
@@ -2762,6 +2817,9 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
             /* local change: not between the event task's setting of the one and of the other */
             const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
             failed = pl.held() && rt->acl_up && !came_in(rt) && rt->lmp.setup_finished && !rt->setup_ok;
+            if (pl.held() && !failed && btc_lmp_pairing_waits(&rt->lmp)) {
+                deadline = std::min<int64_t>(latest, esp_timer_get_time() + 12000000LL);
+            }
         }
         if (failed) {
             ESP_LOGW(kTag, "Classic: pairing or authentication failed (code 0x%02X)", rt->setup_err);
@@ -2866,6 +2924,11 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         .on_sync          = SOFTBR_WITH_VOICE != 0 ? cb_on_sync : nullptr,
         .on_sync_removed  = SOFTBR_WITH_VOICE != 0 ? cb_on_sync_removed : nullptr,
         .on_supervision_timeout = cb_on_supervision_timeout,
+#if SOFTBR_WITH_PAIRING_CONFIRM
+        .on_pairing       = cb_on_pairing,
+#else
+        .on_pairing       = nullptr,
+#endif
     };
     btc_lmp_init(&rt->lmp, &lmp_ops, rt->local_bdaddr, rt->dev_name, rt->pin_str);
     btc_lmp_set_voice(&rt->lmp, is_voice()); /* local change */
@@ -2990,6 +3053,31 @@ static bool write_eir(BtcRuntime *rt)
     p[0] = 0u; /* FEC not required */
     (void)btc_eir_build(&p[1], rt->dev_name, uuids, n);
     return send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_EIR, p, sizeof(p), 500u);
+}
+#endif
+
+#if SOFTBR_WITH_PAIRING_CONFIRM
+extern "C" void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *ctx)
+{
+    std::lock_guard<std::mutex> l(s_pairing.mtx);
+    s_pairing.cb  = cb;
+    s_pairing.ctx = ctx;
+    s_pairing.confirm.store(confirm, std::memory_order_release);
+}
+
+extern "C" esp_err_t bt_classic_answer_pairing(const uint8_t addr[6], bool yes)
+{
+    BtcRuntime *rt = g_rt;
+    if (!addr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    std::lock_guard<std::mutex> l(s_pairing.mtx);
+    if (!rt || !s_pairing.asking || memcmp(addr, s_pairing.addr, sizeof(s_pairing.addr)) != 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_pairing.answer.store(yes ? BTC_ANSWER_YES : BTC_ANSWER_NO, std::memory_order_release);
+    xSemaphoreGive(rt->rx_sem);
+    return ESP_OK;
 }
 #endif
 

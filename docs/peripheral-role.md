@@ -359,6 +359,33 @@ board with its name and services, with the C3 searching for the C6 and the C6 fo
 
 `SOFTBR_EIR` off leaves out both ways.
 
+## Pairing with a yes (2026-12-24)
+
+By default a device that may pair does (Just Works): while the board is discoverable, anybody in range. With
+`softbr_a2dp_set_pairing` the application decides (Core Spec Vol 3 Part C 5.2.2, Vol 2 Part C 4.2.7):
+
+| This board | The other device | What happens |
+|---|---|---|
+| `SOFTBR_A2DP_PAIRING_DISPLAY` | display and yes/no (a phone) | both show the same six digits; paired when both users have said yes |
+| `SOFTBR_A2DP_PAIRING_DISPLAY` | keys only (a keyboard) | the board shows six digits, they are typed there |
+| either | neither (headphones, a speaker) | paired at once when the board connects; when the device connects, one question without a number |
+| either | from before Bluetooth 2.1 (a PIN) | the same as the line above |
+
+Only the numbers prove that nobody sits between the two. They do because of the order of the messages: the side that
+answers commits to its random number before it sees the other's, so a third device cannot pick one that makes the digits
+match. Each message is therefore taken once and at its place; a second public key, a random number without a commitment or
+a PIN in the middle of it is refused with 0x24.
+
+The link stays up while the users think: 25 s for ours, after which it counts as a no, and `softbr_a2dp_connect` waits as
+long. A device that is paired already is not asked about again.
+
+Between the C3 and the C6, with yes, no, late and missing answers on either side and every fifth round without a display:
+24 of 24 rounds as they should be with the C6 as the source and 24 of 24 with the C3, the same six digits on both boards
+each time. A pairing with both answers at once takes 1.3 to 1.7 s, one with an answer after 14 s goes through as well, and
+one that nobody answers ends after 29 s. A phone's display has not been tried.
+
+`SOFTBR_PAIRING_CONFIRM` off leaves the questions out.
+
 ## Open
 
 - The C3 as peripheral hears at most every fourth slot of the central (one exchange armed at a time, through the

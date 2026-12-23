@@ -86,6 +86,11 @@ typedef struct {
      * (BR_VS_SET_LSTO). As the peripheral what the central said, or the default of 20 s once the setup is done; as the
      * central our own after a role switch. May be NULL. */
     void (*on_supervision_timeout)(void *ctx, uint16_t slots);
+    /* Local change (btc_lmp_set_confirm): the user is wanted for a pairing. what: BTC_PAIR_COMPARE (number: both devices
+     * show it, is it the same?), BTC_PAIR_ASK (no number: may this device pair?), BTC_PAIR_SHOW (number: to be typed on
+     * the other device) or BTC_PAIR_DONE (what was asked last is settled, `ok`: paired). The answer comes with
+     * btc_lmp_confirm. May be NULL. */
+    void (*on_pairing)(void *ctx, uint8_t what, uint32_t number, bool ok);
 } btc_lmp_ops_t;
 
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
@@ -220,6 +225,18 @@ typedef struct btc_lmp {
     uint16_t peer_slot_offset;
     uint8_t sw_last_status;       /* of the last HCI_Role_Change: 0 done, else the error (0xFF none yet) */
     bool    no_pairing;           /* local change: btc_lmp_set_pairable(false); kept from one start to the next */
+    /* Local change, pairing with the user (btc_lmp_set_confirm; confirm is kept from one start to the next) */
+    uint8_t confirm;              /* BTC_CONFIRM_* */
+    uint8_t pair_prompt;          /* what the user was asked last, BTC_PAIR_* + 1; 0: nothing, or it is settled */
+    uint8_t pair_answer;          /* BTC_ANSWER_* */
+    uint8_t pair_ticks;           /* btc_lmp_on_tick calls since the question or the last sign of an answer */
+    bool    pair_asked;           /* the user was asked on this link */
+    bool    dhkey_held;           /* the peer's LMP_DHKEY_check is right and waits for the user's answer */
+    uint8_t dhkey_tid;
+    bool    pin_held;             /* the peer's LMP_in_rand waits for it */
+    uint8_t pin_tid;
+    uint32_t passkey;             /* the number typed on the peer */
+    uint8_t passkey_round;        /* of its 20 */
     bool    lsto_told;            /* local change: the central has said its supervision timeout */
     bool    peer_opened;          /* local change: the peer opened this link, whichever role it has now */
     uint8_t clear_ticks;          /* local change: btc_lmp_on_tick calls in a row without encryption */
@@ -263,6 +280,23 @@ void btc_lmp_set_peripheral(btc_lmp_t *lmp, bool peripheral);
  * not, its pairing requests get 0x18 and only a central whose link key we have gets further. A link we open pairs
  * either way. Kept from one start to the next; on after init. */
 void btc_lmp_set_pairable(btc_lmp_t *lmp, bool on);
+
+/* Local change: whether the user has a say in a pairing (Core Spec Vol 3 Part C 5.2.2.4 to 5.2.2.6). BTC_CONFIRM_NONE:
+ * no, a device that may pair does (Just Works), as upstream. BTC_CONFIRM_ASK: we have a button but no display: a device
+ * that opened the link pairs only after a yes; one we connect to was picked by the user already. BTC_CONFIRM_DISPLAY: both
+ * devices show a six-digit number to compare (numeric comparison), or we show it and it is typed on the peer (passkey
+ * entry, a peer with keys only); with a peer that has neither, as BTC_CONFIRM_ASK. Kept from one start to the next, for
+ * pairings that start from now on; BTC_CONFIRM_NONE after init. */
+enum { BTC_CONFIRM_NONE = 0, BTC_CONFIRM_ASK, BTC_CONFIRM_DISPLAY };
+enum { BTC_PAIR_COMPARE = 0, BTC_PAIR_ASK, BTC_PAIR_SHOW, BTC_PAIR_DONE };
+enum { BTC_ANSWER_NONE = 0, BTC_ANSWER_WAIT, BTC_ANSWER_YES, BTC_ANSWER_NO };
+void btc_lmp_set_confirm(btc_lmp_t *lmp, uint8_t confirm);
+/* The user's answer to the last question. A no to BTC_PAIR_SHOW calls the pairing off, a yes says nothing. No answer in
+ * BTC_LMP_PAIR_TICKS ticks (25 to 30 s; the peer waits 30 s for our next message) is a no. False: nothing was asked. */
+#define BTC_LMP_PAIR_TICKS 50u
+bool btc_lmp_confirm(btc_lmp_t *lmp, bool yes);
+/* A pairing is at the point where one of the two users may be thinking it over. */
+bool btc_lmp_pairing_waits(const btc_lmp_t *lmp);
 void btc_lmp_set_peripheral_rx_slots(btc_lmp_t *lmp, uint8_t slots);
 void btc_lmp_set_central_rx_slots(btc_lmp_t *lmp, uint8_t slots); /* local change, see central_rx_slots */
 

@@ -1,0 +1,225 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * libFuzzer target for pairing with the user's yes (btc_lmp_set_confirm, btc_lmp.cpp).
+ *
+ * Two sides of the module talk to each other and the input decides what becomes of each PDU between them: delivered,
+ * lost, sent twice, changed, held back, or an old one again; when ticks pass; and what the users answer. The link layer
+ * would let none of that happen, but a peer can send whatever it likes, and this gets it past the public keys, which
+ * bytes at random do not (fuzz_lmp).
+ *
+ * What must hold for the side under test, whatever the other sends:
+ *  - a link key only when nobody had to be asked, or after a yes to the last question (a number to be typed on the
+ *    peer: after the 20 rounds it takes);
+ *  - each question is settled (BTC_PAIR_DONE) once, before the next one, and none is left when the link is gone.
+ */
+#include "btc_lmp.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <deque>
+#include <vector>
+
+namespace {
+
+const uint8_t kAddr[2][6] = { { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u }, { 0xFFu, 0xEEu, 0xDDu, 0xCCu, 0xBBu, 0xAAu } };
+
+#define MUST(c)                                                                                                        \
+    do {                                                                                                               \
+        if (!(c)) {                                                                                                    \
+            std::fprintf(stderr, "fuzz_pair: not true: %s\n", #c);                                                     \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+struct Side {
+    int        id   = 0;
+    btc_lmp_t *lmp  = nullptr;
+    std::deque<std::vector<uint8_t>> *out = nullptr;
+    uint32_t   prng = 1u;
+    bool       open = false;    /* a question is out */
+    uint8_t    what = 0u;
+    bool       yes  = false;    /* and was answered with yes */
+    bool       peer_opened = false;
+    bool       needs_yes = false;
+};
+
+void on_send(void *ctx, const uint8_t *pdu, uint8_t len)
+{
+    Side *s = static_cast<Side *>(ctx);
+    MUST(len >= 1u && len <= 17u);
+    if (s->out->size() < 64u) {
+        s->out->emplace_back(pdu, pdu + len);
+    }
+}
+
+void on_start_enc(void *ctx, const uint8_t en_rand[16], const uint8_t kc[16])
+{
+    (void)kc;
+    uint8_t p[17] = { static_cast<uint8_t>(17u << 1) };
+    std::memcpy(&p[1], en_rand, 16u);
+    on_send(ctx, p, sizeof(p));
+}
+
+void on_periph_enc(void *ctx, bool on, const uint8_t kc[16])
+{
+    (void)kc;
+    btc_lmp_on_encryption_state(static_cast<Side *>(ctx)->lmp, 0u, on);
+}
+
+void on_rand(void *ctx, uint8_t *out, size_t len)
+{
+    Side *s = static_cast<Side *>(ctx);
+    for (size_t i = 0; i < len; i++) {
+        s->prng = s->prng * 1103515245u + 12345u;
+        out[i]  = static_cast<uint8_t>(s->prng >> 16);
+    }
+}
+
+void on_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
+{
+    Side *s = static_cast<Side *>(ctx);
+    MUST(number < 1000000u);
+    if (what == BTC_PAIR_DONE) {
+        MUST(s->open);
+        MUST(!ok || s->yes || s->what == BTC_PAIR_SHOW);
+        s->open = false;
+    } else {
+        MUST(!s->open);
+        s->open = true;
+        s->what = what;
+        s->yes  = false;
+    }
+}
+
+void on_key(void *ctx, const uint8_t bd[6], const uint8_t key[16])
+{
+    (void)bd;
+    (void)key;
+    Side *s = static_cast<Side *>(ctx);
+    MUST(!s->needs_yes || s->open); /* a device that came to us: never without a question */
+    MUST(!s->open || s->yes || s->what == BTC_PAIR_SHOW);
+    MUST(!s->open || s->what != BTC_PAIR_SHOW || s->lmp->passkey_round == 20u);
+}
+
+} /* namespace */
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (!data || size < 4u) {
+        return 0;
+    }
+    const uint8_t setup = data[0];
+    btc_lmp_t     lmp[2] = {};
+    std::deque<std::vector<uint8_t>> to[2]; /* what waits for each side */
+    std::vector<std::vector<uint8_t>> seen;
+    Side side[2];
+    for (int i = 0; i < 2; i++) {
+        side[i].id          = i;
+        side[i].lmp         = &lmp[i];
+        side[i].out         = &to[1 - i];
+        side[i].prng        = static_cast<uint32_t>(data[1]) * 2654435761u + static_cast<uint32_t>(i) + 1u;
+        side[i].peer_opened = i == 1;
+        btc_lmp_ops_t ops         = {};
+        ops.ctx                   = &side[i];
+        ops.send_lmp              = on_send;
+        ops.start_encryption      = on_start_enc;
+        ops.random_bytes          = on_rand;
+        ops.on_link_key           = on_key;
+        ops.on_pairing            = on_pairing;
+        ops.peripheral_encryption = i == 1 ? on_periph_enc : nullptr;
+        btc_lmp_init(&lmp[i], &ops, kAddr[i], i ? "peripheral" : "central", "0000");
+        const uint8_t confirm = static_cast<uint8_t>(((setup >> (2 * i)) & 3u) % 3u);
+        btc_lmp_set_confirm(&lmp[i], confirm);
+        side[i].needs_yes = i == 1 && confirm != BTC_CONFIRM_NONE;
+    }
+    btc_lmp_start_peripheral(&lmp[1], kAddr[0]);
+    btc_lmp_start(&lmp[0], kAddr[1], BTC_LMP_GOAL_CONNECT);
+
+    for (size_t i = 2u; i < size && i < 1024u; i++) {
+        const uint8_t op  = data[i];
+        const int     who = op & 1;
+        std::deque<std::vector<uint8_t>> &q = to[who];
+        switch ((op >> 1) & 0x0Fu) {
+        case 1u: /* lost */
+            if (!q.empty()) {
+                q.pop_front();
+            }
+            break;
+        case 2u: /* twice */
+            if (!q.empty()) {
+                q.push_front(q.front());
+            }
+            break;
+        case 3u: /* changed */
+            if (!q.empty() && i + 2u < size) {
+                std::vector<uint8_t> &p = q.front();
+                p[data[i + 1u] % p.size()] ^= data[i + 2u];
+                i += 2u;
+            }
+            break;
+        case 4u: /* later */
+            if (q.size() > 1u) {
+                q.push_back(q.front());
+                q.pop_front();
+            }
+            break;
+        case 5u: /* an old one again */
+            if (!seen.empty() && i + 1u < size) {
+                q.push_front(seen[data[++i] % seen.size()]);
+            }
+            break;
+        case 6u:
+            for (int t = 0; t <= (op >> 5); t++) {
+                btc_lmp_on_tick(&lmp[who]);
+            }
+            break;
+        case 7u:
+        case 8u: {
+            const bool yes = ((op >> 1) & 0x0Fu) == 7u;
+            if (side[who].open && side[who].what != BTC_PAIR_SHOW && lmp[who].pair_answer == BTC_ANSWER_WAIT) {
+                side[who].yes = yes;
+            }
+            (void)btc_lmp_confirm(&lmp[who], yes);
+            break;
+        }
+        case 9u: /* one made up */
+            if (i + 1u < size) {
+                static const uint8_t kOps[] = { 3u, 4u, 8u, 9u, 11u, 12u, 61u, 62u, 63u, 64u, 65u };
+                std::vector<uint8_t> p(17u, static_cast<uint8_t>(i));
+                p[0] = static_cast<uint8_t>((kOps[data[i + 1u] % sizeof(kOps)] << 1) | (1 - who));
+                p[1] = data[i + 1u];
+                i++;
+                q.push_front(p);
+            }
+            break;
+        default: { /* most of the time: on it goes, a few at once */
+            for (int n = 0; n <= (op >> 6) && !q.empty(); n++) {
+                std::vector<uint8_t> p = q.front();
+                q.pop_front();
+                if ((setup & 0x10u) && who == ((setup >> 5) & 1) && p.size() >= 5u && (p[0] >> 1) == 127u &&
+                    (p[1] == 25u || p[1] == 26u)) {
+                    p[2] = 0x02u; /* a peer that says it has keys only: the number is to be typed there */
+                }
+                if (seen.size() < 64u) {
+                    seen.push_back(p);
+                }
+                if (who == 0 && p.size() >= 2u && (p[0] >> 1) == 3u && p[1] == 17u) {
+                    btc_lmp_on_encryption_state(&lmp[0], 0u, true);
+                }
+                btc_lmp_on_pdu(&lmp[who], p.data(), static_cast<uint8_t>(p.size()));
+            }
+            break;
+        }
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        btc_lmp_link_ended(&lmp[i]);
+        MUST(!side[i].open);
+    }
+    return 0;
+}

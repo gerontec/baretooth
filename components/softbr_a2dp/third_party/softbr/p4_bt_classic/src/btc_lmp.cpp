@@ -470,6 +470,9 @@ enum {
     LMP_EXT_IO_CAPABILITY_REQ       = 25,
     LMP_EXT_IO_CAPABILITY_RES       = 26,
     LMP_EXT_NUMERIC_COMP_FAILED     = 27,
+    LMP_EXT_PASSKEY_FAILED          = 28, /* local change */
+    LMP_EXT_OOB_FAILED              = 29, /* local change */
+    LMP_EXT_KEYPRESS                = 30, /* local change */
     LMP_EXT_POWER_CONTROL_REQ       = 31,
     LMP_EXT_POWER_CONTROL_RES       = 32,
 };
@@ -774,12 +777,16 @@ static bool pairing_allowed(const btc_lmp_t *lmp)
     return lmp->goal == BTC_LMP_GOAL_CONNECT && (!lmp->peer_opened || !lmp->no_pairing);
 }
 
+static void pair_done(btc_lmp_t *lmp, bool ok);
+
 static void start_legacy_pin_pairing(btc_lmp_t *lmp)
 {
     if (SOFTBR_WITH_PIN == 0 || !pairing_allowed(lmp)) {
         finish_setup(lmp, false, 0x18u); /* local change */
         return;
     }
+    lmp->ssp_active = false; /* local change */
+    pair_done(lmp, false);
     lmp->legacy_active = true;
     lmp->legacy_we_initiated = true;
     lmp->comb_sent = false;
@@ -795,14 +802,75 @@ static void start_legacy_pin_pairing(btc_lmp_t *lmp)
     tx_pdu(lmp, p, 17u);
 }
 
-static void start_ssp_pairing(btc_lmp_t *lmp)
+/* ---- Local change: pairing with the user (btc_lmp_set_confirm; Core Spec Vol 2 Part C 4.2.7.3) ----
+ * The PDUs of a numeric comparison are those of Just Works: what is new is that the initiator sends its LMP_DHKEY_check,
+ * and the responder answers it, only once the user has said yes. With a peer that has keys and no display the number is
+ * ours and typed there: 20 rounds of commitments, a bit of it in each. */
+static inline uint8_t confirm_mode(const btc_lmp_t *lmp)
 {
-    if (!pairing_allowed(lmp)) {
-        finish_setup(lmp, false, 0x18u); /* local change */
+    return SOFTBR_WITH_PAIRING_CONFIRM != 0 ? lmp->confirm : (uint8_t)BTC_CONFIRM_NONE;
+}
+
+/* IO capability (1 display and yes/no, 3 neither), OOB data (none), authentication requirements (dedicated bonding; bit
+ * 0: against a man in the middle) */
+static void set_iocap(btc_lmp_t *lmp)
+{
+    const bool display = confirm_mode(lmp) == BTC_CONFIRM_DISPLAY;
+    lmp->local_iocap[0] = display ? 0x01u : 0x03u;
+    lmp->local_iocap[1] = 0x00u;
+    lmp->local_iocap[2] = display ? 0x03u : 0x02u;
+}
+
+/* The number is typed on the peer: it has keys only, and we a display. */
+static inline bool passkey_entry(const btc_lmp_t *lmp)
+{
+    return SOFTBR_WITH_PAIRING_CONFIRM != 0 && lmp->local_iocap[0] == 0x01u && lmp->peer_iocap[0] == 0x02u;
+}
+
+static void pair_ask(btc_lmp_t *lmp, uint8_t what, uint32_t number)
+{
+    lmp->pair_prompt = (uint8_t)(what + 1u);
+    lmp->pair_answer = BTC_ANSWER_WAIT;
+    lmp->pair_ticks  = 0u;
+    if (!lmp->pair_asked) {
+        lmp->pair_asked  = true; /* once a link: a peer cannot keep it to itself with one pairing after the other */
+        lmp->clear_ticks = 0u;
+    }
+    if (lmp->ops.on_pairing) {
+        lmp->ops.on_pairing(lmp->ops.ctx, what, number, false);
+    }
+}
+
+/* What the user was asked is settled: off the display with it. */
+static void pair_done(btc_lmp_t *lmp, bool ok)
+{
+    if (SOFTBR_WITH_PAIRING_CONFIRM == 0 || lmp->pair_prompt == 0u) {
         return;
     }
+    lmp->pair_prompt = 0u;
+    if (lmp->ops.on_pairing) {
+        lmp->ops.on_pairing(lmp->ops.ctx, BTC_PAIR_DONE, 0u, ok);
+    }
+}
+
+static void pair_failed(btc_lmp_t *lmp, uint8_t err)
+{
+    lmp->ssp_active = false;
+    lmp->legacy_active = false;
+    lmp->dhkey_held = false;
+    lmp->pin_held   = false;
+    memset(lmp->priv_d_le, 0, sizeof(lmp->priv_d_le));
+    pair_done(lmp, false);
+    finish_setup(lmp, false, err);
+}
+
+/* A new pairing, whatever became of the last one. */
+static void ssp_begin(btc_lmp_t *lmp, bool we_initiate)
+{
+    pair_done(lmp, false);
+    lmp->legacy_active = false; /* one kind of pairing at a time: a PIN is no way around the number on the display */
     lmp->ssp_active = true;
-    lmp->ssp_we_initiated = true;
+    lmp->ssp_we_initiated = we_initiate;
     lmp->dhkey_ready = false;
     lmp->tx_encap_idx = 0u;
     lmp->tx_encap_hdr_sent = false;
@@ -813,12 +881,134 @@ static void start_ssp_pairing(btc_lmp_t *lmp)
     lmp->local_nonce_sent = false;
     lmp->peer_nonce_rcvd = false;
     lmp->dhkey_check_sent = false;
+    lmp->dhkey_held = false;
+    lmp->pin_held = false;
+    lmp->pair_answer = BTC_ANSWER_NONE;
+    lmp->passkey = 0u;
+    lmp->passkey_round = 0u;
+    set_iocap(lmp);
 
     uint8_t seed[24];
     fill_rand(lmp, seed, 24u);
     btc_p192_gen_keypair(seed, lmp->priv_d_le, lmp->local_pk_le);
     fill_rand(lmp, lmp->local_nonce_le, 16u);
+}
 
+/* The nonces are out: whether to go on, or wait for the user's answer. Asks when that is still to be done. */
+static bool user_agrees(btc_lmp_t *lmp)
+{
+    if (confirm_mode(lmp) == BTC_CONFIRM_NONE || passkey_entry(lmp)) {
+        return true;
+    }
+    if (lmp->pair_answer == BTC_ANSWER_NONE) {
+        if (lmp->local_iocap[0] == 0x01u && lmp->peer_iocap[0] <= 0x01u) {
+            const bool     we = lmp->ssp_we_initiated;
+            const uint32_t g  = br_ssp_g(we ? lmp->local_pk_le : lmp->peer_pk_le, we ? lmp->peer_pk_le : lmp->local_pk_le,
+                                         we ? lmp->local_nonce_le : lmp->peer_nonce_le,
+                                         we ? lmp->peer_nonce_le : lmp->local_nonce_le);
+            pair_ask(lmp, BTC_PAIR_COMPARE, g % 1000000u);
+        } else if (lmp->peer_opened) {
+            pair_ask(lmp, BTC_PAIR_ASK, 0u);
+        } else {
+            lmp->pair_answer = BTC_ANSWER_YES; /* we connect to it: the user picked it, and there is nothing to compare */
+        }
+    }
+    return lmp->pair_answer == BTC_ANSWER_YES;
+}
+
+/* f3's R: zeros, or the number that was typed */
+static void ssp_r(const btc_lmp_t *lmp, uint8_t r[16])
+{
+    memset(r, 0, 16u);
+    for (int i = 0; i < 4; i++) {
+        r[i] = (uint8_t)(lmp->passkey >> (8 * i));
+    }
+}
+
+/* Authentication stage 2: E = f3(DHKey, our nonce, the peer's, R, our IO capability, our address, the peer's) */
+static void send_dhkey_check(btc_lmp_t *lmp)
+{
+    uint8_t r[16], p[17];
+    ssp_r(lmp, r);
+    br_ssp_f3(lmp->dhkey_le, lmp->local_nonce_le, lmp->peer_nonce_le, r, lmp->local_iocap, lmp->local_bdaddr,
+              lmp->peer_bdaddr, &p[1]);
+    lmp->dhkey_check_sent = true;
+    p[0] = (uint8_t)((LMP_DHKEY_CHECK << 1) | my_init_tid(lmp));
+    tx_pdu(lmp, p, 17u);
+}
+
+static void send_pairing_number(btc_lmp_t *lmp)
+{
+    lmp->local_nonce_sent = true;
+    uint8_t p[17];
+    p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_NUMBER << 1) | my_init_tid(lmp));
+    memcpy(&p[1], lmp->local_nonce_le, 16u);
+    tx_pdu(lmp, p, 17u);
+}
+
+/* f1's Z: 0, or with a passkey 0x80 and the bit of it that this round is about (the lowest first) */
+static uint8_t ssp_z(const btc_lmp_t *lmp)
+{
+    return passkey_entry(lmp) ? (uint8_t)(0x80u | ((lmp->passkey >> lmp->passkey_round) & 1u)) : 0u;
+}
+
+/* Our commitment: f1(our key, the peer's, our nonce, Z) */
+static void send_pairing_confirm(btc_lmp_t *lmp, uint8_t tid)
+{
+    uint8_t p[17];
+    p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_CONFIRM << 1) | tid);
+    br_ssp_f1(&lmp->local_pk_le[0], &lmp->peer_pk_le[0], lmp->local_nonce_le, ssp_z(lmp), &p[1]);
+    tx_pdu(lmp, p, 17u);
+}
+
+/* Whether the peer's nonce is the one it committed to. */
+static bool commitment_holds(const btc_lmp_t *lmp)
+{
+    uint8_t c[16];
+    br_ssp_f1(&lmp->peer_pk_le[0], &lmp->local_pk_le[0], lmp->peer_nonce_le, ssp_z(lmp), c);
+    return lmp->peer_confirm_rcvd && memcmp(c, lmp->peer_confirm_le, 16u) == 0;
+}
+
+/* Both have the other's key: the number for the peer's keys. The initiator commits to its first bit at once, the
+ * responder when it has the initiator's commitment. */
+static void passkey_begin(btc_lmp_t *lmp)
+{
+    uint64_t r = 0u; /* 64 bits: each number as likely as any other, near enough */
+    fill_rand(lmp, (uint8_t *)&r, sizeof(r));
+    lmp->passkey       = (uint32_t)(r % 1000000u);
+    lmp->passkey_round = 0u;
+    pair_ask(lmp, BTC_PAIR_SHOW, lmp->passkey);
+    if (lmp->ssp_active && lmp->ssp_we_initiated) {
+        send_pairing_confirm(lmp, my_init_tid(lmp));
+    }
+}
+
+/* A round is over, both nonces were right: new ones for the next. */
+static void passkey_next(btc_lmp_t *lmp)
+{
+    lmp->pair_ticks = 0u;
+    if (++lmp->passkey_round >= 20u) {
+        if (lmp->ssp_we_initiated) {
+            send_dhkey_check(lmp);
+        }
+        return;
+    }
+    lmp->peer_confirm_rcvd = false;
+    lmp->peer_nonce_rcvd   = false;
+    lmp->local_nonce_sent  = false;
+    fill_rand(lmp, lmp->local_nonce_le, 16u);
+    if (lmp->ssp_we_initiated) {
+        send_pairing_confirm(lmp, my_init_tid(lmp));
+    }
+}
+
+static void start_ssp_pairing(btc_lmp_t *lmp)
+{
+    if (!pairing_allowed(lmp)) {
+        finish_setup(lmp, false, 0x18u); /* local change */
+        return;
+    }
+    ssp_begin(lmp, true);
     uint8_t p[5] = {
         (uint8_t)((LMP_ESCAPE_4 << 1) | my_init_tid(lmp)),
         LMP_EXT_IO_CAPABILITY_REQ,
@@ -863,8 +1053,89 @@ static void derive_ssp_link_key(btc_lmp_t *lmp)
 
     br_ssp_f2_btlk(lmp->dhkey_le, n1, n2, a1, a2, lmp->link_key);
     lmp->has_link_key = true;
+    lmp->ssp_active   = false;
     if (lmp->ops.on_link_key) {
         lmp->ops.on_link_key(lmp->ops.ctx, lmp->peer_bdaddr, lmp->link_key);
+    }
+    pair_done(lmp, true);
+}
+
+/* Local change: the peer's LMP_DHKEY_check was right and our user agrees: LMP_accepted and our own, as the responder. */
+static void answer_dhkey_check(btc_lmp_t *lmp, uint8_t tid)
+{
+    lmp->dhkey_held = false;
+    tx_accepted(lmp, LMP_DHKEY_CHECK, tid);
+    send_dhkey_check(lmp);
+}
+
+static void pin_accept(btc_lmp_t *lmp, uint8_t tid)
+{
+    lmp->pin_held = false;
+    lmp->legacy_active = true;
+    lmp->legacy_we_initiated = false;
+    lmp->comb_sent = false;
+    tx_accepted(lmp, LMP_IN_RAND, tid);
+}
+
+extern "C" bool btc_lmp_confirm(btc_lmp_t *lmp, bool yes)
+{
+    if (SOFTBR_WITH_PAIRING_CONFIRM == 0 || !lmp || lmp->pair_prompt == 0u || lmp->pair_answer != BTC_ANSWER_WAIT) {
+        return false;
+    }
+    if (yes && lmp->pair_prompt == BTC_PAIR_SHOW + 1u) {
+        return true; /* the keys pressed on the other device are the answer */
+    }
+    lmp->pair_answer = yes ? BTC_ANSWER_YES : BTC_ANSWER_NO;
+    lmp->pair_ticks  = 0u;
+    if (lmp->pin_held) {
+        if (yes) {
+            pin_accept(lmp, lmp->pin_tid);
+        } else {
+            tx_not_accepted(lmp, LMP_IN_RAND, 0x06u /* PIN or Key Missing */, lmp->pin_tid);
+            pair_failed(lmp, 0x06u);
+        }
+    } else if (yes) {
+        if (lmp->ssp_we_initiated) {
+            send_dhkey_check(lmp);
+        } else if (lmp->dhkey_held) {
+            answer_dhkey_check(lmp, lmp->dhkey_tid);
+        }
+    } else if (lmp->ssp_we_initiated) {
+        const uint8_t p[2] = { (uint8_t)((LMP_ESCAPE_4 << 1) | my_init_tid(lmp)),
+                               (uint8_t)(passkey_entry(lmp) ? LMP_EXT_PASSKEY_FAILED : LMP_EXT_NUMERIC_COMP_FAILED) };
+        tx_pdu(lmp, p, 2u);
+        pair_failed(lmp, 0x05u);
+    } else if (lmp->dhkey_held) {
+        tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x05u, lmp->dhkey_tid);
+        pair_failed(lmp, 0x05u);
+    }
+    /* else: the peer hears of it with the answer to its next PDU (4.2.7.3.1.3, 4.2.7.3.3) */
+    return true;
+}
+
+extern "C" void btc_lmp_set_confirm(btc_lmp_t *lmp, uint8_t confirm)
+{
+    if (lmp) {
+        lmp->confirm = confirm;
+    }
+}
+
+extern "C" bool btc_lmp_pairing_waits(const btc_lmp_t *lmp)
+{
+    return lmp && !lmp->setup_finished &&
+           (lmp->pin_held || (lmp->ssp_active && (lmp->local_nonce_sent || lmp->pair_prompt != 0u)));
+}
+
+/* Local change: once a tick while a pairing is under way. */
+static void pair_tick(btc_lmp_t *lmp)
+{
+    if (SOFTBR_WITH_PAIRING_CONFIRM == 0 || lmp->pair_prompt == 0u || ++lmp->pair_ticks < BTC_LMP_PAIR_TICKS) {
+        return;
+    }
+    if (lmp->pair_answer == BTC_ANSWER_WAIT) {
+        (void)btc_lmp_confirm(lmp, false);
+    } else {
+        pair_failed(lmp, 0x05u); /* answered, and the peer said nothing more */
     }
 }
 
@@ -1371,6 +1642,9 @@ extern "C" bool btc_lmp_link_useless(const btc_lmp_t *lmp)
 extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
 {
     if (lmp) {
+        lmp->ssp_active = false;
+        lmp->pin_held   = false;
+        pair_done(lmp, false);
         lmp->encrypted         = false;
         lmp->enc_before_switch = false;
     }
@@ -1521,10 +1795,7 @@ extern "C" void btc_lmp_init(btc_lmp_t *lmp, const btc_lmp_ops_t *ops,
     lmp->pin_len = (uint8_t)strlen(lmp->pin_code);
 
     lmp->enc_key_size = 16u;
-    /* IO_Capability = 0x03 (NoInputNoOutput), OOB = 0x00, Auth_Req = 0x02 (Dedicated/General Bonding, no MITM) */
-    lmp->local_iocap[0] = 0x03u;
-    lmp->local_iocap[1] = 0x00u;
-    lmp->local_iocap[2] = 0x02u;
+    set_iocap(lmp);
 }
 
 extern "C" void btc_lmp_set_link_key(btc_lmp_t *lmp, const uint8_t link_key[16])
@@ -1550,6 +1821,7 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     if (!lmp || !peer_bdaddr) {
         return;
     }
+    pair_done(lmp, false); /* local change: the link before this one is gone */
     /* Preserve configured identity, callbacks, and saved link_key across starts */
     btc_lmp_ops_t saved_ops = lmp->ops;
     uint8_t saved_local[6];
@@ -1573,6 +1845,7 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     const bool sw_ask = lmp->switch_ask;
     const bool voice = voice_on(lmp);
     const bool no_pairing = lmp->no_pairing;
+    const uint8_t confirm = lmp->confirm;
     const bool voice_hold = lmp->voice_hold;
 
     memset(lmp, 0, sizeof(*lmp));
@@ -1593,14 +1866,13 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     lmp->switch_ask = sw_ask;
     lmp->voice_ok = voice;
     lmp->no_pairing = no_pairing;
+    lmp->confirm = confirm;
     lmp->voice_hold = voice_hold;
     lmp->sw_last_status = 0xFFu;
     lmp->goal = goal;
     lmp->enc_key_size = 16u;
     lmp->peer_max_slots_allowed = 1u;
-    lmp->local_iocap[0] = 0x03u;
-    lmp->local_iocap[1] = 0x00u;
-    lmp->local_iocap[2] = 0x02u;
+    set_iocap(lmp);
 
     if (is_periph(lmp)) {
         lmp->peer_opened = true; /* local change: stays after a role switch */
@@ -1720,6 +1992,7 @@ extern "C" void btc_lmp_on_tick(btc_lmp_t *lmp)
         lmp->trace_tick++;
     }
     lmp->clear_ticks = lmp->encrypted ? 0u : (uint8_t)(lmp->clear_ticks + (lmp->clear_ticks < 0xFFu ? 1u : 0u));
+    pair_tick(lmp);
     if (lmp->iocap_retry_in != 0u && --lmp->iocap_retry_in == 0u && !lmp->setup_finished) {
         start_ssp_pairing(lmp);
     }
@@ -1847,17 +2120,11 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
                 tx_not_accepted_ext(lmp, LMP_ESCAPE_4, LMP_EXT_IO_CAPABILITY_REQ, 0x18u /* Pairing Not Allowed */, tid);
                 break; /* local change */
             }
+            /* Peer initiated SSP: we become SSP Responder. Local change: with nothing left of a pairing before it, one
+             * we asked for as the peripheral included (4.2.7.1.1): its commitments and keys say nothing about this one */
+            ssp_begin(lmp, false);
+            lmp->auth_started = true;
             memcpy(lmp->peer_iocap, &pdu[2], 3u);
-            if (!lmp->ssp_active) {
-                /* Peer initiated SSP: we become SSP Responder */
-                lmp->ssp_active = true;
-                lmp->ssp_we_initiated = false;
-                lmp->auth_started = true;
-                uint8_t seed[24];
-                fill_rand(lmp, seed, 24u);
-                btc_p192_gen_keypair(seed, lmp->priv_d_le, lmp->local_pk_le);
-                fill_rand(lmp, lmp->local_nonce_le, 16u);
-            }
             uint8_t res[5] = {
                 (uint8_t)((LMP_ESCAPE_4 << 1) | tid),
                 LMP_EXT_IO_CAPABILITY_RES,
@@ -1869,13 +2136,24 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             break;
         }
         case LMP_EXT_IO_CAPABILITY_RES: {
-            if (len < 5u || !lmp->ssp_active) break;
-            memcpy(lmp->peer_iocap, &pdu[2], 3u);
-            if (lmp->ssp_we_initiated) {
-                send_encap_pubkey_header(lmp);
+            if (len < 5u || !lmp->ssp_active || !lmp->ssp_we_initiated || lmp->tx_encap_hdr_sent) {
+                break; /* local change: once, as the answer to ours */
             }
+            memcpy(lmp->peer_iocap, &pdu[2], 3u);
+            send_encap_pubkey_header(lmp);
             break;
         }
+        case LMP_EXT_NUMERIC_COMP_FAILED:
+        case LMP_EXT_PASSKEY_FAILED:
+        case LMP_EXT_OOB_FAILED:
+            /* local change: the user of the other device said no */
+            if (lmp->ssp_active && !lmp->ssp_we_initiated) {
+                pair_failed(lmp, 0x05u);
+            }
+            break;
+        case LMP_EXT_KEYPRESS:
+            lmp->pair_ticks = 0u; /* local change: the number is being typed */
+            break;
         case LMP_EXT_POWER_CONTROL_REQ: {
             uint8_t res[3] = { (uint8_t)((LMP_ESCAPE_4 << 1) | tid), LMP_EXT_POWER_CONTROL_RES, 0xAAu /* max reached */ };
             tx_pdu(lmp, res, 3u);
@@ -1939,6 +2217,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
              * peer does not allow pairing now) ends the setup with it. */
             if (len >= 5u && pdu[3] == LMP_EXT_IO_CAPABILITY_REQ && lmp->ssp_active && lmp->ssp_we_initiated &&
                 !lmp->local_pk_sent && !lmp->setup_finished) {
+                if (pdu[4] == 0x23u && is_periph(lmp)) {
+                    break; /* local change: the central asks us at the same time, and goes first (4.2.7.1.1) */
+                }
                 if (pdu[4] == 0x24u && lmp->iocap_retries < BTC_LMP_IOCAP_RETRIES) {
                     lmp->iocap_retries++;
                     lmp->iocap_retry_in = BTC_LMP_IOCAP_RETRY_TICKS;
@@ -2277,12 +2558,30 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_IN_RAND, 0x18u /* Pairing Not Allowed */, tid);
             break; /* local change */
         }
-        lmp->legacy_active = true;
-        lmp->legacy_we_initiated = false;
-        lmp->comb_sent = false;
+        if (lmp->ssp_active) {
+            /* local change: not in the middle of a simple pairing, whose number the user may be comparing */
+            tx_not_accepted(lmp, LMP_IN_RAND, 0x24u /* LMP PDU not allowed */, tid);
+            break;
+        }
         /* Peer sent LMP_in_rand -> we are Responder -> E22 uses our local BD_ADDR */
         br_crypto_e22((const uint8_t *)lmp->pin_code, lmp->pin_len, &pdu[1], lmp->local_bdaddr, lmp->k_init);
-        tx_accepted(lmp, LMP_IN_RAND, tid);
+        if (confirm_mode(lmp) != BTC_CONFIRM_NONE && lmp->peer_opened) {
+            /* local change: a PIN that is the same for everybody proves nothing: the user is asked here as well */
+            if (lmp->pair_answer == BTC_ANSWER_NO) {
+                tx_not_accepted(lmp, LMP_IN_RAND, 0x06u, tid);
+                break;
+            }
+            const bool asked = lmp->pin_held;
+            lmp->legacy_active = false;
+            lmp->pin_held   = true;
+            lmp->pin_tid    = tid;
+            if (!asked) {
+                pair_done(lmp, false);
+                pair_ask(lmp, BTC_PAIR_ASK, 0u);
+            }
+            break;
+        }
+        pin_accept(lmp, tid);
         break;
     }
 
@@ -2304,6 +2603,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         if (lmp->ops.on_link_key) {
             lmp->ops.on_link_key(lmp->ops.ctx, lmp->peer_bdaddr, lmp->link_key);
         }
+        pair_done(lmp, true); /* local change */
         if (!is_periph(lmp)) {
             start_au_rand_challenge(lmp);
         }
@@ -2406,6 +2706,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     /* ---- Secure Simple Pairing (SSP P-192 ECDH) ---- */
     case LMP_ENCAPSULATED_HEADER: {
         if (len < 4u || !lmp->ssp_active) break;
+        if (lmp->peer_pk_rcvd) {
+            /* local change: one key a pairing. Upstream took another over the first, for the commitments and the number
+             * of a numeric comparison but not for the shared secret, which was made with the first. */
+            tx_not_accepted(lmp, LMP_ENCAPSULATED_HEADER, 0x24u /* LMP PDU not allowed */, tid);
+            break;
+        }
         if (pdu[1] == 1u && pdu[2] == 1u && pdu[3] == 48u) {
             lmp->rx_encap_bytes = 0u;
             tx_accepted(lmp, LMP_ENCAPSULATED_HEADER, tid);
@@ -2425,116 +2731,113 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
 
         if (lmp->rx_encap_bytes == 48u && !lmp->peer_pk_rcvd) {
             lmp->peer_pk_rcvd = true;
-            if (!btc_p192_compute_dhkey(lmp->priv_d_le, lmp->peer_pk_le, lmp->dhkey_le)) {
-                finish_setup(lmp, false, 0x05u /* Invalid peer P-192 point */);
+            /* local change: our own key sent back to us is no key of a peer (Core Spec Vol 2 Part H 7.6) */
+            if (memcmp(lmp->peer_pk_le, lmp->local_pk_le, 24u) == 0 ||
+                !btc_p192_compute_dhkey(lmp->priv_d_le, lmp->peer_pk_le, lmp->dhkey_le)) {
+                pair_failed(lmp, 0x05u /* Invalid peer P-192 point */);
                 break;
             }
             lmp->dhkey_ready = true;
             if (!lmp->ssp_we_initiated && !lmp->local_pk_sent) {
                 /* SSP Responder now sends its 48-byte P-192 public key */
                 send_encap_pubkey_header(lmp);
+            } else if (lmp->ssp_we_initiated && passkey_entry(lmp)) {
+                passkey_begin(lmp); /* local change */
             }
         }
         break;
     }
 
+    /* Local change: each of the next three only at its place (upstream took them in any order: a nonce without the
+     * commitment to it, or a second commitment made with our nonce known). A numeric comparison is worth no more than
+     * that order. */
     case LMP_SIMPLE_PAIRING_CONFIRM: {
         if (len < 17u || !lmp->ssp_active) break;
+        const bool passkey = passkey_entry(lmp);
+        if (!lmp->dhkey_ready || !lmp->local_pk_sent || lmp->peer_confirm_rcvd || lmp->dhkey_check_sent ||
+            (passkey ? lmp->passkey_round >= 20u || lmp->pair_answer == BTC_ANSWER_NONE : !lmp->ssp_we_initiated)) {
+            tx_not_accepted(lmp, LMP_SIMPLE_PAIRING_CONFIRM, 0x24u, tid);
+            break;
+        }
+        if (passkey && lmp->pair_answer == BTC_ANSWER_NO) {
+            tx_not_accepted(lmp, LMP_SIMPLE_PAIRING_CONFIRM, 0x05u, tid);
+            pair_failed(lmp, 0x05u);
+            break;
+        }
         memcpy(lmp->peer_confirm_le, &pdu[1], 16u);
         lmp->peer_confirm_rcvd = true;
-        if (lmp->ssp_we_initiated && !lmp->local_nonce_sent) {
-            /* Numeric Comparison / Just Works: Initiator reveals Na directly on receiving Cb */
-            lmp->local_nonce_sent = true;
-            uint8_t p[17];
-            p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_NUMBER << 1) | my_init_tid(lmp));
-            memcpy(&p[1], lmp->local_nonce_le, 16u);
-            tx_pdu(lmp, p, 17u);
-        } else if (!lmp->ssp_we_initiated) {
-            /* If peer used Passkey/OOB confirm first, accept cleanly */
-            tx_accepted(lmp, LMP_SIMPLE_PAIRING_CONFIRM, tid);
+        lmp->pair_ticks = 0u;
+        if (lmp->ssp_we_initiated) {
+            /* the responder is bound to its nonce: ours can go out */
+            send_pairing_number(lmp);
+        } else {
+            send_pairing_confirm(lmp, tid);
         }
         break;
     }
 
     case LMP_SIMPLE_PAIRING_NUMBER: {
         if (len < 17u || !lmp->ssp_active) break;
+        const bool passkey = passkey_entry(lmp);
+        /* The initiator has sent its nonce before; the responder its commitment, in a numeric comparison with its key */
+        if (!lmp->dhkey_ready || !lmp->local_pk_sent || lmp->peer_nonce_rcvd ||
+            (lmp->ssp_we_initiated ? !lmp->local_nonce_sent : passkey && !lmp->peer_confirm_rcvd)) {
+            tx_not_accepted(lmp, LMP_SIMPLE_PAIRING_NUMBER, 0x24u, tid);
+            break;
+        }
         memcpy(lmp->peer_nonce_le, &pdu[1], 16u);
         lmp->peer_nonce_rcvd = true;
-
-        if (lmp->ssp_we_initiated) {
-            /* Verify Responder's commitment Cb == f1(PKbx, PKax, Nb, 0) */
-            uint8_t expected_cb[16];
-            br_ssp_f1(&lmp->peer_pk_le[0], &lmp->local_pk_le[0], lmp->peer_nonce_le, 0u, expected_cb);
-            if (lmp->peer_confirm_rcvd && memcmp(expected_cb, lmp->peer_confirm_le, 16u) != 0) {
-                tx_not_accepted(lmp, LMP_SIMPLE_PAIRING_NUMBER, 0x05u /* Authentication Failure */, tid);
-                finish_setup(lmp, false, 0x05u);
-                break;
+        if ((lmp->ssp_we_initiated || passkey) && !commitment_holds(lmp)) {
+            tx_not_accepted(lmp, LMP_SIMPLE_PAIRING_NUMBER, 0x05u /* Authentication Failure */, tid);
+            pair_failed(lmp, 0x05u);
+            break;
+        }
+        tx_accepted(lmp, LMP_SIMPLE_PAIRING_NUMBER, tid);
+        if (!lmp->ssp_we_initiated) {
+            send_pairing_number(lmp);
+            if (passkey) {
+                break; /* the round ends with the initiator's LMP_accepted */
             }
-            tx_accepted(lmp, LMP_SIMPLE_PAIRING_NUMBER, tid);
-
-            /* Authentication Stage 2: Initiator sends Ea = f3(DHKey, Na, Nb, 0, IOcapA, A, B) */
-            uint8_t r_zero[16] = {0};
-            uint8_t ea[16];
-            br_ssp_f3(lmp->dhkey_le, lmp->local_nonce_le, lmp->peer_nonce_le,
-                      r_zero, lmp->local_iocap, lmp->local_bdaddr, lmp->peer_bdaddr, ea);
-            lmp->dhkey_check_sent = true;
-            uint8_t p[17];
-            p[0] = (uint8_t)((LMP_DHKEY_CHECK << 1) | my_init_tid(lmp));
-            memcpy(&p[1], ea, 16u);
-            tx_pdu(lmp, p, 17u);
-        } else {
-            /* SSP Responder received Na: accept and send Nb */
-            tx_accepted(lmp, LMP_SIMPLE_PAIRING_NUMBER, tid);
-            if (!lmp->local_nonce_sent) {
-                lmp->local_nonce_sent = true;
-                uint8_t p[17];
-                p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_NUMBER << 1) | my_init_tid(lmp));
-                memcpy(&p[1], lmp->local_nonce_le, 16u);
-                tx_pdu(lmp, p, 17u);
-            }
+        } else if (passkey) {
+            passkey_next(lmp);
+            break;
+        }
+        if (user_agrees(lmp) && lmp->ssp_we_initiated && lmp->ssp_active && !lmp->dhkey_check_sent) {
+            send_dhkey_check(lmp);
         }
         break;
     }
 
     case LMP_DHKEY_CHECK: {
-        if (len < 17u || !lmp->ssp_active || !lmp->dhkey_ready) break;
-        uint8_t r_zero[16] = {0};
+        if (len < 17u || !lmp->ssp_active) break;
+        const bool due = lmp->dhkey_ready && lmp->peer_nonce_rcvd && lmp->local_nonce_sent &&
+                         (!passkey_entry(lmp) || lmp->passkey_round >= 20u) &&
+                         (lmp->ssp_we_initiated ? lmp->dhkey_check_sent : !lmp->dhkey_check_sent && !lmp->dhkey_held);
+        if (!due) {
+            tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x24u, tid);
+            break;
+        }
+        /* the peer's: f3(DHKey, its nonce, ours, R, its IO capability, its address, ours) */
+        uint8_t r[16], e[16];
+        ssp_r(lmp, r);
+        br_ssp_f3(lmp->dhkey_le, lmp->peer_nonce_le, lmp->local_nonce_le, r, lmp->peer_iocap, lmp->peer_bdaddr,
+                  lmp->local_bdaddr, e);
+        if (memcmp(e, &pdu[1], 16u) != 0 || lmp->pair_answer == BTC_ANSWER_NO) {
+            tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x05u, tid);
+            pair_failed(lmp, 0x05u);
+            break;
+        }
         if (lmp->ssp_we_initiated) {
-            /* Initiator verifies Responder's Eb = f3(DHKey, Nb, Na, 0, IOcapB, B, A) */
-            uint8_t exp_eb[16];
-            br_ssp_f3(lmp->dhkey_le, lmp->peer_nonce_le, lmp->local_nonce_le,
-                      r_zero, lmp->peer_iocap, lmp->peer_bdaddr, lmp->local_bdaddr, exp_eb);
-            if (memcmp(exp_eb, &pdu[1], 16u) != 0) {
-                tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x05u, tid);
-                finish_setup(lmp, false, 0x05u);
-                break;
-            }
             tx_accepted(lmp, LMP_DHKEY_CHECK, tid);
             derive_ssp_link_key(lmp);
-            lmp->ssp_active = false;
             if (!is_periph(lmp)) {
                 start_au_rand_challenge(lmp);
             }
+        } else if (user_agrees(lmp)) {
+            answer_dhkey_check(lmp, tid);
         } else {
-            /* Responder verifies Initiator's Ea = f3(DHKey, Na, Nb, 0, IOcapA, A, B) */
-            uint8_t exp_ea[16];
-            br_ssp_f3(lmp->dhkey_le, lmp->peer_nonce_le, lmp->local_nonce_le,
-                      r_zero, lmp->peer_iocap, lmp->peer_bdaddr, lmp->local_bdaddr, exp_ea);
-            if (memcmp(exp_ea, &pdu[1], 16u) != 0) {
-                tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x05u, tid);
-                finish_setup(lmp, false, 0x05u);
-                break;
-            }
-            tx_accepted(lmp, LMP_DHKEY_CHECK, tid);
-            /* Responder now sends Eb = f3(DHKey, Nb, Na, 0, IOcapB, B, A) */
-            uint8_t eb[16];
-            br_ssp_f3(lmp->dhkey_le, lmp->local_nonce_le, lmp->peer_nonce_le,
-                      r_zero, lmp->local_iocap, lmp->local_bdaddr, lmp->peer_bdaddr, eb);
-            lmp->dhkey_check_sent = true;
-            uint8_t p[17];
-            p[0] = (uint8_t)((LMP_DHKEY_CHECK << 1) | my_init_tid(lmp));
-            memcpy(&p[1], eb, 16u);
-            tx_pdu(lmp, p, 17u);
+            lmp->dhkey_held = true; /* until the user has answered */
+            lmp->dhkey_tid  = tid;
         }
         break;
     }
@@ -2593,28 +2896,38 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             }
             break;
         case LMP_ENCAPSULATED_HEADER:
-            send_next_encap_pubkey_chunk(lmp);
+            if (lmp->ssp_active && lmp->tx_encap_hdr_sent && lmp->tx_encap_idx == 0u) { /* local change: once */
+                send_next_encap_pubkey_chunk(lmp);
+            }
             break;
         case LMP_ENCAPSULATED_PAYLOAD:
+            if (!lmp->ssp_active || lmp->tx_encap_idx == 0u || lmp->local_pk_sent) {
+                break; /* local change: not the answer to a part of ours */
+            }
             if (lmp->tx_encap_idx < 3u) {
                 send_next_encap_pubkey_chunk(lmp);
             } else {
                 lmp->local_pk_sent = true;
                 if (!lmp->ssp_we_initiated && lmp->peer_pk_rcvd) {
-                    /* SSP Responder finished sending PKb -> send Cb = f1(PKbx, PKax, Nb, 0) */
-                    uint8_t cb[16];
-                    br_ssp_f1(&lmp->local_pk_le[0], &lmp->peer_pk_le[0], lmp->local_nonce_le, 0u, cb);
-                    uint8_t p[17];
-                    p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_CONFIRM << 1) | my_init_tid(lmp));
-                    memcpy(&p[1], cb, 16u);
-                    tx_pdu(lmp, p, 17u);
+                    if (passkey_entry(lmp)) {
+                        passkey_begin(lmp); /* local change: the initiator commits first */
+                    } else {
+                        /* SSP Responder finished sending PKb -> send Cb = f1(PKbx, PKax, Nb, 0) */
+                        send_pairing_confirm(lmp, my_init_tid(lmp));
+                    }
                 }
             }
             break;
         case LMP_DHKEY_CHECK:
-            if (!lmp->ssp_we_initiated && lmp->dhkey_check_sent) {
+            if (lmp->ssp_active && !lmp->ssp_we_initiated && lmp->dhkey_check_sent) {
                 derive_ssp_link_key(lmp);
-                lmp->ssp_active = false;
+            }
+            break;
+        case LMP_SIMPLE_PAIRING_NUMBER:
+            /* local change: the initiator has checked our nonce: as the responder of a passkey entry on to the next bit */
+            if (lmp->ssp_active && !lmp->ssp_we_initiated && passkey_entry(lmp) && lmp->peer_nonce_rcvd &&
+                lmp->local_nonce_sent && lmp->passkey_round < 20u) {
+                passkey_next(lmp);
             }
             break;
         case LMP_SCO_LINK_REQ:
@@ -2700,6 +3013,16 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         case LMP_REMOVE_SCO_LINK_REQ:
             if (sync_st(lmp) == BTC_SYNC_REMOVING) {
                 sync_gone(lmp, 0x16u); /* local change, voice: removed all the same */
+            }
+            break;
+        case LMP_ENCAPSULATED_HEADER:
+        case LMP_ENCAPSULATED_PAYLOAD:
+        case LMP_SIMPLE_PAIRING_CONFIRM:
+        case LMP_SIMPLE_PAIRING_NUMBER:
+        case LMP_DHKEY_CHECK:
+            /* local change: the peer, or its user, will have no pairing; the setup waited on for one until now */
+            if (lmp->ssp_active) {
+                pair_failed(lmp, err);
             }
             break;
         case LMP_IN_RAND:

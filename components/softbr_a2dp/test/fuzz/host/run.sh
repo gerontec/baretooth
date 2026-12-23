@@ -15,7 +15,7 @@ B="$T/build"
 
 INC="-I$W/src -I$BTC/src -I$BTC/include -I$BR -I$OI/shim -I$OI/include"
 DEFS="-DSBC_ENC_FIXED=1 -DSOFTBR_WITH_ROLE_SWITCH=1"
-TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_l2cap fuzz_avrcp fuzz_media fuzz_eir"
+TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_l2cap fuzz_avrcp fuzz_media fuzz_eir fuzz_pair"
 
 # Build one target. $1 target, $2 output binary, $3 fuzz|replay.
 build_target() {
@@ -47,6 +47,10 @@ build_target() {
                 extra="-DBTC_RX_HOLDS_NEXT_SLOT=1"
             fi
             cxx_srcs="$src $BTC/src/btc_lmp.cpp"
+            c_srcs="$BR/br_crypto.c"
+            ;;
+        fuzz_pair)
+            cxx_srcs="$T/fuzz_pair.cpp $BTC/src/btc_lmp.cpp"
             c_srcs="$BR/br_crypto.c"
             ;;
         fuzz_l2cap)

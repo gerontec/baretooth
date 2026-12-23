@@ -17,9 +17,13 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
 
 ## Known weaknesses
 
-- **Pairing (`btc_lmp.cpp`)**: Secure Simple Pairing uses P-192 ECDH with `NoInputNoOutput` (Just Works, no
-  man-in-the-middle check). Peers without SSP fall back to legacy Bluetooth 2.0 PIN pairing (default `"0000"`,
-  retrying `"1234"`).
+- **Pairing (`btc_lmp.cpp`)**: unless the application asks for more, Secure Simple Pairing uses P-192 ECDH with
+  `NoInputNoOutput` (Just Works, no man-in-the-middle check). On a board with a display
+  `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: the same six digits on both devices.
+  It cannot help with a device that says it has no display, which an attacker's can say as well: the callback then gets
+  `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the connection, no question at all, and an application that wants
+  only checked pairings says no to the first and does not connect to such devices. Peers without SSP fall back to legacy
+  Bluetooth 2.0 PIN pairing (default `"0000"`, retrying `"1234"`); `SOFTBR_PIN` off refuses it.
 - **A device that says it lost the key (`btc_lmp.cpp`)**: when this board makes the connection and the other side has no
   link key or the wrong one, the board pairs again by itself, so that headphones that were reset still work. A device
   that fakes the address of known headphones can use this to take their place, get the audio (in a call, the
@@ -27,7 +31,7 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   board is discoverable; otherwise the link ends and the stored bond stays as it was.
 - **Links opened by others (`btc_lmp.cpp`, `btc_l2cap_avdtp.cpp`)**: a device without a bond can pair only while the
   board is discoverable, and an unencrypted link gets the service records (SDP) and nothing else: no audio, no AVRCP, no
-  RFCOMM, no voice. While discoverable, pairing asks nobody. The board has one link: a stranger that connects keeps it
+  RFCOMM, no voice. While discoverable, pairing asks nobody unless `softbr_a2dp_set_pairing` was called. The board has one link: a stranger that connects keeps it
   busy for about 45 s, after which a link that is still unencrypted is ended, and can connect again.
 - **Link encryption (`btc_lmp.cpp`, `br_crypto.c`)**: Classic E0 stream cipher only (no Secure Connections / AES-CCM).
   Keys shorter than 7 bytes are refused (`BTC_LMP_ENC_KEY_MIN`) and the link is dropped, as the Core specification's

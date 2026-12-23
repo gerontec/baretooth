@@ -256,6 +256,20 @@ def main():
     emit("fuzz_avrcp", avrcp)
 
     # The answer to a search: headphones (services, whole name, transmit power), a short name after a cut-off list
+    # Two sides pairing: byte 0 who is asked and how, byte 1 the random numbers; 0xD4 and 0xD5 deliver up to four PDUs
+    # to the central and the peripheral, 0x0E and 0x0F are their users' yes, 0x10 and 0x11 a no.
+    talk = bytes([0xD4, 0xD5]) * 60
+    emit("fuzz_pair", [
+        ("two_displays", bytes([0x0A, 1]) + talk + bytes([0x0E, 0x0F]) + talk),
+        ("the_other_first", bytes([0x0A, 2]) + talk + bytes([0x0F]) + talk + bytes([0x0E]) + talk),
+        ("one_says_no", bytes([0x0A, 3]) + talk + bytes([0x0E, 0x11]) + talk),
+        ("no_display", bytes([0x08, 4]) + talk + bytes([0x0F]) + talk),
+        ("button_only", bytes([0x05, 5]) + talk + bytes([0x0F]) + talk),
+        ("nobody_asked", bytes([0x00, 6]) + talk),
+        ("keys_only", bytes([0x1A, 7]) + talk + bytes([0x10]) + talk),
+        ("made_up", bytes([0x0A, 8]) + bytes([0xD4, 0xD5]) * 20 + bytes([0x13, 2]) + talk),
+    ])
+
     emit("fuzz_eir", [
         ("headphones", bytes.fromhex("0b030b110c110e111e110811") + bytes([12, 0x09]) + b"A headphone" + bytes([2, 0x0A, 4]) +
          bytes(20)),

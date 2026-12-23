@@ -227,6 +227,11 @@ void cb_supervision(void *ctx, uint16_t slots)
     static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(slots ^ (slots >> 8));
 }
 
+void cb_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
+{
+    static_cast<FuzzCtx *>(ctx)->sink ^= static_cast<uint8_t>(what ^ number ^ (ok ? 0x80u : 0u));
+}
+
 btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
 {
     btc_lmp_ops_t ops         = {};
@@ -250,6 +255,7 @@ btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
     ops.on_sync               = cb_on_sync;
     ops.on_sync_removed       = cb_on_sync_removed;
     ops.on_supervision_timeout = cb_supervision;
+    ops.on_pairing            = cb_pairing;
     return ops;
 }
 
@@ -502,6 +508,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 break;
             case 3u:
                 btc_lmp_set_voice(&lmp, (arg & 1u) != 0u);
+                btc_lmp_set_confirm(&lmp, static_cast<uint8_t>(arg >> 6));
+                if (arg & 2u) {
+                    (void)btc_lmp_confirm(&lmp, (arg & 4u) != 0u);
+                }
                 break;
             case 4u: {
                 btc_lmp_rec_t rec[BTC_LMP_TRACE];

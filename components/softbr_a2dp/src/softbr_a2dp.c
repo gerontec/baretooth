@@ -14,6 +14,7 @@
 #include "sdkconfig.h"
 #include "bt_classic.h"
 #include "btc_eir.h"
+#include "btc_lmp.h"
 #include "btc_lowpass.h"
 #include "btc_player.h"
 #include "sbc_enc.h"
@@ -625,6 +626,51 @@ void softbr_a2dp_get_status(softbr_a2dp_status_t *out)
 }
 
 #endif /* SOFTBR_WITH_SOURCE */
+
+#if SOFTBR_WITH_PAIRING_CONFIRM
+_Static_assert((int)SOFTBR_A2DP_PAIRING_BUTTON == BTC_CONFIRM_ASK && (int)SOFTBR_A2DP_PAIRING_DISPLAY == BTC_CONFIRM_DISPLAY &&
+                   (int)SOFTBR_A2DP_PAIRING_COMPARE == BTC_PAIR_COMPARE && (int)SOFTBR_A2DP_PAIRING_ASK == BTC_PAIR_ASK &&
+                   (int)SOFTBR_A2DP_PAIRING_SHOW == BTC_PAIR_SHOW && (int)SOFTBR_A2DP_PAIRING_DONE == BTC_PAIR_DONE,
+               "softbr_a2dp.h and btc_lmp.h");
+
+static portMUX_TYPE s_pairing_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    softbr_a2dp_pairing_cb_t cb;
+    void *ctx;
+} s_pairing;
+
+static void pairing_event(void *ctx, uint8_t what, const uint8_t addr[6], uint32_t number, bool ok)
+{
+    softbr_a2dp_pairing_t p = { .event = (softbr_a2dp_pairing_event_t)what, .number = number, .ok = ok };
+    memcpy(p.addr, addr, sizeof(p.addr));
+    (void)ctx;
+    portENTER_CRITICAL(&s_pairing_mux);
+    const softbr_a2dp_pairing_cb_t cb = s_pairing.cb;
+    void *const cb_ctx = s_pairing.ctx;
+    portEXIT_CRITICAL(&s_pairing_mux);
+    if (cb) {
+        cb(&p, cb_ctx);
+    }
+}
+
+esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_pairing_cb_t cb, void *ctx)
+{
+    if ((unsigned)mode > SOFTBR_A2DP_PAIRING_DISPLAY || (mode != SOFTBR_A2DP_PAIRING_AUTO && !cb)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_pairing_mux);
+    s_pairing.cb  = cb;
+    s_pairing.ctx = ctx;
+    portEXIT_CRITICAL(&s_pairing_mux);
+    bt_classic_set_pairing((uint8_t)mode, cb ? pairing_event : NULL, NULL);
+    return ESP_OK;
+}
+
+esp_err_t softbr_a2dp_answer_pairing(const uint8_t addr[6], bool yes)
+{
+    return bt_classic_answer_pairing(addr, yes);
+}
+#endif
 
 int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out)
 {

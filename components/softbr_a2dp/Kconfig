@@ -101,6 +101,14 @@ menu "Soft-BR A2DP"
             help
                 For devices from before Bluetooth 2.1 (2007). Newer ones use Secure Simple Pairing, which stays.
 
+        config SOFTBR_PAIRING_CONFIRM
+            bool "Pairing with a person's yes"
+            default y
+            help
+                softbr_a2dp_set_pairing: the application is asked before a new device pairs, with a number to compare
+                when both have a display. Off: every pairing goes through by itself, as it does with this on until the
+                application calls that function.
+
         config SOFTBR_HOP_MAP
             bool "Avoid busy channels (adaptive frequency hopping)"
             default y
