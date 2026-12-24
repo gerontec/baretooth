@@ -275,13 +275,22 @@ esp_err_t softbr_a2dp_set_volume(uint8_t volume);
  * playing while the stream runs. Needs SOFTBR_TRACK_INFO. */
 #define SOFTBR_A2DP_POSITION_KEEP 0xFFFFFFFFu
 typedef struct {
-    const char *title, *artist, *album, *genre; /* UTF-8, or NULL; copied, cut at 127 bytes, the genre at 31 */
+    const char *title, *artist, *album, *genre; /* UTF-8, or NULL; copied, cut at 127 bytes, the genre at 31 (16
+                                                 * with SOFTBR_COVER_ART) */
     uint32_t    track, tracks;                  /* its number and how many there are; 0: unknown */
     uint32_t    duration_ms;                    /* 0: unknown */
     uint64_t    uid;                            /* its own in the library (softbr_a2dp_set_library); 0: none */
 } softbr_a2dp_track_t;
 /* Another track, from its start; NULL: none. The position then runs by itself while the player plays. */
 esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *track);
+
+/* The picture of that track, for a device that shows it (AVRCP cover art): a JPEG, which devices expect at 200 x 200
+ * pixels and with 10 to 20 KB; width and height are its own. Not copied: the bytes have to stay as they are until the
+ * next call returns; len 0: none. First the picture, then softbr_a2dp_set_track: the device asks when it hears of the
+ * track. The music goes first: a picture of 15 KB takes some seconds. ESP_ERR_INVALID_ARG: not a JPEG; ESP_ERR_TIMEOUT:
+ * a callback of the application keeps the host's task, and the picture is the one it was. Needs SOFTBR_COVER_ART, which
+ * is off unless asked for. */
+esp_err_t softbr_a2dp_set_cover(const void *jpeg, size_t len, uint16_t width, uint16_t height);
 
 typedef enum {
     SOFTBR_A2DP_PLAY_STOPPED = 0,

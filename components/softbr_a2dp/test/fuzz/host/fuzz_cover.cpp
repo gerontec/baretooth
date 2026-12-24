@@ -1,0 +1,252 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
+/*
+ * libFuzzer target for AVRCP cover art (btc_cover.cpp) and the search for its channel in the service record
+ * (btc_l2cap_avdtp.cpp): a source with a picture, and a sink that finds a source's channel and asks for pictures.
+ *
+ * Caller contract (from btc_l2cap_avdtp.cpp and btc_host.cpp):
+ *  - Everything of the peer comes through btc_upper_on_l2cap_pdu(), whole PDUs of at most 672 bytes, each in a buffer
+ *    of exactly its size so that ASan catches any read behind it. The picture has such a buffer too, and it is freed
+ *    when the next one is set.
+ *  - The input gives payloads; frames, OBEX lengths and the answers to the sink's signalling are made right
+ *    (ertm_fuzz.h, serve), or right but for bits that the input turns over.
+ *  - Checked besides the sanitizers: an OBEX packet of ours says its length and fits the peer's MTU; a picture begins,
+ *    comes and ends in this order, and the end of the link ends it.
+ */
+#include "ertm_fuzz.h"
+#include "btc_avrcp.h"
+#include "btc_cover.h"
+
+namespace {
+
+constexpr uint16_t kSdp = 0x0078u, kPsm = 0x1021u; /* the peer's: the channel for the record, its pictures' PSM */
+
+/* What the host asked of the peer's side: answered when the call is over, as over the air */
+struct Ask {
+    uint8_t  code, ident;
+    uint16_t a, b;
+};
+
+struct Ctx : Peer {
+    btc_cover_t cover;
+    uint8_t    *jpeg;
+    Ask         asks[8];
+    uint8_t     n_asks;
+    uint16_t    sdp;      /* the host's channel for the record */
+    uint8_t     tx_id[2]; /* of its question */
+    bool        asked;
+    uint8_t     label;    /* of its question for the track */
+    bool        open;     /* a picture has begun */
+    volatile uint8_t sink;
+};
+
+uint16_t le(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
+{
+    Ctx *c = static_cast<Ctx *>(static_cast<Peer *>(ctx));
+    if (c->fail) {
+        return false;
+    }
+    host_sent(c, b, len);
+    const uint16_t cid = le(&b[2]);
+    if (cid == 1u && len >= 12u && (b[4] == 0x02u || b[4] == 0x04u || b[4] == 0x06u) && c->n_asks < 8u) {
+        c->asks[c->n_asks++] = { b[4], b[5], le(&b[8]), le(&b[10]) };
+    } else if (cid == kSdp && len >= 7u) {
+        c->asked    = true;
+        c->tx_id[0] = b[5];
+        c->tx_id[1] = b[6];
+    } else if (cid == kControl && len >= 14u && !(b[4] & 2u) && b[13] == 0x20u) {
+        c->label = (uint8_t)(b[4] >> 4);
+    } else if (cid == kData && len >= 11u && !(b[4] & 1u) && (b[5] >> 6) == 0u) {
+        ensure(((uint16_t)b[7] << 8 | b[8]) == len - 8u); /* an OBEX packet in one frame */
+    }
+    return true;
+}
+
+void cb_cover(void *ctx, const btc_cover_event_t *e)
+{
+    Ctx *c = static_cast<Ctx *>(static_cast<Peer *>(ctx));
+    switch (e->id) {
+    case BTC_COVER_EVT_BEGIN:
+        ensure(!c->open);
+        c->open = true;
+        break;
+    case BTC_COVER_EVT_DATA:
+        ensure(c->open && e->len > 0u);
+        c->sink ^= (uint8_t)(e->data[0] ^ e->data[e->len - 1u]);
+        break;
+    case BTC_COVER_EVT_END:
+        ensure(c->open);
+        c->open = false;
+        break;
+    case BTC_COVER_EVT_NONE:
+        ensure(!c->open);
+        break;
+    default:
+        ensure(false);
+    }
+}
+
+/* The peer answers the sink's signalling. */
+void serve(Ctx *c, const Options &o)
+{
+    for (uint8_t i = 0u; i < c->n_asks; i++) {
+        const Ask a = c->asks[i];
+        if (a.code == 0x02u) { /* a: the PSM, b: the host's channel */
+            const uint16_t theirs = a.a == 1u ? kSdp : kData;
+            (a.a == 1u ? c->sdp : c->data) = a.b;
+            if (a.a != 1u) {
+                c->tx = c->rx = 0u;
+            }
+            const uint8_t rsp[12] = { 0x03u, a.ident, 8u, 0u, (uint8_t)theirs, (uint8_t)(theirs >> 8), (uint8_t)a.b, (uint8_t)(a.b >> 8) };
+            pdu(c, 1u, rsp, sizeof(rsp));
+        } else if (a.code == 0x04u) { /* a: the peer's channel */
+            const uint16_t ours = a.a == kSdp ? c->sdp : c->data;
+            const uint8_t rsp[10] = { 0x05u, a.ident, 6u, 0u, (uint8_t)ours, (uint8_t)(ours >> 8) };
+            pdu(c, 1u, rsp, sizeof(rsp));
+            configure(c, ours, o.b, a.a == kSdp ? (uint8_t)4u : (uint8_t)sizeof(o.b));
+        } else {
+            const uint8_t rsp[8] = { 0x07u, a.ident, 4u, 0u, (uint8_t)a.a, (uint8_t)(a.a >> 8), (uint8_t)a.b, (uint8_t)(a.b >> 8) };
+            pdu(c, 1u, rsp, sizeof(rsp));
+        }
+    }
+    c->n_asks = 0u;
+}
+
+/* The answer about the record: this part of it, the state after it. */
+void record(Ctx *c, const uint8_t *p, uint16_t n, uint8_t state)
+{
+    uint8_t b[5u + 2u + 300u + 17u] = { 0x07u, c->tx_id[0], c->tx_id[1], 0u, 0u, (uint8_t)(n >> 8), (uint8_t)n };
+    std::memcpy(&b[7], p, n);
+    b[7u + n] = state;
+    const uint16_t rest = (uint16_t)(3u + n + state);
+    b[3] = (uint8_t)(rest >> 8);
+    b[4] = (uint8_t)rest;
+    c->asked = false;
+    pdu(c, c->sdp, b, (uint16_t)(5u + rest));
+}
+
+const uint8_t kRecord[] = { 0x35, 0x16, 0x35, 0x14, 0x09, 0x00, 0x0D, 0x35, 0x0F, 0x35, 0x0D, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09,
+                            (uint8_t)(kPsm >> 8), (uint8_t)kPsm, 0x35, 0x03, 0x19, 0x00, 0x08 };
+
+/* Another track: the answer to the question about it, with this handle of a picture. */
+void track(Ctx *c, uint8_t which)
+{
+    uint8_t p[13u + 9u + 16u] = { (uint8_t)((c->label << 4) | 2u), 0x11u, 0x0Eu, 0x0Cu, 0x48u, 0x00u, 0x00u, 0x19u, 0x58u, 0x20u, 0u, 0u,
+                                  16u, 1u, 0u, 0u, 0u, 8u, 0u, 0x6Au, 0u, 7u, '0', '0', '0', '0', '0', '0', (uint8_t)('0' + which % 10u) };
+    if (which % 10u == 0u) { /* none */
+        p[12] = 9u;
+        p[21] = 0u;
+    }
+    pdu(c, c->control, p, (uint16_t)(13u + p[12]));
+}
+
+void picture(Ctx *c, uint16_t len)
+{
+    std::free(c->jpeg);
+    c->jpeg         = len ? static_cast<uint8_t *>(std::malloc(len)) : nullptr;
+    c->cover.jpeg   = c->jpeg;
+    c->cover.len    = c->jpeg ? len : 0u;
+    c->cover.width  = c->cover.height = 200u;
+    c->cover.serial = c->cover.serial + 1u;
+    if (c->jpeg) {
+        std::memset(c->jpeg, 0xA5, len);
+    }
+}
+
+} /* namespace */
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    Reader        r{ data, size };
+    const uint8_t mode = r.u8();
+    const bool    sink = (mode & 1u) != 0u;
+    static Ctx    c;
+    std::free(c.jpeg);
+    std::memset(static_cast<void *>(&c), 0, sizeof(c));
+    picture(&c, r.u16());
+    btc_upper_ops_t ops = {};
+    ops.ctx            = static_cast<Peer *>(&c);
+    ops.send_l2cap_pdu = cb_send;
+    ops.cover          = &c.cover;
+    ops.on_cover       = cb_cover;
+    ops.gap_may_send   = cb_may_send;
+    btc_upper_init(&c.u, &ops, 53u, true);
+    btc_upper_set_role(&c.u, sink ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
+    open_control(&c);
+    const Options o = mode_options(&c, &r);
+    if (!sink) {
+        open_channel(&c, BTC_L2CAP_PSM_COVER, kData, o.b, sizeof(o.b));
+    }
+    c.n_asks = 0u;
+
+    for (uint32_t step = 0u; step < 512u && r.more(); step++) {
+        const uint8_t op = r.u8();
+        if ((op & 7u) <= 2u) {
+            data_frame(&c, &r, op, 3u, [&](uint8_t *p, uint16_t len) { /* an OBEX packet, whatever it asks or answers */
+                p[1] = (uint8_t)(len >> 8);
+                p[2] = (uint8_t)len;
+            });
+        } else if ((op & 7u) == 3u) { /* what a source answers: the session, or a piece of n bytes */
+            uint8_t        p[300] = { 0xA0u, 0u, 12u, 0x15u, 0u, 2u, 0x96u, 0xCBu, 1u, 2u, 3u, 4u };
+            const uint8_t  n      = r.u8();
+            uint16_t       len    = 12u;
+            if (op & 8u) {
+                p[0] = (op & 0x10u) ? 0xA0u : 0x90u;
+                p[3] = (op & 0x10u) ? 0x49u : 0x48u;
+                p[4] = 0u;
+                p[5] = (uint8_t)(n < 253u ? n + 3u : 255u);
+                len  = (uint16_t)(3u + p[5]);
+                p[1] = (uint8_t)(len >> 8);
+                p[2] = (uint8_t)len;
+            }
+            const uint16_t control = (uint16_t)(((uint16_t)c.rx << 8) | ((uint16_t)c.tx << 1));
+            c.tx = (uint8_t)((c.tx + 1u) & 63u);
+            frame(&c, control, p, len);
+        } else if ((op & 7u) == 4u) {
+            supervisory(&c, &r, op);
+        } else if ((op & 7u) == 5u) {
+            if (op & 0x80u) {
+                control_message(&c, &r, op);
+            } else {
+                track(&c, (uint8_t)(op >> 3));
+            }
+        } else if ((op & 7u) == 6u) {
+            if (op & 8u) {
+                c.fail = !c.fail;
+            } else if (op & 0x10u) {
+                picture(&c, r.u16());
+            } else if (c.sdp != 0u) { /* the record: the right one, or what comes */
+                if (op & 0x20u) {
+                    uint8_t        p[256];
+                    const uint16_t n = r.u8();
+                    for (uint16_t i = 0u; i < n; i++) {
+                        p[i] = i < sizeof(kRecord) && !(op & 0x40u) ? (uint8_t)(kRecord[i] ^ (r.u8() & r.u8() & r.u8())) : r.u8();
+                    }
+                    record(&c, p, n, (op & 0x80u) ? (uint8_t)(r.u8() % 17u) : (uint8_t)0u);
+                } else {
+                    record(&c, kRecord, sizeof(kRecord), 0u);
+                }
+            }
+        } else if (op & 8u) {
+            signalling(&c, &r, op);
+        } else if (op & 0x10u) { /* music in the way, or not any more */
+            c.hold = !c.hold;
+        } else if (op & 0x20u) {
+            btc_cover_resume(&c.u);
+            ensure(c.hold || c.fail || !btc_cover_due(&c.u));
+        } else {
+            for (uint8_t i = 0u; i <= (op >> 6) * 2u; i++) {
+                btc_upper_on_tick(&c.u);
+            }
+        }
+        for (uint8_t i = 0u; i < 8u && c.n_asks != 0u && !(mode & 2u); i++) {
+            serve(&c, o);
+        }
+        c.n_asks = 0u;
+    }
+    btc_upper_reset(&c.u);
+    ensure(!c.open); /* the end of the link ends it */
+    return 0;
+}

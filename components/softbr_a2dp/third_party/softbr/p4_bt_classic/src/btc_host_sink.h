@@ -37,6 +37,9 @@ typedef struct {
 #if SOFTBR_WITH_BROWSING
     void (*on_browse)(void *ctx, const btc_browse_event_t *ev);     /* its folders and tracks (btc_host_sink_browse) */
 #endif
+#if SOFTBR_WITH_COVER_ART
+    void (*on_cover)(void *ctx, const btc_cover_event_t *ev);       /* the pictures of its tracks; NULL: not asked for */
+#endif
 } btc_sink_ops_t;
 
 typedef struct {

@@ -177,6 +177,21 @@ def browse_item(folder, uid, name):
     return bytes([2 if folder else 3]) + len(b).to_bytes(2, "big") + b
 
 
+def cover_seed(mode, *ops):
+    """fuzz_cover: the state, then its operations."""
+    return bytes([mode]) + u16le(3000) + u16le(600) + u16le(600) + bytes([7, 10]) + b"".join(ops)
+
+
+def obex_msg(code, headers):
+    """An OBEX packet in one frame, its length made by the target."""
+    b = bytes([code, 0, 0]) + headers
+    return bytes([0x08]) + u16le(len(b)) + b
+
+
+def obex_header(which, value):
+    return bytes([which]) + (len(value) + 3).to_bytes(2, "big") + value
+
+
 def rtp_header(seq, ts, first=0x80):
     return bytes([first, 0x60, (seq >> 8) & 0xFF, seq & 0xFF,
                   (ts >> 24) & 0xFF, (ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF, 1, 2, 3, 4])
@@ -332,6 +347,28 @@ def main():
             browse_msg(0x71, b"\x04\x00\x01\x00\x03" + listing), ack, bytes([0x06, 3, 0, 0, 5]),
             browse_msg(0x72, b"\x04" + b32(9)), ack, bytes([0x06, 5, 0, 0, 6]),
             bytes([0x0D, 0x09, 0x74, 1, 4]), tick, bytes([0x06, 2, 0, 9, 0]), browse_msg(0x71, b"\x0B"))),
+    ])
+
+    # Cover art: a session with a source, its picture in pieces, the properties, another picture in the middle; then a
+    # sink that finds the channel, two pictures from it and a track without one.
+    service = bytes([0x71, 0x63, 0xDD, 0x54, 0x4A, 0x7E, 0x11, 0xE2, 0xB4, 0x7C, 0x00, 0x50, 0xC2, 0x49, 0x00, 0x48])
+    session = b"\xCB" + b32(1)
+
+    def cover_get(what, serial):
+        return obex_msg(0x83, session + obex_header(0x42, what + b"\x00") +
+                        obex_header(0x30, "".join(f"{serial:07d}").encode("utf-16-be") + b"\x00\x00"))
+
+    more, piece, last_piece = obex_msg(0x83, session), bytes([0x0B, 200]), bytes([0x1B, 90])
+    ticks, found = bytes([0x47, 0x47]), bytes([0x06])
+    emit("fuzz_cover", [
+        ("source", cover_seed(
+            0, obex_msg(0x80, b"\x15\x00" + (600).to_bytes(2, "big") + obex_header(0x46, service)), ack,
+            cover_get(b"x-bt/img-thm", 1), ack, more, ack, more, ack, cover_get(b"x-bt/img-properties", 1), ack,
+            cover_get(b"x-bt/img-img", 1), ack, bytes([0x16]) + u16le(900), more, ack, cover_get(b"x-bt/img-img", 2), ack,
+            obex_msg(0xFF, session), ack, obex_msg(0x81, session), ack, tick)),
+        ("sink", cover_seed(
+            1, ticks, found, bytes([0x03, 0]), bytes([0x0D]), piece, piece, last_piece, bytes([0x15]), piece, bytes([0x1D]), piece,
+            obex_msg(0xA0, b""), last_piece, bytes([0x05]), obex_msg(0xC4, b""), tick)),
     ])
 
     # Media: mode 0 is 44.1 kHz SBC through sink_media_feed (RTP, SBC payload header, 3 frames), mode 1 is the

@@ -4,8 +4,8 @@
 # Host tests of the A2DP sink: the SBC decoder (test_sbc_dec.c), the jitter buffer with its drift correction
 # (test_sink_jbuf.c), the whole path from a source to the output (test_sink_pipeline.cpp), the PCM over USB through
 # tools/sink_capture.py (test_sink_usbpcm.c, needs python3), the Classic host's sink role (test_sink_host.cpp) and its
-# source role against upstream's frames (test_source_unchanged.cpp), AVRCP (test_avrcp.cpp) and its browsing
-# (test_browse.cpp). Everything of this library is built with -Wall -Wextra -Werror, ASan and UBSan, and with the integer
+# source role against upstream's frames (test_source_unchanged.cpp), AVRCP (test_avrcp.cpp), its browsing
+# (test_browse.cpp) and cover art (test_cover.cpp). Everything of this library is built with -Wall -Wextra -Werror, ASan and UBSan, and with the integer
 # encoder, as in the firmware. With ffmpeg installed the decoder and the encoder are also compared with ffmpeg's.
 set -eu
 T=$(cd "$(dirname "$0")" && pwd)
@@ -93,9 +93,26 @@ for t in test_browse test_avrcp test_sink_host; do
     "$B/$t.browse"
 done
 
-# Browsing in a build for a sink only.
-for f in btc_l2cap_avdtp btc_avrcp btc_browse; do
-    $CXX $CXXFLAGS $DEFS $BROWSE -DSOFTBR_WITH_SOURCE=0 $INC -c "$BTC/src/$f.cpp" -o "$B/$f.sinkonly.o"
+# Cover art the same way, and all of it with browsing too.
+for t in test_cover test_avrcp test_sink_host; do
+    player="$BTC/src/btc_player.cpp"
+    [ $t = test_sink_host ] && player=
+    for with in "" -DSOFTBR_WITH_BROWSING=1; do
+        $CXX $CXXFLAGS $DEFS -DSOFTBR_WITH_COVER_ART=1 $with -Wno-missing-field-initializers $INC "$T/$t.cpp" \
+            "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" "$BTC/src/btc_browse.cpp" "$BTC/src/btc_cover.cpp" \
+            "$BTC/src/btc_ertm.cpp" $player "$BTC/src/btc_media_rx.cpp" $OBJ -lm -o "$B/$t.cover"
+        "$B/$t.cover"
+    done
+done
+
+# Browsing and cover art in builds for one role only.
+for f in btc_l2cap_avdtp btc_avrcp btc_browse btc_cover btc_ertm; do
+    for with in "-DSOFTBR_WITH_BROWSING=1" "-DSOFTBR_WITH_COVER_ART=1" "-DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=1"; do
+        for role in SOURCE SINK; do
+            $CXX $CXXFLAGS $DEFS $with -Wno-missing-field-initializers -DSOFTBR_WITH_$role=0 $INC -c "$BTC/src/$f.cpp" \
+                -o "$B/$f.onerole.o"
+        done
+    done
 done
 
 # The source sends what upstream's sent, frame for frame.

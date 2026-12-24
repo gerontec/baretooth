@@ -193,8 +193,11 @@ The library is a source, a sink or a voice device for a boot, one of the three. 
 - keeps a jitter buffer of 150 ms (`buffer_ms`) and holds it there with a drift correction of single samples, so it
   neither runs dry nor fills up when the source's clock and the output's differ; the source is told the delay
   (AVDTP delay reporting, for lip sync);
-- takes the volume the source sets (AVRCP absolute volume), has a cap for small speakers, reads the track and the
-  play position, and sends keys (play, pause, next) to the source's player.
+- takes the volume the source sets (AVRCP absolute volume), has a cap for small speakers, reads the track, the play
+  position, repeat and shuffle and the source's battery, and sends keys (play, pause, next, fast forward) to the
+  source's player;
+- goes through the source's folders and tracks, and gets the picture of the track, when `SOFTBR_BROWSING` and
+  `SOFTBR_COVER_ART` are on.
 
 It takes about as much internal RAM as a source: a 47 KB jitter buffer at the default 150 ms, in place of the source's
 PCM ring, media queue and encoder task. The full API is in

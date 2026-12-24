@@ -677,20 +677,6 @@ void on_sdu(void *ctx, const uint8_t *p, uint16_t len)
     }
 }
 
-bool send_frame(void *ctx, const uint8_t *pdu, uint16_t len)
-{
-    btc_upper_t *u = static_cast<btc_upper_t *>(ctx);
-    /* Not while encryption is off for a moment (link_paused): the ticks try again */
-    return (!u->ops.link_encrypted || u->ops.link_encrypted(u->ops.ctx)) && u->ops.send_l2cap_pdu &&
-           u->ops.send_l2cap_pdu(u->ops.ctx, pdu, len);
-}
-
-bool may_send(void *ctx)
-{
-    const btc_upper_t *u = static_cast<const btc_upper_t *>(ctx);
-    return !u->ops.browse_may_send || u->ops.browse_may_send(u->ops.ctx);
-}
-
 } /* namespace */
 
 bool btc_browse_served(const btc_upper_t *u)
@@ -701,8 +687,8 @@ bool btc_browse_served(const btc_upper_t *u)
 void btc_browse_opened(btc_upper_t *u, uint16_t local_cid, uint16_t remote_cid, uint16_t mtu)
 {
     btc_browse_t         *b   = &u->br;
-    const btc_ertm_cfg_t  cfg = { local_cid, remote_cid, b->peer_mps, b->peer_window, b->peer_tries };
-    const btc_ertm_ops_t  ops = { u, send_frame, on_sdu, may_send };
+    const btc_ertm_cfg_t  cfg = { local_cid, remote_cid, b->n.peer_mps, b->n.peer_window, b->n.peer_tries };
+    const btc_ertm_ops_t  ops = { u, btc_upper_ertm_send, on_sdu, btc_upper_ertm_may_send };
     btc_ertm_open(&b->e, &cfg, &ops);
     b->mtu   = mtu;
     b->depth = 0u;
@@ -715,8 +701,8 @@ void btc_browse_closed(btc_upper_t *u)
 {
     btc_browse_t *b = &u->br;
     btc_ertm_close(&b->e);
-    b->cfg_ok = b->cfg_refused = b->ready = b->addressed = false;
-    b->our_mps = 0u;
+    b->n     = btc_ertm_neg_t{};
+    b->ready = b->addressed = false;
     if (kController && b->step != IDLE) {
         done(u, BTC_BROWSE_ERR_NO_CHANNEL);
     }

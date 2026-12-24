@@ -32,7 +32,8 @@ variant() { # name, options
     $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN $DEFS "$@" \
         -I"$BR" -I"$BTC/include" -I"$BTC/src" \
         "$BTC/src/btc_lmp.cpp" \
-        "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" "$BTC/src/btc_browse.cpp" "$BTC/src/btc_ertm.cpp" \
+        "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" "$BTC/src/btc_browse.cpp" "$BTC/src/btc_cover.cpp" \
+        "$BTC/src/btc_ertm.cpp" \
         "$DIR/test_bt_classic.cpp" \
         "$BUILD/br_proto.o" "$BUILD/br_crypto.o" "$BUILD/sbc_enc.o" \
         -lm -o "$BUILD/$name" && "$BUILD/$name"
@@ -48,8 +49,8 @@ $CXX -std=c++17 -O1 -g -Wall -Wextra -Werror $SAN $DEFS -DSOFTBR_WITH_AAC=1 -I"$
     "$BUILD/br_proto.o" "$BUILD/br_crypto.o" "$BUILD/sbc_enc.o" -lm -o "$BUILD/test_aac"
 # Local change: voice without wideband speech
 variant test_bt_classic_no_msbc -DSOFTBR_WITH_MSBC=0 -Wno-unused-function > "$BUILD/test_bt_classic_no_msbc.log" 2>&1 & M=$!
-# Local change: with AVRCP browsing, and L2CAP's retransmission mode for it against a peer written from the specification
-variant test_bt_classic_browse -DSOFTBR_WITH_BROWSING=1 -Wno-missing-field-initializers \
+# Local change: with AVRCP browsing and cover art, and L2CAP's retransmission mode for it against a peer written from the specification
+variant test_bt_classic_browse -DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=1 -Wno-missing-field-initializers \
     > "$BUILD/test_bt_classic_browse.log" 2>&1 & W=$!
 $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -DSOFTBR_WITH_BROWSING=1 -I"$BR" -I"$BTC/include" -I"$BTC/src" \
     "$DIR/test_ertm.cpp" "$BTC/src/btc_ertm.cpp" -o "$BUILD/test_ertm"

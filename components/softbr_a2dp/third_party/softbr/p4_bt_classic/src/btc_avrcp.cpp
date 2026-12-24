@@ -75,14 +75,19 @@ constexpr uint8_t kAskCaps = 0x01u, kAskTrack = 0x02u, kAskStatus = 0x04u, kAskB
 
 constexpr uint32_t kNoPosition = 0xFFFFFFFFu;
 constexpr uint16_t kUtf8       = 0x006Au;
-constexpr uint8_t  kAttrs      = 7u;  /* title, artist, album, number, tracks, genre, playing time */
+/* Title, artist, album, number, tracks, genre, playing time; the picture's handle */
+constexpr uint8_t  kAttrs      = SOFTBR_WITH_COVER_ART ? 8u : 7u;
+#if SOFTBR_WITH_COVER_ART
+constexpr uint8_t  ATTR_COVER  = 8u;
+#endif
 constexpr uint8_t  kHeldTicks  = 4u;  /* a held key not pressed again for 2 s is released */
 constexpr uint8_t  kAnswerTicks = 4u; /* two seconds for an answer, and how often a question is asked again */
 constexpr uint8_t  kAnswerTries = 5u;
 constexpr uint8_t  kUnsent      = 0xFFu; /* ct_wait: a question found our own queue full */
 constexpr uint8_t  kPartsMax   = 32u; /* parts of one answer we ask for */
 constexpr uint16_t kHead       = 13u; /* AVCTP header to parameter length of a VENDOR DEPENDENT frame */
-constexpr uint16_t kFrameMax   = kHead + 1u + 8u * kAttrs + 3u * (BTC_TRACK_TEXT - 1u) + BTC_TRACK_GENRE - 1u + 3u * 10u;
+constexpr uint16_t kFrameMax   = kHead + 1u + 8u * kAttrs + 3u * (BTC_TRACK_TEXT - 1u) + BTC_TRACK_GENRE - 1u + 3u * 10u +
+                                  (kAttrs - 7u) * 7u;
 static_assert(kFrameMax <= 512u, "the track's attributes fit one frame");
 
 constexpr bool kTrackInfo = SOFTBR_WITH_TRACK_INFO != 0;
@@ -172,11 +177,14 @@ bool send_params(btc_upper_t *u, uint8_t *f, uint8_t label, bool response, uint8
     return btc_upper_avctp_send(u, f, (uint16_t)(kHead + n));
 }
 
+constexpr uint16_t kVendorMax = 44u;
+static_assert(9u + 4u * kAttrs <= kVendorMax, "the question for the track's attributes, the longest one");
+
 bool send_vendor(btc_upper_t *u, uint8_t label, bool response, uint8_t ctype, uint8_t pdu, const uint8_t *params,
                  uint16_t n)
 {
-    uint8_t f[kHead + 40u];
-    if (n > 40u) {
+    uint8_t f[kHead + kVendorMax];
+    if (n > kVendorMax) {
         return false;
     }
     if (n > 0u) {
@@ -224,15 +232,20 @@ void ct_register(btc_upper_t *u, uint8_t event)
 
 bool ct_get_track(btc_upper_t *u)
 {
-    /* Identifier 0: the track playing; attributes 1 (title) to 7 (playing time). */
+    /* Identifier 0: the track playing; attributes 1 (title) to 7 (playing time), and the picture's handle from a target
+     * that knows it: one that has given us a channel for pictures. */
     uint8_t p[9u + kAttrs * 4u];
+    uint8_t n = 7u;
     memset(p, 0, sizeof(p));
-    p[8] = kAttrs;
-    for (uint8_t i = 0u; i < kAttrs; i++) {
+#if SOFTBR_WITH_COVER_ART
+    n = btc_cover_wanted(u) ? ATTR_COVER : n;
+#endif
+    p[8] = n;
+    for (uint8_t i = 0u; i < n; i++) {
         p[9u + 4u * i + 3u] = (uint8_t)(i + 1u);
     }
     u->ct_text.parts = 0u;
-    return send_vendor(u, next_label(u), false, CTYPE_STATUS, PDU_GET_ELEMENT_ATTRIBUTES, p, sizeof(p));
+    return send_vendor(u, next_label(u), false, CTYPE_STATUS, PDU_GET_ELEMENT_ATTRIBUTES, p, (uint16_t)(9u + 4u * n));
 }
 
 /* The questions of `what` (kAsk...): true if all of them went out. Each stays in ct_want until it is answered. */
@@ -321,10 +334,20 @@ void ct_text_feed(btc_upper_t *u, const uint8_t *q, uint32_t n)
         if (t.rest > 0u) {
             return;
         }
-        emit(u, BTC_AVRCP_EVT_ATTRIBUTE, 0u, rd32(t.head), t.text, t.have, rd16(&t.head[4]));
+#if SOFTBR_WITH_COVER_ART
+        if (rd32(t.head) == ATTR_COVER) {
+            btc_cover_track(u, t.text, t.have);
+        } else
+#endif
+        {
+            emit(u, BTC_AVRCP_EVT_ATTRIBUTE, 0u, rd32(t.head), t.text, t.have, rd16(&t.head[4]));
+        }
         t.left--;
         t.head_n = 0u;
     }
+#if SOFTBR_WITH_COVER_ART
+    btc_cover_track_end(u);
+#endif
 }
 
 void ct_modes(btc_upper_t *u, const uint8_t *q, uint32_t n)
@@ -507,6 +530,9 @@ void ct_response(btc_upper_t *u, const uint8_t *p, uint16_t len)
             t.left   = q[0];
             t.head_n = 0u;
             t.parts  = 0u;
+#if SOFTBR_WITH_COVER_ART
+            btc_cover_track_begin(u);
+#endif
             ct_text_feed(u, &q[1], (uint32_t)(n - 1u));
         } else {
             ct_text_feed(u, q, n);
@@ -758,6 +784,9 @@ void tg_attributes(btc_upper_t *u, uint8_t label, const uint8_t *q, uint16_t n)
     const btc_player_t *p = player_take(u);
     for (uint8_t id = 1u; id <= kAttrs; id++) {
         char        num[11] = "";
+#if SOFTBR_WITH_COVER_ART
+        char        cover[8];
+#endif
         const char *text    = num;
         uint32_t    value   = 0u;
         switch (id) {
@@ -767,7 +796,13 @@ void tg_attributes(btc_upper_t *u, uint8_t label, const uint8_t *q, uint16_t n)
         case 4u: value = p->track; break;
         case 5u: value = p->tracks; break;
         case 6u: text = p->genre; break;
-        default: value = p->duration_ms; break;
+        case 7u: value = p->duration_ms; break;
+        default:
+#if SOFTBR_WITH_COVER_ART
+            btc_cover_handle(u, cover);
+            text = cover;
+#endif
+            break;
         }
         if (value != 0u) {
             snprintf(num, sizeof(num), "%lu", (unsigned long)value);
@@ -1090,6 +1125,9 @@ void btc_avrcp_opened(btc_upper_t *u)
     u->tg.library_serial = u->ops.library ? u->ops.library->serial : (uint16_t)0u;
 #endif
     ct_ask(u, kAskCaps);
+#if SOFTBR_WITH_COVER_ART
+    btc_cover_start(u);
+#endif
 }
 
 void btc_avrcp_closed(btc_upper_t *u)

@@ -16,6 +16,7 @@
 #include "bt_classic.h"
 #include "btc_aac.h"
 #include "btc_browse.h"
+#include "btc_cover.h"
 #include "sbc_enc.h"
 #include "softbr_features.h"
 
@@ -48,6 +49,8 @@ typedef enum {
     BTC_CHAN_ROLE_AVCTP,
     BTC_CHAN_ROLE_RFCOMM, /* Local change: voice */
     BTC_CHAN_ROLE_BROWSE, /* Local change: AVRCP browsing (btc_browse.h) */
+    BTC_CHAN_ROLE_COVER,  /* Local change: cover art (btc_cover.h), and the question where it is */
+    BTC_CHAN_ROLE_SDP_COVER,
 } btc_chan_role_t;
 
 typedef struct {
@@ -148,7 +151,7 @@ typedef struct {
 /* The player of a source, for the AVRCP target (btc_upper_ops_t.player_take). Texts are UTF-8 and terminated. */
 #if SOFTBR_WITH_TRACK_INFO
 #define BTC_TRACK_TEXT  128u
-#define BTC_TRACK_GENRE 32u
+#define BTC_TRACK_GENRE (SOFTBR_WITH_COVER_ART ? 17u : 32u) /* so that a track's attributes fit one frame */
 #else
 #define BTC_TRACK_TEXT  1u
 #define BTC_TRACK_GENRE 1u
@@ -246,8 +249,16 @@ typedef struct {
      * NULL: it does not browse. */
     const btc_library_t *library;
     void (*on_browse)(void *ctx, const btc_browse_event_t *ev);
-    /* Whether a frame of browsing may go now; false: later (btc_browse_resume). NULL: always. */
-    bool (*browse_may_send)(void *ctx);
+#endif
+#if SOFTBR_WITH_COVER_ART
+    /* Source: the picture of its track (btc_cover.h); NULL: it never has one. Sink: the source's pictures; NULL: it does
+     * not ask for them. */
+    const btc_cover_t *cover;
+    void (*on_cover)(void *ctx, const btc_cover_event_t *ev);
+#endif
+#if SOFTBR_WITH_ERTM
+    /* Whether a frame of browsing or cover art may go now; false: later (btc_browse_resume). NULL: always. */
+    bool (*gap_may_send)(void *ctx);
 #endif
 } btc_upper_ops_t;
 
@@ -488,6 +499,9 @@ typedef struct btc_upper {
 
 #if SOFTBR_WITH_BROWSING
     btc_browse_t     br;
+#endif
+#if SOFTBR_WITH_COVER_ART
+    btc_cover_link_t cv;
 #endif
 
     /* The frames of the current or the last link, media packets left out. Kept last in the struct: btc_upper_reset

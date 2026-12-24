@@ -212,7 +212,7 @@ The component combines four layers inside one firmware image:
 
 ## Features
 
-Everything but browsing, the role switch and AAC is built in unless you turn it off, in `idf.py menuconfig` under "Soft-BR A2DP" > "Features" or, with PlatformIO, with `-DSOFTBR_WITH_...=0` in `build_flags`. The functions of a feature that is off do not exist, so an application that calls one fails to link instead of failing at run time.
+Everything but browsing, pictures, the role switch and AAC is built in unless you turn it off, in `idf.py menuconfig` under "Soft-BR A2DP" > "Features" or, with PlatformIO, with `-DSOFTBR_WITH_...=0` in `build_flags`. The functions of a feature that is off do not exist, so an application that calls one fails to link instead of failing at run time.
 
 The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settings, one feature at a time; on other chips and in other combinations they differ somewhat.
 
@@ -242,6 +242,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_DIAG` | `SOFTBR_WITH_DIAG` | `softbr_a2dp_diag_text` | 5.0 KB |
 | `SOFTBR_AAC` (off) | `SOFTBR_WITH_AAC` | on: `softbr_a2dp_write_aac` | costs 11.3 KB |
 | `SOFTBR_BROWSING` (off) | `SOFTBR_WITH_BROWSING` | on: folders and tracks, shown by a source (`softbr_a2dp_set_library`) or browsed by a sink (`softbr_a2dp_sink_browse_open`); needs `SOFTBR_TRACK_INFO` | costs 16.0 KB as a source, 16.3 KB as a sink, and 1.9 KB of RAM |
+| `SOFTBR_COVER_ART` (off) | `SOFTBR_WITH_COVER_ART` | on: the picture of the track that plays, given by a source (`softbr_a2dp_set_cover`) or received by a sink (`softbr_a2dp_sink_set_cover_cb`); needs `SOFTBR_TRACK_INFO` | costs 11.6 KB as a source, 11.5 KB as a sink, and 1.4 KB of RAM; 7.3 and 7.2 KB on top of browsing, which uses the same kind of channel |
 | `SOFTBR_ROLE_SWITCH` (off) | `SOFTBR_WITH_ROLE_SWITCH` | on: swapping central and peripheral | costs 7.6 KB |
 
 A program that uses every feature that is on by default takes 705,280 bytes on the C3, one with the least 492,496. `test/features` is that program; it must link with any selection.

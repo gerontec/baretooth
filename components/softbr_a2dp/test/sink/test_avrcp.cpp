@@ -302,11 +302,12 @@ static int test_long_texts(void)
               "a track");
         to_host(h, cid, vendor(0x50, 0x01, 0x20, Bytes(9, 0)));
         const std::vector<Bytes> r = take(kTheirs);
+        const size_t genre = SOFTBR_WITH_COVER_ART ? 16 : 31; /* room for the picture's handle */
         const Bytes want = vendor(0x52, 0x0C, 0x20,
                                   Bytes{ 7 } + attr(1, std::string(126, 'a')) + attr(2, std::string(127, 'b')) +
                                       attr(3, album) + attr(4, "4294967295") + attr(5, "4294967295") +
-                                      attr(6, std::string(31, 'd')) + attr(7, "4294967294"));
-        CHECK(want.size() == 511u, "the longest answer has 512 bytes, this one is a byte shorter");
+                                      attr(6, std::string(genre, 'd')) + attr(7, "4294967294"));
+        CHECK(want.size() == 480u + genre, "the longest answer has 512 bytes, this one is a byte shorter");
         Bytes got = r.empty() ? Bytes() : r[0];
         if (mtu < want.size()) {
             CHECK(r.size() == got[1] && (got[0] & 0x0Fu) == 0x06u && got.size() == mtu, "start: the number of packets");

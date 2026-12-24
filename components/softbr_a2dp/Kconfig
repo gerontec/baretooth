@@ -149,6 +149,15 @@ menu "Soft-BR A2DP"
                 (softbr_a2dp_set_library); a sink does so with a phone (softbr_a2dp_sink_browse_open and the functions
                 after it). Off by default: only a device with a display needs it.
 
+        config SOFTBR_COVER_ART
+            bool "Pictures of the tracks over the remote control"
+            default n
+            depends on SOFTBR_TRACK_INFO
+            help
+                AVRCP cover art: a source gives the picture of the track that plays to a car radio that shows it
+                (softbr_a2dp_set_cover); a sink gets it from a phone (softbr_a2dp_sink_set_cover_cb). Off by default:
+                only a device with a display needs it.
+
         config SOFTBR_SBC_INPUT
             bool "Play stored SBC (softbr_a2dp_write_sbc)"
             default y

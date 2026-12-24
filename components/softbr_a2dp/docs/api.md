@@ -407,6 +407,39 @@ Return values:
 - `ESP_ERR_INVALID_STATE`: Library is not initialized.
 - `ESP_FAIL`: Controller rejected the HCI command.
 
+### `softbr_a2dp_set_pairing`, `softbr_a2dp_answer_pairing`
+
+```c
+esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_pairing_cb_t cb, void *ctx);
+esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes);
+```
+
+Asks a person before a new device pairs, for sources, sinks and calls alike. Needs `SOFTBR_PAIRING_CONFIRM`. Without a call to it, a device that is allowed to pair at all (`softbr_a2dp_set_scan`) does so by itself. May be called before the init functions. Devices already paired are not asked about again, and neither are headphones that we connect to: they were picked already.
+
+| Mode | For | What the callback gets |
+|---|---|---|
+| `SOFTBR_A2DP_PAIRING_AUTO` | the default | nothing |
+| `SOFTBR_A2DP_PAIRING_BUTTON` | a board with a button | `ASK`: may this device pair? |
+| `SOFTBR_A2DP_PAIRING_DISPLAY` | a board with a button and a display | `COMPARE`: does the other device show `number` too? `SHOW`: `number` is to be typed on the other device. `ASK` when that one has no display |
+
+- `number` always has six digits: print it with `%06u`.
+- Answer with the `id` of the question, from the callback or later from any task. `COMPARE` and `ASK` want an answer, and none within 25 s is a no; for `SHOW` only a no counts.
+- `DONE` comes once for every question, with `ok` when the device is paired: clear the display.
+- `softbr_a2dp_answer_pairing` returns `ESP_ERR_INVALID_STATE` when that question is over, so a yes that comes late never counts for the next one. `softbr_a2dp_set_pairing` returns `ESP_ERR_INVALID_ARG` for a mode other than `AUTO` without a callback.
+
+Only comparing the numbers shows that nobody sits between the two devices; see [SECURITY.md](../../../SECURITY.md).
+
+### `softbr_a2dp_set_sniff`, `softbr_a2dp_sniff_interval`
+
+```c
+esp_err_t softbr_a2dp_set_sniff(uint32_t after_ms, uint16_t interval_ms);
+uint16_t softbr_a2dp_sniff_interval(void);
+```
+
+Sniff mode: while nothing plays, the two devices meet only every so often and both radios are off in between. Needs `SOFTBR_SNIFF`. A request of the other device is taken unless something plays, without any call. With `after_ms` the library asks for it by itself after that long without anything said, to meet every `interval_ms` (8 to 1000; 500 is common); `(0, 0)`, the default, does not ask. Music or a call ends it by itself. What is sent meanwhile waits for the next meeting. May be called before the init functions. `ESP_ERR_INVALID_ARG`: the interval.
+
+`softbr_a2dp_sniff_interval` returns the interval of the link now in ms, `0` when it is not in Sniff mode. It can be shorter than asked for: a short supervision timeout shortens it.
+
 ### `softbr_a2dp_bonds`
 
 ```c
@@ -509,14 +542,31 @@ static bool play(void *ctx, uint64_t uid)
 }
 
 const softbr_a2dp_library_t library = { .name = "My player", .count = count, .item = item, .play = play };
-softbr_a2dp_set_library(&library); /* before a device connects */
+softbr_a2dp_set_library(&library); /* before a device connects: it asks for what there is at the start */
 ```
+
+- `softbr_a2dp_set_library` copies the struct, not the name and the texts, and takes `NULL` for no library. It waits for the host's task: call it from a task of your own (`ESP_ERR_INVALID_STATE` in a callback). `ESP_ERR_TIMEOUT`: a callback of the application kept that task, and the library is the one it was.
 
 - The calls come from the host's task, and the link waits for them: answer from memory within a few ms. Reading a file or a directory there is too slow; load the names first.
 - `softbr_a2dp_library_changed()` after any change of the library or of the list that plays. Numbers that a device still has from before are refused then, and it asks again.
 - `uid` in `softbr_a2dp_track_t` tells the device which item of the library is playing.
 - While music plays, answers go in the gaps it leaves, so that browsing does not cost sound quality: about 8 items every 0.4 s, all at once when nothing plays.
 - `SOFTBR_A2DP_FOLDER_NOW_PLAYING` is the list that is playing; `count` returns 0 for it when there is none.
+
+### The picture of the track
+
+With `SOFTBR_COVER_ART` on, a car radio or a speaker with a display shows the picture of the track that plays (AVRCP cover art). It takes a JPEG as it is; devices expect 200 x 200 pixels and 10 to 20 KB.
+
+```c
+extern const uint8_t cover_start[] asm("_binary_cover_jpg_start"), cover_end[] asm("_binary_cover_jpg_end");
+
+softbr_a2dp_set_cover(cover_start, cover_end - cover_start, 200, 200); /* first the picture */
+softbr_a2dp_set_track(&track);                                         /* then its track: the device asks now */
+```
+
+- The bytes are not copied: they stay as they are until the next `softbr_a2dp_set_cover` has returned. A length of 0 is a track without a picture; without a call the next track keeps the picture of the last one.
+- The music goes first: the picture goes in the gaps it leaves. 15 KB took under a second while nothing played and 3 to 7 s under music (two boards, 2026-12-24), so a small file is worth it: 200 x 200 pixels need 5 to 15 KB.
+- There is one picture, that of the track that plays; the items of a library have none.
 
 ## Sink (`softbr_a2dp_sink.h`)
 
@@ -560,6 +610,29 @@ Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
 | `softbr_a2dp_sink_set_output_delay(ms)` | `output_delay_ms` while running. |
 | `softbr_a2dp_sink_get_track(out)` | Title, artist, album, genre, number, duration, position, play status, modes. 440 bytes: not on a small stack. |
 | `softbr_a2dp_sink_get_status(out)` | State, format, volume, packets and losses, the buffer's average fill, the drift correction, underruns. |
+
+### The pictures of the source's tracks
+
+With `SOFTBR_COVER_ART` on, a sink with a display gets the thumbnail of every track that has one, a JPEG of 200 x 200 pixels (`softbr_a2dp_sink_set_cover_cb`, before `softbr_a2dp_sink_init`). Not every phone gives pictures away, and some do so only for a few of their music apps.
+
+```c
+static uint8_t jpeg[40000];
+static size_t have;
+
+static void cover(const softbr_a2dp_cover_event_t *e, void *ctx) /* from the host's task: copy and return */
+{
+    if (e->id == SOFTBR_A2DP_COVER_BEGIN) {
+        have = 0; /* e->total is its length, or 0 when the phone does not say */
+    } else if (e->id == SOFTBR_A2DP_COVER_DATA && e->len <= sizeof(jpeg) - have) {
+        memcpy(jpeg + have, e->data, e->len);
+        have += e->len;
+    } else if (e->id == SOFTBR_A2DP_COVER_END && e->err == ESP_OK) {
+        xTaskNotifyGive(display_task); /* all of it is there */
+    }
+}
+```
+
+`SOFTBR_A2DP_COVER_END` with an error means that what came is of no use; with `ESP_ERR_INVALID_STATE` another track plays, whose picture comes next. `SOFTBR_A2DP_COVER_NONE`: the track that plays has no picture. The first picture comes some seconds after the connection.
 
 ### Browsing the source's player
 

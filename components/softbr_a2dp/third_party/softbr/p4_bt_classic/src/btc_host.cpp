@@ -515,8 +515,8 @@ static void upper_reset(BtcRuntime *rt)
  * credit back; s_link_busy_us collects it for the stream task's window. */
 static std::atomic<int64_t>  s_link_busy_since_us{0};
 static std::atomic<uint32_t> s_link_busy_us{0};
-#if SOFTBR_WITH_BROWSING
-static std::atomic<bool>     s_browse_waits{false}; /* for the radio to have nothing to send */
+#if SOFTBR_WITH_ERTM
+static std::atomic<bool>     s_gap_waits{false}; /* for the radio to have nothing to send */
 #endif
 
 /* The controller's counters for the link, as BR_VS_GET_DIAG returns them: what goes out, what comes back and how
@@ -1231,11 +1231,16 @@ static void cb_sink_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
 static btc_library_t        s_library    = {}; /* a source's; under proto_mtx once the host runs */
 static btc_browse_request_t s_browse_req = {}; /* a sink's, whoever has set s_browse_busy writes it */
 static std::atomic<bool>    s_browse_busy{false};
-static btc_browse_pace_t    s_browse_pace = {}; /* the event task's */
-static std::atomic<bool>    s_browse_sent{false}; /* in this window of the bitrate (the stream task) */
+#endif
+#if SOFTBR_WITH_COVER_ART
+static btc_cover_t          s_cover = {}; /* a source's; under proto_mtx once the host runs */
+#endif
+#if SOFTBR_WITH_ERTM
+static btc_gap_t            s_gap = {}; /* the event task's */
+static std::atomic<bool>    s_gap_sent{false}; /* in this window of the bitrate (the stream task) */
 
-/* A source's answers go in the gaps of its music. */
-static bool cb_browse_may_send(void *ctx)
+/* A source's answers about its library and its pictures go in the gaps of its music. */
+static bool cb_gap_may_send(void *ctx)
 {
     BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
     {
@@ -1246,14 +1251,17 @@ static bool cb_browse_may_send(void *ctx)
     }
     const bool idle = s_link_busy_since_us.load(std::memory_order_relaxed) == 0 &&
                       s_media_waiting.load(std::memory_order_relaxed) == 0u;
-    if (!btc_browse_may_send(&s_browse_pace, esp_timer_get_time(), idle)) {
-        s_browse_waits.store(true, std::memory_order_release);
+    if (!btc_gap_may_send(&s_gap, esp_timer_get_time(), idle)) {
+        s_gap_waits.store(true, std::memory_order_release);
         return false;
     }
-    s_browse_sent.store(true, std::memory_order_relaxed);
+    s_gap_sent.store(true, std::memory_order_relaxed);
     return true;
 }
 
+#endif
+
+#if SOFTBR_WITH_BROWSING
 static void cb_sink_browse(void *ctx, const btc_browse_event_t *ev)
 {
     (void)ctx;
@@ -1263,6 +1271,13 @@ static void cb_sink_browse(void *ctx, const btc_browse_event_t *ev)
     if (s_sink.ops.on_browse) {
         s_sink.ops.on_browse(s_sink.ops.ctx, ev);
     }
+}
+#endif
+#if SOFTBR_WITH_COVER_ART
+static void cb_sink_cover(void *ctx, const btc_cover_event_t *ev)
+{
+    (void)ctx;
+    s_sink.ops.on_cover(s_sink.ops.ctx, ev);
 }
 #endif
 
@@ -1650,8 +1665,8 @@ static bool on_hci_rx(const uint8_t *data, uint32_t len)
                 if (since != 0) {
                     s_link_busy_us.fetch_add((uint32_t)(esp_timer_get_time() - since), std::memory_order_relaxed);
                 }
-#if SOFTBR_WITH_BROWSING
-                if (s_browse_waits.exchange(false, std::memory_order_acq_rel)) {
+#if SOFTBR_WITH_ERTM
+                if (s_gap_waits.exchange(false, std::memory_order_acq_rel)) {
                     xSemaphoreGive(rt->rx_sem);
                 }
 #endif
@@ -1762,16 +1777,22 @@ static void evt_worker_task(void *arg)
     int64_t last_flip_us = 0;       /* local change, voice2: the test's hop maps */
 
     for (;;) {
+#if SOFTBR_WITH_ERTM
+        bool due = rt->acl_up; /* a frame of browsing or cover art that waits */
+        if (due && xSemaphoreTakeRecursive(rt->proto_mtx, 0) == pdTRUE) { /* taken: another task ends the link */
+            due = false;
 #if SOFTBR_WITH_BROWSING
-        bool browsing = rt->acl_up;
-        if (browsing && xSemaphoreTakeRecursive(rt->proto_mtx, 0) == pdTRUE) { /* taken: another task ends the link */
-            browsing = btc_browse_due(&rt->upper);
+            due = due || btc_browse_due(&rt->upper);
+#endif
+#if SOFTBR_WITH_COVER_ART
+            due = due || btc_cover_due(&rt->upper);
+#endif
             xSemaphoreGiveRecursive(rt->proto_mtx);
         }
 #else
-        const bool browsing = false;
+        const bool due = false;
 #endif
-        xSemaphoreTake(rt->rx_sem, pdMS_TO_TICKS(browsing ? 10 : 100));
+        xSemaphoreTake(rt->rx_sem, pdMS_TO_TICKS(due ? 10 : 100));
         xSemaphoreTakeRecursive(rt->proto_mtx, portMAX_DELAY); /* local change: given back before the packets */
         end_if_due(rt);
         const uint16_t req = rt->upper_req.exchange(0u, std::memory_order_acq_rel);
@@ -1809,6 +1830,11 @@ static void evt_worker_task(void *arg)
 #if SOFTBR_WITH_BROWSING
         if (rt->acl_up) {
             btc_browse_resume(&rt->upper);
+        }
+#endif
+#if SOFTBR_WITH_COVER_ART
+        if (rt->acl_up) {
+            btc_cover_resume(&rt->upper);
         }
 #endif
         if (is_sink()) { /* local change */
@@ -2545,8 +2571,8 @@ static void stream_worker_task(void *arg)
             const int64_t  now      = esp_timer_get_time();
             const uint32_t busy_pct = take_link_busy_pct(rate_window_us, now);
             const uint32_t lost_now = s_media_lost.load(std::memory_order_relaxed);
-#if SOFTBR_WITH_BROWSING
-            if (s_browse_sent.exchange(false, std::memory_order_relaxed)) {
+#if SOFTBR_WITH_ERTM
+            if (s_gap_sent.exchange(false, std::memory_order_relaxed)) {
                 (void)btc_rate_end_shared_window(&rate, lost_now - rate_lost_seen);
             } else
 #endif
@@ -3183,7 +3209,13 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
 #if SOFTBR_WITH_BROWSING
         .library          = &s_library,
         .on_browse        = nullptr,
-        .browse_may_send  = cb_browse_may_send,
+#endif
+#if SOFTBR_WITH_COVER_ART
+        .cover            = &s_cover,
+        .on_cover         = nullptr,
+#endif
+#if SOFTBR_WITH_ERTM
+        .gap_may_send     = cb_gap_may_send,
 #endif
     };
     if (is_sink()) { /* local change */
@@ -3194,7 +3226,13 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
 #if SOFTBR_WITH_BROWSING
         up_ops.library          = nullptr;
         up_ops.on_browse        = cb_sink_browse;
-        up_ops.browse_may_send  = nullptr;
+#endif
+#if SOFTBR_WITH_COVER_ART
+        up_ops.cover            = nullptr;
+        up_ops.on_cover         = s_sink.ops.on_cover ? cb_sink_cover : nullptr;
+#endif
+#if SOFTBR_WITH_ERTM
+        up_ops.gap_may_send     = nullptr;
 #endif
     }
     if (is_voice()) { /* local change */
@@ -3884,6 +3922,17 @@ extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32
     return in_idx;
 }
 
+/* AVRCP is there; for any task. */
+static bool avrcp_up(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt) {
+        return false;
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    return rt->status.avrcp_connected;
+}
+
 extern "C" esp_err_t bt_classic_set_volume(uint8_t volume)
 {
     BtcRuntime *rt = g_rt;
@@ -3895,7 +3944,7 @@ extern "C" esp_err_t bt_classic_set_volume(uint8_t volume)
     const float pct = (float)volume * 100.0f / 255.0f;
     const float gain = volume == 0u ? 0.0f : std::pow(10.0f, (pct - 100.0f) * 0.4f / 20.0f);
     s_soft_gain_q15.store((uint16_t)std::lround(gain * 32767.0f), std::memory_order_relaxed);
-    if (rt->acl_up && rt->status.avrcp_connected) {
+    if (rt->acl_up && avrcp_up()) {
         rt->upper_req.fetch_or(kReqVolume, std::memory_order_acq_rel);
         xSemaphoreGive(rt->rx_sem);
     }
@@ -3987,6 +4036,30 @@ extern "C" esp_err_t btc_host_library(const btc_library_t *l, void (*keep)(const
 extern "C" esp_err_t btc_host_library_changed(void)
 {
     return library_change([]() {});
+}
+#endif
+
+#if SOFTBR_WITH_COVER_ART
+extern "C" esp_err_t btc_host_cover(const uint8_t *jpeg, uint32_t len, uint16_t width, uint16_t height)
+{
+    static std::mutex mtx; /* before the host runs; then proto_mtx keeps the reader away as well */
+    BtcRuntime *rt = g_rt;
+    auto set = [&]() {
+        std::lock_guard<std::mutex> l(mtx);
+        const uint32_t serial = s_cover.serial % BTC_COVER_SERIALS + 1u; /* a handle that the last ones did not have */
+        s_cover = btc_cover_t{ jpeg, len, width, height, serial };
+    };
+    if (!rt || !rt->initialized) {
+        set();
+    } else {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+        if (!pl.held()) {
+            return ESP_ERR_TIMEOUT;
+        }
+        set();
+    }
+    btc_player_track_again(); /* told at the next tick, or before with the track that comes after it */
+    return ESP_OK;
 }
 #endif
 
@@ -4268,17 +4341,6 @@ extern "C" esp_err_t btc_host_sink_setup(const btc_host_sink_cfg_t *cfg)
 extern "C" bool btc_host_is_sink(void)
 {
     return is_sink();
-}
-
-/* AVRCP is there; for any task. */
-static bool avrcp_up(void)
-{
-    BtcRuntime *rt = g_rt;
-    if (!rt) {
-        return false;
-    }
-    std::lock_guard<std::mutex> sl(rt->state_mtx);
-    return rt->status.avrcp_connected;
 }
 
 static esp_err_t sink_request(uint16_t req)

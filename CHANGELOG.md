@@ -36,6 +36,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Folders and tracks** (AVRCP browsing), both ways: a source shows its library to a car radio, which picks what plays
   (`softbr_a2dp_set_library`), and a sink with a display goes through the phone's (`softbr_a2dp_sink_browse_open`). The
   music goes first: browsing uses the gaps it leaves. Off by default, `SOFTBR_BROWSING` (16 KB).
+- **Pictures of the tracks** (AVRCP cover art), both ways: a source gives the JPEG of the track that plays to a car radio
+  (`softbr_a2dp_set_cover`), and a sink with a display gets the phone's (`softbr_a2dp_sink_set_cover_cb`). Off by default,
+  `SOFTBR_COVER_ART` (12 KB).
 - **Sniff mode**: while nothing plays the two devices meet every half a second or so instead of all the time, when a phone
   or headphones ask for it, or after `softbr_a2dp_set_sniff`. Left by itself for music and calls. On by default,
   `SOFTBR_SNIFF` leaves it out.

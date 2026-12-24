@@ -19,6 +19,8 @@ extern "C" {
 esp_err_t btc_player_track(const char *title, const char *artist, const char *album, const char *genre,
                            uint32_t track, uint32_t tracks, uint32_t duration_ms, uint64_t uid);
 esp_err_t btc_player_no_track(void);
+/* The same track, told again: something else about it is new. */
+void btc_player_track_again(void);
 /* status as in btc_player_t; position_ms 0xFFFFFFFF: as it is. */
 esp_err_t btc_player_status(unsigned status, uint32_t position_ms);
 /* A mode of the player (1 to BTC_PLAYER_MODES), its value and the values it takes (bit v: value v; 0: not there). */
@@ -33,6 +35,11 @@ void btc_player_streaming(bool on);
  * changed; ESP_ERR_INVALID_STATE: called from a callback, which may be one of the library's. */
 esp_err_t btc_host_library(const btc_library_t *library, void (*keep)(const void *arg), const void *arg);
 esp_err_t btc_host_library_changed(void); /* the same library with other contents */
+#endif
+#if SOFTBR_WITH_COVER_ART
+/* btc_host.cpp's: the picture of a source's track (btc_cover.h), whose bytes are read until the next call returns; NULL:
+ * none. ESP_ERR_TIMEOUT: a callback keeps the host, and nothing has changed. */
+esp_err_t btc_host_cover(const uint8_t *jpeg, uint32_t len, uint16_t width, uint16_t height);
 #endif
 /* btc_upper_ops_t.player_take and player_give. */
 const btc_player_t *btc_player_take(void *ctx);

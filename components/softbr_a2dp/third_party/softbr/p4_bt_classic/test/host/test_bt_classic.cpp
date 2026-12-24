@@ -1419,10 +1419,18 @@ static int test_sdp_server_answers_within_the_limits_of_the_request(void)
     const std::vector<uint8_t> r_protocol = { 0x09, 0x00, 0x04, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00,
                                               0x17, 0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 };
     const std::vector<uint8_t> r_profile  = { 0x09, 0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01,
-                                              0x05 };
-    const std::vector<uint8_t> r_features = { 0x09, 0x03, 0x11, 0x09, 0x00, SOFTBR_WITH_TRACK_INFO ? 0x13 : 0x03 };
+                                              SOFTBR_WITH_COVER_ART ? 0x06 : 0x05 };
+#if SOFTBR_WITH_COVER_ART /* Local change: AVRCP 1.6 with the pictures' channel: OBEX on PSM 0x1005 */
+    const std::vector<uint8_t> r_cover    = { 0x09, 0x00, 0x0D, 0x35, 0x0F, 0x35, 0x0D, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x10,
+                                              0x05, 0x35, 0x03, 0x19, 0x00, 0x08 };
+#else
+    const std::vector<uint8_t> r_cover;
+#endif
+    const std::vector<uint8_t> r_features = { 0x09, 0x03, 0x11, 0x09, SOFTBR_WITH_COVER_ART ? 0x01 : 0x00,
+                                              SOFTBR_WITH_TRACK_INFO ? 0x13 : 0x03 };
     const std::vector<uint8_t> avrcp_all =
-        cat({ { 0x35, 59 }, r_handle, r_classes, r_protocol, r_profile, r_features });
+        cat({ { 0x35, (uint8_t)(59u + r_cover.size()) }, r_handle, r_classes, r_protocol, r_profile, r_cover, r_features });
+    const uint8_t all_n = (uint8_t)avrcp_all.size();
 
     const std::vector<uint8_t> for_source  = { 0x35, 0x03, 0x19, 0x11, 0x0A }; /* search pattern: AudioSource */
     const std::vector<uint8_t> every_attr  = { 0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF };
@@ -1516,7 +1524,7 @@ static int test_sdp_server_answers_within_the_limits_of_the_request(void)
         CHECK(rsp.size() == 14u && rsp[6] == 0x01u && rsp[8] == 0x01u && rsp[12] == 0x01u,
               "not more handles than the request allows");
         rsp = sdp_ask(m, cid, 0x0070u, 0x04u, cat({ { 0x00, 0x01, 0x00, 0x02 }, { 0xFF, 0xFF }, every_attr, no_more }));
-        CHECK(rsp == cat({ { 0x05, 0x00, 0x07, 0x00, 64, 0x00, 61 }, avrcp_all, no_more }),
+        CHECK(rsp == cat({ { 0x05, 0x00, 0x07, 0x00, (uint8_t)(all_n + 3u), 0x00, all_n }, avrcp_all, no_more }),
               "the attributes of the AVRCP record by its handle");
         rsp = sdp_ask(m, cid, 0x0070u, 0x04u, cat({ { 0x00, 0x01, 0x00, 0x01 }, { 0x00, 0x14 }, every_attr, no_more }));
         CHECK(rsp.size() == 5u + 2u + 20u + 3u && std::equal(a2dp_all.begin(), a2dp_all.begin() + 20, rsp.begin() + 7),

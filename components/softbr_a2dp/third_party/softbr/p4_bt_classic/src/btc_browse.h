@@ -92,13 +92,7 @@ typedef struct {
 #if SOFTBR_WITH_BROWSING
 typedef struct {
     btc_ertm_t e;
-    /* The channel's configuration: the peer's request was fine, refused once, and what is in it */
-    bool     cfg_ok, cfg_refused;
-    uint8_t  peer_window, peer_tries;
-    uint16_t peer_mps;
-    /* Ours, when the peer took less than we asked for (once); mps 0: not so */
-    uint8_t  our_window;
-    uint16_t our_mps, our_mtu;
+    btc_ertm_neg_t n; /* the channel's configuration */
     uint16_t mtu; /* the peer's, for our answers */
     /* Target: the folders from the root to the present one */
     uint64_t path[BTC_BROWSE_DEPTH];
@@ -119,25 +113,6 @@ typedef struct {
 } btc_browse_t;
 #endif
 
-/* Music and browsing on one link. The music's bitrate takes about all that the link carries (btc_rate.h), so an answer
- * goes only when the radio has nothing to send and no sound waits, or after BTC_BROWSE_WAIT_US at the latest. Answers
- * as fast as they are asked for took half of the link and brought the music down to the lowest bitrate (2026-12-24). */
-#define BTC_BROWSE_WAIT_US 250000
-typedef struct {
-    int64_t since_us; /* an answer has waited since; 0: none does */
-} btc_browse_pace_t;
-
-/* A frame may go now, while the stream plays. `idle`: nothing of the music is on its way or waits. */
-static inline bool btc_browse_may_send(btc_browse_pace_t *p, int64_t now_us, bool idle)
-{
-    p->since_us = p->since_us == 0 ? now_us : p->since_us;
-    if (!idle && now_us - p->since_us < BTC_BROWSE_WAIT_US) {
-        return false;
-    }
-    p->since_us = 0;
-    return true;
-}
-
 struct btc_upper;
 
 #ifdef __cplusplus
@@ -150,7 +125,7 @@ void btc_browse_closed(struct btc_upper *u);
 /* False: the channel has to be closed. */
 bool btc_browse_on_pdu(struct btc_upper *u, const uint8_t *p, uint16_t len);
 bool btc_browse_tick(struct btc_upper *u);
-/* Something waits to be sent (btc_upper_ops_t.browse_may_send, or a full queue): _resume soon, not at the next tick. */
+/* Something waits to be sent (btc_upper_ops_t.gap_may_send, or a full queue): _resume soon, not at the next tick. */
 bool btc_browse_due(const struct btc_upper *u);
 void btc_browse_resume(struct btc_upper *u);
 /* The answer about the peer's L2CAP: whether it has enhanced retransmission mode. */

@@ -293,6 +293,32 @@ esp_err_t softbr_a2dp_sink_browse_enter(uint64_t folder); /* one of the folder's
 esp_err_t softbr_a2dp_sink_browse_leave(void);            /* to the folder above */
 esp_err_t softbr_a2dp_sink_browse_play(bool now_playing, uint64_t uid);
 
+/* ---- The pictures of the source's tracks (AVRCP cover art) ----
+ * For every track that has one the source is asked for its thumbnail, a JPEG of 200 x 200 pixels, which comes in pieces
+ * of up to about 650 bytes: _BEGIN, _DATA until all of it is there, _END. A track without one: _NONE. Not every phone
+ * has pictures for others, and some of those only for a few of their music apps. Needs SOFTBR_COVER_ART, which is off
+ * unless asked for. */
+typedef enum {
+    SOFTBR_A2DP_COVER_BEGIN = 1, /* total: its length, 0 when the source does not say */
+    SOFTBR_A2DP_COVER_DATA,      /* data, len: the next piece */
+    SOFTBR_A2DP_COVER_END,       /* err ESP_OK: that was all of it; any other: what came is of no use */
+    SOFTBR_A2DP_COVER_NONE,      /* the track that plays has no picture, or the source did not give it (err) */
+} softbr_a2dp_cover_event_id_t;
+typedef struct {
+    softbr_a2dp_cover_event_id_t id;
+    esp_err_t      err;    /* ESP_OK; ESP_ERR_INVALID_STATE: another track plays, its picture follows if it has one;
+                            * ESP_ERR_NOT_FINISHED: the link or the channel went; ESP_FAIL: any other */
+    uint8_t        status; /* what is behind it, for logs: an OBEX response of 0xC0 and up, or below 16 our own number */
+    uint32_t       total;
+    const uint8_t *data;   /* valid during the call */
+    size_t         len;
+} softbr_a2dp_cover_event_t;
+/* Called from the host's task, which also runs the link: copy and return. */
+typedef void (*softbr_a2dp_sink_cover_cb_t)(const softbr_a2dp_cover_event_t *event, void *ctx);
+/* Before softbr_a2dp_sink_init, else ESP_ERR_INVALID_STATE: a sink that had no callback then does not ask for pictures.
+ * Later calls may give it another one, or NULL. */
+esp_err_t softbr_a2dp_sink_set_cover_cb(softbr_a2dp_sink_cover_cb_t cb, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

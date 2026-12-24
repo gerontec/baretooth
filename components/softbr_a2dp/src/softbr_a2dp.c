@@ -576,6 +576,20 @@ esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *t)
                     : btc_player_no_track());
 }
 
+#if SOFTBR_WITH_COVER_ART
+esp_err_t softbr_a2dp_set_cover(const void *jpeg, size_t len, uint16_t width, uint16_t height)
+{
+    const uint8_t *p = jpeg;
+    if (len == 0) {
+        return btc_host_cover(NULL, 0, 0, 0);
+    }
+    if (!p || len < 4 || len > UINT32_MAX || p[0] != 0xFF || p[1] != 0xD8 || width == 0 || height == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return btc_host_cover(p, (uint32_t)len, width, height);
+}
+#endif
+
 #if SOFTBR_WITH_BROWSING
 /* lib_count, lib_item and lib_play read it, lib_keep changes it: see btc_host_library */
 static softbr_a2dp_library_t s_library;

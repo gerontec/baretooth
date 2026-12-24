@@ -9,7 +9,7 @@
 
 #include "softbr_features.h"
 
-#if SOFTBR_WITH_BROWSING
+#if SOFTBR_WITH_ERTM
 
 namespace {
 
@@ -404,4 +404,4 @@ void btc_ertm_resume(btc_ertm_t *e)
     }
 }
 
-#endif /* SOFTBR_WITH_BROWSING */
+#endif /* SOFTBR_WITH_ERTM */

@@ -6,10 +6,12 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -159,7 +161,7 @@ inline bool cb_send(void *ctx, const uint8_t *sdu, uint16_t len)
     if (h->lose_percent != 0) {
         const uint16_t cid = (uint16_t)(sdu[2] | (sdu[3] << 8));
         for (const btc_l2cap_chan_t &c : h->up.chans) {
-            if ((c.role == BTC_CHAN_ROLE_AVCTP || c.role == BTC_CHAN_ROLE_BROWSE) && c.remote_cid == cid) {
+            if ((c.role == BTC_CHAN_ROLE_AVCTP || c.role == BTC_CHAN_ROLE_BROWSE || c.role == BTC_CHAN_ROLE_COVER) && c.remote_cid == cid) {
                 h->lose_seed = h->lose_seed * 1103515245u + 12345u;
                 if ((h->lose_seed >> 16) % 100u < h->lose_percent) {
                     return false;
@@ -251,8 +253,10 @@ inline Bytes l2(uint16_t cid, const Bytes &pay)
 
 inline void to_host(Host &h, uint16_t cid, const Bytes &pay)
 {
-    const Bytes f = l2(cid, pay);
-    btc_upper_on_l2cap_pdu(&h.up, f.data(), (uint16_t)f.size());
+    const Bytes b = l2(cid, pay);
+    const std::unique_ptr<uint8_t[]> f(new uint8_t[b.size()]); /* not a byte more: a read past the end is seen */
+    std::copy(b.begin(), b.end(), f.get());
+    btc_upper_on_l2cap_pdu(&h.up, f.get(), (uint16_t)b.size());
 }
 
 /* The payloads the host sent to `cid`, taken out of the inbox. */

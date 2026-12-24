@@ -152,6 +152,11 @@ static struct {
     void *pcm_ctx;
     softbr_a2dp_sink_sbc_cb_t sbc;
     void *sbc_ctx;
+#if SOFTBR_WITH_COVER_ART
+    softbr_a2dp_sink_cover_cb_t cover;
+    void *cover_ctx;
+    bool covers; /* the sink asks for pictures */
+#endif
 #if SOFTBR_WITH_BROWSING
     softbr_a2dp_sink_browse_cb_t browse;
     void *browse_ctx;
@@ -506,6 +511,29 @@ static void on_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
     }
     xSemaphoreGive(s->track_mtx);
 }
+
+#if SOFTBR_WITH_COVER_ART
+static void on_cover(void *ctx, const btc_cover_event_t *ev)
+{
+    (void)ctx;
+    const esp_err_t err = ev->status == BTC_COVER_OK               ? ESP_OK
+                          : ev->status == BTC_COVER_ERR_REPLACED   ? ESP_ERR_INVALID_STATE
+                          : ev->status == BTC_COVER_ERR_NO_CHANNEL ? ESP_ERR_NOT_FINISHED
+                                                                   : ESP_FAIL;
+    const softbr_a2dp_cover_event_t e = { .id = (softbr_a2dp_cover_event_id_t)ev->id, /* the same numbering */
+                                          .err = err, .status = ev->status, .total = ev->total, .data = ev->data,
+                                          .len = ev->len };
+    xSemaphoreTakeRecursive(s_sbc_cb_mtx, portMAX_DELAY);
+    portENTER_CRITICAL(&s_cb_mux);
+    const softbr_a2dp_sink_cover_cb_t cb = s_cb.cover;
+    void *cb_ctx = s_cb.cover_ctx;
+    portEXIT_CRITICAL(&s_cb_mux);
+    if (cb) {
+        cb(&e, cb_ctx);
+    }
+    xSemaphoreGiveRecursive(s_sbc_cb_mtx);
+}
+#endif
 
 #if SOFTBR_WITH_BROWSING
 static esp_err_t browse_err(uint8_t status)
@@ -880,6 +908,9 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
 #if SOFTBR_WITH_BROWSING
             .on_browse      = on_browse,
 #endif
+#if SOFTBR_WITH_COVER_ART
+            .on_cover       = s_cb.cover ? on_cover : NULL,
+#endif
         },
         .max_bitpool = s->cfg.max_bitpool,
         .scms_t      = s->cfg.scms_t,
@@ -891,6 +922,9 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
         if (err != ESP_OK) {
             return err;
         }
+#if SOFTBR_WITH_COVER_ART
+        s_cb.covers = hc.ops.on_cover != NULL;
+#endif
         atomic_store(&s->delay_100us, hc.delay_100us);
         bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
         bc.device_name = s->cfg.device_name ? s->cfg.device_name : "softbr-a2dp sink";
@@ -1088,6 +1122,24 @@ esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out)
     xSemaphoreTake(s->track_mtx, portMAX_DELAY);
     *out = s->track;
     xSemaphoreGive(s->track_mtx);
+    return ESP_OK;
+}
+#endif
+
+#if SOFTBR_WITH_COVER_ART
+esp_err_t softbr_a2dp_sink_set_cover_cb(softbr_a2dp_sink_cover_cb_t cb, void *ctx)
+{
+    if (s_sink && !s_cb.covers) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_cb_mux);
+    s_cb.cover = cb;
+    s_cb.cover_ctx = ctx;
+    portEXIT_CRITICAL(&s_cb_mux);
+    if (s_sbc_cb_mtx) {
+        xSemaphoreTakeRecursive(s_sbc_cb_mtx, portMAX_DELAY); /* a call under way has finished after this */
+        xSemaphoreGiveRecursive(s_sbc_cb_mtx);
+    }
     return ESP_OK;
 }
 #endif

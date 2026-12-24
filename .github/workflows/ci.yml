@@ -81,7 +81,7 @@ jobs:
         target: [esp32c3, esp32c6]
         set:
           - name: everything
-            features: SOFTBR_AAC=y;SOFTBR_BROWSING=y;SOFTBR_ROLE_SWITCH=y
+            features: SOFTBR_AAC=y;SOFTBR_BROWSING=y;SOFTBR_COVER_ART=y;SOFTBR_ROLE_SWITCH=y
           - name: source only, low memory
             features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_AAC=y;SOFTBR_TRACK_INFO=n;SOFTBR_MEMORY_LOW=y
           - name: sink only

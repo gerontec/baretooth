@@ -44,7 +44,8 @@ turns lost ones into silence (format: `components/softbr_a2dp/src/sink_usbpcm.h`
 
 ## What it prints
 
-The state (waiting, connecting, streaming), the stream's format, the volume the source sets, the track, and every 5 s
-while playing the jitter buffer's average fill, the drift correction in ppm, and underruns and lost packets. The fill
+The state (waiting, connecting, streaming), the stream's format, the volume the source sets, the track, what the
+source's player does (playing or not, repeat and shuffle) and its battery, and every 5 s while playing the jitter
+buffer's average fill, the drift correction in ppm, and underruns and lost packets. The fill
 should stay near the buffer's target of 150 ms; the correction is the difference between the source's clock and the
 board's, usually some tens of ppm.

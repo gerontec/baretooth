@@ -119,6 +119,14 @@ extern "C" esp_err_t btc_player_no_track(void)
     });
 }
 
+extern "C" void btc_player_track_again(void)
+{
+    std::lock_guard<std::mutex> l(s_mtx);
+    if (s_player && s_player->p.has_track) {
+        s_player->p.track_serial++;
+    }
+}
+
 extern "C" esp_err_t btc_player_status(unsigned status, uint32_t position_ms)
 {
     if (status > 4u && status != BTC_PLAYER_AUTO) {

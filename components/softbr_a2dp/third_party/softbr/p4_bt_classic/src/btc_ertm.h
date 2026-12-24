@@ -3,7 +3,7 @@
 /*
  * L2CAP's enhanced retransmission mode (Core Spec Vol 3 Part A 8.6.5) for one channel: numbered frames with a
  * checksum, acknowledged by the other side, sent again when one is missing, and SDUs in several frames. AVRCP's
- * browsing channel has to use it.
+ * channels for browsing and cover art have to use it.
  *
  * One SDU of ours is on its way at a time, in as many frames as the peer's MPS and window ask for; btc_ertm_send says
  * no until all of them are acknowledged. Frames of the peer are taken in order only: after a gap REJ asks for them
@@ -48,6 +48,17 @@ typedef struct {
     uint8_t  tries;                 /* how often it wants a frame at most; 0: no limit */
 } btc_ertm_cfg_t;
 
+/* A channel's configuration while it is agreed on (btc_l2cap_avdtp.cpp). */
+typedef struct {
+    /* The peer's request was fine, refused once, and what is in it */
+    bool     cfg_ok, cfg_refused;
+    uint8_t  peer_window, peer_tries;
+    uint16_t peer_mps;
+    /* Ours, when the peer took less than we asked for (once); mps 0: not so */
+    uint8_t  our_window;
+    uint16_t our_mps, our_mtu;
+} btc_ertm_neg_t;
+
 typedef struct {
     btc_ertm_ops_t ops;
     btc_ertm_cfg_t cfg;
@@ -85,6 +96,25 @@ bool btc_ertm_tick(btc_ertm_t *e);
 /* Whether a frame waits that was held back or found no room; sending it without waiting for the next tick. */
 bool btc_ertm_due(const btc_ertm_t *e);
 void btc_ertm_resume(btc_ertm_t *e);
+
+/* Music and such a channel on one link. The music's bitrate takes about all that the link carries (btc_rate.h), so a
+ * frame goes only when the radio has nothing to send and no sound waits, or after BTC_GAP_WAIT_US at the latest. Answers
+ * as fast as they are asked for took half of the link and brought the music down to the lowest bitrate (2026-12-24). */
+#define BTC_GAP_WAIT_US 250000
+typedef struct {
+    int64_t since_us; /* a frame has waited since; 0: none does */
+} btc_gap_t;
+
+/* A frame may go now, while the stream plays. `idle`: nothing of the music is on its way or waits. */
+static inline bool btc_gap_may_send(btc_gap_t *p, int64_t now_us, bool idle)
+{
+    p->since_us = p->since_us == 0 ? now_us : p->since_us;
+    if (!idle && now_us - p->since_us < BTC_GAP_WAIT_US) {
+        return false;
+    }
+    p->since_us = 0;
+    return true;
+}
 
 /* CRC-16 of x^16 + x^15 + x^2 + 1, lowest bit first, from `crc` on (0 at the start). */
 uint16_t btc_ertm_crc(uint16_t crc, const uint8_t *p, uint16_t len);

@@ -341,6 +341,8 @@ kept the slots for voice nobody sent, with one instance in 128 for its polls: th
 3.6 s from a C3, and 3.4 s once on the boards, in which the application sees every packet lost and the next call cannot
 begin. A central that has not heard voice for 32 instances (120 ms) now gives every second one to the ACL, until it hears
 voice again: 0.13 s from a C6, 0.15 s on average and 0.31 s at most from a C3, the same with SCO and with 5 to 10 % loss.
+On the boards (2026-12-24, a C3 gateway and a C6, ten calls and a ring tone each time) the gateway's audio ended at most
+0.18 s after the other side's, 3.4 s before.
 
 ## On the boards
 

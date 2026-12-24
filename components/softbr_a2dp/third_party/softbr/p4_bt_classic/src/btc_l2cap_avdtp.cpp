@@ -145,6 +145,13 @@ static bool browses(const btc_upper_t *u)
     return voice_recs(u) == 0u && (local_is_sink(u) ? u->ops.on_browse != nullptr : btc_browse_served(u));
 }
 #endif
+#if SOFTBR_WITH_COVER_ART
+/* A controller may ask for the picture of the track here, or we may */
+static bool covers(const btc_upper_t *u)
+{
+    return voice_recs(u) == 0u && (local_is_sink(u) ? u->ops.on_cover != nullptr : u->ops.cover != nullptr);
+}
+#endif
 
 static void trace_put(btc_upper_t *u, uint8_t dir, uint16_t cid, uint16_t len, const uint8_t *payload, uint16_t have)
 {
@@ -250,7 +257,23 @@ static btc_l2cap_chan_t *alloc_chan(btc_upper_t *u, uint16_t psm, btc_chan_role_
     return nullptr;
 }
 
+#if SOFTBR_WITH_ERTM
+/* Local change: what is agreed on for a channel in enhanced retransmission mode; nullptr: it is in basic mode. */
+static btc_ertm_neg_t *ertm_neg(btc_upper_t *u, const btc_l2cap_chan_t *c)
+{
 #if SOFTBR_WITH_BROWSING
+    if (c->role == BTC_CHAN_ROLE_BROWSE) {
+        return &u->br.n;
+    }
+#endif
+#if SOFTBR_WITH_COVER_ART
+    if (c->role == BTC_CHAN_ROLE_COVER) {
+        return &u->cv.n;
+    }
+#endif
+    return nullptr;
+}
+
 /* Local change: L2CAP's retransmission and flow control option for enhanced retransmission mode: in a request what this
  * side takes, in a response the timers of the other one's frames, which a request leaves at 0. */
 #define RFC_LEN 11u
@@ -273,13 +296,12 @@ static void send_chan_config_req(btc_upper_t *u, btc_l2cap_chan_t *c)
         return;
     }
     c->local_cfg_sent = true;
-#if SOFTBR_WITH_BROWSING
-    if (c->role == BTC_CHAN_ROLE_BROWSE) {
+#if SOFTBR_WITH_ERTM
+    if (const btc_ertm_neg_t *b = ertm_neg(u, c)) {
         uint8_t r[8u + RFC_LEN];
         wr_le16(&r[0], c->remote_cid);
         wr_le16(&r[2], 0x0000u);
-        const btc_browse_t *b    = &u->br;
-        const bool          less = b->our_mps != 0u;
+        const bool less = b->our_mps != 0u;
         r[4] = 0x01u;
         r[5] = 0x02u;
         wr_le16(&r[6], less ? b->our_mtu : BTC_ERTM_SDU);
@@ -342,16 +364,30 @@ static void close_chan(btc_upper_t *u, btc_l2cap_chan_t *c)
 }
 
 /* Forward declarations */
-#if SOFTBR_WITH_BROWSING
-static void browse_end(btc_upper_t *u, btc_l2cap_chan_t *c)
+#if SOFTBR_WITH_ERTM
+/* A channel in enhanced retransmission mode, or the question before it, is given up; nullptr: there is none. */
+static void ertm_end(btc_upper_t *u, btc_l2cap_chan_t *c)
 {
-    if (c && c->state == BTC_CHAN_WAIT_CONN_RSP) {
+    if (!c || c->state == BTC_CHAN_WAIT_DISCONN_RSP) {
+        return;
+    }
+    const btc_chan_role_t role = c->role;
+    if (c->state == BTC_CHAN_WAIT_CONN_RSP) {
         c->state = BTC_CHAN_CLOSED; /* the peer may never answer; the next request must not wait for it */
-        btc_browse_closed(u);
-    } else if (c && c->state != BTC_CHAN_WAIT_DISCONN_RSP) {
+    } else {
         close_chan(u, c);
+    }
+#if SOFTBR_WITH_BROWSING
+    if (role == BTC_CHAN_ROLE_BROWSE) {
         btc_browse_closed(u);
     }
+#endif
+#if SOFTBR_WITH_COVER_ART
+    if (role != BTC_CHAN_ROLE_BROWSE) {
+        btc_cover_closed(u);
+    }
+#endif
+    (void)role;
 }
 #endif
 
@@ -361,6 +397,10 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
 static void handle_avdtp_sig_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len);
 static void sdp_voice_query(btc_upper_t *u, const btc_l2cap_chan_t *c, const uint8_t *state, uint8_t state_len);
 static void sdp_voice_result(btc_upper_t *u, bool ok);
+#if SOFTBR_WITH_COVER_ART
+static void sdp_cover_query(btc_upper_t *u, const btc_l2cap_chan_t *c, const uint8_t *state, uint8_t state_len);
+static void sdp_cover_answer(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len);
+#endif
 
 /* Local change: AAC pass-through, a change of codec under way (defined after the acceptor's code). */
 #if SOFTBR_WITH_AAC
@@ -811,6 +851,14 @@ static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c)
         btc_browse_opened(u, c->local_cid, c->remote_cid, c->remote_mtu);
         break;
 #endif
+#if SOFTBR_WITH_COVER_ART
+    case BTC_CHAN_ROLE_SDP_COVER:
+        sdp_cover_query(u, c, nullptr, 0u);
+        break;
+    case BTC_CHAN_ROLE_COVER:
+        btc_cover_opened(u, c->local_cid, c->remote_cid, c->remote_mtu);
+        break;
+#endif
 
     default:
         break;
@@ -859,8 +907,14 @@ static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
             if (u->ops.on_avrcp_state) {
                 u->ops.on_avrcp_state(u->ops.ctx, false);
             }
+            /* these go with the control channel */
 #if SOFTBR_WITH_BROWSING
-            browse_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE)); /* it goes with the control channel */
+            ertm_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE));
+#endif
+#if SOFTBR_WITH_COVER_ART
+            btc_cover_stop(u);
+            ertm_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_SDP_COVER));
+            ertm_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_COVER));
 #endif
         }
     }
@@ -870,16 +924,20 @@ static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
         btc_browse_closed(u);
     }
 #endif
+#if SOFTBR_WITH_COVER_ART
+    if (old_role == BTC_CHAN_ROLE_COVER || old_role == BTC_CHAN_ROLE_SDP_COVER) {
+        btc_cover_gone(u, old_role == BTC_CHAN_ROLE_COVER);
+    }
+#endif
 }
 
-#if SOFTBR_WITH_BROWSING
+#if SOFTBR_WITH_ERTM
 /* What a peer answers that finds our configuration too much; true: asked for next. */
-static bool browse_less(btc_upper_t *u, const uint8_t *o, uint16_t n)
+static bool ertm_less(btc_ertm_neg_t *b, const uint8_t *o, uint16_t n)
 {
-    btc_browse_t *b   = &u->br;
-    uint8_t       win = BTC_ERTM_WINDOW;
-    uint16_t      mps = BTC_ERTM_MPS, mtu = BTC_ERTM_SDU;
-    bool          any = false;
+    uint8_t  win = BTC_ERTM_WINDOW;
+    uint16_t mps = BTC_ERTM_MPS, mtu = BTC_ERTM_SDU;
+    bool     any = false;
     for (uint16_t at = 0u; at + 2u <= n && at + 2u + o[at + 1u] <= n; at = (uint16_t)(at + 2u + o[at + 1u])) {
         const uint8_t *v = &o[at + 2u];
         if (o[at] == 0x01u && o[at + 1u] >= 2u) {
@@ -964,6 +1022,12 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             } else if (psm == BTC_L2CAP_PSM_BROWSE && browses(u) && find_open_chan(u, BTC_CHAN_ROLE_AVCTP)) {
                 busy = find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE) != nullptr;
                 role = busy ? BTC_CHAN_ROLE_NONE : BTC_CHAN_ROLE_BROWSE;
+#endif
+#if SOFTBR_WITH_COVER_ART
+            } else if (psm == BTC_L2CAP_PSM_COVER && !local_is_sink(u) && covers(u) &&
+                       find_open_chan(u, BTC_CHAN_ROLE_AVCTP)) {
+                busy = find_chan_by_role(u, BTC_CHAN_ROLE_COVER) != nullptr;
+                role = busy ? BTC_CHAN_ROLE_NONE : BTC_CHAN_ROLE_COVER;
 #endif
             } else if (kA2dp && psm == BTC_L2CAP_PSM_AVDTP) {
                 if (!find_chan_by_role(u, BTC_CHAN_ROLE_AVDTP_SIG)) {
@@ -1075,7 +1139,8 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
              * "unknown options", and listed in the response. */
             uint8_t  unknown[16];
             uint16_t unknown_len = 0u;
-#if SOFTBR_WITH_BROWSING
+#if SOFTBR_WITH_ERTM
+            btc_ertm_neg_t *const b = ertm_neg(u, c);
             bool     fixed = false; /* another mode, or other values, for a channel that is open */
 #endif
 
@@ -1087,9 +1152,8 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 if ((otype & 0x7Fu) == 0x01u && olen >= 2u) {
                     uint16_t mtu = rd_le16(oval);
                     c->remote_mtu = (mtu < 48u) ? 48u : mtu;
-#if SOFTBR_WITH_BROWSING
-                } else if ((otype & 0x7Fu) == 0x04u && c->role == BTC_CHAN_ROLE_BROWSE) {
-                    btc_browse_t  *b   = &u->br;
+#if SOFTBR_WITH_ERTM
+                } else if ((otype & 0x7Fu) == 0x04u && b) {
                     const uint16_t mps = olen >= 9u ? rd_le16(&oval[7]) : 0u;
                     b->cfg_ok = olen >= 9u && oval[0] == 0x03u && oval[1] >= 1u && oval[1] <= 63u && mps >= BTC_ERTM_MPS_MIN;
                     if (c->state == BTC_CHAN_OPEN) {
@@ -1121,21 +1185,20 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 break;
             }
 
-#if SOFTBR_WITH_BROWSING
+#if SOFTBR_WITH_ERTM
             if (fixed) {
                 uint8_t rsp[6];
                 wr_le16(&rsp[0], c->remote_cid);
                 wr_le16(&rsp[2], 0x0000u);
                 wr_le16(&rsp[4], 0x0002u); /* Rejected */
-                u->br.cfg_ok = true;
+                b->cfg_ok = true;
                 send_l2cap_sig(u, L2CAP_CONF_RSP, ident, rsp, sizeof(rsp));
                 break;
             }
-            if (c->role == BTC_CHAN_ROLE_BROWSE && (flags & 0x0001u) == 0u) {
+            if (b && (flags & 0x0001u) == 0u) {
                 /* This channel has to have enhanced retransmission mode: a peer that asks for another one is told once. */
-                btc_browse_t *b = &u->br;
                 if (!b->cfg_ok && b->cfg_refused) {
-                    browse_end(u, c);
+                    ertm_end(u, c);
                     break;
                 }
                 uint8_t rsp[6u + RFC_LEN];
@@ -1193,14 +1256,14 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             if (result == 0x0000u && (flags & 0x0001u) == 0u) {
                 c->local_cfg_acked = true;
                 check_chan_open_transition(u, c);
-#if SOFTBR_WITH_BROWSING
-            } else if (result != 0x0000u && c->role == BTC_CHAN_ROLE_BROWSE) {
+#if SOFTBR_WITH_ERTM
+            } else if (result != 0x0000u && ertm_neg(u, c)) {
                 /* Pending: another answer follows. A peer that takes less gets that, once; there is no other mode. */
-                if (result == 0x0001u && browse_less(u, &d[6], (uint16_t)(clen - 6u))) {
+                if (result == 0x0001u && ertm_less(ertm_neg(u, c), &d[6], (uint16_t)(clen - 6u))) {
                     c->local_cfg_sent = false;
                     send_chan_config_req(u, c);
                 } else if (result != 0x0004u) {
-                    browse_end(u, c);
+                    ertm_end(u, c);
                 }
 #endif
             } else if (result == 0x0001u) {
@@ -1261,8 +1324,12 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             if (itype == 0x0002u) {
                 /* Extended Features Mask = 0x00000000 (Basic Mode) */
                 uint8_t rsp[8] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+                /* enhanced retransmission mode, for the channels of browsing and cover art */
 #if SOFTBR_WITH_BROWSING
-                rsp[4] = browses(u) ? 0x08u : 0x00u; /* enhanced retransmission mode, for the browsing channel */
+                rsp[4] |= browses(u) ? 0x08u : 0x00u;
+#endif
+#if SOFTBR_WITH_COVER_ART
+                rsp[4] |= covers(u) ? 0x08u : 0x00u;
 #endif
                 send_l2cap_sig(u, L2CAP_INFO_RSP, ident, rsp, sizeof(rsp));
             } else if (itype == 0x0003u) {
@@ -1347,36 +1414,59 @@ static constexpr SdpAttr kA2dpAttrs[] = {
 };
 static const uint16_t kA2dpUuids[] = { 0x110Au, 0x0100u, 0x0019u, 0x110Du };
 
-/* AVRCP 1.5: A/V Remote Control and its Target */
+/* AVRCP 1.5, with cover art 1.6: A/V Remote Control and its Target */
 static const uint8_t kAvrcpHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x02 };
 static const uint8_t kAvrcpClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x0E, 0x19, 0x11, 0x0C };
 static const uint8_t kAvrcpProtocol[] = { 0x35, 0x10,
                                           0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x17,   /* L2CAP, PSM 0x0017 */
                                           0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 }; /* AVCTP 1.4 */
-static const uint8_t kAvrcpProfile[]  = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x05 };
-/* Local change: SupportedFeatures. Categories 1 (the player) and 2 (volume, both ways), and the player's settings. */
-static const uint8_t kAvrcpFeatures[] = { 0x09, 0x00, SOFTBR_WITH_TRACK_INFO ? 0x13 : 0x03 };
+static const uint8_t kAvrcpProfile[]  = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01,
+                                          SOFTBR_WITH_COVER_ART ? 0x06 : 0x05 };
+/* Local change: SupportedFeatures. Categories 1 (the player) and 2 (volume, both ways), the player's settings, and cover
+ * art, with the channel for it. */
+static const uint8_t kAvrcpFeatures[] = { 0x09, SOFTBR_WITH_COVER_ART ? 0x01 : 0x00, SOFTBR_WITH_TRACK_INFO ? 0x13 : 0x03 };
+#if SOFTBR_WITH_COVER_ART
+#define COVER_STACK 0x35, 0x0D, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, (uint8_t)(BTC_L2CAP_PSM_COVER >> 8), \
+                    (uint8_t)BTC_L2CAP_PSM_COVER, 0x35, 0x03, 0x19, 0x00, 0x08 /* L2CAP and its PSM, OBEX */
+static const uint8_t kAvrcpCover[] = { 0x35, 0x0F, COVER_STACK };
+#endif
 static constexpr SdpAttr kAvrcpAttrs[] = {
     { 0x0000u, kAvrcpHandle, sizeof(kAvrcpHandle) },
     { 0x0001u, kAvrcpClasses, sizeof(kAvrcpClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
     { 0x0009u, kAvrcpProfile, sizeof(kAvrcpProfile) },
+#if SOFTBR_WITH_COVER_ART
+    { 0x000Du, kAvrcpCover, sizeof(kAvrcpCover) },
+#endif
     { 0x0311u, kAvrcpFeatures, sizeof(kAvrcpFeatures) },
 };
-static const uint16_t kAvrcpUuids[] = { 0x110Eu, 0x110Cu, 0x0100u, 0x0017u };
+static const uint16_t kAvrcpUuids[] = { 0x110Eu, 0x110Cu, 0x0100u, 0x0017u,
+#if SOFTBR_WITH_COVER_ART
+                                        0x0008u,
+#endif
+};
 
 #if SOFTBR_WITH_BROWSING
 /* Local change: the same with a library: the browsing channel, and the feature "supports browsing" */
 static const uint8_t kAvrcpBrowsing[] = { 0x35, 0x12, 0x35, 0x10,
                                           0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B,   /* L2CAP, PSM 0x001B */
                                           0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 }; /* AVCTP 1.4 */
-static const uint8_t kAvrcpBrowsingFeatures[] = { 0x09, 0x00, 0x53 };
+static const uint8_t kAvrcpBrowsingFeatures[] = { 0x09, SOFTBR_WITH_COVER_ART ? 0x01 : 0x00, 0x53 };
+#if SOFTBR_WITH_COVER_ART
+static const uint8_t kAvrcpBoth[] = { 0x35, 0x21, 0x35, 0x10,
+                                      0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B,
+                                      0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04, COVER_STACK };
+#endif
 static constexpr SdpAttr kAvrcpBrowsingAttrs[] = {
     { 0x0000u, kAvrcpHandle, sizeof(kAvrcpHandle) },
     { 0x0001u, kAvrcpClasses, sizeof(kAvrcpClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
     { 0x0009u, kAvrcpProfile, sizeof(kAvrcpProfile) },
+#if SOFTBR_WITH_COVER_ART
+    { 0x000Du, kAvrcpBoth, sizeof(kAvrcpBoth) },
+#else
     { 0x000Du, kAvrcpBrowsing, sizeof(kAvrcpBrowsing) },
+#endif
     { 0x0311u, kAvrcpBrowsingFeatures, sizeof(kAvrcpBrowsingFeatures) },
 };
 [[maybe_unused]] static constexpr SdpRecord kSdpBrowsingRecords[] = { /* a source's */
@@ -1414,7 +1504,8 @@ static const uint16_t kSnkUuids[] = { 0x110Bu, 0x0100u, 0x0019u, 0x1002u, 0x110D
 
 static const uint8_t kCtHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x04 };
 static const uint8_t kCtClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x0E, 0x19, 0x11, 0x0F };
-static const uint8_t kCtFeatures[] = { 0x09, 0x00, SOFTBR_WITH_BROWSING ? 0x41 : 0x01 }; /* Category 1; browsing */
+/* Category 1; browsing; cover art with GetLinkedThumbnail */
+static const uint8_t kCtFeatures[] = { 0x09, SOFTBR_WITH_COVER_ART ? 0x02 : 0x00, SOFTBR_WITH_BROWSING ? 0x41 : 0x01 };
 static constexpr SdpAttr kCtAttrs[] = {
     { 0x0000u, kCtHandle, sizeof(kCtHandle) },
     { 0x0001u, kCtClasses, sizeof(kCtClasses) },
@@ -1978,6 +2069,107 @@ static void sdp_voice_result(btc_upper_t *u, bool ok)
         u->ops.on_sdp_result(u->ops.ctx, uuid, ok ? u->sdp_ans : nullptr, ok ? u->sdp_ans_len : 0u);
     }
 }
+
+#if SOFTBR_WITH_COVER_ART
+/* Local change, a sink: where the source has its pictures: SDP_ServiceSearchAttributeRequest for the additional
+ * protocols (0x000D) of its remote control target. The answer is put together in btc_cover.cpp's memory, as is. */
+static void sdp_cover_query(btc_upper_t *u, const btc_l2cap_chan_t *c, const uint8_t *state, uint8_t state_len)
+{
+    static const uint8_t kQuery[] = { 0x35, 0x03, 0x19, 0x11, 0x0C, 0x02, 0x00, 0x35, 0x03, 0x09, 0x00, 0x0D };
+    uint8_t q[5u + sizeof(kQuery) + 17u];
+    if (!state) {
+        u->cv.sdp_have = 0u;
+    }
+    memcpy(&q[5], kQuery, sizeof(kQuery));
+    uint16_t at = 5u + sizeof(kQuery);
+    if (state && state_len <= 17u) {
+        memcpy(&q[at], state, state_len);
+        at = (uint16_t)(at + state_len);
+    } else {
+        q[at++] = 0x00u;
+    }
+    u->sdp_tx_id = (uint16_t)(u->sdp_tx_id + 1u);
+    q[0] = SDP_SERVICE_SEARCH_ATTR_REQ;
+    wr_be16(&q[1], u->sdp_tx_id);
+    wr_be16(&q[3], (uint16_t)(at - 5u));
+    send_l2cap_frame(u, c->remote_cid, q, at);
+}
+
+/* The next sequence of a list of them; false: there is no more. */
+static bool sdp_next(const uint8_t **p, uint16_t *n, const uint8_t **body, uint16_t *body_n)
+{
+    uint16_t used = 0u;
+    if (!sdp_sequence(*p, *n, body, body_n, &used)) {
+        return false;
+    }
+    *p += used;
+    *n = (uint16_t)(*n - used);
+    return true;
+}
+
+/* The PSM of the first protocol stack in an answer about attribute 0x000D that has OBEX over L2CAP; 0: none has. */
+static uint16_t sdp_obex_psm(const uint8_t *p, uint16_t n)
+{
+    const uint8_t *recs, *rec, *stacks, *stack, *proto;
+    uint16_t       recs_n, rec_n, stacks_n, stack_n, proto_n;
+    if (!sdp_next(&p, &n, &recs, &recs_n)) {
+        return 0u;
+    }
+    while (sdp_next(&recs, &recs_n, &rec, &rec_n)) {
+        if (rec_n < 3u || rec[0] != 0x09u || rd_be16(&rec[1]) != 0x000Du) {
+            continue; /* a record without it */
+        }
+        rec += 3;
+        rec_n = (uint16_t)(rec_n - 3u);
+        if (!sdp_next(&rec, &rec_n, &stacks, &stacks_n)) {
+            continue;
+        }
+        while (sdp_next(&stacks, &stacks_n, &stack, &stack_n)) {
+            uint16_t psm  = 0u;
+            bool     obex = false;
+            while (sdp_next(&stack, &stack_n, &proto, &proto_n)) {
+                uint32_t       id   = 0u;
+                const uint16_t used = sdp_uuid(proto, proto_n, &id);
+                if (used != 0u && id == 0x0100u && proto_n >= used + 3u && proto[used] == 0x09u) {
+                    psm = rd_be16(&proto[used + 1u]);
+                }
+                obex = obex || (used != 0u && id == 0x0008u);
+            }
+            if (obex && (psm & 0x0101u) == 0x0001u) { /* as every PSM is */
+                return psm;
+            }
+        }
+    }
+    return 0u;
+}
+
+static void sdp_cover_answer(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len)
+{
+    if (len < 5u || rd_be16(&p[1]) != u->sdp_tx_id) {
+        return;
+    }
+    const uint8_t *body = &p[5];
+    const uint16_t plen = (uint16_t)(len - 5u);
+    uint16_t       room = 0u;
+    uint8_t       *ans  = btc_cover_scratch(u, &room);
+    const uint16_t have = u->cv.sdp_have;
+    uint16_t       psm  = 0u;
+    if (p[0] == SDP_SERVICE_SEARCH_ATTR_RSP && plen >= 3u) {
+        const uint16_t n = rd_be16(&body[0]);
+        if (n <= plen - 3u && n <= room - have && body[2u + n] <= 16u && body[2u + n] <= plen - 3u - n) {
+            memcpy(&ans[have], &body[2], n);
+            u->cv.sdp_have = (uint16_t)(have + n);
+            if (body[2u + n] != 0u && n != 0u) {
+                sdp_cover_query(u, c, &body[2u + n], (uint8_t)(1u + body[2u + n]));
+                return;
+            }
+            psm = sdp_obex_psm(ans, u->cv.sdp_have);
+        }
+    }
+    btc_cover_found(u, psm);
+    close_chan(u, c); /* its end begins the next step */
+}
+#endif
 
 /* ==== AVDTP 1.3 Signaling Handler (`PSM 0x0019`) ==== */
 /* Local change: rewritten. Upstream accepted every command and took only the answers of a source's own setup. Here
@@ -3181,6 +3373,10 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
 #if SOFTBR_WITH_BROWSING
     btc_browse_closed(u); /* a request without an answer yet gets one */
 #endif
+#if SOFTBR_WITH_COVER_ART
+    btc_cover_stop(u); /* and a picture that has begun its end */
+    btc_cover_closed(u);
+#endif
     /* Everything but the trace, which is read after the link has ended and is the struct's tail. prefer_32k is the
      * caller's to set again (btc_upper_set_prefer_32k). */
     memset(u, 0, offsetof(btc_upper_t, trace));
@@ -3257,10 +3453,48 @@ extern "C" void btc_upper_on_tick(btc_upper_t *u)
     }
 #if SOFTBR_WITH_BROWSING
     if (!btc_browse_tick(u)) {
-        browse_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE));
+        ertm_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_BROWSE));
+    }
+#endif
+#if SOFTBR_WITH_COVER_ART
+    if (!btc_cover_tick(u)) {
+        ertm_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_SDP_COVER));
+        ertm_end(u, find_chan_by_role(u, BTC_CHAN_ROLE_COVER));
+        btc_cover_closed(u); /* also without either: they could not be opened */
     }
 #endif
 }
+
+#if SOFTBR_WITH_ERTM
+bool btc_upper_ertm_send(void *ctx, const uint8_t *pdu, uint16_t len)
+{
+    btc_upper_t *u = static_cast<btc_upper_t *>(ctx);
+    /* Not while encryption is off for a moment (link_paused): the ticks try again */
+    return psm_allowed(u, BTC_L2CAP_PSM_AVCTP) && u->ops.send_l2cap_pdu && u->ops.send_l2cap_pdu(u->ops.ctx, pdu, len);
+}
+
+bool btc_upper_ertm_may_send(void *ctx)
+{
+    const btc_upper_t *u = static_cast<const btc_upper_t *>(ctx);
+    return !u->ops.gap_may_send || u->ops.gap_may_send(u->ops.ctx);
+}
+#endif
+
+#if SOFTBR_WITH_COVER_ART
+bool btc_upper_cover_lookup(btc_upper_t *u)
+{
+    const btc_l2cap_chan_t *c = find_chan_by_role(u, BTC_CHAN_ROLE_SDP_COVER);
+    /* One question at a time: the other client's comes first */
+    return avctp_ready(u) && !c && !find_chan_by_role(u, BTC_CHAN_ROLE_SDP_CLIENT) &&
+           open_outgoing_chan(u, BTC_L2CAP_PSM_SDP, BTC_CHAN_ROLE_SDP_COVER) != nullptr;
+}
+
+bool btc_upper_cover_open(btc_upper_t *u, uint16_t psm)
+{
+    return avctp_ready(u) && !find_chan_by_role(u, BTC_CHAN_ROLE_COVER) &&
+           open_outgoing_chan(u, psm, BTC_CHAN_ROLE_COVER) != nullptr;
+}
+#endif
 
 #if SOFTBR_WITH_BROWSING
 bool btc_upper_browse_ready(btc_upper_t *u)
@@ -3361,7 +3595,17 @@ extern "C" void btc_upper_on_l2cap_pdu(btc_upper_t *u, const uint8_t *sdu, uint1
 #if SOFTBR_WITH_BROWSING
     case BTC_CHAN_ROLE_BROWSE:
         if (!btc_browse_on_pdu(u, payload, plen)) {
-            browse_end(u, c);
+            ertm_end(u, c);
+        }
+        break;
+#endif
+#if SOFTBR_WITH_COVER_ART
+    case BTC_CHAN_ROLE_SDP_COVER:
+        sdp_cover_answer(u, c, payload, plen);
+        break;
+    case BTC_CHAN_ROLE_COVER:
+        if (!btc_cover_on_pdu(u, payload, plen)) {
+            ertm_end(u, c);
         }
         break;
 #endif
