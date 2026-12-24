@@ -15,7 +15,7 @@ What it is:
 - Or an A2DP 1.3 sink (`softbr_a2dp_sink.h`; runs between two of these boards, not yet tested with a phone): a phone, a computer or another board streams to the board, which plays it on an I2S DAC, hands the PCM to a callback or sends it over USB; with AVRCP keys, track information, repeat and shuffle, battery and absolute volume, delay reporting, and SCMS-T when asked for. See [Sink](#sink).
 
 What it is not:
-- Source, sink and voice at once: the library is one of the three for a boot.
+- Source and sink at once: the library is one of the two for a boot. Calls go with either ([Music and calls](#music-and-calls)).
 - One link at a time.
 - A2DP encodes SBC only. AAC files can be sent as they are to headphones that take AAC ([AAC](#aac)); no aptX or LDAC. Voice uses CVSD and mSBC.
 - No LE Audio (no CIS or BIS).
@@ -187,6 +187,23 @@ An application that is only a source can leave the sink out with `CONFIG_SOFTBR_
 flash: the sink's side of the protocol layer. The linker drops the runtime, the decoder and the I2S driver (together
 about 36 KB) by itself when nothing calls them.
 
+## Music and calls
+
+`softbr_voice_init` (`softbr_voice.h`) after `softbr_a2dp_sink_init` makes the board a headset or a car kit, and after
+`softbr_a2dp_init` it has a phone's part: music and calls on the one link. Start the music's side first, and both before
+`set_scan` and before connecting.
+
+- A call interrupts the music. A source's stream is suspended when the call's audio is asked for and starts again by itself
+  a second after it ended; meanwhile `softbr_a2dp_write` with a timeout waits it out and takes nothing, so a file goes on
+  where it stopped.
+- A sink with an I2S output lends it to the call: `outputs = SOFTBR_VOICE_OUT_I2S` in the voice configuration, without pins
+  of its own. The speaker callback gets the call's sound as always.
+- Connecting returns when the music is there; the calls follow within a few seconds (`SOFTBR_VOICE_EVT_CONNECTED`).
+- An ESP32-C3 or S3 sends no voice on a link that the other side opened: there the board has to connect
+  ([Limitations](#limitations-and-coexistence)).
+
+[`docs/voice.md`](../../docs/voice.md#music-on-the-same-connection) has the details.
+
 ## Usage notes
 
 - **Blocking calls**: `softbr_a2dp_scan`, `softbr_a2dp_connect*`, `softbr_a2dp_start`, `softbr_a2dp_disconnect`, and `softbr_a2dp_forget*` block. Connection attempts can take up to about 30 s. Public calls are thread-safe (serialized by the host).
@@ -276,7 +293,8 @@ Static RAM with every feature on: 15.6 KB standard and 9.7 KB low on a C3, 17.3 
 
 - **Wi-Fi coexistence**: Wi-Fi shares the 2.4 GHz radio. Both chip ports schedule Soft-BR items through the controller's scheduler or arbiter so Wi-Fi keeps air turns, and the host adapts SBC bitpool to link load. While a stream runs, the host also leaves channels that a nearby Wi-Fi network blocks out of the hop map (adaptive frequency hopping, `p4_bt_classic/src/btc_afh.h`): every ten seconds it reads per-channel answer counts from the controller, drops a channel that, like a neighbouring channel, answered less than half as often as the good ones, in two readings in a row (Wi-Fi blocks a band of neighbouring channels; chance misses are scattered), keeps at least 20, and tries a dropped channel again after a minute, twice as long each time it fails again (up to 8 minutes). Heavy Wi-Fi traffic still reduces available A2DP bandwidth and can lower bitpool or cause packet drops.
 - **BLE coexistence**: Concurrent BLE use by the application is not supported. `softbr_a2dp` initializes and owns the BLE controller in `ESP_BT_MODE_BLE` for Soft-BR operation.
-- **Radio and protocol scope**: one link at a time, as an A2DP source (SBC, or AAC files as they are) or sink (SBC) or for voice (HFP or HSP, CVSD and mSBC); no LE Audio.
+- **Radio and protocol scope**: one link at a time, as an A2DP source (SBC, or AAC files as they are) or sink (SBC), with or without voice (HFP or HSP, CVSD and mSBC); no LE Audio.
+- **Voice on the ESP32-C3 and S3** goes only over links that the board opened itself: as the peripheral their radio is not in time for it.
 - **ESP-IDF coupling**: Tied to ESP-IDF v5.5.5 because of the C6 binary hook and the C3/S3 ROM/register offsets.
 
 ## Credits and licences

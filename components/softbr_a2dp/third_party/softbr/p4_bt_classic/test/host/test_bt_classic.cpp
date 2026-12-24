@@ -1537,6 +1537,81 @@ static int test_sdp_server_answers_within_the_limits_of_the_request(void)
     return 0;
 }
 
+/* Local change: music and calls together: the records of both, whose list is longer than a one-byte length says. */
+static int test_sdp_records_of_music_and_calls(void)
+{
+#if SOFTBR_WITH_VOICE
+    const std::vector<uint8_t> for_l2cap  = { 0x35, 0x03, 0x19, 0x01, 0x00 };
+    const std::vector<uint8_t> every_attr = { 0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF };
+    const std::vector<uint8_t> no_more    = { 0x00 };
+    for (const bool sink : { false, true }) {
+        const uint16_t recs = sink ? BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS | BTC_VOICE_WIDE_BAND
+                                   : BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG | BTC_VOICE_WIDE_BAND;
+        std::vector<uint8_t> alone[2], both;
+        size_t n_recs = 0u;
+        for (int k = 0; k < 4; k++) { /* the music's, the calls', both whole, both in parts of 48 bytes */
+            MockSink m;
+            btc_upper_ops_t ops = plain_upper_ops(&m);
+            btc_upper_init(&m.src, &ops, 35u, true);
+            btc_upper_set_role(&m.src, sink ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
+            btc_upper_set_voice(&m.src, k != 0 ? recs : 0u, k < 2); /* no records: "calls only" says nothing */
+            btc_upper_reset(&m.src); /* kept */
+            const uint16_t cid = peer_opens_channel(m, 0x0001u, 0x0070u, k == 3 ? 48u : 672u);
+            CHECK(cid != 0u, "SDP channel");
+            std::vector<uint8_t> state = no_more, got;
+            int parts = 0;
+            do {
+                const std::vector<uint8_t> rsp =
+                    sdp_ask(m, cid, 0x0070u, 0x06u, cat({ for_l2cap, { 0xFF, 0xFF }, every_attr, state }));
+                CHECK(rsp.size() > 8u && rsp[0] == 0x07u && rsp.size() <= (k == 3 ? 48u : 672u), "an answer");
+                const size_t n = (size_t)((rsp[5] << 8) | rsp[6]);
+                CHECK(rsp.size() > 7u + n, "its length");
+                got.insert(got.end(), rsp.begin() + 7, rsp.begin() + 7 + (long)n);
+                state.assign(rsp.begin() + 7 + (long)n, rsp.end());
+                parts++;
+            } while (state[0] != 0u && parts < 40);
+            /* each record a sequence, all of them as long as the list says */
+            const bool   wide = got[0] == 0x36u;
+            const size_t head = wide ? 3u : 2u, len = wide ? (size_t)((got[1] << 8) | got[2]) : got[1];
+            CHECK((wide || got[0] == 0x35u) && len == got.size() - head && wide == (len > 255u), "the list's length");
+            n_recs = 0u;
+            for (size_t at = head; at < got.size(); at += 2u + got[at + 1u]) {
+                CHECK(got[at] == 0x35u && at + 2u + got[at + 1u] <= got.size(), "a record");
+                n_recs++;
+            }
+            const std::vector<uint8_t> body(got.begin() + (long)head, got.end());
+            if (k < 2) {
+                alone[k] = body;
+                CHECK(n_recs >= 2u, "records");
+            } else if (k == 2) {
+                both = body;
+                CHECK(parts == 1 && body == cat({ alone[0], alone[1] }), "the music's records, then the calls'");
+                CHECK(wide || !sink || SOFTBR_WITH_AVRCP == 0, "a sink's five need the longer form of the length");
+            } else {
+                CHECK(parts > 5 && body == both, "the same in parts");
+            }
+            if (k == 2) {
+                /* each by its handle, all different */
+                std::vector<uint8_t> rsp = sdp_ask(m, cid, 0x0070u, 0x02u, cat({ for_l2cap, { 0x00, 0x10 }, no_more }));
+                CHECK(rsp.size() == 9u + 4u * n_recs + 1u && rsp[8] == n_recs, "a handle for each");
+                std::vector<uint8_t> by_handle;
+                for (size_t i = 0; i < n_recs; i++) {
+                    const std::vector<uint8_t> h(rsp.begin() + 9 + 4 * (long)i, rsp.begin() + 13 + 4 * (long)i);
+                    const std::vector<uint8_t> one =
+                        sdp_ask(m, cid, 0x0070u, 0x04u, cat({ h, { 0xFF, 0xFF }, every_attr, no_more }));
+                    CHECK(one.size() > 8u && one[0] == 0x05u, "the record of a handle");
+                    by_handle.insert(by_handle.end(), one.begin() + 7, one.end() - 1);
+                }
+                CHECK(by_handle == both, "the handles name the records in their order");
+            }
+        }
+        std::printf("PASS: SDP, %s: %u records of music and calls, %u bytes, whole and in 48-byte parts\n",
+                    sink ? "a headset" : "a phone", (unsigned)n_recs, (unsigned)both.size());
+    }
+#endif
+    return 0;
+}
+
 /* Local change: the extended inquiry response (btc_eir.h) */
 static int test_eir(void)
 {
@@ -3215,7 +3290,7 @@ static int test_strangers_get_nothing(void)
     CHECK(conn_result(&u, 0x0019u) == 0u && conn_result(&u, 0x0017u) == 0u, "encrypted: audio and AVRCP");
 
     btc_upper_init(&u, &ops, 35u, true);
-    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF);
+    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF, true);
     g_link_encrypted = false;
     CHECK(conn_result(&u, 0x0003u) == 0x0003u && !btc_upper_rfcomm_open(&u), "no RFCOMM in clear, theirs or ours");
     g_link_encrypted = true;
@@ -3225,7 +3300,7 @@ static int test_strangers_get_nothing(void)
     static std::vector<std::vector<uint8_t>> sigs;
     ops.send_l2cap_pdu = [](void *, const uint8_t *p, uint16_t n) { sigs.emplace_back(p, p + n); return true; };
     btc_upper_init(&u, &ops, 35u, true);
-    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF);
+    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF, true);
     CHECK(btc_upper_rfcomm_open(&u) && sigs.size() == 1u && sigs[0][4] == 0x02u, "L2CAP_CONNECTION_REQ");
     const uint8_t our = sigs[0][10];
     btc_upper_rfcomm_close(&u);
@@ -3549,7 +3624,7 @@ static int test_upper_review(void)
     asked = ended = 0;
     ops.on_sdp_result = [](void *, uint16_t, const uint8_t *lists, uint16_t) { ended += lists ? 0 : 1; };
     btc_upper_init(&u, &ops, 35u, true);
-    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF);
+    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF, true);
     g_l2cap_out.clear();
     CHECK(btc_upper_sdp_query(&u, 0x111Fu) && g_l2cap_out.size() == 1u, "our SDP channel");
     const std::vector<uint8_t> req = g_l2cap_out[0];
@@ -4727,6 +4802,7 @@ int main(void)
     if (test_upper_keeps_a_trace_of_the_l2cap_frames() != 0) return 1;
     if (test_upper_refused_audio_channel_is_asked_for_again() != 0) return 1;
     if (test_sdp_server_answers_within_the_limits_of_the_request() != 0) return 1;
+    if (test_sdp_records_of_music_and_calls() != 0) return 1;
     if (test_bonds_remember_several_devices() != 0) return 1;
     if (test_eir() != 0) return 1; /* local change */
     std::printf("ALL PASS\n");

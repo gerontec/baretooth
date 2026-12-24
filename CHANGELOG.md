@@ -28,6 +28,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   it connected, sees when the phone joins two of them, and can end or hold one of the two.
 - The name of the phone's network (`network`, `SOFTBR_VOICE_EVT_NETWORK`), and for applications that cancel echo
   themselves a word to the other side to leave its own off (`echo_cancelling`, `SOFTBR_VOICE_EVT_ECHO`).
+- **Music and calls on the same connection**, as headphones and phones have them: `softbr_voice_init` after
+  `softbr_a2dp_sink_init` or `softbr_a2dp_init`. A call interrupts the music, which goes on by itself after it, and comes
+  out of the sink's I2S output if it should. Before, a board was one of the three for a boot.
 - **What the phone's assistant does**, for headsets with lights or a display, both ways: whether it listens, thinks or
   speaks, and what it heard and says as text (`assistant_status`, `SOFTBR_VOICE_EVT_ASSISTANT_STATE`, `_TEXT`). A helmet
   or a car can tell the phone that its safety mode is on (`softbr_voice_set_safety`).
@@ -47,6 +50,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   `SOFTBR_SNIFF` leaves it out.
 
 ### Changed
+- **`softbr_a2dp_write` with a timeout waits while no stream runs too**, and then takes nothing, so a loop that only writes
+  is paced also while the music is stopped or a call is on. Before it filled the buffer and returned at once, which kept
+  the CPU busy and threw the oldest part away at the next start. With `timeout_ms <= 0` nothing has changed.
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
 - **How long a silent link is kept** follows the specification: the side that connected says 5 s to the other one, which
   would else hold a link that is gone for 20 s and take no new connection until then. The side that was connected to

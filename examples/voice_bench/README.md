@@ -25,6 +25,8 @@ Options (each `-DNAME=value`, in `VOICE_BENCH_OPTS` or on an `idf.py` line of yo
 | `VOICE_BENCH_HSP=1` | HSP only |
 | `VOICE_BENCH_RING_TONE=1` | an AG's ring tone comes over the audio connection |
 | `VOICE_BENCH_ECHO_CANCELLING=1` | says that its audio callbacks cancel echo (they do not): with it on both sides the HF asks the AG to leave its own off |
+| `VOICE_BENCH_MUSIC=1` | music on the same link: an AG is an A2DP source too and plays a 440 Hz tone, a Hands-Free unit a sink too that counts breaks in it |
+| `VOICE_BENCH_MUSIC_MS=N` | with it, the sink's jitter buffer in ms |
 | `VOICE_BENCH_USB=1` | the received audio over USB too (`tools/sink_capture.py`, `tools/tone_check.py`) |
 | `VOICE_BENCH_MANUAL=1` | no call by itself: console commands only |
 | `VOICE_BENCH_DIAG=1` | on the ESP32-C6 the radio port's counters of the peripheral role every 5 s |
@@ -44,7 +46,7 @@ one-letter commands too (`?` lists them): `c [address]` connect, `d` disconnect,
 and take the other, swap, join, connect them with each other; of joined ones end this one, hold the other, hold this
 one), `k tones`, `v 0|1` voice recognition, `V bits` what the gateway's assistant does (1 listens, 2 speaks, 4 thinks),
 `T id kind operation text` what it heard or says, `b percent` the headset's battery, `f 0|1` its safety mode,
-`i which level` the phone's indicators.
+`i which level` the phone's indicators. With `VOICE_BENCH_MUSIC`: `m 0|1` stops and starts the music.
 
 The tones, at -12 dBFS: the AG sends 1000 Hz, the HF 440 Hz with CVSD (8 kHz) and 5000 Hz with mSBC (16 kHz).
 

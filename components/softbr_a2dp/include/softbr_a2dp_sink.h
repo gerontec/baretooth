@@ -16,6 +16,7 @@
  *   softbr_a2dp_sink_connect_last();            // or page the source used last (it may also come back by itself)
  *
  * The library is a source (softbr_a2dp_init) or a sink (softbr_a2dp_sink_init) for a boot, with one link at a time.
+ * Calls on the same link, as a headset has them: softbr_voice_init after softbr_a2dp_sink_init (softbr_voice.h).
  * Devices are remembered in the same list as a source's: softbr_a2dp_bonds, softbr_a2dp_forget,
  * softbr_a2dp_forget_all and softbr_a2dp_diag_text (softbr_a2dp.h) work in both roles.
  *
@@ -68,7 +69,7 @@ typedef struct {
 typedef struct {
     const char *device_name;     /* our Classic name, NULL: "softbr-a2dp sink" */
     const char *legacy_pin;      /* PIN for pre-2.1 devices, NULL: "0000" */
-    uint32_t    class_of_device; /* 0: 0x240414 (audio; rendering; loudspeaker) */
+    uint32_t    class_of_device; /* 0: 0x240414 (audio; rendering; loudspeaker), with calls 0x240404 (a headset) */
     bool        store_bonds;     /* keep pairing keys in NVS (namespace "softbr_a2dp"), as the source does */
 
     uint8_t  max_bitpool;        /* the largest SBC bitpool offered, 53..250; 0: 53 */
@@ -203,7 +204,7 @@ typedef void (*softbr_a2dp_sink_sbc_cb_t)(const uint8_t *frame, size_t len, uint
 /* Starts the radio, Soft-BR and the host as a sink (NVS as for softbr_a2dp_init). Neither discoverable nor connectable
  * until softbr_a2dp_sink_set_scan. After a failure it can be called again; it then goes on where it failed, with the
  * configuration of the first call once the jitter buffer and the outputs were made.
- * ESP_ERR_INVALID_STATE: the sink runs already, or the library is a source this boot. ESP_ERR_NOT_SUPPORTED: this
+ * ESP_ERR_INVALID_STATE: the sink runs already, or the library is a source or a voice device this boot. ESP_ERR_NOT_SUPPORTED: this
  * chip's Soft-BR radio port does not work yet. */
 esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg);
 

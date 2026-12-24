@@ -102,6 +102,10 @@ typedef struct {
     i2s_chan_handle_t i2s;
     uint32_t          i2s_rate;
     bool              i2s_on;
+#if SOFTBR_WITH_VOICE
+    atomic_uint       calls;      /* odd: the output is a call's (softbr_sink_call); one more at each start and end */
+    SemaphoreHandle_t i2s_mtx;    /* the I2S channel: this task's or the call's */
+#endif
 
     /* Events */
     QueueHandle_t     evq;
@@ -131,6 +135,40 @@ static inline __attribute__((always_inline)) bool has_i2s(const sink_t *s)
 static inline __attribute__((always_inline)) bool i2s_runs(const sink_t *s)
 {
     return SOFTBR_WITH_I2S != 0 && s->i2s_on;
+}
+
+/* sink_t.calls; odd: a call has the output (softbr_sink_call). The lock goes around the use of the I2S channel. */
+static inline __attribute__((always_inline)) unsigned calls(sink_t *s)
+{
+#if SOFTBR_WITH_VOICE
+    return atomic_load(&s->calls);
+#else
+    (void)s;
+    return 0u;
+#endif
+}
+
+static inline __attribute__((always_inline)) bool in_call(sink_t *s)
+{
+    return (calls(s) & 1u) != 0u;
+}
+
+static inline __attribute__((always_inline)) void i2s_lock(sink_t *s)
+{
+#if SOFTBR_WITH_VOICE
+    xSemaphoreTake(s->i2s_mtx, portMAX_DELAY);
+#else
+    (void)s;
+#endif
+}
+
+static inline __attribute__((always_inline)) void i2s_unlock(sink_t *s)
+{
+#if SOFTBR_WITH_VOICE
+    xSemaphoreGive(s->i2s_mtx);
+#else
+    (void)s;
+#endif
 }
 
 static inline __attribute__((always_inline)) bool wants_i2s(const softbr_a2dp_sink_config_t *c)
@@ -711,13 +749,28 @@ static void pace(int64_t *due_ns, uint32_t *rem, uint32_t rate)
     vTaskDelay(pdMS_TO_TICKS(wait_ms > 0 ? (uint32_t)wait_ms : 1u));
 }
 
-/* Plays a stream from its start until the buffer has run out after its end. */
+/* A block to the I2S output, at its pace. False: it does not run, or a call has it. */
+static bool i2s_block(sink_t *s, const int16_t *pcm)
+{
+    i2s_lock(s);
+    const bool ours = i2s_runs(s) && !in_call(s);
+    if (ours) {
+        size_t done_bytes = 0u;
+        (void)i2s_channel_write(s->i2s, pcm, SOFTBR_A2DP_SINK_BLOCK * 4u, &done_bytes, 1000);
+    }
+    i2s_unlock(s);
+    return ours;
+}
+
+/* Plays a stream from its start until the buffer has run out after its end. During a call its sound is taken from the
+ * buffer at the same pace and dropped. */
 static void play(sink_t *s)
 {
     int16_t *const pcm = (int16_t *)&s->block[SINK_USBPCM_HEADER];
     uint32_t rate = 0u, underruns = 0u, rem = 0u;
     int64_t  due_ns = 0;
     uint8_t  flags = SINK_USBPCM_FLAG_GAP;
+    unsigned seen = 0u; /* calls */
     for (;;) {
         xSemaphoreTake(s->jb_mtx, portMAX_DELAY);
         const uint32_t r = s->jb.rate;
@@ -731,10 +784,21 @@ static void play(sink_t *s)
         if (done) {
             break;
         }
-        if (r != rate) {
+        const unsigned n_calls = calls(s);
+        if (r != rate || n_calls != seen) { /* also after a call shorter than a block */
             rate = r;
+            seen = n_calls;
             due_ns = 0;
-            i2s_start(s, rate);
+            i2s_lock(s);
+            if (!in_call(s)) {
+                i2s_start(s, rate);
+            }
+            i2s_unlock(s);
+        }
+        if ((n_calls & 1u) != 0u) {
+            flags |= SINK_USBPCM_FLAG_GAP;
+            pace(&due_ns, &rem, rate);
+            continue;
         }
         apply_gain(pcm, SOFTBR_A2DP_SINK_BLOCK * 2u, atomic_load(&s->gain_q15));
         xSemaphoreTakeRecursive(s_pcm_cb_mtx, portMAX_DELAY);
@@ -750,23 +814,70 @@ static void play(sink_t *s)
             usb_write(s, rate, flags);
             flags = 0u;
         }
-        if (i2s_runs(s)) {
-            size_t done_bytes = 0u;
-            (void)i2s_channel_write(s->i2s, pcm, SOFTBR_A2DP_SINK_BLOCK * 4u, &done_bytes, 1000);
-        } else if (!(cb && s->cfg.pcm_cb_paces)) {
+        if (!i2s_block(s, pcm) && !(cb && s->cfg.pcm_cb_paces)) {
             pace(&due_ns, &rem, rate);
         }
     }
-    if (i2s_runs(s)) {
+    if (has_i2s(s)) {
         /* The end of the sound is still in the I2S buffers: silence behind it lets it out before the clocks stop. */
         memset(pcm, 0, SOFTBR_A2DP_SINK_BLOCK * 4u);
-        for (uint32_t n = 0u; n < I2S_DESC * I2S_FRAMES; n += SOFTBR_A2DP_SINK_BLOCK) {
-            size_t done_bytes = 0u;
-            (void)i2s_channel_write(s->i2s, pcm, SOFTBR_A2DP_SINK_BLOCK * 4u, &done_bytes, 1000);
+        for (uint32_t n = 0u; n < I2S_DESC * I2S_FRAMES && i2s_block(s, pcm); n += SOFTBR_A2DP_SINK_BLOCK) {
         }
-        i2s_stop(s);
+        i2s_lock(s);
+        if (!in_call(s)) {
+            i2s_stop(s);
+        }
+        i2s_unlock(s);
     }
 }
+
+#if SOFTBR_WITH_VOICE
+/* ---- the output during a call (softbr_voice.c, its audio task) ---- */
+
+bool softbr_sink_shares_i2s(int bclk, int ws, int dout)
+{
+    const sink_t *s = s_sink;
+    const softbr_a2dp_sink_i2s_t *p = s ? &s->cfg.i2s : NULL;
+    return s && has_i2s(s) && ((bclk < 0 && ws < 0 && dout < 0) || (bclk == p->bclk && ws == p->ws && dout == p->dout));
+}
+
+bool softbr_sink_call(uint32_t rate, bool i2s)
+{
+    sink_t *s = s_sink;
+    if (!s) {
+        return false;
+    }
+    const bool had = in_call(s); /* only the caller's task changes it */
+    if (had != (rate != 0u)) {
+        atomic_fetch_add(&s->calls, 1u);
+    }
+    i2s_lock(s);
+    if (rate != 0u && i2s) {
+        i2s_start(s, rate);
+    } else if (rate != 0u || had) {
+        i2s_stop(s); /* the music's, or the call's that is over: the output task starts it again for its stream */
+    }
+    const bool runs = rate != 0u && i2s && i2s_runs(s);
+    i2s_unlock(s);
+    return runs;
+}
+
+void softbr_sink_call_write(const int16_t *pcm, size_t samples)
+{
+    sink_t *s = s_sink;
+    int16_t both[2u * 64u];
+    while (s && i2s_runs(s) && samples != 0u) {
+        const size_t n = samples < 64u ? samples : 64u;
+        for (size_t i = 0; i < n; i++) {
+            both[2u * i] = both[2u * i + 1u] = pcm[i];
+        }
+        size_t done = 0u;
+        (void)i2s_channel_write(s->i2s, both, n * 4u, &done, 0); /* late or early: dropped, the link has the pace */
+        pcm += n;
+        samples -= n;
+    }
+}
+#endif
 
 static void out_task(void *arg)
 {
@@ -796,6 +907,9 @@ static void sink_free(sink_t *s)
     if (s->jb_mtx) vSemaphoreDelete(s->jb_mtx);
     if (s->out_sem) vSemaphoreDelete(s->out_sem);
     if (s->track_mtx) vSemaphoreDelete(s->track_mtx);
+#if SOFTBR_WITH_VOICE
+    if (s->i2s_mtx) vSemaphoreDelete(s->i2s_mtx);
+#endif
     if (s->evq) vQueueDelete(s->evq);
     free(s->jb_mem);
     free(s);
@@ -831,6 +945,13 @@ static sink_t *sink_new(const softbr_a2dp_sink_config_t *cfg, esp_err_t *err)
         sink_free(s);
         return NULL;
     }
+#if SOFTBR_WITH_VOICE
+    s->i2s_mtx = xSemaphoreCreateMutex();
+    if (!s->i2s_mtx) {
+        sink_free(s);
+        return NULL;
+    }
+#endif
     sink_jbuf_init(&s->jb, s->jb_mem, frames, c->max_correction_ppm);
     s->track.position_ms = POS_UNKNOWN;
     change_volume(s, c->volume);
@@ -1007,7 +1128,11 @@ esp_err_t softbr_a2dp_sink_set_scan(bool discoverable, bool connectable)
     if (!s) {
         return ESP_ERR_INVALID_STATE;
     }
-    const uint32_t cod = s->cfg.class_of_device ? s->cfg.class_of_device : 0x240414u;
+    uint32_t cod = s->cfg.class_of_device;
+    if (SOFTBR_WITH_VOICE != 0 && cod == 0u) {
+        cod = softbr_voice_class(); /* with calls: a headset */
+    }
+    cod = cod ? cod : 0x240414u;
     const esp_err_t err = bt_classic_set_scan(discoverable, connectable, cod);
     if (err == ESP_OK) {
         s->discoverable = discoverable;

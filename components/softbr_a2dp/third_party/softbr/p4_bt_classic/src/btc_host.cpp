@@ -267,9 +267,12 @@ static inline __attribute__((always_inline)) bool is_sink(void)
     return SOFTBR_WITH_SINK != 0 && ((SOFTBR_WITH_SOURCE == 0 && SOFTBR_WITH_VOICE == 0) || s_sink_role);
 }
 
-/* Local change: the voice role (btc_host_voice.h), set before the host starts. Like the sink it has no stream. */
+/* Local change: calls (btc_host_voice.h): the only role, set before the host starts, which then has no stream like the
+ * sink; or next to the music of a source or a sink that runs (s_voice_only false). */
 static btc_voice_ops_t s_voice = {};
 static bool            s_voice_role = false;
+static bool            s_voice_only = true;
+static std::atomic<bool> s_voice_up{false}; /* the service level connection (btc_host_voice_up) */
 static uint16_t        s_voice_recs = 0u;
 static std::atomic<bool> s_voice_end{false}; /* the link was ended by another task: the event task tells the role */
 static br_sco_diag_t   s_sco_diag = {};      /* the controller's counters of the synchronous link (rx_spin) */
@@ -291,10 +294,30 @@ static inline __attribute__((always_inline)) bool is_voice(void)
 {
     return SOFTBR_WITH_VOICE != 0 && ((SOFTBR_WITH_SOURCE == 0 && SOFTBR_WITH_SINK == 0) || s_voice_role);
 }
+/* Calls and no music: no A2DP on this host */
+static inline __attribute__((always_inline)) bool voice_only(void)
+{
+    return is_voice() && ((SOFTBR_WITH_SOURCE == 0 && SOFTBR_WITH_SINK == 0) || s_voice_only);
+}
 static inline __attribute__((always_inline)) bool no_stream(void)
 {
-    return SOFTBR_WITH_SOURCE == 0 || is_sink() || is_voice();
+    return SOFTBR_WITH_SOURCE == 0 || is_sink() || voice_only();
 }
+
+/* Local change: a source with calls has one link for both, and the stream gives way: it is suspended as soon as either
+ * side asks for the audio of a call, no media goes out from then on (s_call), and it starts again when that audio has
+ * been gone for kCallGoneTicks (a second attempt with the other codec, or the next call, may follow at once). */
+static std::atomic<bool>  s_call{false};
+static std::atomic<bool>  s_call_resume{false}; /* the stream starts again after it */
+static uint8_t            s_call_gone = 0u;     /* ticks without it; the event task's */
+constexpr uint8_t         kCallGoneTicks = 2u;
+static inline __attribute__((always_inline)) bool stream_and_calls(void)
+{
+    return is_voice() && !no_stream();
+}
+/* The link is set up as far as it will be: a device with calls and no music (connect_internal). */
+static std::atomic<bool>  s_no_music{false};
+constexpr int64_t         kMusicWaitUs = 6000000;
 
 /* Local change: the peer opened the link; never without the peripheral role */
 static inline __attribute__((always_inline)) bool came_in(const BtcRuntime *rt)
@@ -818,7 +841,8 @@ static void cb_on_sniff(void *ctx, uint16_t t_slots)
 /* Event task, every time around (proto_mtx held). */
 static void sniff_work(BtcRuntime *rt, bool starting)
 {
-    const bool setting_up = rt->status.state == BT_CLASSIC_CONFIGURING && !came_in(rt) && !is_voice();
+    const bool setting_up = rt->status.state == BT_CLASSIC_CONFIGURING && !came_in(rt) && !voice_only() &&
+                            !s_no_music.load(std::memory_order_relaxed);
     btc_lmp_sniff_work(&rt->lmp, starting || setting_up || rt->status.state == BT_CLASSIC_STREAMING,
                        s_sniff_sent.exchange(0u, std::memory_order_relaxed),
                        s_sniff_received.exchange(0u, std::memory_order_relaxed));
@@ -1012,7 +1036,7 @@ static void cb_on_setup_done(void *ctx, bool ok, uint8_t err_reason)
             }
         }
     }
-    if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT && !came_in(rt) && !is_voice()) {
+    if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT && !came_in(rt) && !voice_only()) {
         btc_upper_start_initiator(&rt->upper);
     }
     /* local change: on a link the peer opened, the peer opens L2CAP, SDP and AVDTP and btc_upper answers */
@@ -1332,10 +1356,53 @@ static void cb_voice_sdp_result(void *ctx, uint16_t uuid, const uint8_t *lists, 
     }
 }
 
+/* The audio of a call is asked for, by us or by the peer. Event task. */
+static void call_begins(BtcRuntime *rt)
+{
+    if (!stream_and_calls()) {
+        return;
+    }
+    s_call_gone = 0u;
+    if (s_call.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (rt->upper.start_requested || rt->upper.avdtp_streaming) {
+        s_call_resume.store(true, std::memory_order_release);
+    }
+    (void)btc_upper_request_suspend(&rt->upper);
+}
+
+/* Every 500 ms (event task): the stream starts again once the audio of the call has been gone long enough. */
+static void call_tick(BtcRuntime *rt)
+{
+    if (!stream_and_calls()) {
+        return;
+    }
+    if (btc_lmp_sync_wanted(&rt->lmp)) {
+        s_call_gone = 0u;
+        return;
+    }
+    if (s_call.load(std::memory_order_acquire)) {
+        if (++s_call_gone < kCallGoneTicks) {
+            return;
+        }
+        s_call.store(false, std::memory_order_release);
+    }
+    if (rt->upper.cmd_sig != 0u || rt->upper.cmd_n != 0u) {
+        return; /* the answer to the suspend first */
+    }
+    if (s_call_resume.exchange(false, std::memory_order_acq_rel)) {
+        (void)btc_upper_request_start(&rt->upper);
+    }
+}
+
 static bool cb_sync_request(void *ctx, const btc_lmp_sync_t *p)
 {
-    (void)ctx;
-    return s_voice.sync_request ? s_voice.sync_request(s_voice.ctx, p) : true;
+    const bool yes = s_voice.sync_request ? s_voice.sync_request(s_voice.ctx, p) : true;
+    if (yes) {
+        call_begins(static_cast<BtcRuntime *>(ctx));
+    }
+    return yes;
 }
 
 /* The engine reserves the slots (BR_VS_SCO_ADD). Not waited for: the event task must not block on a command whose
@@ -1384,8 +1451,8 @@ static void cb_on_sync_removed(void *ctx, uint8_t reason)
 
 /* Local change, voice2: the event task's share of the voice role besides the callbacks.
  * - A link LMP agreed on that the controller refused: removed at LMP level, the voice role told (on_sync_removed).
- * - The hop map while a call is up: the stream task of a source does this for A2DP (afh_update), and a voice host has
- *   none, so the map stayed as it was for the whole call. The controller counts the central's voice pairs per channel
+ * - The hop map while a call is up: the stream task of a source does this (afh_update), and a host without one had the
+ *   map stay as it was for the whole call. The controller counts the central's voice pairs per channel
  *   too (br_sco.c), a window is judged when the audio link was up all through it, and the map goes out with an instant
  *   (LMP_set_AFH) that the reserved slots of both sides take from the instant on (br_engine.c, br_i_afh_at).
  * - Tests (btc_host_voice_set_test): L2CAP echo requests kept in flight, a new hop map every few seconds. */
@@ -1406,7 +1473,7 @@ static void voice_work(BtcRuntime *rt, int64_t *last_chan_us, bool *window_ok, i
         *window_ok = false;
     }
     const bool flipping = vt.hop_flip_s != 0u;
-    if (SOFTBR_WITH_HOP_MAP != 0 && rt->acl_up && now - *last_chan_us >= 10000000) {
+    if (SOFTBR_WITH_HOP_MAP != 0 && no_stream() && rt->acl_up && now - *last_chan_us >= 10000000) {
         *last_chan_us = now;
         rt->afh_streamed = *window_ok; /* the window that ends here */
         *window_ok       = audio;
@@ -1414,7 +1481,7 @@ static void voice_work(BtcRuntime *rt, int64_t *last_chan_us, bool *window_ok, i
                                  BR_VS_GET_CHAN_WINDOW };
         send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
     }
-    if (rt->afh_fresh.exchange(false, std::memory_order_acq_rel) && !flipping) {
+    if (no_stream() && rt->afh_fresh.exchange(false, std::memory_order_acq_rel) && !flipping) {
         afh_update(rt);
     }
     if (flipping && audio && rt->afh_on.load(std::memory_order_acquire) &&
@@ -1446,6 +1513,10 @@ static void voice_work(BtcRuntime *rt, int64_t *last_chan_us, bool *window_ok, i
 static void voice_link_end(void)
 {
     s_voice_end.store(false, std::memory_order_relaxed);
+    s_voice_up.store(false, std::memory_order_release);
+    s_call.store(false, std::memory_order_release);
+    s_call_resume.store(false, std::memory_order_release);
+    s_call_gone = 0u;
     if (is_voice() && s_voice.on_link) {
         s_voice.on_link(s_voice.ctx, false, false);
     }
@@ -1819,7 +1890,11 @@ static void evt_worker_task(void *arg)
             }
 #endif
             if (req & kReqStart) {
-                btc_upper_request_start(&rt->upper);
+                if (s_call.load(std::memory_order_acquire)) { /* local change: after the call */
+                    s_call_resume.store(true, std::memory_order_release);
+                } else {
+                    btc_upper_request_start(&rt->upper);
+                }
             }
         }
 #if SOFTBR_WITH_SNIFF
@@ -1848,8 +1923,8 @@ static void evt_worker_task(void *arg)
                 last_voice_diag_us = esp_timer_get_time(); /* the controller's counters, as sink_work asks for them */
                 for (const uint8_t what : { (uint8_t)BR_VS_GET_DIAG, (uint8_t)BR_VS_GET_GAPS,
                                             (uint8_t)BR_VS_GET_SCO_DIAG }) {
-                    if (SOFTBR_WITH_DIAG == 0 && what != BR_VS_GET_SCO_DIAG) {
-                        continue;
+                    if ((SOFTBR_WITH_DIAG == 0 || !voice_only()) && what != BR_VS_GET_SCO_DIAG) {
+                        continue; /* next to music the sink or the stream task asks for the others */
                     }
                     const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2,
                                              BR_VENDOR_MAGIC_3, what };
@@ -1879,6 +1954,7 @@ static void evt_worker_task(void *arg)
             if (is_voice() && s_voice.tick) { /* local change */
                 s_voice.tick(s_voice.ctx);
             }
+            call_tick(rt); /* local change */
         }
         xSemaphoreGiveRecursive(rt->proto_mtx);
 
@@ -2495,20 +2571,21 @@ static void stream_worker_task(void *arg)
         if (rt->afh_fresh.exchange(false, std::memory_order_acq_rel)) {
             afh_update(rt);
         }
-        bool can_send = false;
+        bool can_send = false, call = false;
         if (rt->acl_up) {
             const ProtoLock pl(rt, kStreamProtoWait); /* local change */
             if (!pl.held()) {
                 continue; /* the stream is as it was */
             }
-            can_send = btc_upper_can_send_media(&rt->upper);
+            can_send = btc_upper_can_send_media(&rt->upper) && !s_call.load(std::memory_order_acquire);
+            call     = stream_and_calls() && rt->lmp.sync_state == BTC_SYNC_ON;
         }
         if (!can_send) {
             next_deadline_us = 0;
             frac_rem_ns = 0u;
             rate_running = false;
             was_streaming = false;
-            window_streamed = false;
+            window_streamed = window_streamed && call; /* a call's packets show the channels as well (br_sco.c) */
 #if SOFTBR_WITH_AAC
             aac_running = false;
 #endif
@@ -3018,6 +3095,8 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
     int64_t deadline = esp_timer_get_time() + 12000000LL;
     /* local change: longer while a user, ours or the device's, may be thinking a pairing over (30 s each at most) */
     const int64_t latest = deadline + 60000000LL;
+    int64_t       setup_us = 0; /* local change: when the link was set up */
+    s_no_music.store(false, std::memory_order_relaxed);
     while (esp_timer_get_time() < deadline) {
         if (!rt->acl_up) {
             return ESP_FAIL;
@@ -3027,7 +3106,15 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
             ESP_LOGI(kTag, "Classic: the link was lost and a device has connected to us: that link stays");
             return ESP_ERR_INVALID_STATE;
         }
-        if (rt->avdtp_ready_flag || (is_voice() && rt->setup_ok)) { /* local change: voice opens no AVDTP */
+        if (setup_us == 0 && rt->setup_ok) {
+            setup_us = esp_timer_get_time();
+        }
+        /* local change: a device with calls and no music is one too, once the music had its time */
+        const bool no_music = is_voice() && !voice_only() && setup_us != 0 && !rt->avdtp_ready_flag &&
+                              s_voice_up.load(std::memory_order_acquire) &&
+                              esp_timer_get_time() - setup_us >= kMusicWaitUs;
+        if (rt->avdtp_ready_flag || no_music || (voice_only() && rt->setup_ok)) { /* local change: voice opens no AVDTP */
+            s_no_music.store(no_music, std::memory_order_relaxed);
             /* AFH on, over every channel at first, if the speaker takes it; the stream task then leaves out the
              * channels that answer poorly (btc_afh.h). */
             if (rt->lmp.peer_afh_slave) {
@@ -3235,14 +3322,14 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         up_ops.gap_may_send     = nullptr;
 #endif
     }
-    if (is_voice()) { /* local change */
+    if (SOFTBR_WITH_VOICE != 0) { /* local change: calls may join later (btc_host_voice_setup) */
         up_ops.on_rfcomm_chan = cb_voice_rfcomm_chan;
         up_ops.on_rfcomm_pdu  = cb_voice_rfcomm_pdu;
         up_ops.on_sdp_result  = cb_voice_sdp_result;
     }
     btc_upper_init(&rt->upper, &up_ops, rt->cfg.sbc_bitpool, rt->cfg.prefer_44k1);
     if (is_voice()) { /* local change: kept by upper_reset */
-        btc_upper_set_voice(&rt->upper, s_voice_recs);
+        btc_upper_set_voice(&rt->upper, s_voice_recs, true);
     }
     if (is_sink()) { /* local change: kept by upper_reset */
         btc_upper_set_role(&rt->upper, BTC_UPPER_SINK);
@@ -3339,19 +3426,20 @@ extern "C" uint16_t bt_classic_sniff_ms(void)
 /* Local change: our name and what we are, for those that search (btc_eir.h) */
 static bool write_eir(BtcRuntime *rt)
 {
-    uint16_t uuids[4];
+    uint16_t uuids[5];
     size_t   n = 0u;
-    if (is_voice()) {
+    if (is_voice()) { /* one side's: two at most */
         static const struct { uint8_t rec; uint16_t uuid; } kRecs[] = {
             { BTC_VOICE_REC_HFP_HF, 0x111Eu }, { BTC_VOICE_REC_HSP_HS, 0x1108u },
             { BTC_VOICE_REC_HFP_AG, 0x111Fu }, { BTC_VOICE_REC_HSP_AG, 0x1112u },
         };
         for (const auto &r : kRecs) {
-            if ((s_voice_recs & r.rec) != 0u) {
+            if ((s_voice_recs & r.rec) != 0u && n < 2u) {
                 uuids[n++] = r.uuid;
             }
         }
-    } else {
+    }
+    if (!voice_only()) {
         uuids[n++] = is_sink() ? 0x110Bu : 0x110Au;
         if (SOFTBR_WITH_AVRCP != 0) {
             uuids[n++] = 0x110Eu;
@@ -3584,12 +3672,19 @@ extern "C" esp_err_t bt_classic_start(void)
     if (rt->status.state == BT_CLASSIC_STREAMING) {
         return ESP_OK;
     }
+    if (s_call.load(std::memory_order_acquire)) { /* local change: it starts after the call */
+        s_call_resume.store(true, std::memory_order_release);
+        return ESP_OK;
+    }
     xSemaphoreTake(rt->setup_sem, 0);
     rt->upper_req.fetch_or(kReqStart, std::memory_order_acq_rel);
     xSemaphoreGive(rt->rx_sem);
     int64_t deadline = esp_timer_get_time() + 3000000LL;
     while (esp_timer_get_time() < deadline) {
         if (rt->status.state == BT_CLASSIC_STREAMING) {
+            return ESP_OK;
+        }
+        if (s_call.load(std::memory_order_acquire)) { /* local change: a call came first; the event task notes our wish */
             return ESP_OK;
         }
         if (!rt->acl_up) {
@@ -3613,6 +3708,7 @@ extern "C" esp_err_t bt_classic_stop(void)
 #endif
         ring_clear(rt);
     }
+    s_call_resume.store(false, std::memory_order_release); /* local change */
     if (rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING) {
         rt->upper_req.fetch_or(kReqSuspend, std::memory_order_acq_rel);
         xSemaphoreGive(rt->rx_sem);
@@ -3715,29 +3811,34 @@ static inline __attribute__((always_inline)) bool aac_leave_ring(BtcRuntime *rt)
 }
 
 /* A producer that can run ahead waits here until the stream task has read the ring down to its working level: the
- * ring then stays where the reader wants it and nothing is dropped. Only while a stream is reading. */
-static void wait_for_room(BtcRuntime *rt, int timeout_ms)
+ * ring then stays where the reader wants it and nothing is dropped. Local change: also while no stream reads it (not
+ * started, suspended, a call), so that a loop that only writes is paced then too; what found no room in that time is
+ * not taken (false), and the music goes on where it stopped. */
+static bool wait_for_room(BtcRuntime *rt, int timeout_ms)
 {
     if (timeout_ms <= 0) {
-        return;
+        return true;
     }
     const int64_t wait_until = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
-    while (esp_timer_get_time() < wait_until) {
+    for (;;) {
+        const int64_t now_us    = esp_timer_get_time();
+        const bool    streaming = rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING;
         {
             std::lock_guard<std::mutex> wl(rt->pcm_mtx);
+            rt->pcm_last_write_us = now_us; /* the writer is there */
             if (rt->pcm_avail <= kPcmTargetFrames) {
-                break;
+                return true;
             }
 #if SOFTBR_WITH_AAC
             if (rt->aac_on.load(std::memory_order_acquire)) {
-                break; /* the write is refused: aac_leave_ring */
+                return true; /* the write is refused: aac_leave_ring */
             }
 #endif
         }
-        if (!rt->acl_up || rt->status.state != BT_CLASSIC_STREAMING) {
-            break;
+        if (now_us >= wait_until) {
+            return streaming;
         }
-        vTaskDelay(pdMS_TO_TICKS(2));
+        vTaskDelay(pdMS_TO_TICKS(streaming ? 2 : 10));
     }
 }
 
@@ -3748,7 +3849,9 @@ extern "C" size_t bt_classic_write_sbc(const uint8_t *sbc, size_t len, int timeo
     if (!rt || !rt->initialized || !sbc || len == 0u || !rt->pcm_ring) { /* local change: a sink has no ring */
         return 0u;
     }
-    wait_for_room(rt, timeout_ms);
+    if (!wait_for_room(rt, timeout_ms)) {
+        return 0u;
+    }
 
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
     if (!aac_leave_ring(rt)) {
@@ -3849,7 +3952,9 @@ extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32
         input_sample_rate = out_rate;
     }
 
-    wait_for_room(rt, timeout_ms);
+    if (!wait_for_room(rt, timeout_ms)) {
+        return 0u;
+    }
 
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
     if (!aac_leave_ring(rt)) {
@@ -4413,13 +4518,64 @@ extern "C" esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint16_t r
     if (!ops) {
         return ESP_ERR_INVALID_ARG;
     }
-    if ((g_rt && g_rt->initialized) || is_sink()) {
+    BtcRuntime *rt = g_rt;
+    if (s_voice_role) {
         return ESP_ERR_INVALID_STATE;
     }
-    s_voice      = *ops;
-    s_voice_recs = records;
-    s_voice_role = true;
+    if (!rt || !rt->initialized) {
+        if (is_sink()) {
+            return ESP_ERR_INVALID_STATE; /* its host has not started */
+        }
+        s_voice      = *ops;
+        s_voice_recs = records;
+        s_voice_only = true;
+        s_voice_role = true;
+        return ESP_OK;
+    }
+    /* next to the music that runs: before a link, whose records and LMP features are what they were at its start */
+    if (on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> al(rt->api_mtx);
+    {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+        if (!pl.held()) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (rt->acl_up) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        s_voice      = *ops;
+        s_voice_recs = records;
+        s_voice_only = false;
+        s_voice_role = true;
+        btc_upper_set_voice(&rt->upper, records, false);
+        btc_lmp_set_voice(&rt->lmp, true);
+    }
+#if SOFTBR_WITH_INCOMING && SOFTBR_WITH_EIR
+    if ((rt->scan_enable & 1u) != 0u) {
+        (void)write_eir(rt); /* found already: now with the calls */
+    }
+#endif
     return ESP_OK;
+}
+
+extern "C" bool btc_host_voice_next_to_music(void)
+{
+    return is_voice() && !voice_only();
+}
+
+extern "C" bool btc_host_voice_music_ready(void)
+{
+    return voice_only() || (g_rt && g_rt->avdtp_ready_flag);
+}
+
+extern "C" void btc_host_voice_up(bool up)
+{
+    s_voice_up.store(up, std::memory_order_release);
+    if (g_rt) {
+        xSemaphoreGive(g_rt->setup_sem);
+    }
 }
 
 extern "C" bool btc_host_is_voice(void)
@@ -4463,12 +4619,16 @@ extern "C" void btc_host_voice_rfcomm_close(void)
 
 extern "C" bool btc_host_voice_sync_open(bool esco, uint8_t air_mode)
 {
-    return voice_evt_task() && g_rt->acl_up && btc_lmp_sync_open(&g_rt->lmp, esco, air_mode);
+    return btc_host_voice_sync_open2(esco ? BTC_SYNC_EV3 : BTC_SYNC_HV3, air_mode);
 }
 
 extern "C" bool btc_host_voice_sync_open2(uint8_t types, uint8_t air_mode)
 {
-    return voice_evt_task() && g_rt->acl_up && btc_lmp_sync_open2(&g_rt->lmp, types, air_mode);
+    if (!voice_evt_task() || !g_rt->acl_up || !btc_lmp_sync_open2(&g_rt->lmp, types, air_mode)) {
+        return false;
+    }
+    call_begins(g_rt);
+    return true;
 }
 
 extern "C" bool btc_host_voice_peer_esco(void)

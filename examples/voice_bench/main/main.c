@@ -11,6 +11,9 @@
  * HF answers, and the AG sets the audio up (again 2 s after it went down). The USB console takes one-letter commands
  * too ("?" lists them).
  *
+ * With -DVOICE_BENCH_MUSIC=1 there is music on the same link: the AG is an A2DP source too and plays a 440 Hz tone, the
+ * HF is a sink too and measures it. A call interrupts it.
+ *
  * The tones: the AG sends 1000 Hz, the HF 440 Hz with CVSD (8 kHz) and 5000 Hz with mSBC (16 kHz), at -12 dBFS.
  */
 #include <math.h>
@@ -22,11 +25,13 @@
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "softbr_a2dp.h"
+#include "softbr_a2dp_sink.h"
 #include "softbr_voice.h"
 
 static const char *TAG = "voice_bench";
@@ -223,6 +228,137 @@ static void tally_text(const tally_t *t, char *out, size_t size)
              (unsigned long)t->blocks, (unsigned long)t->broken, (unsigned long)t->silent);
 }
 
+/* ==== music next to the calls ==== */
+
+#ifdef VOICE_BENCH_MUSIC
+#define MUSIC_HZ 440u
+static volatile bool s_music = true; /* the source plays, or wants to: console "m" */
+static softbr_a2dp_state_t s_music_state;
+
+static void on_music(softbr_a2dp_event_t ev, uint32_t arg, void *ctx)
+{
+    (void)ctx;
+    if (ev == SOFTBR_A2DP_EVT_STATE) {
+        ESP_LOGI(TAG, "music: %s", arg == SOFTBR_A2DP_STREAMING ? "plays" : arg == SOFTBR_A2DP_CONNECTED ?
+                 "ready, or paused" : "none");
+        s_music_state = (softbr_a2dp_state_t)arg;
+    }
+}
+
+/* The source: the tone goes on with the sample after the last one that was taken. */
+static void music_task(void *arg)
+{
+    (void)arg;
+    static int16_t pcm[2 * 441];
+    uint32_t at = 0;
+    softbr_a2dp_state_t was = SOFTBR_A2DP_IDLE;
+    for (;;) {
+        const softbr_a2dp_state_t now = s_music_state;
+        if (now == SOFTBR_A2DP_CONNECTED && was != SOFTBR_A2DP_CONNECTED && was != SOFTBR_A2DP_STREAMING && s_music) {
+            ESP_LOGI(TAG, "music: start: %s", esp_err_to_name(softbr_a2dp_start()));
+        }
+        was = now;
+        if (!s_music || (now != SOFTBR_A2DP_CONNECTED && now != SOFTBR_A2DP_STREAMING)) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        const uint32_t step = (uint32_t)(((uint64_t)MUSIC_HZ << 32) / 44100u);
+        for (uint32_t i = 0; i < 441u; i++) {
+            pcm[2u * i] = pcm[2u * i + 1u] =
+                (int16_t)(((int32_t)s_sine[((at + i) * step) >> (32u - SINE_BITS)] * TONE_AMP) >> 15);
+        }
+        at += (uint32_t)softbr_a2dp_write(pcm, 441, 44100, 2, 100);
+    }
+}
+
+/* The sink: a sine's next sample follows from the two before it; where it does not, the sound has a break. */
+static volatile uint32_t s_heard, s_breaks, s_music_rate, s_music_peak;
+static uint32_t s_break_at[4]; /* ms of sound before each of the last ones */
+
+static void music_in(const int16_t *pcm, size_t frames, uint32_t rate, void *ctx)
+{
+    (void)ctx;
+    static float x1, x2, k;
+    static uint32_t skip;
+    if (rate != s_music_rate) {
+        s_music_rate = rate;
+        k = 2.0f * cosf(2.0f * (float)M_PI * (float)MUSIC_HZ / (float)rate);
+        skip = 2u;
+    }
+    for (size_t i = 0; i < frames; i++) {
+        const float x = pcm[2u * i];
+        if (skip != 0u) {
+            skip--;
+        } else if (fabsf(x - (k * x1 - x2)) > 1500.0f) {
+            s_break_at[s_breaks % 4u] = (uint32_t)((uint64_t)(s_heard + i) * 1000u / rate);
+            s_breaks++;
+            skip = 2u;
+        }
+        x2 = x1;
+        x1 = x;
+        if ((uint32_t)abs(pcm[2u * i]) > s_music_peak) {
+            s_music_peak = (uint32_t)abs(pcm[2u * i]);
+        }
+    }
+    s_heard += (uint32_t)frames;
+}
+
+static void music_status(void)
+{
+    if (AG) {
+        softbr_a2dp_status_t st;
+        softbr_a2dp_get_status(&st);
+        ESP_LOGI(TAG, "music out: %s, bitpool %u, packets dropped %lu, buffer empty %lu times",
+                 st.state == SOFTBR_A2DP_STREAMING ? "plays" : "stands", (unsigned)st.bitpool,
+                 (unsigned long)st.packets_dropped, (unsigned long)st.pcm_underruns);
+        return;
+    }
+    static uint32_t heard, breaks;
+    softbr_a2dp_sink_status_t st;
+    softbr_a2dp_sink_get_status(&st);
+    ESP_LOGI(TAG, "music in: %s, %lu ms more, peak %lu, breaks %lu (all %lu), packets %lu lost %lu, underruns %lu",
+             st.state == SOFTBR_A2DP_SINK_STREAMING ? "plays" : "stands",
+             (unsigned long)(s_music_rate ? (s_heard - heard) * 1000u / s_music_rate : 0u), (unsigned long)s_music_peak,
+             (unsigned long)(s_breaks - breaks), (unsigned long)s_breaks, (unsigned long)st.packets,
+             (unsigned long)st.packets_lost, (unsigned long)st.underruns);
+    for (uint32_t i = s_breaks - breaks < 4u ? breaks : s_breaks - 4u; i != s_breaks; i++) {
+        ESP_LOGI(TAG, "music in: a break after %lu ms of sound", (unsigned long)s_break_at[i % 4u]);
+    }
+    heard = s_heard;
+    breaks = s_breaks;
+    s_music_peak = 0;
+}
+
+static esp_err_t music_init(void)
+{
+    if (AG) {
+        softbr_a2dp_config_t c = SOFTBR_A2DP_CONFIG_DEFAULT();
+        c.device_name = "softbr phone";
+        c.prefer_44k1 = true;
+        const esp_err_t err = softbr_a2dp_init(&c);
+        softbr_a2dp_set_event_cb(on_music, NULL);
+        return err;
+    }
+    softbr_a2dp_sink_config_t c = SOFTBR_A2DP_SINK_CONFIG_DEFAULT();
+    c.device_name = "softbr headset";
+    c.volume = 127;
+#ifdef VOICE_BENCH_MUSIC_MS
+    c.buffer_ms = VOICE_BENCH_MUSIC_MS;
+#endif
+    softbr_a2dp_sink_set_pcm_cb(music_in, NULL);
+    return softbr_a2dp_sink_init(&c);
+}
+
+static esp_err_t music(bool on)
+{
+    s_music = on;
+    if (AG) {
+        return on ? softbr_a2dp_start() : softbr_a2dp_stop();
+    }
+    return on ? softbr_a2dp_sink_start() : softbr_a2dp_sink_suspend();
+}
+#endif
+
 /* ==== events and the automatic call (main task: requests, the library's tasks: events) ==== */
 
 static volatile bool s_slc, s_audio, s_call_active;
@@ -372,6 +508,9 @@ static void help(void)
            "  a audio on, o audio off, r ring (AG), y answer, h hang up, g S M gains 0..15, t HZ tone sent (0 the\n"
            "  default), s status, n [NUMBER] dial (HF: the number, or the last one again), z AFTER INTERVAL ms: ask for\n"
            "  Sniff mode when nothing was said for that long (0: do not)\n");
+#ifdef VOICE_BENCH_MUSIC
+    printf("  m 0|1 music\n");
+#endif
 #if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
     printf("  R NUMBER ring from a number (AG), k TONES (HF),\n"
            "  x 0..7 two calls: end the other, end this one and take the other, swap, join, connect them with each\n"
@@ -409,6 +548,9 @@ static void status_line(void)
     static char diag[1024];
     softbr_a2dp_diag_text(diag, sizeof diag);
     printf("%s\n", diag);
+#endif
+#ifdef VOICE_BENCH_MUSIC
+    music_status();
 #endif
     softbr_voice_status_t st;
     softbr_voice_get_status(&st);
@@ -544,6 +686,11 @@ static void command(char *line)
               softbr_voice_set_indicator((softbr_voice_indicator_t)g1, (uint8_t)g2) : ESP_ERR_INVALID_ARG;
         break;
 #endif
+#ifdef VOICE_BENCH_MUSIC
+    case 'm':
+        err = music(atoi(arg) != 0);
+        break;
+#endif
     case 'y':
         err = softbr_voice_answer();
         break;
@@ -639,6 +786,9 @@ void app_main(void)
     softbr_voice_set_event_cb(on_event, NULL);
     softbr_voice_set_mic_cb(mic, NULL);
     softbr_voice_set_speaker_cb(speaker, NULL);
+#ifdef VOICE_BENCH_MUSIC
+    ESP_ERROR_CHECK(music_init());
+#endif
     const esp_err_t err = softbr_voice_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "softbr_voice_init: %s", esp_err_to_name(err));
@@ -667,6 +817,12 @@ void app_main(void)
         ESP_LOGW(TAG, "not discoverable or connectable: %s", esp_err_to_name(scan));
     }
     xTaskCreate(console_task, "console", 4096, NULL, 3, NULL);
+#ifdef VOICE_BENCH_MUSIC
+    if (AG) {
+        xTaskCreate(music_task, "music", 3072, NULL, 5, NULL);
+    }
+#endif
+    ESP_LOGI(TAG, "heap: %lu bytes free", (unsigned long)esp_get_free_heap_size());
 
 #ifdef VOICE_BENCH_PEER
     uint8_t peer[6];

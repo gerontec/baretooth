@@ -213,7 +213,7 @@ bool bt_classic_ready(void);
  * to the negotiated A2DP sample rate (44.1/48 kHz). The stream task is the clock.
  *  - timeout_ms > 0, for a producer that can run ahead (a file decoder): waits up to that long until the buffer
  *    is down to its working level (about 50 ms of sound), so writing in a loop paces the producer, as
- *    le_audio_write_pcm does;
+ *    le_audio_write_pcm does; while no stream runs nothing more is taken then (0);
  *  - timeout_ms <= 0, for a producer with a clock of its own (an audio output task): never waits.
  * Returns the input frames taken; the rest found the buffer full and is counted in
  * bt_classic_diag_t.pcm_dropped_frames. */

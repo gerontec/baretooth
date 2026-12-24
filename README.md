@@ -185,7 +185,7 @@ press) and then calls `softbr_a2dp_sink_set_scan(false, true)`: known devices st
 with a button or a display can also ask before each new pairing, with the six digits that the phone shows as well
 (`softbr_a2dp_set_pairing`). See [SECURITY.md](SECURITY.md).
 
-The library is a source, a sink or a voice device for a boot, one of the three. A sink:
+The library is a source or a sink for a boot, not both; calls go with either ([below](#for-calls)). A sink:
 
 - plays on an **I2S** DAC or amplifier (pins of your choice, an optional enable pin for the amplifier), hands every
   block of PCM to a **callback**, or sends it over the board's **USB** port, where
@@ -208,6 +208,28 @@ PCM ring, media queue and encoder task. The full API is in
 [`softbr_voice.h`](components/softbr_a2dp/include/softbr_voice.h) has the API (answer, hang up, dial, volumes, PCM in
 and out by callbacks; a second call, touch tones, voice recognition and battery levels), [`docs/voice.md`](docs/voice.md) how it works and what was measured, and
 [`examples/voice_bench`](examples/voice_bench) is a complete program for both sides of a call.
+
+**Music and calls on the same connection**, as headphones and car kits have them: start the sink first, then the calls.
+A call interrupts the music and comes out of the same DAC; the music goes on after it.
+
+```c
+softbr_a2dp_sink_config_t music = SOFTBR_A2DP_SINK_CONFIG_DEFAULT();
+music.device_name = "my headset";
+music.outputs = SOFTBR_A2DP_SINK_OUT_I2S;
+music.i2s.bclk = 4; music.i2s.ws = 5; music.i2s.dout = 6;
+ESP_ERROR_CHECK(softbr_a2dp_sink_init(&music));
+
+softbr_voice_config_t calls = SOFTBR_VOICE_CONFIG_DEFAULT();
+calls.side = SOFTBR_VOICE_HF;
+calls.outputs = SOFTBR_VOICE_OUT_I2S;            /* the sink's DAC: no pins of its own */
+softbr_voice_set_mic_cb(fill_from_microphone, NULL);
+ESP_ERROR_CHECK(softbr_voice_init(&calls));
+
+softbr_a2dp_sink_set_scan(true, true);           /* a phone finds a headset for music and calls */
+```
+
+With `softbr_a2dp_init` and `SOFTBR_VOICE_AG` instead, the board has the phone's part: its music stops for a call and
+starts again after it.
 
 ### PlatformIO
 

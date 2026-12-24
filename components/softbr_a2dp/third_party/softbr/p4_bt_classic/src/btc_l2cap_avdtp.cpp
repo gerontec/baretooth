@@ -136,20 +136,22 @@ SELF_INLINE bool local_is_sink(const btc_upper_t *u)
 constexpr bool kA2dp  = SOFTBR_WITH_SOURCE != 0 || SOFTBR_WITH_SINK != 0; /* else voice only: no AVDTP */
 constexpr bool kAvrcp = SOFTBR_WITH_AVRCP != 0 && kA2dp;
 SELF_INLINE uint16_t voice_recs(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->voice_recs : (uint16_t)0u; }
+/* Calls and no music: no A2DP records, no AVDTP and AVCTP channels */
+SELF_INLINE bool voice_only(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 && (!kA2dp || u->voice_only); }
 /* The service the voice client asks for; 0: none, or no voice */
 SELF_INLINE uint16_t voice_asks(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->sdp_uuid : (uint16_t)0u; }
 #if SOFTBR_WITH_BROWSING
 /* A controller may browse here, or we may browse */
 static bool browses(const btc_upper_t *u)
 {
-    return voice_recs(u) == 0u && (local_is_sink(u) ? u->ops.on_browse != nullptr : btc_browse_served(u));
+    return !voice_only(u) && (local_is_sink(u) ? u->ops.on_browse != nullptr : btc_browse_served(u));
 }
 #endif
 #if SOFTBR_WITH_COVER_ART
 /* A controller may ask for the picture of the track here, or we may */
 static bool covers(const btc_upper_t *u)
 {
-    return voice_recs(u) == 0u && (local_is_sink(u) ? u->ops.on_cover != nullptr : u->ops.cover != nullptr);
+    return !voice_only(u) && (local_is_sink(u) ? u->ops.on_cover != nullptr : u->ops.cover != nullptr);
 }
 #endif
 
@@ -867,8 +869,9 @@ static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c)
 
 static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
 {
-    if (old_role == BTC_CHAN_ROLE_SDP_CLIENT && (voice_asks(u) != 0u || voice_recs(u) != 0u)) {
-        /* Local change: the voice client's question; no AVDTP in voice mode */
+    if (SOFTBR_WITH_VOICE != 0 && old_role == BTC_CHAN_ROLE_SDP_CLIENT && u->sdp_voice) {
+        /* Local change: the voice client's question; AVDTP does not begin after it */
+        u->sdp_voice = false;
         if (voice_asks(u) != 0u) {
             sdp_voice_result(u, false);
         }
@@ -990,14 +993,12 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 role = BTC_CHAN_ROLE_NONE;
             } else if (psm == BTC_L2CAP_PSM_SDP) {
                 role = BTC_CHAN_ROLE_SDP_SERVER;
-            } else if (voice_recs(u) != 0u) {
+            } else if (voice_recs(u) != 0u && psm == BTC_L2CAP_PSM_RFCOMM) {
                 /* Local change, voice: one RFCOMM channel (a request that crosses ours is taken, ours closed when it
-                 * connects); no AVDTP or AVCTP */
+                 * connects) */
                 const btc_l2cap_chan_t *ours = find_chan_by_role(u, BTC_CHAN_ROLE_RFCOMM);
                 const bool ag_side = (voice_recs(u) & (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG)) != 0u;
-                if (psm != BTC_L2CAP_PSM_RFCOMM) {
-                    role = BTC_CHAN_ROLE_NONE;
-                } else if (!ours) {
+                if (!ours) {
                     role = BTC_CHAN_ROLE_RFCOMM;
                 } else if (ours->state == BTC_CHAN_WAIT_CONN_RSP && ag_side) {
                     /* the two requests crossed: the hands-free side's channel is kept on both sides */
@@ -1006,6 +1007,8 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 } else {
                     busy = true;
                 }
+            } else if (voice_only(u)) {
+                role = BTC_CHAN_ROLE_NONE; /* Local change: no AVDTP or AVCTP */
             } else if (kAvrcp && psm == BTC_L2CAP_PSM_AVCTP) {
                 /* Local change: one AVCTP channel. A request that crosses ours is taken, and ours closed as soon as it
                  * connects; with a channel there already the request is refused. */
@@ -1538,7 +1541,7 @@ static constexpr SdpRecord kSdpSinkRecords[] = {
     { 0x00010004u, SDP_RECS(kCtAttrs, kCtUuids) },
     { 0x00010005u, SDP_RECS(kTgAttrs, kTgUuids) },
 };
-#define SDP_RECORD_MAX 3u
+#define SDP_RECORD_MAX (SOFTBR_WITH_VOICE != 0 ? 5u : 3u) /* a sink's and a pair of voice records */
 
 /* Local change, voice: HFP 1.8 and HSP 1.2 records, each on its RFCOMM server channel (btc_l2cap_avdtp.h), with
  * Generic Audio as the second class. The AG side (HFP Audio Gateway, HSP Audio Gateway) or the HF side (HFP
@@ -1614,22 +1617,24 @@ static constexpr SdpRecord kSdpVoiceRecords[] = {
     { 0x00010014u, SDP_RECS(kHspHsAttrs, kHspHsUuids) },
 };
 
-/* The records the role serves. */
-static const SdpRecord *sdp_records(const btc_upper_t *u, size_t *n)
+/* The records of the voice side: the AG pair or the HF pair (not both sides at once), or one of the pair. */
+static const SdpRecord *sdp_voice_records(const btc_upper_t *u, size_t *n)
 {
-    if (voice_recs(u) != 0u) {
-        /* Local change: the AG pair, or the HF pair (both sides at once would not fit one answer) */
-        const bool ag = (voice_recs(u) & (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG)) != 0u;
-        const uint8_t want = ag ? (uint8_t)(voice_recs(u) & (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG))
-                                : (uint8_t)(voice_recs(u) & (BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS));
-        const size_t first = ag ? 0u : 2u;
-        if (want == (ag ? BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG : BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS)) {
-            *n = 2u;
-            return &kSdpVoiceRecords[first];
-        }
-        *n = 1u;
-        return &kSdpVoiceRecords[first + ((want & (BTC_VOICE_REC_HSP_AG | BTC_VOICE_REC_HSP_HS)) ? 1u : 0u)];
+    const bool ag = (voice_recs(u) & (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG)) != 0u;
+    const uint8_t want = ag ? (uint8_t)(voice_recs(u) & (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG))
+                            : (uint8_t)(voice_recs(u) & (BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS));
+    const size_t first = ag ? 0u : 2u;
+    if (want == (ag ? BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG : BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS)) {
+        *n = 2u;
+        return &kSdpVoiceRecords[first];
     }
+    *n = want != 0u ? 1u : 0u;
+    return &kSdpVoiceRecords[first + ((want & (BTC_VOICE_REC_HSP_AG | BTC_VOICE_REC_HSP_HS)) ? 1u : 0u)];
+}
+
+/* The music's, by its role */
+static const SdpRecord *sdp_music_records(const btc_upper_t *u, size_t *n)
+{
     if (local_is_sink(u)) {
         *n = kAvrcp ? sizeof(kSdpSinkRecords) / sizeof(kSdpSinkRecords[0]) : 1u;
         return kSdpSinkRecords;
@@ -1644,9 +1649,30 @@ static const SdpRecord *sdp_records(const btc_upper_t *u, size_t *n)
     *n = kAvrcp ? SDP_RECORD_COUNT : 1u;
     return kSdpRecords;
 #else
-    *n = 0u; /* a voice role that has not said yet which records it serves */
+    *n = 0u;
     return nullptr;
 #endif
+}
+
+/* All the records we serve, the music's first */
+struct SdpServed {
+    const SdpRecord *music, *voice;
+    size_t           n_music, n;
+    const SdpRecord &operator[](size_t i) const { return i < n_music ? music[i] : voice[i - n_music]; }
+};
+
+static SdpServed sdp_records(const btc_upper_t *u)
+{
+    SdpServed s = {};
+    if (!voice_only(u)) {
+        s.music = sdp_music_records(u, &s.n_music);
+    }
+    size_t n_voice = 0u;
+    if (voice_recs(u) != 0u) {
+        s.voice = sdp_voice_records(u, &n_voice);
+    }
+    s.n = s.n_music + n_voice;
+    return s;
 }
 
 /* The longest answer: a sequence of all the records of a role with every attribute (per attribute three bytes of ID,
@@ -1664,13 +1690,15 @@ static constexpr size_t sdp_answer_size(const SdpRecord *recs, size_t n)
 }
 static constexpr size_t sdp_larger(size_t a, size_t b) { return a > b ? a : b; }
 #define SDP_ANSWER(recs) sdp_answer_size(recs, sizeof(recs) / sizeof(recs[0]))
-static constexpr size_t SDP_ANSWER_MAX =
-    sdp_larger(sdp_larger(SDP_ANSWER(kSdpRecords), SDP_ANSWER(kSdpSinkRecords)),
-               sdp_larger(sdp_answer_size(&kSdpVoiceRecords[0], 2u), sdp_answer_size(&kSdpVoiceRecords[2], 2u)));
+static constexpr size_t kSdpMusicMax = !kA2dp ? 0u : sdp_larger(SDP_ANSWER(kSdpRecords), SDP_ANSWER(kSdpSinkRecords));
+static constexpr size_t kSdpVoiceMax = SOFTBR_WITH_VOICE == 0 ? 0u :
+    sdp_larger(sdp_answer_size(&kSdpVoiceRecords[0], 2u), sdp_answer_size(&kSdpVoiceRecords[2], 2u));
+/* Local change: both, and a byte more for the length of a sequence of more than 255 bytes */
+static constexpr size_t SDP_ANSWER_MAX = kSdpMusicMax + kSdpVoiceMax + 1u;
 #if SOFTBR_WITH_BROWSING
-static_assert(SDP_ANSWER(kSdpBrowsingRecords) <= SDP_ANSWER_MAX, "a source's records with a library fit too");
+static_assert(SDP_ANSWER(kSdpBrowsingRecords) <= kSdpMusicMax, "a source's records with a library fit too");
 #endif
-static_assert(SDP_ANSWER_MAX - 2u < 0x100u, "a sequence has a one-byte length");
+static_assert(kSdpMusicMax < 0x100u && kSdpVoiceMax < 0x100u, "the sequence of a record has a one-byte length");
 
 static uint32_t rd_be32(const uint8_t *p)
 {
@@ -1949,8 +1977,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
 
     /* SDP server for the peer's questions about the source. Each request: parameters, then a continuation state.
      * Local change: the records of the role (sdp_records). */
-    size_t n_recs = 0u;
-    const SdpRecord *recs = sdp_records(u, &n_recs);
+    const SdpServed recs = sdp_records(u);
     const uint8_t *pattern = nullptr, *ids = nullptr;
     uint16_t pattern_len = 0u, ids_len = 0u, used = 0u;
 
@@ -1964,7 +1991,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
         const uint16_t max_count = rd_be16(&body[used]);
         uint8_t  rsp[5u + 4u + 4u * SDP_RECORD_MAX + 1u];
         uint16_t count = 0u;
-        for (size_t i = 0; i < n_recs && count < max_count; i++) {
+        for (size_t i = 0; i < recs.n && count < max_count; i++) {
             if (sdp_record_matches(recs[i], pattern, pattern_len)) {
                 wr_be32(&rsp[9u + 4u * count], recs[i].handle);
                 count++;
@@ -1987,7 +2014,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
         }
         const uint32_t handle = rd_be32(&body[0]);
         const SdpRecord *rec  = nullptr;
-        for (size_t i = 0; i < n_recs; i++) {
+        for (size_t i = 0; i < recs.n; i++) {
             if (recs[i].handle == handle) {
                 rec = &recs[i];
             }
@@ -2011,15 +2038,24 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
             return;
         }
         /* One attribute list per matching record, in a sequence; none match: an empty sequence. */
-        uint8_t  answer[SDP_ANSWER_MAX];
-        uint16_t total = 2u;
-        for (size_t i = 0; i < n_recs; i++) {
+        uint8_t  buf[SDP_ANSWER_MAX];
+        uint16_t total = 3u;
+        for (size_t i = 0; i < recs.n; i++) {
             if (sdp_record_matches(recs[i], pattern, pattern_len)) {
-                total = (uint16_t)(total + sdp_put_record(recs[i], ids, ids_len, voice_recs(u), &answer[total]));
+                total = (uint16_t)(total + sdp_put_record(recs[i], ids, ids_len, voice_recs(u), &buf[total]));
             }
         }
-        answer[0] = 0x35u;
-        answer[1] = (uint8_t)(total - 2u);
+        const uint16_t lists  = (uint16_t)(total - 3u);
+        uint8_t       *answer = buf;
+        if (lists < 0x100u) { /* a one-byte length */
+            answer = &buf[1];
+            total--;
+            answer[0] = 0x35u;
+            answer[1] = (uint8_t)lists;
+        } else {
+            answer[0] = 0x36u;
+            wr_be16(&answer[1], lists);
+        }
         const uint16_t state_at = (uint16_t)(used + 2u + ids_used);
         sdp_send_attr_part(u, c, SDP_SERVICE_SEARCH_ATTR_RSP, tx_id, answer, total, rd_be16(&body[used]),
                            &body[state_at], (uint16_t)(plen - state_at));
@@ -2090,9 +2126,9 @@ static void sdp_cover_query(btc_upper_t *u, const btc_l2cap_chan_t *c, const uin
     } else {
         q[at++] = 0x00u;
     }
-    u->sdp_tx_id = (uint16_t)(u->sdp_tx_id + 1u);
+    u->cv.sdp_tx = (uint16_t)(u->cv.sdp_tx + 1u);
     q[0] = SDP_SERVICE_SEARCH_ATTR_REQ;
-    wr_be16(&q[1], u->sdp_tx_id);
+    wr_be16(&q[1], u->cv.sdp_tx);
     wr_be16(&q[3], (uint16_t)(at - 5u));
     send_l2cap_frame(u, c->remote_cid, q, at);
 }
@@ -2147,7 +2183,7 @@ static uint16_t sdp_obex_psm(const uint8_t *p, uint16_t n)
 
 static void sdp_cover_answer(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p, uint16_t len)
 {
-    if (len < 5u || rd_be16(&p[1]) != u->sdp_tx_id) {
+    if (len < 5u || rd_be16(&p[1]) != u->cv.sdp_tx) {
         return;
     }
     const uint8_t *body = &p[5];
@@ -3372,6 +3408,7 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
     const bool     scms = u->offer_scms_t, delay = u->delay_reporting;
     const uint16_t sink_delay = u->sink_delay;
     const uint16_t voice = voice_recs(u);
+    const bool     only = u->voice_only;
     const uint8_t  battery = u->ct_battery;
 #if SOFTBR_WITH_BROWSING
     btc_browse_closed(u); /* a request without an answer yet gets one */
@@ -3394,6 +3431,7 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
     u->delay_reporting   = delay;
     u->sink_delay        = sink_delay;
     u->voice_recs        = voice;
+    u->voice_only        = only;
     u->ct_battery        = battery;
 }
 
@@ -3959,10 +3997,11 @@ extern "C" bool btc_upper_send_delay_report(btc_upper_t *u, uint16_t delay_100us
 
 /* ==== Local change: voice (HFP and HSP over RFCOMM) ==== */
 
-extern "C" void btc_upper_set_voice(btc_upper_t *u, uint16_t records)
+extern "C" void btc_upper_set_voice(btc_upper_t *u, uint16_t records, bool only)
 {
     if (u) {
         u->voice_recs = records;
+        u->voice_only = only && records != 0u;
     }
 }
 
@@ -3973,7 +4012,7 @@ extern "C" bool btc_upper_sdp_query(btc_upper_t *u, uint16_t uuid)
     }
     btc_l2cap_chan_t *c = find_chan_by_role(u, BTC_CHAN_ROLE_SDP_CLIENT);
     if (c) {
-        if (c->state != BTC_CHAN_OPEN) {
+        if (c->state != BTC_CHAN_OPEN || !u->sdp_voice) { /* not yet, or the question of the music's side */
             return false;
         }
         u->sdp_uuid = uuid; /* asked from the answer to the last question: the same channel */
@@ -3986,6 +4025,7 @@ extern "C" bool btc_upper_sdp_query(btc_upper_t *u, uint16_t uuid)
         u->sdp_uuid = 0u;
         return false;
     }
+    u->sdp_voice = true;
     return true;
 }
 

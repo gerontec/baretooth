@@ -362,6 +362,8 @@ void btc_lmp_set_voice_radio(btc_lmp_t *lmp, bool rx_holds_next_slot);
  * that fails. False when it cannot be asked (voice off, the peer's features, one under way or up, a role switch). The
  * outcome comes to on_sync (of the last transaction). */
 enum { BTC_SYNC_EV3 = 1, BTC_SYNC_HV3 = 2 };
+/* A synchronous link is up, on its way up or down, or asked for by our host. */
+bool btc_lmp_sync_wanted(const btc_lmp_t *lmp);
 bool btc_lmp_sync_open2(btc_lmp_t *lmp, uint8_t types, uint8_t air_mode);
 bool btc_lmp_sync_open(btc_lmp_t *lmp, bool esco, uint8_t air_mode); /* one type: EV3 (esco) or HV3 */
 /* Remove the link (reason as for HCI_Disconnect, 0x13 for example); on_sync_removed when it is gone. */

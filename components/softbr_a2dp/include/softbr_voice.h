@@ -11,8 +11,21 @@
  *   softbr_voice_set_speaker_cb(play, NULL);
  *   ESP_ERROR_CHECK(softbr_voice_init(&cfg));
  *   softbr_voice_set_scan(true, true);        (or softbr_voice_connect_addr / softbr_voice_connect_last)
- * then softbr_voice_answer, softbr_voice_hangup, softbr_voice_audio and the events. One link at a time. The library
- * is an A2DP source, an A2DP sink or a voice device for a boot (softbr_a2dp.h, softbr_a2dp_sink.h). docs/voice.md.
+ * then softbr_voice_answer, softbr_voice_hangup, softbr_voice_audio and the events. One link at a time. docs/voice.md.
+ *
+ * Music and calls on the one link: softbr_a2dp_sink_init first and then softbr_voice_init is a headset or a car kit
+ * (side SOFTBR_VOICE_HF), softbr_a2dp_init and then softbr_voice_init a phone's part (SOFTBR_VOICE_AG). The other
+ * order does not work. All three before a link and before set_scan, which shows other devices both.
+ *   - A call goes first. A source's stream is suspended when the audio of a call is asked for and starts again by
+ *     itself a second after it has gone; softbr_a2dp_write takes nothing meanwhile (it waits out its timeout), and the
+ *     state is SOFTBR_A2DP_CONNECTED. softbr_a2dp_start during a call: the stream starts after it.
+ *   - A sink plays no music while the audio of a call is up. With SOFTBR_VOICE_OUT_I2S and no pins of its own (-1), or
+ *     the sink's, the call comes out of the sink's I2S output, on both channels, with its amplifier enable.
+ *   - softbr_a2dp_connect_addr and the like, softbr_a2dp_sink_connect_addr and softbr_voice_connect_addr are the same
+ *     then: they set up the music, and return when that is there; the calls follow within some seconds
+ *     (SOFTBR_VOICE_EVT_CONNECTED). With a device that has calls only they return 6 s after the link was set up, and
+ *     the state stays SOFTBR_A2DP_CONFIGURING.
+ *   - device_name, legacy_pin and store_bonds are those of the first init.
  *
  * Needs the menuconfig option SOFTBR_VOICE; "Needs SOFTBR_..." at a function names a further one (README, "Features").
  * Without it an application that calls the function does not link.
@@ -54,7 +67,7 @@ typedef struct {
     bool sco;                 /* the AG asks for SCO with HV3 for CVSD instead of eSCO with EV3 (mSBC needs eSCO) */
     uint8_t outputs;          /* SOFTBR_VOICE_OUT_* */
     struct {
-        int bclk, ws, dout;   /* I2S pins (SOFTBR_VOICE_OUT_I2S) */
+        int bclk, ws, dout;   /* I2S pins (SOFTBR_VOICE_OUT_I2S); next to a sink with I2S -1: its output */
     } i2s;
     uint32_t class_of_device; /* shown when discoverable, 0: by side (0x200404 headset, 0x5A020C phone) */
     /* AG, both need SOFTBR_VOICE_CALL_OPTIONS. in_band_ring: the ring tone comes from us over the audio connection,
@@ -226,8 +239,9 @@ typedef struct {
 } softbr_voice_test_t;
 esp_err_t softbr_voice_set_test(const softbr_voice_test_t *t);
 
-/* Starts the radio, Soft-BR and the host as a voice device. Call once. ESP_ERR_INVALID_STATE: the library runs in
- * another role this boot. */
+/* Starts the radio, Soft-BR and the host as a voice device, or adds calls to the source or the sink that runs (above).
+ * Call once, not from a callback. ESP_ERR_INVALID_STATE: it runs already, the source or the sink did not start, or
+ * there is a link. */
 esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg);
 void softbr_voice_set_event_cb(softbr_voice_event_cb_t cb, void *ctx);
 void softbr_voice_set_mic_cb(softbr_voice_mic_cb_t cb, void *ctx);

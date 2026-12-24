@@ -89,6 +89,27 @@ The connection counts as up for the gateway when the unit has asked its last que
 Tones and other commands go one at a time, each after the answer to the one before. Next to audio with an ESP32-C3 or S3
 as the central that takes about 0.65 s for each, because it gives the ACL only some of the instances.
 
+## Music on the same connection
+
+`softbr_voice_init` after `softbr_a2dp_sink_init` or `softbr_a2dp_init` adds calls to the host that runs, before there is a
+link: then it serves the records of both, takes AVDTP, AVCTP and RFCOMM next to each other, and its class of device and the
+services in its answer to a search name both. After no other init the host has calls only, as before.
+
+- **The set-up goes one after the other**, because the two share the channel for service questions and because other stacks
+  open the music first as well. On a link we opened the music begins, and the calls when the stream is configured, or
+  after 4 s without one. On a link the other side opened the calls wait 2 s for it to begin. With a device that has calls
+  only, `softbr_a2dp_connect_addr` returns once the service level connection is up and 6 s have passed since the link was
+  set up.
+- **A call goes before the music.** The radio has the slots for one of them: an eSCO link at T 6 leaves the ACL one packet
+  in 3.75 ms, less than a stream needs. When audio for a call is asked for, by either side, a source sends SUSPEND for its
+  stream, and START again when the audio has been gone for a second, so that a call right after another one, or a codec
+  tried anew, does not start music for a moment. `softbr_a2dp_start` and `_stop` during a call set what happens after it.
+- **A sink** that the source does not suspend throws the music away while the audio of a call is up. With I2S it lends its
+  channel to the call: the voice task sets the rate to 8 or 16 kHz and writes, the sink's task takes the channel back
+  when the audio goes. One lock goes around both uses (`softbr_a2dp_sink.c:i2s_mtx`).
+- **The hop map** is judged by the stream's task while there is a stream, a call's packets counting as well, else by the
+  event task.
+
 ## Connection
 
 `voice_link_connect` starts from this side: an SDP question for the peer's HFP record (AG side: 0x111E; HF side:
@@ -125,6 +146,9 @@ ours while its own is refused could still fail both, and then the retry runs.
 - `test_voice_host.cpp`: two Classic hosts of ours (btc_upper) with voice records over an in-memory L2CAP link: the
   records as a client sees them (whole, and in parts at a 48-byte MTU), an SDP answer of another stack (128-bit
   UUIDs), either side connecting, HSP fallback both ways, both sides at once, closed by the starter, the link lost.
+  Music on the same link: set up by either side, a call between music and music, calls that end alone and come back, both
+  sides at once, a headset for calls only, a speaker without calls, and a service question of the calls after every frame
+  of the music's set-up.
 
 ## Engine: SCO and eSCO
 
@@ -490,6 +514,24 @@ the C3 as the gateway, the same 45 with the C6, 10 with a ring tone of its own; 
 - A call answered and ended within 40 ms has no audio afterwards. One that ends with the next answered at once: its audio
   down once, the next one's up once. One codec offer for every request.
 - The gateway's network name at the unit, and `AT+NREC=0` at the gateway.
+
+## Music and calls on the boards
+
+2026-12-25, `examples/voice_bench` with `VOICE_BENCH_MUSIC=1`: the gateway is an A2DP source as well and plays a tone, the
+headset a sink that looks for breaks in it. 40 steps, each seen on the board it names, once with the C6 as the gateway and
+once with the C3; the C3 pages in both. All 40 in both runs.
+
+- Music plays; a call comes in, is answered, the stream is suspended and the audio comes up; hung up, the audio goes and
+  the music is back 1.2 to 1.6 s later without a command. The same with a call that the headset dials.
+- Music stopped and started during a call: nothing until the call is over, then what was asked for last.
+- The link ended during the music and during a call: both are back within 4 s of its return, the music by itself.
+- Two calls in a row: the music waits for the end of the second.
+
+No packet of music was lost and no buffer of the source ran empty. The sound of the calls is as without music:
+mSBC tones at 47 to 74 dB once it runs, 1 to 3 blocks of 20 ms broken or silent where it begins.
+
+The service level connection is up 2.6 to 3 s after the link, as the music goes first. Free heap after the start of both:
+26 KB for a C3 as the gateway and source, 34 KB as the headset and sink, 160 and 170 KB for a C6.
 
 ## State and what is next
 

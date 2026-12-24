@@ -57,7 +57,7 @@ softbr_role_t softbr_role;
 bool softbr_role_up;
 
 /* Either role is up: what does not depend on the role works. */
-static bool host_up(void)
+bool softbr_host_up(void)
 {
     return s_up || softbr_role_up;
 }
@@ -306,7 +306,8 @@ int softbr_a2dp_scan(softbr_a2dp_device_t *out, int max_out, uint32_t duration_m
 #if SOFTBR_WITH_INCOMING
 esp_err_t softbr_a2dp_set_scan(bool discoverable, bool connectable)
 {
-    return s_up ? bt_classic_set_scan(discoverable, connectable, 0u) : ESP_ERR_INVALID_STATE;
+    return s_up ? bt_classic_set_scan(discoverable, connectable, SOFTBR_WITH_VOICE != 0 ? softbr_voice_class() : 0u)
+                : ESP_ERR_INVALID_STATE;
 }
 #endif
 
@@ -752,7 +753,7 @@ uint16_t softbr_a2dp_sniff_interval(void)
 
 int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out)
 {
-    if (!host_up() || !out || max_out <= 0) {
+    if (!softbr_host_up() || !out || max_out <= 0) {
         return 0;
     }
     bt_classic_saved_t saved[4];
@@ -767,7 +768,7 @@ int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out)
 
 esp_err_t softbr_a2dp_forget(const uint8_t addr[6])
 {
-    if (!host_up()) {
+    if (!softbr_host_up()) {
         return ESP_ERR_INVALID_STATE;
     }
     const esp_err_t err = bt_classic_forget(addr);
@@ -779,7 +780,7 @@ esp_err_t softbr_a2dp_forget(const uint8_t addr[6])
 
 esp_err_t softbr_a2dp_forget_all(void)
 {
-    if (!host_up()) {
+    if (!softbr_host_up()) {
         return ESP_ERR_INVALID_STATE;
     }
     const esp_err_t err = bt_classic_forget_bonds();
@@ -831,7 +832,7 @@ size_t softbr_a2dp_diag_text(char *out, size_t size)
     }
     size_t len = (size_t)n;
     len += memory_text(out + len, size - len);
-    if (!host_up() || len + 1 >= size) {
+    if (!softbr_host_up() || len + 1 >= size) {
         return len;
     }
     bt_classic_diag_t d;

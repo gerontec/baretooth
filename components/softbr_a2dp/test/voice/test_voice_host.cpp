@@ -4,7 +4,7 @@
  * Voice over the Classic host: two hosts of ours (btc_upper_t with voice records, voice_link_t) joined by an
  * in-memory L2CAP link. SDP finds the peer's record and RFCOMM channel, RFCOMM opens, HFP or HSP comes up; both
  * sides, either side starting, both at once, a small SDP MTU (continuation), an AG with HSP only, and the link
- * going away.
+ * going away. Then a phone and a headset with music (A2DP, AVRCP) and calls on the one link.
  */
 #include <cstdio>
 #include <cstring>
@@ -38,6 +38,7 @@ struct VHost {
     uint8_t      audio_codec = 0;
     int          sdp_answers = 0;
     std::vector<int> events;
+    int          ready = 0, streaming = -1; /* music: the stream is configured; runs */
 };
 
 struct Wire {
@@ -149,7 +150,7 @@ static void setup(VHost &a, voice_side_t sa, bool hsp_a, VHost &b, voice_side_t 
         h->peer = peer;
         h->up.ops = upper_ops(h);
         btc_upper_reset(&h->up);
-        btc_upper_set_voice(&h->up, records_of(side, hsp));
+        btc_upper_set_voice(&h->up, records_of(side, hsp), true);
         btc_upper_reset(&h->up); /* the setting is kept */
         const voice_link_ops_t lo = link_ops(h);
         voice_link_init(&h->v, side, &lo);
@@ -209,7 +210,7 @@ static void test_records()
         static uint16_t with;
         g_wire.sdp_mtu = 0;
         btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG | BTC_VOICE_AG_RECOGNITION |
-                                        BTC_VOICE_AG_RING_TONE | BTC_VOICE_AG_STATUS | BTC_VOICE_WIDE_BAND);
+                                        BTC_VOICE_AG_RING_TONE | BTC_VOICE_AG_STATUS | BTC_VOICE_WIDE_BAND, true);
         hf.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
             with = 0;
             (void)voice_sdp_find(l, n, VOICE_UUID_HFP_AG, nullptr, nullptr, &with);
@@ -217,12 +218,12 @@ static void test_records()
         CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
         pump();
         CHECK(with == 0x00ED, "the AG's features %04X", with);
-        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_ECHO_CANCELLING);
+        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_ECHO_CANCELLING, true);
         CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
         pump();
         CHECK(with == 0x0003, "the AG's features with echo cancelling, without wide band %04X", with);
-        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG);
-        btc_upper_set_voice(&hf.up, BTC_VOICE_REC_HFP_HF | BTC_VOICE_ECHO_CANCELLING);
+        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG, true);
+        btc_upper_set_voice(&hf.up, BTC_VOICE_REC_HFP_HF | BTC_VOICE_ECHO_CANCELLING, true);
         ag.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
             with = 0;
             (void)voice_sdp_find(l, n, VOICE_UUID_HFP_HF, nullptr, nullptr, &with);
@@ -381,6 +382,213 @@ static void test_sdp_foreign()
                 "safely\n");
 }
 
+/* ==== Music and calls on one link ==== */
+
+static bool chan_open(const VHost &h, btc_chan_role_t role)
+{
+    for (const auto &c : h.up.chans) {
+        if (c.role == role && c.state == BTC_CHAN_OPEN) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int chans_used(const VHost &h)
+{
+    int n = 0;
+    for (const auto &c : h.up.chans) {
+        n += c.state != BTC_CHAN_CLOSED ? 1 : 0;
+    }
+    return n;
+}
+
+/* phone: a source and an AG; headset: a sink and an HF. calls, music: what the headset has. */
+static void setup_both(VHost &phone, VHost &headset, bool calls, bool music)
+{
+    setup(phone, VOICE_SIDE_AG, false, headset, VOICE_SIDE_HF, false);
+    for (VHost *h : { &phone, &headset }) {
+        h->up.ops.on_avdtp_ready = [](void *c, const sbc_params_t *, uint16_t) { static_cast<VHost *>(c)->ready++; };
+        h->up.ops.on_stream_state = [](void *c, bool on) { static_cast<VHost *>(c)->streaming = on ? 1 : 0; };
+        const btc_upper_ops_t ops = h->up.ops;
+        btc_upper_init(&h->up, &ops, 35u, true);
+        btc_upper_set_role(&h->up, h == &headset ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
+        const bool with = h == &phone || calls;
+        btc_upper_set_voice(&h->up, with ? records_of(h == &phone ? VOICE_SIDE_AG : VOICE_SIDE_HF, false) : 0u,
+                            h == &headset && !music);
+        btc_upper_reset(&h->up); /* the settings are kept */
+    }
+}
+
+static void check_media(VHost &from, bool goes)
+{
+    uint8_t frames[60] = { 0x9C };
+    const size_t before = g_wire.q.size();
+    const bool sent = btc_upper_send_media_packet(&from.up, frames, sizeof(frames), 1u, 128u);
+    CHECK(sent == goes && (g_wire.q.size() > before) == goes, "media %s", goes ? "goes out" : "stays");
+    pump();
+}
+
+static void test_music_and_calls()
+{
+    if (SOFTBR_WITH_SOURCE == 0 || SOFTBR_WITH_SINK == 0) {
+        return;
+    }
+    for (const bool phone_starts : { true, false }) {
+        VHost phone, headset;
+        setup_both(phone, headset, true, true);
+        VHost &s = phone_starts ? phone : headset;
+        btc_upper_start_initiator(&s.up);
+        CHECK(!voice_link_connect(&s.v) && s.v.state == VOICE_LINK_IDLE, "the SDP client is the music's for the moment");
+        pump();
+        ticks(phone, headset, 6);
+        CHECK(phone.ready == 1 && headset.ready == 1, "the stream is configured (%d %d)", phone.ready, headset.ready);
+        CHECK(phone.sdp_answers == 0 && headset.sdp_answers == 0, "no answer that voice had not asked for");
+        CHECK(voice_link_connect(&s.v), "then the calls");
+        pump();
+        ticks(phone, headset, 6);
+        CHECK(voice_link_slc(&phone.v) && voice_link_slc(&headset.v) && phone.v.hfp.role == HFP_ROLE_AG &&
+                  headset.v.hfp.role == HFP_ROLE_HF, "service level connection");
+        for (const VHost *h : { &phone, &headset }) {
+            CHECK(chan_open(*h, BTC_CHAN_ROLE_AVDTP_SIG) && chan_open(*h, BTC_CHAN_ROLE_AVDTP_MEDIA) &&
+                      chan_open(*h, BTC_CHAN_ROLE_RFCOMM) &&
+                      chan_open(*h, BTC_CHAN_ROLE_AVCTP) == (SOFTBR_WITH_AVRCP != 0), "every channel is open");
+        }
+        /* music, a call in between, music again */
+        CHECK(btc_upper_request_start(&phone.up), "start");
+        pump();
+        CHECK(phone.streaming == 1 && headset.streaming == 1, "music");
+        check_media(phone, true);
+        CHECK(btc_upper_request_suspend(&phone.up) && hfp_ag_incoming(&phone.v.hfp, "1"), "a call comes in");
+        pump();
+        CHECK(phone.streaming == 0 && headset.streaming == 0, "the stream is suspended");
+        check_media(phone, false);
+        CHECK(hfp_hf_answer(&headset.v.hfp), "answered");
+        pump();
+        CHECK(phone.v.hfp.call == HFP_CALL_ACTIVE && phone.audio_up == 1 && phone.audio_codec == HFP_CODEC_MSBC, "call");
+        voice_link_audio_state(&phone.v, true);
+        voice_link_audio_state(&headset.v, true);
+        CHECK(hfp_hf_hangup(&headset.v.hfp), "hung up");
+        pump();
+        voice_link_audio_state(&phone.v, false);
+        voice_link_audio_state(&headset.v, false);
+        CHECK(phone.v.hfp.call == HFP_CALL_IDLE && btc_upper_request_start(&phone.up), "over");
+        pump();
+        CHECK(phone.streaming == 1 && headset.streaming == 1, "music again");
+        check_media(phone, true);
+        /* the calls end alone: the music goes on, and they come back */
+        voice_link_disconnect(&s.v);
+        pump();
+        ticks(phone, headset, 12);
+        CHECK(!voice_link_slc(&phone.v) && !chan_open(phone, BTC_CHAN_ROLE_RFCOMM) && phone.streaming == 1,
+              "without calls, with music");
+        check_media(phone, true);
+        CHECK(voice_link_connect(&s.v), "calls again");
+        pump();
+        ticks(phone, headset, 4);
+        CHECK(voice_link_slc(&phone.v) && voice_link_slc(&headset.v) && phone.streaming == 1, "both again");
+        CHECK(chans_used(phone) < (int)BTC_L2CAP_MAX_CHANS, "%d channels", chans_used(phone));
+        std::printf("music and calls: %s sets both up, one after the other; music, a call, music; calls alone end and "
+                    "come back\n", phone_starts ? "the phone" : "the headset");
+    }
+
+    /* The calls' question after every frame of the music's set-up, and after every frame of an earlier question of its
+     * own: refused or answered, and the other one is not disturbed. */
+    int refused = 0, taken = 0;
+    for (const bool phone_starts : { true, false }) {
+        for (int frames = 0; frames < 60; frames++) {
+            for (const bool music : { true, false }) {
+                VHost phone, headset;
+                setup_both(phone, headset, true, true);
+                VHost &s = phone_starts ? phone : headset;
+                const uint16_t uuid = phone_starts ? VOICE_UUID_HFP_HF : VOICE_UUID_HFP_AG;
+                static int right;
+                right = 0;
+                s.up.ops.on_sdp_result = [](void *c, uint16_t asked, const uint8_t *l, uint16_t n) {
+                    static_cast<VHost *>(c)->sdp_answers++;
+                    for (uint16_t i = 0; l && i + 1u < n; i++) {
+                        if (l[i] == (uint8_t)(asked >> 8) && l[i + 1u] == (uint8_t)asked) {
+                            right++;
+                            break;
+                        }
+                    }
+                };
+                if (music) {
+                    btc_upper_start_initiator(&s.up);
+                } else {
+                    CHECK(btc_upper_sdp_query(&s.up, uuid), "the first question");
+                }
+                pump(frames);
+                const bool took = btc_upper_sdp_query(&s.up, uuid);
+                (took ? taken : refused)++;
+                pump();
+                ticks(phone, headset, 4);
+                CHECK(s.sdp_answers == (music ? 0 : 1) + (took ? 1 : 0) && right == s.sdp_answers,
+                      "%d frames: %d answers, %d right", frames, s.sdp_answers, right);
+                CHECK(phone.ready == (music ? 1 : 0) && headset.ready == phone.ready, "%d frames: music", frames);
+            }
+        }
+    }
+    CHECK(refused > 20 && taken > 20, "%d refused, %d taken", refused, taken);
+    std::printf("music and calls: a question at any moment, %d refused, %d answered\n", refused, taken);
+
+    /* Both sides at once: the headset's calls while the phone sets up the music. */
+    {
+        VHost phone, headset;
+        setup_both(phone, headset, true, true);
+        btc_upper_start_initiator(&phone.up);
+        CHECK(voice_link_connect(&headset.v), "the headset asks for the calls");
+        pump();
+        ticks(phone, headset, 10);
+        CHECK(phone.ready == 1 && headset.ready == 1 && voice_link_slc(&phone.v) && voice_link_slc(&headset.v),
+              "both are there");
+        std::printf("music and calls: the phone sets up the music while the headset sets up the calls\n");
+    }
+    /* The calls first, the music after them. */
+    {
+        VHost phone, headset;
+        setup_both(phone, headset, true, true);
+        CHECK(voice_link_connect(&phone.v), "calls first");
+        pump();
+        ticks(phone, headset, 4);
+        CHECK(voice_link_slc(&phone.v) && phone.ready == 0, "no music came of it");
+        btc_upper_start_initiator(&phone.up);
+        pump();
+        ticks(phone, headset, 4);
+        CHECK(phone.ready == 1 && headset.ready == 1 && voice_link_slc(&phone.v), "then the music");
+        std::printf("music and calls: the calls first\n");
+    }
+    /* A headset for calls only refuses the music and takes the calls; a speaker the other way round. */
+    {
+        VHost phone, headset;
+        setup_both(phone, headset, true, false);
+        btc_upper_start_initiator(&phone.up);
+        pump();
+        ticks(phone, headset, 8);
+        CHECK(phone.ready == 0 && btc_upper_audio_refusal(&phone.up) != 0u, "no music");
+        CHECK(voice_link_connect(&phone.v), "calls");
+        pump();
+        ticks(phone, headset, 4);
+        CHECK(voice_link_slc(&phone.v) && voice_link_slc(&headset.v), "calls with a headset for calls only");
+    }
+    {
+        VHost phone, headset;
+        setup_both(phone, headset, false, true);
+        btc_upper_start_initiator(&phone.up);
+        pump();
+        ticks(phone, headset, 6);
+        CHECK(phone.ready == 1 && voice_link_connect(&phone.v), "music, and calls asked for");
+        pump();
+        ticks(phone, headset, 20);
+        CHECK(!voice_link_slc(&phone.v) && phone.v.state == VOICE_LINK_IDLE && !chan_open(phone, BTC_CHAN_ROLE_RFCOMM),
+              "a speaker has no calls");
+        CHECK(btc_upper_request_start(&phone.up), "start");
+        pump();
+        CHECK(phone.streaming == 1, "and its music plays");
+        std::printf("music and calls: a headset for calls only, a speaker without calls\n");
+    }
+}
+
 int main()
 {
     test_records();
@@ -391,6 +599,7 @@ int main()
     test_connect(VOICE_SIDE_HF, true, false, false);
     test_connect(VOICE_SIDE_AG, false, true, false);
     test_connect(VOICE_SIDE_HF, false, false, true);
+    test_music_and_calls();
     if (g_fail) {
         std::printf("%d FAILED\n", g_fail);
         return 1;

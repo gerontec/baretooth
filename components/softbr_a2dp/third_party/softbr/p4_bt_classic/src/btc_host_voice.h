@@ -8,6 +8,11 @@
  * stream task, and no A2DP is opened on a link. Connect, scan, bonds, disconnect and status of bt_classic.h work as
  * for a source; bt_classic_connect_* returns once the link is up and encrypted (LMP setup done), not after AVDTP.
  *
+ * After bt_classic_init, on the host of a source or a sink and before there is a link, it adds calls to the music:
+ * the records of both, RFCOMM next to AVDTP and AVCTP. A source's stream then gives way to the audio of a call and
+ * starts again after it. bt_classic_connect_* returns when the stream is configured, or 6 s after the link was set up
+ * when the device has calls only.
+ *
  * The voice link itself (SDP question, RFCOMM, HFP or HSP, the audio) is the caller's (softbr_voice.c); the calls
  * below give it the L2CAP channel for RFCOMM, the SDP client, the synchronous link and its packets.
  */
@@ -41,9 +46,15 @@ typedef struct {
     void (*on_sco)(void *ctx, const uint8_t *p, uint8_t len, uint8_t status);
 } btc_voice_ops_t;
 
-/* Before bt_classic_init: records is BTC_VOICE_REC_* (btc_l2cap_avdtp.h). ESP_ERR_INVALID_STATE once the host runs. */
+/* records is BTC_VOICE_REC_* (btc_l2cap_avdtp.h). Before bt_classic_init, or next to music (above):
+ * ESP_ERR_INVALID_STATE while a link is up, and the second time. Not from a callback. */
 esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint16_t records);
 bool      btc_host_is_voice(void);
+bool      btc_host_voice_next_to_music(void);
+/* The music of this link has been set up, or there is none on this host: SDP and the link are the voice role's. */
+bool      btc_host_voice_music_ready(void);
+/* The voice role's service level connection is up, or gone. */
+void      btc_host_voice_up(bool up);
 /* Have ops.work called by the event task soon. Any task. */
 void      btc_host_voice_wake(void);
 

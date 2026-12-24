@@ -79,6 +79,7 @@ typedef struct {
     uint16_t       psm;       /* the source's */
     uint32_t       id;        /* the session's number, for every request */
     char           handle[8]; /* the picture of the track that plays; empty: it has none */
+    uint16_t       sdp_tx;    /* its request's number */
     uint16_t       sdp_have;  /* bytes of the service record in e.rx, before the channel is there */
 } btc_cover_link_t;
 #endif

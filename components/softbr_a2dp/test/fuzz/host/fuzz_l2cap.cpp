@@ -287,9 +287,38 @@ void setup_voice_pair(btc_upper_t *dut, FuzzCtx *fctx)
         ops.send_l2cap_pdu  = pair_send;
         btc_upper_init(w.node[k], &ops, 53u, true);
     }
-    btc_upper_set_voice(dut, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG);
-    btc_upper_set_voice(&peer, BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS);
+    btc_upper_set_voice(dut, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG, true);
+    btc_upper_set_voice(&peer, BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS, true);
     (void)btc_upper_rfcomm_open(dut);
+    pair_pump(w);
+    dut->ops = make_fuzz_ops(fctx);
+}
+
+/* Music and calls on the one link: a phone (a source and an AG) or a headset (a sink and an HF), all channels open. */
+void setup_both_pair(btc_upper_t *dut, FuzzCtx *fctx, bool dut_is_headset)
+{
+    btc_upper_t peer     = {};
+    PairWire    w;
+    PairSide    sides[2] = { { &w, 0 }, { &w, 1 } };
+    w.node[0]            = dut;
+    w.node[1]            = &peer;
+
+    for (int k = 0; k < 2; k++) {
+        btc_upper_ops_t ops = {};
+        ops.ctx             = &sides[k];
+        ops.send_l2cap_pdu  = pair_send;
+        btc_upper_init(w.node[k], &ops, 53u, true);
+        const bool headset = (k == 0) == dut_is_headset;
+        btc_upper_set_role(w.node[k], headset ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
+        btc_upper_set_voice(w.node[k], headset ? BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS
+                                               : BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG, false);
+    }
+    btc_upper_t *phone = dut_is_headset ? &peer : dut;
+    btc_upper_start_initiator(phone);
+    pair_pump(w);
+    (void)btc_upper_rfcomm_open(phone);
+    pair_pump(w);
+    (void)btc_upper_request_start(phone);
     pair_pump(w);
     dut->ops = make_fuzz_ops(fctx);
 }
@@ -316,7 +345,7 @@ uint16_t pick_cid(const btc_upper_t *u, uint8_t sel)
 void init_state(btc_upper_t *u, FuzzCtx *fctx, uint8_t mode)
 {
     const btc_upper_ops_t ops = make_fuzz_ops(fctx);
-    switch (mode % 8u) {
+    switch (mode % 10u) {
     case 0u:
         btc_upper_init(u, &ops, 35u, true);
         btc_upper_set_role(u, BTC_UPPER_SOURCE);
@@ -344,9 +373,15 @@ void init_state(btc_upper_t *u, FuzzCtx *fctx, uint8_t mode)
     case 6u:
         setup_voice_pair(u, fctx);
         break;
+    case 8u:
+        setup_both_pair(u, fctx, false);
+        break;
+    case 9u:
+        setup_both_pair(u, fctx, true);
+        break;
     default:
         btc_upper_init(u, &ops, 53u, true);
-        btc_upper_set_voice(u, BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS);
+        btc_upper_set_voice(u, BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS, true);
         break;
     }
 }

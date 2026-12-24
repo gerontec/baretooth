@@ -33,6 +33,7 @@
 #include "freertos/task.h"
 #include "sbr_store.h"
 #include "sink_usbpcm.h"
+#include "softbr_a2dp_sink.h"
 #include "softbr_features.h"
 #include "softbr_internal.h"
 #include "softbr_port.h"
@@ -51,6 +52,7 @@ static const char *TAG = "softbr_voice";
 #define PRIME_PKTS   2u    /* sent when the link starts, so that the controller's queue is never empty */
 #define BACKLOG_MAX  6u    /* more waiting (22.5 ms) and the task is behind: the oldest are dropped */
 #define BUSY_MAX_US  10000 /* the longest the task works without blocking: then it sleeps a tick */
+#define MUSIC_WAIT   8u    /* ticks (4 s) our own link has for its music before the calls are set up without it */
 #define SLC_WAIT     4u    /* ticks (2 s) a link the peer opened waits for the peer's service level connection */
 #define USB_FRAMES   240u  /* samples per USB block: 30 ms of CVSD, 15 ms of mSBC (whole blocks: a lost one is known) */
 #define USB_BLOCK    (SINK_USBPCM_HEADER + 2u * USB_FRAMES)
@@ -121,6 +123,8 @@ typedef struct {
     uint16_t usb_fill;
     uint32_t usb_rate;
     bool usb_gap;
+    bool shares;         /* the I2S output is the sink's */
+    bool in_sink;        /* ... and runs for us (audio task) */
     i2s_chan_handle_t i2s;
     uint32_t i2s_rate;
     bool i2s_on;
@@ -162,6 +166,12 @@ static struct {
     softbr_voice_speaker_cb_t spk;
     void *spk_ctx;
 } s_cb;
+
+/* Next to a sink: its output is ours while the audio is up */
+static inline __attribute__((always_inline)) bool with_sink(void)
+{
+    return SOFTBR_WITH_SINK != 0 && softbr_role == SOFTBR_ROLE_SINK;
+}
 
 static void post(softbr_voice_event_t ev, int value, const char *text)
 {
@@ -245,6 +255,7 @@ static void op_event(void *ctx, hfp_event_t ev, int value, const char *text)
     switch (ev) {
     case HFP_EV_CONNECTED:
         v->slc = value >= 0;
+        btc_host_voice_up(v->slc);
         ESP_LOGI(TAG, "service level connection %s (%s)", v->slc ? "up" : "down",
                  v->vl.profile == HFP_ROLE_HSP_AG || v->vl.profile == HFP_ROLE_HSP_HS ? "HSP" : "HFP");
         post(SOFTBR_VOICE_EVT_CONNECTED, v->slc ? 1 : 0, NULL);
@@ -417,8 +428,10 @@ static void h_link(void *ctx, bool up, bool ours)
         bt_classic_get_status(&st);
         memcpy(v->peer, st.peer_addr, 6u);
         ESP_LOGI(TAG, "link up (%s)", ours ? "we paged" : "the peer paged");
-        v->slc_wait = ours ? 0u : SLC_WAIT;
-        if (ours) {
+        /* the music first, which asks the peer's SDP server too: h_tick goes on when it is ready */
+        const bool later = btc_host_voice_next_to_music();
+        v->slc_wait = !ours ? SLC_WAIT : later ? MUSIC_WAIT : 0u;
+        if (ours && !later) {
             (void)voice_link_connect(&v->vl);
         }
     } else {
@@ -561,9 +574,16 @@ static void h_work(void *ctx)
 static void h_tick(void *ctx)
 {
     voice_t *v = ctx;
-    if (v->link && v->slc_wait > 0u && --v->slc_wait == 0u && v->vl.state == VOICE_LINK_IDLE) {
-        ESP_LOGI(TAG, "the peer did not start the service level connection: we do");
-        (void)voice_link_connect(&v->vl);
+    if (v->link && v->slc_wait > 0u) {
+        v->slc_wait--;
+        if ((v->slc_wait == 0u || (v->ours && btc_host_voice_music_ready())) && v->vl.state == VOICE_LINK_IDLE) {
+            const bool started = voice_link_connect(&v->vl);
+            /* next to music its question may be under way on the one channel to the SDP server: again */
+            v->slc_wait = !started && btc_host_voice_next_to_music() ? 1u : 0u;
+            if (started && !v->ours) {
+                ESP_LOGI(TAG, "the peer did not start the service level connection: we do");
+            }
+        }
     }
     voice_link_tick(&v->vl);
     do_todo(v);
@@ -658,7 +678,9 @@ static void output(voice_t *v, const int16_t *pcm, size_t n, uint32_t rate, bool
 #else
     (void)gap;
 #endif
-    if (SOFTBR_WITH_I2S != 0 && v->i2s_on) {
+    if (SOFTBR_WITH_I2S != 0 && SOFTBR_WITH_SINK != 0 && v->in_sink) {
+        softbr_sink_call_write(pcm, n);
+    } else if (SOFTBR_WITH_I2S != 0 && v->i2s_on) {
         size_t done = 0;
         (void)i2s_channel_write(v->i2s, pcm, n * sizeof(int16_t), &done, 0);
     }
@@ -698,12 +720,18 @@ static void audio_task(void *arg)
     unsigned gen = 0u;
     bool gap = true;
     uint32_t least = UINT32_MAX, timed = 0u;
+    bool called = false; /* the sink's output is ours */
     static int16_t pcm[VOICE_AUDIO_RX_MAX];
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         int64_t busy_from = esp_timer_get_time();
         if (!atomic_load(&v->audio)) {
             gap = true;
+            if (SOFTBR_WITH_SINK != 0 && called) {
+                called = false;
+                v->in_sink = false;
+                (void)softbr_sink_call(0u, false);
+            }
             continue;
         }
         const unsigned g = atomic_load(&v->gen);
@@ -711,6 +739,10 @@ static void audio_task(void *arg)
             gen = g;
             const uint8_t codec = atomic_load(&v->codec);
             voice_audio_init(v->va, codec == HFP_CODEC_MSBC ? VOICE_AUDIO_MSBC : VOICE_AUDIO_CVSD);
+            if (with_sink()) {
+                called = true;
+                v->in_sink = softbr_sink_call(voice_audio_rate(v->va), v->shares);
+            }
             i2s_rate(v, voice_audio_rate(v->va));
             gap = true;
             for (unsigned k = 0; k < PRIME_PKTS; k++) {
@@ -789,7 +821,9 @@ static esp_err_t outputs_setup(voice_t *v)
         }
     }
 #endif
-    if (wants_i2s(&v->cfg)) {
+    if (wants_i2s(&v->cfg) && with_sink() && softbr_sink_shares_i2s(v->cfg.i2s.bclk, v->cfg.i2s.ws, v->cfg.i2s.dout)) {
+        v->shares = true;
+    } else if (wants_i2s(&v->cfg)) {
         if (v->cfg.i2s.bclk < 0 || v->cfg.i2s.ws < 0 || v->cfg.i2s.dout < 0) {
             return ESP_ERR_INVALID_ARG;
         }
@@ -820,9 +854,25 @@ static esp_err_t outputs_setup(voice_t *v)
     return ESP_OK;
 }
 
+/* What an init that fails had made. The audio task has nothing of it in use: there was no audio yet. */
+static void voice_free(voice_t *v)
+{
+    if (v->audio_task) {
+        vTaskDelete(v->audio_task);
+    }
+    if (SOFTBR_WITH_I2S != 0 && v->i2s) {
+        (void)i2s_del_channel(v->i2s);
+    }
+    free(v->usb_block);
+    free(v->va);
+    free(v);
+}
+
 esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
 {
-    if (s_v || softbr_role != SOFTBR_ROLE_NONE) {
+    /* alone, or next to the source or the sink that runs */
+    const bool music = softbr_role == SOFTBR_ROLE_SOURCE || softbr_role == SOFTBR_ROLE_SINK;
+    if (s_v || softbr_role == SOFTBR_ROLE_VOICE || (music && !softbr_host_up())) {
         return ESP_ERR_INVALID_STATE;
     }
     const softbr_voice_config_t def = SOFTBR_VOICE_CONFIG_DEFAULT();
@@ -838,7 +888,7 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         return ESP_ERR_NOT_SUPPORTED;
     }
     bool bonds = false;
-    esp_err_t err = softbr_lower_start(cfg->store_bonds, &bonds);
+    esp_err_t err = music ? ESP_OK : softbr_lower_start(cfg->store_bonds, &bonds);
     if (err != ESP_OK) {
         return err;
     }
@@ -848,7 +898,7 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     }
     v->va = heap_caps_calloc(1, sizeof(voice_audio_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!v->va) {
-        free(v);
+        voice_free(v);
         return ESP_ERR_NO_MEM;
     }
     v->cfg = *cfg;
@@ -867,8 +917,7 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     err = outputs_setup(v);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "outputs: %s", esp_err_to_name(err));
-        free(v->va);
-        free(v);
+        voice_free(v);
         return err;
     }
 
@@ -910,14 +959,26 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         .tick = h_tick,
         .on_sco = h_sco,
     };
-    err = btc_host_voice_setup(&ho, recs);
-    if (err != ESP_OK) {
-        return err;
-    }
-    softbr_role = SOFTBR_ROLE_VOICE;
     if (xTaskCreate(audio_task, "softbr_voice", SOFTBR_VOICE_STACK, v, AUDIO_PRIO, &v->audio_task) != pdPASS) {
+        v->audio_task = NULL;
+        voice_free(v);
         return ESP_ERR_NO_MEM;
     }
+    err = btc_host_voice_setup(&ho, recs);
+    if (err != ESP_OK) {
+        if (music) {
+            ESP_LOGE(TAG, "calls next to music: before there is a link, and not from a callback");
+        }
+        voice_free(v);
+        return err;
+    }
+    if (music) {
+        s_v = v;
+        ESP_LOGI(TAG, "up next to the %s: %s%s", softbr_role == SOFTBR_ROLE_SINK ? "sink" : "source", ag ?
+                 "Audio Gateway" : "Hands-Free/Headset", cfg->hsp_only ? " (HSP only)" : "");
+        return ESP_OK;
+    }
+    softbr_role = SOFTBR_ROLE_VOICE;
     bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
     bc.device_name = cfg->device_name ? cfg->device_name : "softbr-voice";
     bc.legacy_pin = cfg->legacy_pin ? cfg->legacy_pin : "0000";
@@ -967,12 +1028,29 @@ void softbr_voice_set_speaker_cb(softbr_voice_speaker_cb_t cb, void *ctx)
     portEXIT_CRITICAL(&s_cb_mux);
 }
 
+uint32_t softbr_voice_class(void)
+{
+    const voice_t *v = s_v;
+    if (!v) {
+        return 0u;
+    }
+    return v->cfg.class_of_device ? v->cfg.class_of_device : is_ag(&v->cfg) ? 0x5A020Cu : 0x240404u;
+}
+
 #if SOFTBR_WITH_INCOMING
 esp_err_t softbr_voice_set_scan(bool discoverable, bool connectable)
 {
     voice_t *v = s_v;
     if (!v) {
         return ESP_ERR_INVALID_STATE;
+    }
+#if SOFTBR_WITH_SINK
+    if (softbr_role == SOFTBR_ROLE_SINK) {
+        return softbr_a2dp_sink_set_scan(discoverable, connectable);
+    }
+#endif
+    if (softbr_role == SOFTBR_ROLE_SOURCE) {
+        return bt_classic_set_scan(discoverable, connectable, softbr_voice_class());
     }
     uint32_t cod = v->cfg.class_of_device;
     if (cod == 0u) {

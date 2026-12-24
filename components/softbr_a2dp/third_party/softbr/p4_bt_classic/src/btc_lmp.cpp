@@ -2012,6 +2012,11 @@ extern "C" void btc_lmp_set_voice_radio(btc_lmp_t *lmp, bool rx_holds_next_slot)
     }
 }
 
+extern "C" bool btc_lmp_sync_wanted(const btc_lmp_t *lmp)
+{
+    return lmp && (sync_st(lmp) != BTC_SYNC_IDLE || (SOFTBR_WITH_VOICE != 0 && (lmp->sync_host || lmp->sn_sync_types != 0u)));
+}
+
 extern "C" bool btc_lmp_sync_open2(btc_lmp_t *lmp, uint8_t types, uint8_t air_mode)
 {
     if (!lmp || !voice_on(lmp) || sync_st(lmp) != BTC_SYNC_IDLE || sw_st(lmp) != BTC_SW_IDLE ||

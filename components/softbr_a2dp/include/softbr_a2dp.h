@@ -22,7 +22,7 @@
  *
  * The other direction, a phone or a board that streams to this one, is softbr_a2dp_sink.h. The library is a source
  * (softbr_a2dp_init) or a sink (softbr_a2dp_sink_init) for a boot; the bonds and softbr_a2dp_diag_text below work in
- * both roles.
+ * both roles. Calls on the same link, as a phone has them: softbr_voice_init after softbr_a2dp_init (softbr_voice.h).
  *
  * "Needs SOFTBR_..." at a function names the menuconfig option it is built with (README, "Features"); without that
  * option an application that calls it does not link. All but the bonds, pairing, Sniff mode and
@@ -149,7 +149,7 @@ typedef void (*softbr_a2dp_event_cb_t)(softbr_a2dp_event_t event, uint32_t arg, 
  * Underlying layers without a teardown API (NVS, an already-started radio port, the bond store, and the Classic host
  * once started) remain initialized; calling softbr_a2dp_init() again resumes from the failed step.
  * ESP_ERR_NOT_SUPPORTED: this chip's Soft-BR radio port does not work yet (see softbr_a2dp_backend).
- * ESP_ERR_INVALID_STATE: it runs already, or softbr_a2dp_sink_init was called this boot. */
+ * ESP_ERR_INVALID_STATE: it runs already, or softbr_a2dp_sink_init or softbr_voice_init was called this boot. */
 esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg);
 
 /* Which radio port runs, e.g. "esp32c6 libble_app hook" or "esp32c3 rwbt arbiter". */
@@ -179,7 +179,8 @@ esp_err_t softbr_a2dp_stop(void);        /* suspend streaming, keep the link */
 esp_err_t softbr_a2dp_disconnect(void);
 
 /* 16-bit PCM, interleaved when channels == 2, at any input rate (resampled to the negotiated rate).
- * timeout_ms > 0: wait for room, so a loop that only writes is paced by the stream (file players);
+ * timeout_ms > 0: wait for room, so a loop that only writes is paced by the stream (file players). While no stream runs
+ * about 50 ms are taken, then nothing (0, after the timeout): the sound goes on there when it starts;
  * timeout_ms <= 0: never wait (producers with a clock of their own). Returns frames taken. */
 size_t softbr_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sample_rate, int channels, int timeout_ms);
 

@@ -29,7 +29,7 @@ extern "C" {
 #define BTC_L2CAP_PSM_AVCTP 0x0017u
 #define BTC_L2CAP_PSM_AVDTP 0x0019u
 
-#define BTC_L2CAP_MAX_CHANS 8u
+#define BTC_L2CAP_MAX_CHANS (SOFTBR_WITH_VOICE != 0 && (SOFTBR_WITH_SOURCE != 0 || SOFTBR_WITH_SINK != 0) ? 10u : 8u)
 #define BTC_L2CAP_LOCAL_MTU 668u /* Fits inside BR_ACL_SDU_MAX (672 B = 4 B L2CAP hdr + 668 B payload) */
 
 typedef enum {
@@ -314,8 +314,8 @@ typedef struct {
     uint8_t p[BTC_AVDTP_CMD_PARAMS];
 } btc_avdtp_cmd_t;
 
-/* Local change, voice: the SDP records served instead of the A2DP ones (btc_upper_set_voice), and the RFCOMM server
- * channels they name. */
+/* Local change, voice: the SDP records served, next to the A2DP ones or instead of them (btc_upper_set_voice), and the
+ * RFCOMM server channels they name. */
 #define BTC_VOICE_REC_HFP_AG 0x01u
 #define BTC_VOICE_REC_HSP_AG 0x02u
 #define BTC_VOICE_REC_HFP_HF 0x04u
@@ -460,6 +460,8 @@ typedef struct btc_upper {
      * of btc_upper_sdp_query (a UUID, 0 none) and its answer so far. rfcomm_extra: our RFCOMM request crossed the
      * peer's, ours goes when it connects. */
     uint16_t         voice_recs;
+    bool             voice_only; /* and nothing else: no AVDTP, no AVCTP */
+    bool             sdp_voice; /* the SDP client's channel is the voice client's */
     uint16_t         sdp_uuid;
     uint16_t         sdp_ans_len;
     bool             rfcomm_extra;
@@ -633,9 +635,9 @@ bool btc_upper_browse(btc_upper_t *u, const btc_browse_request_t *r);
 
 /* ==== Local change: voice (HFP and HSP over RFCOMM) ==== */
 
-/* Serve these SDP records (BTC_VOICE_REC_*) instead of the A2DP ones, take RFCOMM channels and refuse AVDTP and
- * AVCTP; 0: back to A2DP. Kept by btc_upper_reset; before the link comes up. */
-void btc_upper_set_voice(btc_upper_t *u, uint16_t records);
+/* Serve these SDP records (BTC_VOICE_REC_*) and take RFCOMM channels; 0: none. only: and nothing else, the A2DP
+ * records are not served, AVDTP and AVCTP refused. Kept by btc_upper_reset; before the link comes up. */
+void btc_upper_set_voice(btc_upper_t *u, uint16_t records, bool only);
 /* Asks the peer's SDP server for the records with this UUID (attributes 0x0001, 0x0004, 0x0009, 0x0311); the
  * answer comes through ops.on_sdp_result. False: a question is under way. */
 bool btc_upper_sdp_query(btc_upper_t *u, uint16_t uuid);

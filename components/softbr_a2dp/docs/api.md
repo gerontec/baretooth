@@ -305,7 +305,7 @@ Parameters:
 - `sample_rate`: Input sample rate in Hz. Passing `0` uses the negotiated output rate (or `44100` before negotiation).
 - `channels`: `1` (mono, duplicated to both channels) or `2` (interleaved stereo).
 - `timeout_ms`: Pacing behavior.
-  - `timeout_ms > 0`: While streaming, waits up to `timeout_ms` (in 2 ms steps) until the ring buffer drops to at most 2205 frames (about 50 ms at 44.1 kHz). Use this to pace producers that can run ahead, such as file players.
+  - `timeout_ms > 0`: Waits up to `timeout_ms` until the ring buffer drops to at most 2205 frames (about 50 ms at 44.1 kHz). While no stream runs (not started, stopped, a call) it stays at that level: the write returns 0 after `timeout_ms`, and the sound goes on where it stopped when the stream starts. Use this to pace producers that can run ahead, such as file players.
   - `timeout_ms <= 0`: Never waits. Use this for producers driven by an external clock.
 
 Return values:
@@ -570,7 +570,7 @@ softbr_a2dp_set_track(&track);                                         /* then i
 
 ## Sink (`softbr_a2dp_sink.h`)
 
-Public header: `components/softbr_a2dp/include/softbr_a2dp_sink.h`; its comments are the full reference. The library is a source, a sink or a voice device for a boot: `softbr_a2dp_sink_init` after `softbr_a2dp_init` or `softbr_voice_init` (or the other way round) returns `ESP_ERR_INVALID_STATE`. `softbr_a2dp_bonds`, `softbr_a2dp_forget`, `softbr_a2dp_forget_all` and `softbr_a2dp_diag_text` work in both source and sink roles.
+Public header: `components/softbr_a2dp/include/softbr_a2dp_sink.h`; its comments are the full reference. The library is a source or a sink for a boot: `softbr_a2dp_sink_init` after `softbr_a2dp_init` (or the other way round), or after `softbr_voice_init`, returns `ESP_ERR_INVALID_STATE`. Calls next to either: `softbr_voice_init` after it (`softbr_voice.h`). `softbr_a2dp_bonds`, `softbr_a2dp_forget`, `softbr_a2dp_forget_all` and `softbr_a2dp_diag_text` work in both source and sink roles.
 
 ### `softbr_a2dp_sink_config_t`
 
