@@ -297,8 +297,8 @@ esp_err_t softbr_a2dp_sink_browse_play(bool now_playing, uint64_t uid);
 /* ---- The pictures of the source's tracks (AVRCP cover art) ----
  * For every track that has one the source is asked for its thumbnail, a JPEG of 200 x 200 pixels, which comes in pieces
  * of up to about 650 bytes: _BEGIN, _DATA until all of it is there, _END. A track without one: _NONE. Not every phone
- * has pictures for others, and some of those only for a few of their music apps. Needs SOFTBR_COVER_ART, which is off
- * unless asked for. */
+ * has pictures for others, and some of those only for a few of their music apps. Never more than `total` bytes come, or
+ * than 256 KB when the source does not say. Needs SOFTBR_COVER_ART, which is off unless asked for. */
 typedef enum {
     SOFTBR_A2DP_COVER_BEGIN = 1, /* total: its length, 0 when the source does not say */
     SOFTBR_A2DP_COVER_DATA,      /* data, len: the next piece */

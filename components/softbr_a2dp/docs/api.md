@@ -504,7 +504,7 @@ What a car radio or a speaker with a display shows of a source. The functions ma
 
 | Function | |
 |---|---|
-| `softbr_a2dp_set_track(track)` | Another track, from its start: `title`, `artist`, `album`, `genre` (UTF-8, copied, cut at 127 bytes, the genre at 31), `track` of `tracks`, `duration_ms`; `NULL`: none. |
+| `softbr_a2dp_set_track(track)` | Another track, from its start: `title`, `artist`, `album`, `genre` (UTF-8, copied, cut at 127 bytes, the genre at 31, or at 16 with `SOFTBR_COVER_ART`), `track` of `tracks`, `duration_ms`; `NULL`: none. |
 | `softbr_a2dp_set_play_status(status, position_ms)` | `SOFTBR_A2DP_PLAY_AUTO` (from the start): playing or paused as the stream is. Or stopped, playing, paused, seeking. A position is a jump there; `SOFTBR_A2DP_POSITION_KEEP`: none. The position then runs by itself. |
 | `softbr_a2dp_set_player_mode(mode, value, allowed)` | The player has this mode (equalizer, repeat, shuffle, scan), at `value`, and takes the values of `allowed` (bit n: value n). The device can then ask for another one: `SOFTBR_A2DP_EVT_PLAYER_MODE`. |
 | `softbr_a2dp_set_battery(level)` | The battery of this board: normal, low, critical, external power, full. |
@@ -564,7 +564,7 @@ softbr_a2dp_set_cover(cover_start, cover_end - cover_start, 200, 200); /* first 
 softbr_a2dp_set_track(&track);                                         /* then its track: the device asks now */
 ```
 
-- The bytes are not copied: they stay as they are until the next `softbr_a2dp_set_cover` has returned. A length of 0 is a track without a picture; without a call the next track keeps the picture of the last one.
+- The bytes are not copied: they stay as they are until a later `softbr_a2dp_set_cover` has returned `ESP_OK`; after an error the old picture is still read. A length of 0 is a track without a picture; without a call the next track keeps the picture of the last one.
 - The music goes first: the picture goes in the gaps it leaves. 15 KB took under a second while nothing played and 3 to 7 s under music (two boards, 2026-12-24), so a small file is worth it: 200 x 200 pixels need 5 to 15 KB.
 - There is one picture, that of the track that plays; the items of a library have none.
 

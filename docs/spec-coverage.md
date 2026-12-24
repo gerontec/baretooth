@@ -92,7 +92,7 @@ opcode that does not exist `0x19`.
 ## L2CAP
 
 Logical Link Control and Adaptation Protocol (`third_party/softbr/p4_bt_classic/src/btc_l2cap_avdtp.cpp`), up to 8
-dynamic channels (`BTC_L2CAP_MAX_CHANS`), local MTU 668 B (fitting `BR_ACL_SDU_MAX = 672`).
+dynamic channels, 10 in builds with both music and calls (`BTC_L2CAP_MAX_CHANS`), local MTU 668 B (fitting `BR_ACL_SDU_MAX = 672`).
 
 | Feature | Initiator | Acceptor | Status | Evidence |
 |---|---|---|---|---|
@@ -110,7 +110,8 @@ dynamic channels (`BTC_L2CAP_MAX_CHANS`), local MTU 668 B (fitting `BR_ACL_SDU_M
 ## SDP
 
 Service Discovery Protocol (`third_party/softbr/p4_bt_classic/src/btc_l2cap_avdtp.cpp` and `src/voice_link.c`), over
-L2CAP PSM `0x0001`. Each boot serves one role's record set (A2DP source, A2DP sink, voice AG or voice HF/HS).
+L2CAP PSM `0x0001`. Served are the records of the A2DP source or sink, of the voice AG or voice HF/HS, or of one of each
+when both are in use.
 
 | Feature | Client | Server | Status | Evidence |
 |---|---|---|---|---|
@@ -121,7 +122,7 @@ L2CAP PSM `0x0001`. Each boot serves one role's record set (A2DP source, A2DP si
 | Record: A2DP AudioSource (`0x110A`, A2DP 1.3, AVDTP 1.3) | queried by A2DP sink | served by A2DP source (handle `0x00010001`, features `0x0001`) | on hardware | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpRecords`; `README.md` "Status" (commercial headset), `docs/peripheral-role.md` "3-slot packets into the C3" (board-to-board) |
 | Record: AVRCP Target (`0x110E`, `0x110C`, AVRCP 1.5, with cover art 1.6, AVCTP 1.4) | queried by a sink with cover art, for the PSM of the pictures | served by A2DP source (handle `0x00010002`); attribute `0x000D` with the channels for browsing and cover art when they are there | on hardware, boards both ways (2026-12-24) | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpRecords`; `p4_bt_classic/test/host/test_bt_classic.cpp:test_sdp_server_answers_within_the_limits_of_the_request` |
 | Record: A2DP AudioSink (`0x110B`, A2DP 1.3, AVDTP 1.3) | queried by A2DP source | served by A2DP sink (handle `0x00010003`, features `0x0003` headphone/speaker) | on hardware | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpSinkRecords`; `docs/peripheral-role.md` "3-slot packets into the C6" and "The ESP32-C3 as peripheral" (board-to-board) |
-| Records: AVRCP Controller (`0x110E`, `0x110F`, Cat 1) and Volume Target (`0x110C`, Cat 2) | not queried | served by A2DP sink (handles `0x00010004`, `0x00010005`) | host tests | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpSinkRecords`; `test/sink/test_sink_host.cpp:test_sdp_sink` |
+| Records: AVRCP Controller (`0x110E`, `0x110F`, Cat 1) and Volume Target (`0x110C`, Cat 2) | not queried | served by A2DP sink (handles `0x00010004`, `0x00010005`); the controller's features say browsing when it is built in, and cover art when the application takes pictures | host tests | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpSinkRecords`; `test/sink/test_sink_host.cpp:test_sdp_sink` |
 | Records: HFP Audio Gateway (`0x111F`, HFP 1.8, RFCOMM ch 1) and HFP Hands-Free (`0x111E`, HFP 1.8, RFCOMM ch 3) | queried by voice HF (`0x111F`) and voice AG (`0x111E`) | served by voice AG (`0x00010011`) or voice HF (`0x00010013`) | on hardware | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpVoiceRecords`, `src/voice_link.c:voice_link_on_sdp`; `docs/voice.md` "Hardware" (board-to-board) |
 | Records: HSP Audio Gateway (`0x1112`, HSP 1.2, RFCOMM ch 2) and HSP Headset (`0x1108`, `0x1131`, HSP 1.2, RFCOMM ch 4) | fallback query after HFP miss, or direct in `hsp_only` mode | served by voice AG (`0x00010012`) or voice HF (`0x00010014`) | host tests | `p4_bt_classic/src/btc_l2cap_avdtp.cpp:kSdpVoiceRecords`, `src/voice_link.c:voice_link_on_sdp`; `test/voice/test_voice_host.cpp:test_records` and `test_connect` |
 

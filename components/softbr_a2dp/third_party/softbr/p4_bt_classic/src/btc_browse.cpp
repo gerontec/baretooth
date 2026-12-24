@@ -688,7 +688,7 @@ void btc_browse_opened(btc_upper_t *u, uint16_t local_cid, uint16_t remote_cid, 
 {
     btc_browse_t         *b   = &u->br;
     const btc_ertm_cfg_t  cfg = { local_cid, remote_cid, b->n.peer_mps, b->n.peer_window, b->n.peer_tries };
-    const btc_ertm_ops_t  ops = { u, btc_upper_ertm_send, on_sdu, btc_upper_ertm_may_send };
+    const btc_ertm_ops_t  ops = { u, btc_upper_ertm_send, on_sdu, btc_upper_ertm_may_send, btc_upper_ertm_sent };
     btc_ertm_open(&b->e, &cfg, &ops);
     b->mtu   = mtu;
     b->depth = 0u;

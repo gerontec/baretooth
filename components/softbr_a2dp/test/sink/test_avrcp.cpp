@@ -190,7 +190,11 @@ static int test_source(void)
               btc_player_mode(0x102, 1, 0x0E) != 0 && btc_player_status(0x101, 0) != 0 && btc_player_battery(0x101) != 0,
           "the values of a mode start at 1; numbers that would fit after a cut");
     CHECK(btc_player_mode(2, 4, 0x0E) != 0 && btc_player_mode(5, 1, 2) != 0 && btc_player_mode(0, 1, 2) != 0 &&
-              btc_player_mode(1, 8, 0xFF) != 0 && btc_player_battery(5) != 0 && btc_player_status(5, 0) != 0,
+              btc_player_mode(1, 8, 0xFF) != 0 && btc_player_battery(5) != 0 && btc_player_status(5, 0) != 0 &&
+              btc_player_mode(1, 1, 0x0E) != 0 && btc_player_mode(2, 1, 0x3E) != 0 && btc_player_mode(3, 1, 0x1E) != 0 &&
+              btc_player_mode(4, 1, 0x1E) != 0 && btc_player_mode(1, 2, 0x06) == 0 && btc_player_mode(2, 4, 0x1E) == 0 &&
+              btc_player_mode(2, 1, 0x0E) == 0 &&
+              btc_player_mode(4, 3, 0x0E) == 0 && btc_player_mode(1, 0, 0) == 0 && btc_player_mode(4, 0, 0) == 0,
           "wrong modes, values and levels are refused");
     btc_player_battery(1);
     ASK(0x01, 0x10, Bytes{ 0x03 }, 0x0C, (Bytes{ 0x03, 8, 1, 2, 3, 4, 5, 6, 8, 0x0D }), "two more events");

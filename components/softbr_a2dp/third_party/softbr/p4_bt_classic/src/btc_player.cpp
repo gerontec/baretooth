@@ -143,8 +143,7 @@ extern "C" esp_err_t btc_player_status(unsigned status, uint32_t position_ms)
 
 extern "C" esp_err_t btc_player_mode(unsigned mode, uint8_t value, uint8_t allowed)
 {
-    /* The values start at 1. */
-    if (mode < 1u || mode > BTC_PLAYER_MODES || (allowed & 1u) != 0u ||
+    if (mode < 1u || mode > BTC_PLAYER_MODES || (allowed & ~btc_player_mode_values(mode)) != 0u ||
         (allowed != 0u && (value > 7u || !(allowed & (1u << value))))) {
         return ESP_ERR_INVALID_ARG;
     }

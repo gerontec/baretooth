@@ -416,7 +416,11 @@ void ct_notified(btc_upper_t *u, uint8_t label, uint8_t ctype, const uint8_t *q,
             emit(u, BTC_AVRCP_EVT_TRACK, uid);
         }
         u->ct_track_told = ctype == RSP_CHANGED;
-        if (ctype == RSP_INTERIM && uid != ~(uint64_t)0u) {
+        if (uid == ~(uint64_t)0u) { /* none is there, and so no picture */
+#if SOFTBR_WITH_COVER_ART
+            btc_cover_track(u, nullptr, 0u);
+#endif
+        } else if (ctype == RSP_INTERIM) {
             ct_ask(u, kAskTrack);
         }
     } else if (kTrackInfo && ev == EVT_PLAYBACK_POS && n >= 5u) {

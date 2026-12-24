@@ -10,8 +10,9 @@
  *    when the next one is set.
  *  - The input gives payloads; frames, OBEX lengths and the answers to the sink's signalling are made right
  *    (ertm_fuzz.h, serve), or right but for bits that the input turns over.
- *  - Checked besides the sanitizers: an OBEX packet of ours says its length and fits the peer's MTU; a picture begins,
- *    comes and ends in this order, and the end of the link ends it.
+ *  - Checked besides the sanitizers: an OBEX packet of ours says its length and fits the peer's MTU; what a source sends
+ *    of a picture is all of the one it has at that time, from the start; at the sink a picture begins, comes and ends in
+ *    this order, never with more than the length told and never whole with less; the end of the link ends it.
  */
 #include "ertm_fuzz.h"
 #include "btc_avrcp.h"
@@ -28,6 +29,7 @@ struct Ask {
 };
 
 struct Ctx : Peer {
+    bool        source;
     btc_cover_t cover;
     uint8_t    *jpeg;
     Ask         asks[8];
@@ -37,10 +39,54 @@ struct Ctx : Peer {
     bool        asked;
     uint8_t     label;    /* of its question for the track */
     bool        open;     /* a picture has begun */
+    uint32_t    total, got; /* at the sink: its length as told, and what has come */
+    uint32_t    given;    /* by the source since the picture's length */
+    uint8_t     shown;    /* tx_base of the last answer looked at, */
+    bool        any;      /* if there was one on this channel */
     volatile uint8_t sink;
 };
 
 uint16_t le(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+/* Every byte of a picture; none is text, which the properties are. */
+uint8_t shade(uint32_t serial) { return (uint8_t)(0x80u | serial); }
+
+/* An answer of the source, from the buffer it is sent from: at its first frame, or before the picture is replaced. */
+void answer(Ctx *c)
+{
+    const btc_ertm_t &e = c->u.cv.e;
+    if (!c->source || !e.open || e.tx_frames == 0u || (c->any && c->shown == e.tx_base)) {
+        return; /* or another frame of it, or one sent again */
+    }
+    c->any   = true;
+    c->shown = e.tx_base;
+    ensure(e.tx_len >= 3u && ((uint16_t)e.tx[1] << 8 | e.tx[2]) == e.tx_len);
+    if (e.tx[0] != 0x90u && e.tx[0] != 0xA0u) {
+        return;
+    }
+    for (uint16_t at = 3u; at < e.tx_len;) {
+        const uint8_t id = e.tx[at];
+        if (e.tx[0] == 0xA0u && at == 3u && id == 0x15u) {
+            return; /* a session */
+        }
+        if (id == 0xC3u) {
+            c->given = 0u;
+            at       = (uint16_t)(at + 5u);
+            continue;
+        }
+        ensure(id == 0x48u || id == 0x49u);
+        const uint16_t n = (uint16_t)(((uint16_t)e.tx[at + 1u] << 8 | e.tx[at + 2u]) - 3u);
+        ensure(at + 3u + n <= e.tx_len);
+        if (n > 0u && e.tx[at + 3u] >= 0x80u) {
+            for (uint16_t i = 0u; i < n; i++) {
+                ensure(e.tx[at + 3u + i] == shade(c->cover.serial));
+            }
+            c->given += n;
+            ensure(id == 0x49u ? c->given == c->cover.len : c->given < c->cover.len);
+        }
+        at = (uint16_t)(at + 3u + n);
+    }
+}
 
 bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
 {
@@ -50,6 +96,9 @@ bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
     }
     host_sent(c, b, len);
     const uint16_t cid = le(&b[2]);
+    if (cid == 1u && len >= 12u && b[4] == 0x03u) {
+        c->any = false; /* a new channel counts from 0 */
+    }
     if (cid == 1u && len >= 12u && (b[4] == 0x02u || b[4] == 0x04u || b[4] == 0x06u) && c->n_asks < 8u) {
         c->asks[c->n_asks++] = { b[4], b[5], le(&b[8]), le(&b[10]) };
     } else if (cid == kSdp && len >= 7u) {
@@ -58,8 +107,11 @@ bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
         c->tx_id[1] = b[6];
     } else if (cid == kControl && len >= 14u && !(b[4] & 2u) && b[13] == 0x20u) {
         c->label = (uint8_t)(b[4] >> 4);
-    } else if (cid == kData && len >= 11u && !(b[4] & 1u) && (b[5] >> 6) == 0u) {
-        ensure(((uint16_t)b[7] << 8 | b[8]) == len - 8u); /* an OBEX packet in one frame */
+    } else if (cid == kData && len >= 8u && !(b[4] & 1u)) {
+        if ((b[5] >> 6) == 0u) {
+            ensure(len >= 11u && ((uint16_t)b[7] << 8 | b[8]) == len - 8u); /* an OBEX packet in one frame */
+        }
+        answer(c);
     }
     return true;
 }
@@ -70,14 +122,18 @@ void cb_cover(void *ctx, const btc_cover_event_t *e)
     switch (e->id) {
     case BTC_COVER_EVT_BEGIN:
         ensure(!c->open);
-        c->open = true;
+        c->open  = true;
+        c->total = e->total;
+        c->got   = 0u;
         break;
     case BTC_COVER_EVT_DATA:
         ensure(c->open && e->len > 0u);
+        c->got += e->len;
+        ensure(c->total == 0u || c->got <= c->total);
         c->sink ^= (uint8_t)(e->data[0] ^ e->data[e->len - 1u]);
         break;
     case BTC_COVER_EVT_END:
-        ensure(c->open);
+        ensure(c->open && (e->status != BTC_COVER_OK || c->total == 0u || c->got == c->total));
         c->open = false;
         break;
     case BTC_COVER_EVT_NONE:
@@ -144,6 +200,7 @@ void track(Ctx *c, uint8_t which)
 
 void picture(Ctx *c, uint16_t len)
 {
+    answer(c);
     std::free(c->jpeg);
     c->jpeg         = len ? static_cast<uint8_t *>(std::malloc(len)) : nullptr;
     c->cover.jpeg   = c->jpeg;
@@ -151,8 +208,53 @@ void picture(Ctx *c, uint16_t len)
     c->cover.width  = c->cover.height = 200u;
     c->cover.serial = c->cover.serial + 1u;
     if (c->jpeg) {
-        std::memset(c->jpeg, 0xA5, len);
+        std::memset(c->jpeg, shade(c->cover.serial), len);
     }
+}
+
+/* What a controller asks: bits of `how`: 0 and 1: a session, a request, the first part of one, the end of a session or of
+ * a picture; 2: the handle comes before the type; 3 and 4: which of the two is there; 5 to 7: what for, and whose. */
+uint16_t request(Ctx *c, uint8_t how, uint8_t *p)
+{
+    static const char *const types[4] = { "x-bt/img-thm", "x-bt/img-img", "x-bt/img-properties", "x-bt/img" };
+    uint16_t n = 3u;
+    if ((how & 3u) == 0u) {
+        const uint8_t hello[] = { 0x15u, 0x00u, (uint8_t)(how >> 5), 0xFFu, 0x46u, 0x00u, 0x13u, 0x71u, 0x63u, 0xDDu, 0x54u, 0x4Au, 0x7Eu,
+                                  0x11u, 0xE2u, 0xB4u, 0x7Cu, 0x00u, 0x50u, 0xC2u, 0x49u, 0x00u, 0x48u };
+        p[0] = 0x80u;
+        std::memcpy(&p[n], hello, sizeof(hello));
+        n = (uint16_t)(n + sizeof(hello));
+    } else if ((how & 3u) == 3u && !(how & 0x18u)) {
+        p[0] = (how & 0x20u) ? 0x81u : 0xFFu;
+    } else {
+        p[0] = (how & 3u) == 3u ? 0x03u : 0x83u;
+        for (uint8_t i = 0u; i < 2u; i++) {
+            if ((i == 0u) == ((how & 4u) != 0u)) {
+                if (how & 8u) {
+                    p[n]      = 0x30u;
+                    p[n + 1u] = 0u;
+                    p[n + 2u] = 19u;
+                    std::memset(&p[n + 3u], 0, 16u);
+                    uint32_t v = c->cover.serial - ((how & 0x80u) ? 1u : 0u);
+                    for (uint8_t k = 7u; k-- > 0u; v /= 10u) {
+                        p[n + 3u + 2u * k + 1u] = (uint8_t)('0' + v % 10u);
+                    }
+                    n = (uint16_t)(n + 19u);
+                }
+            } else if (how & 0x10u) {
+                const char    *t = types[(how >> 5) & 3u];
+                const uint16_t l = (uint16_t)(std::strlen(t) + 1u);
+                p[n]      = 0x42u;
+                p[n + 1u] = 0u;
+                p[n + 2u] = (uint8_t)(l + 3u);
+                std::memcpy(&p[n + 3u], t, l);
+                n = (uint16_t)(n + 3u + l);
+            }
+        }
+    }
+    p[1] = (uint8_t)(n >> 8);
+    p[2] = (uint8_t)n;
+    return n;
 }
 
 } /* namespace */
@@ -172,6 +274,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ops.cover          = &c.cover;
     ops.on_cover       = cb_cover;
     ops.gap_may_send   = cb_may_send;
+    c.source           = !sink;
     btc_upper_init(&c.u, &ops, 53u, true);
     btc_upper_set_role(&c.u, sink ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
     open_control(&c);
@@ -188,6 +291,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 p[1] = (uint8_t)(len >> 8);
                 p[2] = (uint8_t)len;
             });
+        } else if ((op & 7u) == 3u && !sink) {
+            uint8_t        p[64];
+            const uint16_t control = (uint16_t)(((uint16_t)c.rx << 8) | ((uint16_t)c.tx << 1));
+            const uint16_t len     = request(&c, r.u8(), p);
+            c.tx = (uint8_t)((c.tx + 1u) & 63u);
+            frame(&c, control, p, len);
         } else if ((op & 7u) == 3u) { /* what a source answers: the session, or a piece of n bytes */
             uint8_t        p[300] = { 0xA0u, 0u, 12u, 0x15u, 0u, 2u, 0x96u, 0xCBu, 1u, 2u, 3u, 4u };
             const uint8_t  n      = r.u8();

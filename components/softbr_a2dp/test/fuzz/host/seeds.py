@@ -366,6 +366,12 @@ def main():
             cover_get(b"x-bt/img-thm", 1), ack, more, ack, more, ack, cover_get(b"x-bt/img-properties", 1), ack,
             cover_get(b"x-bt/img-img", 1), ack, bytes([0x16]) + u16le(900), more, ack, cover_get(b"x-bt/img-img", 2), ack,
             obex_msg(0xFF, session), ack, obex_msg(0x81, session), ack, tick)),
+        # The same made by the target: a session; the picture, its handle before the type; another picture in the middle and
+        # a request with only a handle, only a type, in two parts; the properties, the old picture, both ends.
+        ("source_made", cover_seed(
+            0, *(bytes([0x03, how]) + ack for how in (0x40, 0x19, 0x01, 0x1D, 0x01, 0x01)), bytes([0x16]) + u16le(1500),
+            *(bytes([0x03, how]) + ack for how in (0x09, 0x01, 0x1D, 0x01)), bytes([0x16]) + u16le(700),
+            *(bytes([0x03, how]) + ack for how in (0x11, 0x0B, 0x11, 0x01, 0x59, 0x99, 0x39, 0x03, 0x01, 0x23, 0x19)))),
         ("sink", cover_seed(
             1, ticks, found, bytes([0x03, 0]), bytes([0x0D]), piece, piece, last_piece, bytes([0x15]), piece, bytes([0x1D]), piece,
             obex_msg(0xA0, b""), last_piece, bytes([0x05]), obex_msg(0xC4, b""), tick)),

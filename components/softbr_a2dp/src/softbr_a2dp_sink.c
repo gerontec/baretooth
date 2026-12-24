@@ -1182,7 +1182,8 @@ esp_err_t softbr_a2dp_sink_set_player_mode(softbr_a2dp_mode_t mode, uint8_t valu
     if (!s_sink) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (mode < SOFTBR_A2DP_MODE_EQUALIZER || mode > SOFTBR_A2DP_MODE_SCAN || value < 1u || value > 7u) {
+    if (mode < SOFTBR_A2DP_MODE_EQUALIZER || mode > SOFTBR_A2DP_MODE_SCAN || value > 7u ||
+        !(btc_player_mode_values((unsigned)mode) & (1u << value))) {
         return ESP_ERR_INVALID_ARG;
     }
     return btc_host_sink_key(BTC_MEDIA_CMD_MODE((unsigned)mode, value));

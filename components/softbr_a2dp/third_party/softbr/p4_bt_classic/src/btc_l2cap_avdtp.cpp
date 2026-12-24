@@ -391,6 +391,21 @@ static void ertm_end(btc_upper_t *u, btc_l2cap_chan_t *c)
 #endif
     (void)role;
 }
+
+/* The peer changed how much it takes on a channel that is open. */
+static void ertm_mtu(btc_upper_t *u, const btc_l2cap_chan_t *c)
+{
+#if SOFTBR_WITH_BROWSING
+    if (c->role == BTC_CHAN_ROLE_BROWSE) {
+        u->br.mtu = c->remote_mtu;
+    }
+#endif
+#if SOFTBR_WITH_COVER_ART
+    if (c->role == BTC_CHAN_ROLE_COVER) {
+        u->cv.mtu = c->remote_mtu;
+    }
+#endif
+}
 #endif
 
 static void on_channel_opened(btc_upper_t *u, btc_l2cap_chan_t *c);
@@ -1215,6 +1230,9 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 }
                 b->cfg_refused = !b->cfg_ok;
                 c->remote_cfg_rcvd = b->cfg_ok; /* a refused one takes back what was agreed before */
+                if (b->cfg_ok && c->state == BTC_CHAN_OPEN) {
+                    ertm_mtu(u, c); /* another one than when the channel opened */
+                }
                 send_l2cap_sig(u, L2CAP_CONF_RSP, ident, rsp, sizeof(rsp));
                 if (b->cfg_ok) {
                     send_chan_config_req(u, c);
@@ -1507,8 +1525,8 @@ static const uint16_t kSnkUuids[] = { 0x110Bu, 0x0100u, 0x0019u, 0x1002u, 0x110D
 
 static const uint8_t kCtHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x04 };
 static const uint8_t kCtClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x0E, 0x19, 0x11, 0x0F };
-/* Category 1; browsing; cover art with GetLinkedThumbnail */
-static const uint8_t kCtFeatures[] = { 0x09, SOFTBR_WITH_COVER_ART ? 0x02 : 0x00, SOFTBR_WITH_BROWSING ? 0x41 : 0x01 };
+/* Category 1; browsing; cover art with GetLinkedThumbnail is added when it is wanted (sdp_put_record) */
+static const uint8_t kCtFeatures[] = { 0x09, 0x00, SOFTBR_WITH_BROWSING ? 0x41 : 0x01 };
 static constexpr SdpAttr kCtAttrs[] = {
     { 0x0000u, kCtHandle, sizeof(kCtHandle) },
     { 0x0001u, kCtClasses, sizeof(kCtClasses) },
@@ -1696,7 +1714,7 @@ static constexpr size_t kSdpVoiceMax = SOFTBR_WITH_VOICE == 0 ? 0u :
 /* Local change: both, and a byte more for the length of a sequence of more than 255 bytes */
 static constexpr size_t SDP_ANSWER_MAX = kSdpMusicMax + kSdpVoiceMax + 1u;
 #if SOFTBR_WITH_BROWSING
-static_assert(SDP_ANSWER(kSdpBrowsingRecords) <= kSdpMusicMax, "a source's records with a library fit too");
+static_assert(!kA2dp || SDP_ANSWER(kSdpBrowsingRecords) <= kSdpMusicMax, "a source's records with a library fit too");
 #endif
 static_assert(kSdpMusicMax < 0x100u && kSdpVoiceMax < 0x100u, "the sequence of a record has a one-byte length");
 
@@ -1832,10 +1850,10 @@ static bool sdp_id_wanted(const uint8_t *ids, uint16_t len, uint16_t id)
 }
 
 /* The attribute list of one record, with the attributes the request names: a sequence of IDs and values. Returns
- * its length; SDP_ANSWER_MAX is room for all of it. voice_flags: BTC_VOICE_*. */
-static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t ids_len, uint16_t voice_flags,
-                               uint8_t *out)
+ * its length; SDP_ANSWER_MAX is room for all of it. */
+static uint16_t sdp_put_record(const btc_upper_t *u, const SdpRecord &r, const uint8_t *ids, uint16_t ids_len, uint8_t *out)
 {
+    const uint16_t voice_flags = voice_recs(u); /* BTC_VOICE_* */
     uint16_t at = 2u;
     for (uint8_t i = 0; i < r.n_attrs; i++) {
         const SdpAttr &a = r.attrs[i];
@@ -1853,6 +1871,11 @@ static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t 
                                       ((voice_flags & BTC_VOICE_ECHO_CANCELLING) ? (ag ? 0x02u : 0x01u) : 0u) |
                                       ((voice_flags & BTC_VOICE_WIDE_BAND) ? 0x20u : 0u));
         }
+#if SOFTBR_WITH_COVER_ART
+        if (a.value == kCtFeatures && covers(u)) {
+            out[at + 4u] |= 0x02u;
+        }
+#endif
         at = (uint16_t)(at + 3u + a.len);
     }
     out[0] = 0x35u;
@@ -2024,7 +2047,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
             return;
         }
         uint8_t answer[SDP_ANSWER_MAX];
-        const uint16_t total = sdp_put_record(*rec, ids, ids_len, voice_recs(u), answer);
+        const uint16_t total = sdp_put_record(u, *rec, ids, ids_len, answer);
         sdp_send_attr_part(u, c, SDP_SERVICE_ATTR_RSP, tx_id, answer, total, rd_be16(&body[4]), &body[6u + used],
                            (uint16_t)(plen - 6u - used));
     } else if (pdu_id == SDP_SERVICE_SEARCH_ATTR_REQ) {
@@ -2042,7 +2065,7 @@ static void handle_sdp_pdu(btc_upper_t *u, btc_l2cap_chan_t *c, const uint8_t *p
         uint16_t total = 3u;
         for (size_t i = 0; i < recs.n; i++) {
             if (sdp_record_matches(recs[i], pattern, pattern_len)) {
-                total = (uint16_t)(total + sdp_put_record(recs[i], ids, ids_len, voice_recs(u), &buf[total]));
+                total = (uint16_t)(total + sdp_put_record(u, recs[i], ids, ids_len, &buf[total]));
             }
         }
         const uint16_t lists  = (uint16_t)(total - 3u);
@@ -2173,7 +2196,7 @@ static uint16_t sdp_obex_psm(const uint8_t *p, uint16_t n)
                 }
                 obex = obex || (used != 0u && id == 0x0008u);
             }
-            if (obex && (psm & 0x0101u) == 0x0001u) { /* as every PSM is */
+            if (obex && psm > 0x1000u && (psm & 0x0101u) == 0x0001u) { /* as every PSM of no fixed use is */
                 return psm;
             }
         }
@@ -3518,6 +3541,14 @@ bool btc_upper_ertm_may_send(void *ctx)
 {
     const btc_upper_t *u = static_cast<const btc_upper_t *>(ctx);
     return !u->ops.gap_may_send || u->ops.gap_may_send(u->ops.ctx);
+}
+
+void btc_upper_ertm_sent(void *ctx)
+{
+    const btc_upper_t *u = static_cast<const btc_upper_t *>(ctx);
+    if (u->ops.gap_sent) {
+        u->ops.gap_sent(u->ops.ctx);
+    }
 }
 #endif
 

@@ -977,12 +977,17 @@ static int test_pace(void)
 {
     btc_gap_t p = {};
     CHECK(btc_gap_may_send(&p, 1000, true) && btc_gap_may_send(&p, 1001, true), "a gap in the music");
+    btc_gap_sent(&p);
     CHECK(!btc_gap_may_send(&p, 2000, false) && !btc_gap_may_send(&p, 251999, false) &&
           btc_gap_may_send(&p, 252000, false), "none: not for ever");
-    CHECK(!btc_gap_may_send(&p, 252001, false) && !btc_gap_may_send(&p, 502000, false) &&
-          btc_gap_may_send(&p, 502001, false), "counted anew");
-    CHECK(!btc_gap_may_send(&p, 600000, false) && btc_gap_may_send(&p, 610000, true) &&
-          !btc_gap_may_send(&p, 860000, false), "and after a gap");
+    CHECK(btc_gap_may_send(&p, 252001, false), "it found no room: nor does it wait again");
+    btc_gap_sent(&p);
+    CHECK(!btc_gap_may_send(&p, 252002, false) && !btc_gap_may_send(&p, 502001, false) &&
+          btc_gap_may_send(&p, 502002, false), "counted anew");
+    btc_gap_sent(&p);
+    CHECK(!btc_gap_may_send(&p, 600000, false) && btc_gap_may_send(&p, 610000, true), "and after a gap");
+    btc_gap_sent(&p);
+    CHECK(!btc_gap_may_send(&p, 860000, false), "again");
 
     static Library l;
     static Host    h;

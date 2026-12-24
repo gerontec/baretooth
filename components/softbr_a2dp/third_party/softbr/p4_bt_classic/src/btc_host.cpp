@@ -1288,8 +1288,14 @@ static bool cb_gap_may_send(void *ctx)
         s_gap_waits.store(true, std::memory_order_release);
         return false;
     }
-    s_gap_sent.store(true, std::memory_order_relaxed);
     return true;
+}
+
+static void cb_gap_sent(void *ctx)
+{
+    (void)ctx;
+    btc_gap_sent(&s_gap);
+    s_gap_sent.store(true, std::memory_order_relaxed);
 }
 
 #endif
@@ -3369,6 +3375,7 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
 #endif
 #if SOFTBR_WITH_ERTM
         .gap_may_send     = cb_gap_may_send,
+        .gap_sent         = cb_gap_sent,
 #endif
     };
     if (is_sink()) { /* local change */
@@ -3386,6 +3393,7 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
 #endif
 #if SOFTBR_WITH_ERTM
         up_ops.gap_may_send     = nullptr;
+        up_ops.gap_sent         = nullptr;
 #endif
     }
     if (SOFTBR_WITH_VOICE != 0) { /* local change: calls may join later (btc_host_voice_setup) */

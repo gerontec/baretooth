@@ -76,6 +76,8 @@ typedef struct {
     bool           told;      /* the track's attributes had a handle */
     bool           drop;      /* the channel is of no use */
     uint8_t        empty;     /* answers in a row without a piece of the picture */
+    uint32_t       total;     /* the picture's length, 0: not said */
+    uint32_t       got;       /* bytes of it that came */
     uint16_t       psm;       /* the source's */
     uint32_t       id;        /* the session's number, for every request */
     char           handle[8]; /* the picture of the track that plays; empty: it has none */
@@ -118,8 +120,9 @@ bool btc_upper_cover_lookup(struct btc_upper *u);
 bool btc_upper_cover_open(struct btc_upper *u, uint16_t psm);
 #endif
 #if SOFTBR_WITH_ERTM
-/* btc_ertm_ops_t.send and may_send for a channel of the btc_upper_t that is ctx */
+/* btc_ertm_ops_t.send, may_send and sent for a channel of the btc_upper_t that is ctx */
 bool btc_upper_ertm_send(void *ctx, const uint8_t *pdu, uint16_t len);
 bool btc_upper_ertm_may_send(void *ctx);
+void btc_upper_ertm_sent(void *ctx);
 #endif
 #endif

@@ -38,6 +38,8 @@ typedef struct {
     /* Asked before each frame with data: false holds it back, and all after it, until btc_ertm_resume finds that it
      * may go. NULL: always. */
     bool (*may_send)(void *ctx);
+    /* One that may_send let go is on its way. May be NULL. */
+    void (*sent)(void *ctx);
 } btc_ertm_ops_t;
 
 /* From both sides' configuration. */
@@ -109,11 +111,13 @@ typedef struct {
 static inline bool btc_gap_may_send(btc_gap_t *p, int64_t now_us, bool idle)
 {
     p->since_us = p->since_us == 0 ? now_us : p->since_us;
-    if (!idle && now_us - p->since_us < BTC_GAP_WAIT_US) {
-        return false;
-    }
+    return idle || now_us - p->since_us >= BTC_GAP_WAIT_US;
+}
+
+/* It went: the next one's wait begins anew. Not before, since a frame that found no room has waited for nothing. */
+static inline void btc_gap_sent(btc_gap_t *p)
+{
     p->since_us = 0;
-    return true;
 }
 
 /* CRC-16 of x^16 + x^15 + x^2 + 1, lowest bit first, from `crc` on (0 at the start). */

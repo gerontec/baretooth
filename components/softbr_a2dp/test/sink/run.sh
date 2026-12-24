@@ -115,6 +115,10 @@ for f in btc_l2cap_avdtp btc_avrcp btc_browse btc_cover btc_ertm; do
     done
 done
 
+# And in one for calls only, where nothing of either is used.
+$CXX $CXXFLAGS $DEFS -DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=1 -Wno-missing-field-initializers -DSOFTBR_WITH_SOURCE=0 \
+    -DSOFTBR_WITH_SINK=0 $INC -c "$BTC/src/btc_l2cap_avdtp.cpp" -o "$B/norole.o"
+
 # The source sends what upstream's sent, frame for frame.
 $CXX $CXXFLAGS $INC "$T/test_source_unchanged.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
     -o "$B/test_source_unchanged"

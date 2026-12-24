@@ -91,6 +91,18 @@ bool information(btc_ertm_t *e, uint8_t n, uint16_t bits)
     return out(e, f, (uint16_t)(h + len), (uint16_t)((sar << 14) | (seq((uint32_t)e->tx_base + n) << 1) | bits));
 }
 
+/* The same when the music leaves room for it */
+bool paced(btc_ertm_t *e, uint8_t n, uint16_t bits)
+{
+    if ((e->ops.may_send && !e->ops.may_send(e->ops.ctx)) || !information(e, n, bits)) {
+        return false;
+    }
+    if (e->ops.sent) {
+        e->ops.sent(e->ops.ctx);
+    }
+    return true;
+}
+
 /* The next part of the SDU could go: the peer waits for it and has room. */
 bool data_due(const btc_ertm_t *e)
 {
@@ -114,7 +126,7 @@ void send_due(btc_ertm_t *e)
         }
     }
     while (data_due(e)) {
-        if ((e->ops.may_send && !e->ops.may_send(e->ops.ctx)) || !information(e, e->tx_next, 0u)) {
+        if (!paced(e, e->tx_next, 0u)) {
             return;
         }
         e->tx_next++;
@@ -207,7 +219,7 @@ bool on_supervisory(btc_ertm_t *e, uint16_t control)
             if (!again(e)) {
                 return false;
             }
-            const bool sent = information(e, n, poll ? kFinal : (uint16_t)0u); /* no room: the timer asks */
+            const bool sent = paced(e, n, poll ? kFinal : (uint16_t)0u); /* no room: the timer asks */
             e->timer = kTicksRetransmission;
             poll     = poll && !sent;
         }

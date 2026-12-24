@@ -215,6 +215,24 @@ static int test_target(uint16_t their_mtu, uint16_t their_mps, uint16_t packet)
     /* replaced in the middle */
     set_cover(picture(900, 5), 10);
     CHECK(ask(more) == obex(0xC4, {}) && ask(more) == obex(0xC0, {}), "gone");
+    /* the handle before the type, in one packet and in two */
+    const Bytes abort = obex(0xFF, kSession);
+    a = ask(obex(0x83, kSession + handle("0000010") + thm));
+    CHECK(a[0] == 0x90 && a[3] == 0xC3 && ask(abort) == obex(0xA0, {}), "in any order");
+    CHECK(ask(obex(0x03, kSession + handle("0000010"))) == obex(0x90, {}), "the rest of it");
+    a = ask(obex(0x83, kSession + thm));
+    CHECK(a[0] == 0x90 && a[3] == 0xC3 && ask(abort) == obex(0xA0, {}), "in two packets too");
+    CHECK(ask(obex(0x83, kSession + thm)) == obex(0xC4, {}), "nothing is left of a handle");
+    /* a new handle in the middle of a picture: a request without a type, and never the old one's place in the new picture */
+    set_cover(picture(4 * room, 5), 13);
+    CHECK(ask(obex(0x83, kSession + thm + handle("0000013")))[0] == 0x90 && ask(more)[0] == 0x90, "in the middle");
+    set_cover(picture(9, 5), 14);
+    CHECK(ask(obex(0x83, kSession + handle("0000014"))) == obex(0xC0, {}) && ask(more) == obex(0xC0, {}), "of what kind?");
+    set_cover(picture(4 * room, 5), 15);
+    CHECK(ask(obex(0x83, kSession + thm + handle("0000015")))[0] == 0x90 && ask(more)[0] == 0x90, "in the middle again");
+    set_cover(picture(9, 5), 16);
+    CHECK(body(ask(obex(0x83, kSession + handle("0000016") + thm))) == s_jpeg, "the new one, from its start");
+    set_cover(picture(900, 5), 10);
     CHECK(ask(obex(0x83, kSession + thm + handle("0000009"))) == obex(0xC4, {}), "the old one");
     CHECK(ask(obex(0x83, kSession + thm + handle("000001x"))) == obex(0xC4, {}), "no handle");
     CHECK(ask(obex(0x83, kSession + thm + handle("000000:"))) == obex(0xC4, {}), "nor this one, though ':' follows '9'");
@@ -280,6 +298,14 @@ static int test_target(uint16_t their_mtu, uint16_t their_mps, uint16_t packet)
     CHECK(again(mtu(their_mtu)) && !h.up.cv.e.open, "and again");
     to_host(h, 1, sig(0x04, 0x56, le16(ln.cid) + le16(0) + good));
     CHECK(h.up.cv.e.open, "a peer that then takes ours");
+    take(1);
+    /* it takes less from now on */
+    set_cover(picture(4 * room, 7), 13);
+    CHECK(ask(hi)[0] == 0xA0 && ask(obex(0x83, kSession + thm + handle("0000013"))).size() == room, "as much as fits");
+    const uint16_t less = std::min<uint16_t>(their_mtu, 90);
+    to_host(h, 1, sig(0x04, 0x57, le16(ln.cid) + le16(0) + mtu(less) + rfc(3, 8, 10, 0, 0, their_mps)));
+    r = take(1);
+    CHECK(r.size() == 1 && r[0][0] == 0x05 && rd_le(r[0], 8) == 0 && ask(more).size() == less, "then less");
     return 0;
 }
 
@@ -326,6 +352,7 @@ static void on_cover(void *, const btc_cover_event_t *e)
     case BTC_COVER_EVT_DATA:
         s_got.wrong |= !s_got.open || e->len == 0;
         s_got.data.insert(s_got.data.end(), e->data, e->data + e->len);
+        s_got.wrong |= s_got.data.size() > (s_got.total != 0 ? s_got.total : 0x40000u); /* no more than was told */
         break;
     case BTC_COVER_EVT_END:
         s_got.wrong |= !s_got.open;
@@ -607,6 +634,122 @@ static int test_controller(void)
     return 0;
 }
 
+/* Up to the request for picture 1 */
+static bool wanted(Phone &p)
+{
+    if (!p.control() || !p.found(4, seq(record(cover_stack(0x1021)))) || !p.open(0x1021, 662) || p.came().empty()) return false;
+    p.ln.send(p.h, kAnswer);
+    return p.track("0000001") == 8 && p.came() == wants("0000001");
+}
+
+/* What a source says of a picture's length and what then comes; its answers that are none */
+static int test_lengths(void)
+{
+    static Host h;
+    static Wire w;
+    const Bytes pic = picture(700, 9), more = obex(0x83, kId), stop = obex(0xFF, kId);
+    auto length = [](uint32_t n) { return Bytes{ 0xC3 } + be32(n); };
+    auto part   = [&](size_t from, size_t to) { return hdr(0x48, Bytes(pic.begin() + (long)from, pic.begin() + (long)to)); };
+    struct Case {
+        std::vector<Bytes> answers;
+        uint8_t  status;
+        int      begins;
+        uint32_t total;
+        bool     stopped; /* it would go on: ended by us */
+    };
+    const Case cases[] = {
+        { { obex(0x90, length(700)), obex(0x90, part(0, 600)), obex(0xA0, part(600, 700)) }, 0, 1, 700, false },
+        { { obex(0x90, part(0, 600) + length(700)), obex(0xA0, part(600, 700)) }, 0, 1, 700, false },
+        { { obex(0xA0, part(0, 300) + part(300, 600) + length(600)) }, 0, 1, 600, false },
+        { { obex(0x90, length(0) + part(0, 600)), obex(0xA0, part(600, 700)) }, 0, 1, 0, false },
+        { { obex(0x90, part(0, 600)), obex(0x90, length(9) + part(600, 650)), obex(0xA0, part(650, 700)) }, 0, 1, 0, false },
+        { { obex(0xA0, length(10) + part(0, 11)) }, 3, 0, 0, false },          /* more than it said, at once and later */
+        { { obex(0x90, length(10) + part(0, 11)) }, 3, 0, 0, true },
+        { { obex(0x90, length(10) + part(0, 10)), obex(0x90, part(10, 11)) }, 3, 1, 10, true },
+        { { obex(0x90, length(10) + part(0, 9)), obex(0xA0, part(9, 11)) }, 3, 1, 10, false },
+        { { obex(0x90, length(10) + part(0, 8)), obex(0xA0, part(8, 9)) }, 3, 1, 10, false }, /* less */
+        { { obex(0x90, length(10) + part(0, 8)), obex(0xA0, {}) }, 3, 1, 10, false },
+        { { obex(0x90, length(0x40001) + part(0, 8)) }, 3, 0, 0, true },       /* no picture of 200 x 200 is as long */
+        { { obex(0x90, length(0x40000) + part(0, 8)), obex(0xC1, {}) }, 0xC1, 1, 0x40000, false },
+        { { obex(0x90, part(0, 8)), obex(0x00, {}) }, 3, 1, 0, false },        /* codes that look like ours */
+        { { obex(0x90, part(0, 8)), obex(0x01, {}) }, 3, 1, 0, false },
+        { { obex(0x90, part(0, 8)), obex(0x02, {}) }, 3, 1, 0, false },
+        { { obex(0x90, part(0, 8)), obex(0xBF, {}) }, 3, 1, 0, false },
+        { { obex(0x90, part(0, 8)), obex(0xC0, {}) }, 0xC0, 1, 0, false },
+        { { obex(0x44, {}) }, 3, 0, 0, false },
+    };
+    for (const Case &c : cases) {
+        w      = Wire();
+        g_wire = &w;
+        sink_init(h);
+        Phone p(h);
+        CHECK(wanted(p), "asked for");
+        for (size_t i = 0; i < c.answers.size(); i++) {
+            p.ln.send(h, c.answers[i]);
+            const Bytes q = p.came();
+            CHECK(q == (i + 1 < c.answers.size() ? more : c.stopped ? stop : Bytes()), "goes on until then");
+        }
+        CHECK(!s_got.wrong && !s_got.open && s_got.begins == c.begins && s_got.ends == c.begins && s_got.nones == 1 - c.begins &&
+                  s_got.status == c.status && s_got.total == c.total,
+              "told once, and right");
+        CHECK(c.status != 0 || s_got.data == Bytes(pic.begin(), pic.begin() + (long)s_got.data.size()), "the picture");
+    }
+    /* one that never ends */
+    w      = Wire();
+    g_wire = &w;
+    sink_init(h);
+    Phone p(h);
+    CHECK(wanted(p), "asked for");
+    size_t n = 0;
+    Bytes  q = more;
+    for (; q == more && n < 1000000; n += 600) {
+        p.ln.send(h, obex(0x90, part(0, 600)));
+        q = p.came();
+    }
+    CHECK(q == stop && n == (0x40000u / 600u + 1u) * 600u && s_got.status == BTC_COVER_ERR_BAD && s_got.ends == 1 && !s_got.wrong,
+          "not for ever");
+    return 0;
+}
+
+/* The question's channel ends late: the pictures' own is asked for, or there, by then. */
+static int test_late_end(void)
+{
+    static Host h;
+    static Wire w;
+    for (int when = 0; when < 3; when++) {
+        w      = Wire();
+        g_wire = &w;
+        sink_init(h);
+        Phone p(h);
+        CHECK(p.control() && p.looks(4), "asks");
+        p.record(seq(record(cover_stack(0x1021))), { 0 });
+        std::vector<Bytes> r = take(1);
+        CHECK(r.size() == 1 && r[0][0] == 0x06, "the question's channel is closed");
+        const Bytes end = sig(0x07, r[0][1], le16(kSdp) + le16(p.sdp));
+        p.ticks(1);
+        if (when == 0) to_host(h, 1, end);
+        CHECK(p.open(0x1021, 662), "one request for the pictures' channel");
+        if (when == 1) to_host(h, 1, end);
+        CHECK(p.came() == obex(0x80, hello(662) + hdr(0x46, kUuid)), "a session");
+        p.ln.send(h, kAnswer);
+        CHECK(p.track("0000001") == 8 && p.came() == wants("0000001"), "a picture");
+        if (when == 2) to_host(h, 1, end);
+        p.ln.send(h, obex(0xA0, hdr(0x49, picture(99, 1))));
+        CHECK(s_got.ends == 1 && s_got.status == 0 && s_got.data == picture(99, 1) && take(1).empty() &&
+                  count_chans(h, BTC_CHAN_ROLE_SDP_COVER) == 0 && count_chans(h, BTC_CHAN_ROLE_COVER) == 1,
+              "it stays");
+    }
+    /* it ends before there was an answer: looked up again */
+    w      = Wire();
+    g_wire = &w;
+    sink_init(h);
+    Phone p(h);
+    CHECK(p.control() && p.looks(4), "asks");
+    to_host(h, 1, sig(0x06, 0x37, le16(p.sdp) + le16(kSdp)));
+    CHECK(take(1).size() == 1 && p.found(20, seq(record(cover_stack(0x1021)))) && p.open(0x1021, 662), "later");
+    return 0;
+}
+
 /* Phones without pictures, or that never answer */
 static int test_no_pictures(void)
 {
@@ -616,6 +759,8 @@ static int test_no_pictures(void)
                            {},
                            seq(record(kBrowseStack)),
                            seq(record(cover_stack(0x1022))),            /* no PSM is even */
+                           seq(record(cover_stack(0x0001))),            /* these are for something else */
+                           seq(record(cover_stack(0x0019))),
                            seq(record({ 0x35, 5, 0x35, 3, 0x19, 0, 8 })), /* OBEX over nothing */
                            seq(seq({ 0x09, 0, 0x0E }) + seq({ 1, 2 })),
                            seq(seq({ 0x09 }) + Bytes{ 0, 0x0D } + seq(cover_stack(0x1021))) }; /* a record of one byte */
@@ -724,13 +869,18 @@ static int test_no_pictures(void)
         CHECK(r.size() == 2 && r[0][0] == 0x07 && r[1][0] == 0x06, "closed");
         CHECK(p.ticks(100) && take(1).empty(), "and nothing more");
     }
-    { /* a sink that does not want pictures */
+    for (const bool pictures : { true, false }) { /* a sink that does not want pictures, nor says so in its record */
         w      = Wire();
         g_wire = &w;
         sink_init(h);
-        h.up.ops.on_cover = nullptr;
+        h.up.ops.on_cover = pictures ? on_cover : nullptr;
         Phone p(h);
-        CHECK(p.control() && p.ticks(100) && take(1).empty() && features_of(h)[8] == 0, "asks for nothing");
+        const uint16_t sdp = raw_open(h, 1, kSdp);
+        to_host(h, sdp, { 0x06, 0, 9, 0, 13, 0x35, 3, 0x19, 0x11, 0x0F, 2, 0, 0x35, 3, 0x09, 3, 0x11, 0 });
+        const std::vector<Bytes> r = take(kSdp);
+        CHECK(r.size() == 1 && holds(r[0], { 0x09, 3, 0x11, 0x09, (uint8_t)(pictures ? 2 : 0), SOFTBR_WITH_BROWSING ? 0x41 : 0x01 }),
+              "the controller's features");
+        CHECK(pictures || (p.control() && p.ticks(100) && take(1).empty() && features_of(h)[8] == 0), "asks for nothing");
     }
     return 0;
 }
@@ -755,12 +905,15 @@ static int test_both(uint32_t percent, uint32_t seed)
     src.lose_percent = snk.lose_percent = percent;
     src.lose_seed = seed;
     snk.lose_seed = seed + 1000u;
+    auto tick = [&] {
+        s_now_us += 500000;
+        btc_upper_on_tick(&src.up);
+        btc_upper_on_tick(&snk.up);
+    };
     auto run = [&](int ticks) {
         for (int i = 0; i < ticks; i++) {
             pump();
-            s_now_us += 500000;
-            btc_upper_on_tick(&src.up);
-            btc_upper_on_tick(&snk.up);
+            tick();
         }
         pump();
     };
@@ -787,10 +940,30 @@ static int test_both(uint32_t percent, uint32_t seed)
         }
     }
     CHECK(count_chans(snk, BTC_CHAN_ROLE_COVER) == 1 && count_chans(src, BTC_CHAN_ROLE_COVER) == 1, "one channel");
+    /* the player has no track any more, also while a picture comes; then the same one again */
+    src.lose_percent = snk.lose_percent = 0;
+    run(40);
+    for (const bool early : { false, true }) {
+        set_cover(picture(20000, seed + serial), serial);
+        btc_player_track("Last", "", "", "", serial, 9, 1000, 0);
+        serial++;
+        const int begins = s_got.begins, nones = s_got.nones;
+        for (int i = 0; i < 100000 && !(early ? s_got.begins > begins : s_got.data == s_jpeg && !s_got.open); i++) {
+            if (w.q.empty()) tick(); else pump(1);
+        }
+        CHECK(s_got.open == early, "a picture");
+        btc_player_no_track();
+        run(4);
+        CHECK(!s_got.open && s_got.nones == nones + 1 && !s_got.wrong && s_got.status == 0, "none");
+        btc_player_track("Last", "", "", "", 7, 9, 1000, 0);
+        run(40);
+        CHECK(!s_got.open && s_got.data == s_jpeg && s_got.nones == nones + 1, "and again");
+    }
     return 0;
 }
 
 static bool s_may;
+static int  s_sent;
 
 static int test_pace(void)
 {
@@ -800,6 +973,7 @@ static int test_pace(void)
     source_init(h);
     set_cover(picture(5000, 1), 1);
     h.up.ops.gap_may_send = [](void *) { return s_may; };
+    h.up.ops.gap_sent     = [](void *) { s_sent++; };
     raw_open(h, 0x0017, kCtrl);
     take(kCtrl);
     uint16_t res = 0;
@@ -812,8 +986,13 @@ static int test_pace(void)
     btc_upper_on_tick(&h.up);
     CHECK(take(kTheirs).empty() && btc_cover_due(&h.up), "and waits");
     s_may = true;
+    const auto send = h.up.ops.send_l2cap_pdu;
+    h.up.ops.send_l2cap_pdu = [](void *, const uint8_t *, uint16_t) { return false; };
     btc_cover_resume(&h.up);
-    CHECK(ln.sdus(h).size() == 1 && !btc_cover_due(&h.up) && !ln.bad, "and goes");
+    CHECK(btc_cover_due(&h.up) && s_sent == 0, "there is no room for it");
+    h.up.ops.send_l2cap_pdu = send;
+    btc_cover_resume(&h.up);
+    CHECK(ln.sdus(h).size() == 1 && !btc_cover_due(&h.up) && !ln.bad && s_sent == 1, "and goes");
     return 0;
 }
 
@@ -821,7 +1000,7 @@ int main()
 {
     if (test_target(662, 662, 662) != 0 || test_target(1000, 662, 65535) != 0 || test_target(335, 100, 255) != 0 ||
         test_target(48, 48, 1000) != 0 || test_target(662, 662, 100) != 0 || test_long_attributes() != 0 || test_controller() != 0 ||
-        test_no_pictures() != 0 || test_pace() != 0 || test_both(0, 1) != 0) {
+        test_lengths() != 0 || test_late_end() != 0 || test_no_pictures() != 0 || test_pace() != 0 || test_both(0, 1) != 0) {
         return 1;
     }
     for (uint32_t run = 0; run < 60u; run++) {

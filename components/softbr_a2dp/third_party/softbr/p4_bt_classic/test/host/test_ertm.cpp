@@ -294,12 +294,16 @@ static void cb_deliver(void *ctx, const uint8_t *s, uint16_t len)
 static bool cb_may_send(void *ctx)
 {
     Line *l = (Line *)ctx;
-    if (l->may == 0) return false;
+    return l->may != 0;
+}
+static void cb_sent(void *ctx)
+{
+    Line *l = (Line *)ctx;
+    CHECK(l->may != 0);
     l->may -= l->may == ~0u ? 0 : 1;
-    return true;
 }
 
-static const btc_ertm_ops_t kOps(Line *l) { return { l, cb_send, cb_deliver, cb_may_send }; }
+static const btc_ertm_ops_t kOps(Line *l) { return { l, cb_send, cb_deliver, cb_may_send, cb_sent }; }
 
 static bytes text(std::mt19937 &rng, size_t n)
 {
@@ -591,6 +595,14 @@ static void rules(void)
         h.l.full = 0;
         CHECK(h.ticks(1) && h.sent() == (list{ S(0, 0, 0, 1) }));
         CHECK(h.ctl(S(3, 1)) && h.sent() == (list{ I(1, 0, 3) })); /* without P nothing is owed */
+        /* held back like any other, however often it is asked for; one that finds no room does not count as sent */
+        h.l.may = 0;
+        CHECK(h.ctl(S(3, 1)) && h.ctl(S(3, 1)) && h.sent().empty() && h.ctl(S(3, 1, 1)) && h.sent() == (list{ S(0, 0, 0, 1) }));
+        h.l.may  = 1;
+        h.l.full = 1;
+        CHECK(h.ctl(S(3, 1)) && h.l.may == 1);
+        h.l.full = 0;
+        CHECK(h.ctl(S(3, 1)) && h.sent() == (list{ I(1, 0, 3) }) && h.l.may == 0);
     }
     { /* the timer is that of the oldest frame, and stops when all have arrived */
         Hand h(100);

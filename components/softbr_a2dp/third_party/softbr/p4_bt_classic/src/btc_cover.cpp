@@ -59,6 +59,7 @@ constexpr uint8_t  kAgain     = 20u;
 constexpr uint8_t  kTries     = 3u;
 constexpr uint8_t  kWait      = 20u;  /* ticks for an answer: a phone may have to make the thumbnail first */
 constexpr uint8_t  kEmpty     = 8u;   /* answers in a row without a piece of the picture */
+constexpr uint32_t kMost      = 0x40000u; /* bytes of a picture of 200 x 200: far more than one needs */
 constexpr char     kUnknown[8] = "?"; /* no handle looks like it: the next one is another */
 
 /* We ask, or a controller asks us. */
@@ -157,6 +158,13 @@ uint32_t serial_of(const uint8_t *v, uint16_t n)
     return s;
 }
 
+/* No request is under way. */
+void tg_clear(btc_cover_link_t *c)
+{
+    c->kind   = NOTHING;
+    c->serial = c->at = 0u;
+}
+
 /* A request for the picture, or for more of it. */
 uint8_t tg_get(btc_upper_t *u, const uint8_t *p, uint16_t len, Packet *o)
 {
@@ -168,32 +176,39 @@ uint8_t tg_get(btc_upper_t *u, const uint8_t *p, uint16_t len, Packet *o)
     while (h.next(&id, &v, &n)) {
         if (id == HDR_CONNECTION && rd32(v) != kSession) {
             return ERR_NO_SESSION;
-        } else if (id == HDR_TYPE) { /* a new request */
-            c->kind   = NOTHING;
-            c->serial = c->at = 0u;
-            for (uint8_t i = 0u; i < sizeof(kTypes) / sizeof(kTypes[0]); i++) {
-                const size_t k = strlen(kTypes[i]);
-                if (n >= k && memcmp(v, kTypes[i], k) == 0 && (n == k || v[k] == 0u)) {
-                    c->kind = (uint8_t)(THUMBNAIL + i);
-                }
-            }
-        } else if (id == HDR_HANDLE) {
+        }
+        if (id != HDR_TYPE && id != HDR_HANDLE) {
+            continue; /* the size wanted, of which there is one; single response mode, which needs our yes */
+        }
+        if (c->at != 0u) {
+            tg_clear(c); /* a new request: nothing of the old one counts, least of all how far it had come */
+        }
+        if (id == HDR_HANDLE) { /* before or after the type */
             c->serial = serial_of(v, n);
-        } /* the others: the size wanted, of which there is one; single response mode, which needs our yes */
+            continue;
+        }
+        c->kind = NOTHING;
+        for (uint8_t i = 0u; i < sizeof(kTypes) / sizeof(kTypes[0]); i++) {
+            const size_t k = strlen(kTypes[i]);
+            if (n >= k && memcmp(v, kTypes[i], k) == 0 && (n == k || v[k] == 0u)) {
+                c->kind = (uint8_t)(THUMBNAIL + i);
+            }
+        }
     }
     if (h.bad) {
-        c->kind = NOTHING;
+        tg_clear(c);
         return ERR_REQUEST;
     }
     if (p[0] == OP_GET) {
         return CONTINUE; /* the rest of the request follows */
     }
     if (c->kind == NOTHING) {
+        tg_clear(c);
         return ERR_REQUEST;
     }
     const btc_cover_t *pic = u->ops.cover;
     if (!pic || !pic->jpeg || pic->serial != c->serial) {
-        c->kind = NOTHING; /* also when it is replaced in the middle */
+        tg_clear(c); /* also when it is replaced in the middle */
         return ERR_NOT_FOUND;
     }
     char           text[160];
@@ -213,7 +228,9 @@ uint8_t tg_get(btc_upper_t *u, const uint8_t *p, uint16_t len, Packet *o)
     const bool     last = left <= room;
     o->bytes(last ? HDR_BODY_END : HDR_BODY, &src[c->at], last ? (uint16_t)left : room);
     c->at += last ? left : room;
-    c->kind = last ? (uint8_t)NOTHING : c->kind;
+    if (last) {
+        tg_clear(c);
+    }
     return last ? SUCCESS : CONTINUE;
 }
 
@@ -241,8 +258,8 @@ void tg_request(btc_upper_t *u, const uint8_t *p, uint16_t len)
             if (ours) {
                 c->packet    = rd16(&p[5]) < kPacketMin ? kPacketMin : rd16(&p[5]);
                 c->connected = true;
-                c->kind      = NOTHING;
                 code         = SUCCESS;
+                tg_clear(c);
                 o.n32(HDR_CONNECTION, kSession);
                 o.bytes(HDR_WHO, kService, sizeof(kService));
             }
@@ -254,8 +271,8 @@ void tg_request(btc_upper_t *u, const uint8_t *p, uint16_t len)
         code         = SUCCESS;
         break;
     case OP_ABORT:
-        c->kind = NOTHING;
-        code    = SUCCESS;
+        tg_clear(c);
+        code = SUCCESS;
         break;
     case OP_GET:
     case OP_GET_FINAL:
@@ -326,6 +343,7 @@ void next(btc_upper_t *u)
     btc_cover_link_t *c = &u->cv;
     c->stale = false;
     c->empty = 0u;
+    c->total = c->got = 0u;
     c->step  = READY;
     if (c->handle[0] == '\0') {
         tell(u, BTC_COVER_EVT_NONE, BTC_COVER_OK);
@@ -352,11 +370,11 @@ void give_up(btc_upper_t *u, uint8_t status, bool more)
 
 void ct_piece(btc_upper_t *u, const uint8_t *p, uint16_t len)
 {
-    btc_cover_link_t *c     = &u->cv;
-    const bool        more  = p[0] == CONTINUE;
-    Headers           h     = { &p[3], (uint16_t)(len - 3u), false };
-    uint32_t          total = 0u;
-    bool              any   = false;
+    btc_cover_link_t *c    = &u->cv;
+    const bool        more = p[0] == CONTINUE;
+    const Headers     all  = { &p[3], (uint16_t)(len - 3u), false };
+    Headers           h    = all;
+    bool              any  = false;
     uint8_t           id;
     const uint8_t    *v;
     uint16_t          n;
@@ -369,23 +387,31 @@ void ct_piece(btc_upper_t *u, const uint8_t *p, uint16_t len)
         return;
     }
     if (!more && p[0] != SUCCESS) {
-        give_up(u, p[0], false);
+        give_up(u, p[0] >= ERR_REQUEST ? p[0] : (uint8_t)BTC_COVER_ERR_BAD, false); /* below it are the codes of our own */
         return;
     }
-    while (h.next(&id, &v, &n)) {
-        if (id == HDR_LENGTH) {
-            total = rd32(v);
-        } else if ((id == HDR_BODY || id == HDR_BODY_END) && n > 0u) {
+    while (!c->begun && h.next(&id, &v, &n)) { /* the length: also behind the first piece, or in an answer before it */
+        c->total = id == HDR_LENGTH ? rd32(v) : c->total;
+    }
+    bool bad = c->total > kMost;
+    h = all;
+    while (!bad && h.next(&id, &v, &n)) {
+        if ((id == HDR_BODY || id == HDR_BODY_END) && n > 0u) {
             any = true;
+            c->got += n;
+            bad = c->got > (c->total != 0u ? c->total : kMost);
+            if (bad) {
+                break; /* what is told is never more than the length told */
+            }
             if (!c->begun) {
                 c->begun = true;
-                tell(u, BTC_COVER_EVT_BEGIN, BTC_COVER_OK, total);
+                tell(u, BTC_COVER_EVT_BEGIN, BTC_COVER_OK, c->total);
             }
             tell(u, BTC_COVER_EVT_DATA, BTC_COVER_OK, 0u, v, n);
         }
     }
     c->empty = any ? (uint8_t)0u : (uint8_t)(c->empty + 1u);
-    if (h.bad || c->empty > kEmpty || (!more && !c->begun)) {
+    if (bad || h.bad || c->empty > kEmpty || (!more && (!c->begun || (c->total != 0u && c->got != c->total)))) {
         give_up(u, BTC_COVER_ERR_BAD, more);
     } else if (more) {
         ask(u, MORE);
@@ -506,12 +532,12 @@ void btc_cover_opened(btc_upper_t *u, uint16_t local_cid, uint16_t remote_cid, u
 {
     btc_cover_link_t     *c   = &u->cv;
     const btc_ertm_cfg_t  cfg = { local_cid, remote_cid, c->n.peer_mps, c->n.peer_window, c->n.peer_tries };
-    const btc_ertm_ops_t  ops = { u, btc_upper_ertm_send, on_sdu, btc_upper_ertm_may_send };
+    const btc_ertm_ops_t  ops = { u, btc_upper_ertm_send, on_sdu, btc_upper_ertm_may_send, btc_upper_ertm_sent };
     btc_ertm_open(&c->e, &cfg, &ops);
     c->mtu       = mtu;
     c->packet    = kPacketMin;
     c->connected = c->drop = false;
-    c->kind      = NOTHING;
+    tg_clear(c);
     if (kController && c->step == CHANNEL) {
         ask(u, CONNECT);
     }
@@ -523,7 +549,7 @@ void btc_cover_closed(btc_upper_t *u)
     btc_ertm_close(&c->e);
     c->n         = btc_ertm_neg_t{};
     c->connected = c->stale = false;
-    c->kind      = NOTHING;
+    tg_clear(c);
     if (kController && c->step != IDLE) {
         c->step = IDLE;
         c->wait = ++c->tries > kTries ? (uint8_t)0u : kAgain;
@@ -533,10 +559,10 @@ void btc_cover_closed(btc_upper_t *u)
 
 void btc_cover_gone(btc_upper_t *u, bool channel)
 {
-    if (kController && !channel && u->cv.step == CHANNEL) {
-        ask(u, CHANNEL);
-    } else {
+    if (channel || u->cv.step == LOOKUP) {
         btc_cover_closed(u);
+    } else if (kController && u->cv.step == CHANNEL && u->cv.unsent) {
+        ask(u, CHANNEL); /* later the question's end says nothing: a tick may have opened the channel before */
     }
 }
 

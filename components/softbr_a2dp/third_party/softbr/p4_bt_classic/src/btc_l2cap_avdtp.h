@@ -158,6 +158,7 @@ typedef struct {
 #endif
 #define BTC_PLAYER_AUTO  0xFEu /* btc_player_t.status: playing while the stream runs, else paused */
 #define BTC_PLAYER_MODES 4u    /* AVRCP's equalizer 1, repeat 2, shuffle 3, scan 4; each has a value of 1 (off) up */
+static inline uint8_t btc_player_mode_values(unsigned mode) { return mode == 1u ? 0x06u : mode == 2u ? 0x1Eu : 0x0Eu; } /* bits */
 #define BTC_BATTERY_MAX  4u    /* 0 normal, 1 warning, 2 critical, 3 external power, 4 full */
 typedef struct {
     uint8_t  status;                    /* 0 stopped, 1 playing, 2 paused, 3 seeking forward, 4 back, or _AUTO */
@@ -259,6 +260,7 @@ typedef struct {
 #if SOFTBR_WITH_ERTM
     /* Whether a frame of browsing or cover art may go now; false: later (btc_browse_resume). NULL: always. */
     bool (*gap_may_send)(void *ctx);
+    void (*gap_sent)(void *ctx); /* one that it let go is on its way; may be NULL */
 #endif
 } btc_upper_ops_t;
 
