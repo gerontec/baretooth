@@ -20,17 +20,19 @@ esp_err_t btc_player_track(const char *title, const char *artist, const char *al
                            uint32_t track, uint32_t tracks, uint32_t duration_ms, uint64_t uid);
 esp_err_t btc_player_no_track(void);
 /* status as in btc_player_t; position_ms 0xFFFFFFFF: as it is. */
-esp_err_t btc_player_status(uint8_t status, uint32_t position_ms);
+esp_err_t btc_player_status(unsigned status, uint32_t position_ms);
 /* A mode of the player (1 to BTC_PLAYER_MODES), its value and the values it takes (bit v: value v; 0: not there). */
-esp_err_t btc_player_mode(uint8_t mode, uint8_t value, uint8_t allowed);
-esp_err_t btc_player_battery(uint8_t level);
+esp_err_t btc_player_mode(unsigned mode, uint8_t value, uint8_t allowed);
+esp_err_t btc_player_battery(unsigned level);
 
 /* The host's: the stream started or stopped (BTC_PLAYER_AUTO follows it). */
 void btc_player_streaming(bool on);
 #if SOFTBR_WITH_BROWSING
-/* btc_host.cpp's: the library of a source that others may browse, copied; NULL: none. changed: it is the one there was,
- * with other contents. ESP_ERR_TIMEOUT: a callback keeps the host. */
-esp_err_t btc_host_library(const btc_library_t *library, bool changed);
+/* btc_host.cpp's: the library of a source that others may browse, copied; NULL: none. `keep` is called with arg while
+ * nobody reads the library, for what its callbacks need. ESP_ERR_TIMEOUT: a callback keeps the host, and nothing has
+ * changed; ESP_ERR_INVALID_STATE: called from a callback, which may be one of the library's. */
+esp_err_t btc_host_library(const btc_library_t *library, void (*keep)(const void *arg), const void *arg);
+esp_err_t btc_host_library_changed(void); /* the same library with other contents */
 #endif
 /* btc_upper_ops_t.player_take and player_give. */
 const btc_player_t *btc_player_take(void *ctx);

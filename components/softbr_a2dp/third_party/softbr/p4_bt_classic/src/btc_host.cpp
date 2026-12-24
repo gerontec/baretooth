@@ -501,6 +501,9 @@ static std::atomic<bool>     s_prefer_32k{false}; /* bt_classic_set_prefer_32k; 
 static void upper_reset(BtcRuntime *rt)
 {
     btc_upper_reset(&rt->upper);
+#if SOFTBR_WITH_TRACK_INFO
+    btc_player_streaming(false); /* the stream went without on_stream_state */
+#endif
 #if SOFTBR_WITH_AAC
     rt->aac_on.store(false, std::memory_order_release); /* the next link starts with SBC */
 #endif
@@ -707,37 +710,77 @@ static void cb_on_supervision_timeout(void *ctx, uint16_t slots)
 }
 
 #if SOFTBR_WITH_PAIRING_CONFIRM
-/* Local change: the application's say in a pairing. The answer comes from any task and is taken by the event task. */
+/* Local change: the application's say in a pairing. The answer comes from any task and is taken by the event task, which
+ * also makes all the calls. */
 static struct {
     std::atomic<uint8_t>    confirm{BTC_CONFIRM_NONE};
-    std::mutex              mtx; /* a leaf: the four below */
+    std::mutex              mtx; /* a leaf: the ones below */
     bt_classic_pairing_cb_t cb  = nullptr;
     void                   *ctx = nullptr;
-    bool                    asking = false;
+    uint32_t                id = 0u;        /* of the last question */
+    uint8_t                 asking = 0u;    /* it wants: 0 nothing, 1 an answer, 2 only a no */
+    bool                    end_due = false; /* another task has ended the link in the middle of it */
     uint8_t                 addr[6] = {};
     std::atomic<uint8_t>    answer{BTC_ANSWER_NONE};
 } s_pairing;
 
-static void cb_on_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
+static void pairing_tell(uint8_t what, const uint8_t *addr, uint32_t number, bool ok)
 {
-    auto *rt = static_cast<BtcRuntime *>(ctx);
     bt_classic_pairing_cb_t cb = nullptr;
     void *cb_ctx = nullptr;
-    uint8_t addr[6];
-    memcpy(addr, rt->lmp.peer_bdaddr, sizeof(addr));
+    bt_classic_pairing_t q = {};
     {
         std::lock_guard<std::mutex> l(s_pairing.mtx);
         cb     = s_pairing.cb;
         cb_ctx = s_pairing.ctx;
-        s_pairing.asking = what != BTC_PAIR_DONE;
-        memcpy(s_pairing.addr, addr, sizeof(addr));
+        if (what != BTC_PAIR_DONE) {
+            s_pairing.id++;
+            memcpy(s_pairing.addr, addr, sizeof(s_pairing.addr));
+        }
+        s_pairing.asking  = what == BTC_PAIR_DONE ? 0u : what == BTC_PAIR_SHOW ? 2u : 1u;
+        s_pairing.end_due = false;
         s_pairing.answer.store(BTC_ANSWER_NONE, std::memory_order_release); /* one meant for the question before */
+        q.what   = what;
+        q.id     = s_pairing.id;
+        q.number = number;
+        q.ok     = ok;
+        memcpy(q.addr, s_pairing.addr, sizeof(q.addr));
     }
     if (cb) {
-        cb(cb_ctx, what, addr, number, ok);
+        cb(cb_ctx, &q);
     } else if (what != BTC_PAIR_DONE) {
         s_pairing.answer.store(BTC_ANSWER_NO, std::memory_order_release); /* nobody to ask */
     }
+}
+
+/* Event task: the end of a question whose link another task has ended. */
+static void pairing_end_due(void)
+{
+    bool due;
+    {
+        std::lock_guard<std::mutex> l(s_pairing.mtx);
+        due = s_pairing.end_due;
+    }
+    if (due) {
+        pairing_tell(BTC_PAIR_DONE, nullptr, 0u, false);
+    }
+}
+
+static void cb_on_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
+{
+    auto *rt = static_cast<BtcRuntime *>(ctx);
+    if (xTaskGetCurrentTaskHandle() != rt->evt_task) { /* link_reset; the callback could wait for what this task holds */
+        std::lock_guard<std::mutex> l(s_pairing.mtx);
+        s_pairing.asking  = 0u;
+        s_pairing.end_due = true;
+        s_pairing.answer.store(BTC_ANSWER_NONE, std::memory_order_release);
+        xSemaphoreGive(rt->rx_sem);
+        return;
+    }
+    if (what != BTC_PAIR_DONE) {
+        pairing_end_due();
+    }
+    pairing_tell(what, rt->lmp.peer_bdaddr, number, ok);
 }
 #endif
 
@@ -1667,7 +1710,6 @@ static void link_reset(BtcRuntime *rt)
             rt->incoming = false; /* its DISCONN_COMPLETE did not come */
         }
         rt->acl_up = false;
-        btc_lmp_link_ended(&rt->lmp);
         rt->setup_ok = false;
         rt->avdtp_ready_flag = false;
         rt->status.encrypted = false;
@@ -1675,6 +1717,7 @@ static void link_reset(BtcRuntime *rt)
         rt->status.state = BT_CLASSIC_IDLE;
         rt->status.phase = BTC_PHASE_NONE;
     }
+    btc_lmp_link_ended(&rt->lmp); /* its callbacks: not with state_mtx */
     upper_reset(rt);
     sink_link_end();
 }
@@ -1703,7 +1746,7 @@ static bool on_event_task(const BtcRuntime *rt)
     if (xTaskGetCurrentTaskHandle() != rt->evt_task) {
         return false;
     }
-    ESP_LOGE(kTag, "Classic: not from a callback: connect, disconnect and scan from a task of your own");
+    ESP_LOGE(kTag, "Classic: not from a callback: connect, disconnect, scan or change the library from a task of your own");
     return true;
 }
 
@@ -1720,7 +1763,11 @@ static void evt_worker_task(void *arg)
 
     for (;;) {
 #if SOFTBR_WITH_BROWSING
-        const bool browsing = rt->acl_up && btc_browse_due(&rt->upper); /* only this task changes it */
+        bool browsing = rt->acl_up;
+        if (browsing && xSemaphoreTakeRecursive(rt->proto_mtx, 0) == pdTRUE) { /* taken: another task ends the link */
+            browsing = btc_browse_due(&rt->upper);
+            xSemaphoreGiveRecursive(rt->proto_mtx);
+        }
 #else
         const bool browsing = false;
 #endif
@@ -1729,6 +1776,7 @@ static void evt_worker_task(void *arg)
         end_if_due(rt);
         const uint16_t req = rt->upper_req.exchange(0u, std::memory_order_acq_rel);
 #if SOFTBR_WITH_PAIRING_CONFIRM
+        pairing_end_due();
         const uint8_t answer = s_pairing.answer.exchange(BTC_ANSWER_NONE, std::memory_order_acq_rel);
         if (answer != BTC_ANSWER_NONE && rt->acl_up) {
             (void)btc_lmp_confirm(&rt->lmp, answer == BTC_ANSWER_YES);
@@ -1912,12 +1960,12 @@ static void evt_worker_task(void *arg)
             } else if (evt == BR_HCI_EVT_CONN_COMPLETE && plen >= 11u) {
                 uint8_t st = p[0];
                 bool incoming_up = false;
+                if (st == 0x00u) {
+                    btc_lmp_link_ended(&rt->lmp); /* local change: nothing of the link before this one counts */
+                }
                 {
                     std::lock_guard<std::mutex> sl(rt->state_mtx);
                     rt->conn_status = st;
-                    if (st == 0x00u) {
-                        btc_lmp_link_ended(&rt->lmp); /* local change: nothing of the link before this one counts */
-                    }
                     rt->acl_up      = (st == 0x00u);
                     rt->afh_on.store(false, std::memory_order_release); /* the new link's first map comes later */
                     rt->acl_credits.store(kMaxFlightCreds, std::memory_order_release);
@@ -1996,7 +2044,6 @@ static void evt_worker_task(void *arg)
                 {
                     std::lock_guard<std::mutex> sl(rt->state_mtx);
                     rt->acl_up                   = false;
-                    btc_lmp_link_ended(&rt->lmp); /* local change */
                     rt->setup_ok                 = false; /* local change */
                     rt->incoming                 = false;
                     rt->afh_on.store(false, std::memory_order_release);
@@ -2009,6 +2056,7 @@ static void evt_worker_task(void *arg)
                         rt->status.phase = BTC_PHASE_NONE;
                     }
                 }
+                btc_lmp_link_ended(&rt->lmp); /* local change; its callbacks: not with state_mtx */
                 upper_reset(rt);
                 sink_link_end(); /* local change */
                 voice_link_end(); /* local change */
@@ -3202,6 +3250,52 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
     return ESP_OK;
 }
 
+#if SOFTBR_WITH_PAIRING_CONFIRM
+extern "C" void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *ctx)
+{
+    std::lock_guard<std::mutex> l(s_pairing.mtx);
+    s_pairing.cb  = cb;
+    s_pairing.ctx = ctx;
+    s_pairing.confirm.store(confirm, std::memory_order_release);
+}
+
+extern "C" esp_err_t bt_classic_answer_pairing(uint32_t id, bool yes)
+{
+    BtcRuntime *rt = g_rt;
+    std::lock_guard<std::mutex> l(s_pairing.mtx);
+    if (!rt || s_pairing.asking == 0u || id != s_pairing.id) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (yes && s_pairing.asking == 2u) {
+        return ESP_OK; /* the keys pressed on the other device are the answer */
+    }
+    s_pairing.asking = 0u; /* one answer a question */
+    s_pairing.answer.store(yes ? BTC_ANSWER_YES : BTC_ANSWER_NO, std::memory_order_release);
+    xSemaphoreGive(rt->rx_sem);
+    return ESP_OK;
+}
+#endif
+
+#if SOFTBR_WITH_SNIFF
+extern "C" esp_err_t bt_classic_set_sniff(uint32_t after_ms, uint16_t interval_ms)
+{
+    const uint32_t slots = interval_ms * 8u / 5u, ticks = after_ms == 0u ? 0u : (after_ms - 1u) / (uint32_t)kSniffTickMs + 1u;
+    if (after_ms != 0u || interval_ms != 0u) { /* off: any interval will do */
+        if (slots < BTC_SNIFF_T_MIN || slots > BTC_SNIFF_T_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        s_sniff_t.store((uint16_t)slots, std::memory_order_relaxed);
+    }
+    s_sniff_after.store((uint16_t)(ticks > 0xFFFFu ? 0xFFFFu : ticks), std::memory_order_relaxed);
+    return ESP_OK;
+}
+
+extern "C" uint16_t bt_classic_sniff_ms(void)
+{
+    return (uint16_t)(s_sniff_now.load(std::memory_order_relaxed) * 5u / 8u);
+}
+#endif
+
 #if SOFTBR_WITH_INCOMING
 #if SOFTBR_WITH_EIR
 /* Local change: our name and what we are, for those that search (btc_eir.h) */
@@ -3230,49 +3324,6 @@ static bool write_eir(BtcRuntime *rt)
     p[0] = 0u; /* FEC not required */
     (void)btc_eir_build(&p[1], rt->dev_name, uuids, n);
     return send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_EIR, p, sizeof(p), 500u);
-}
-#endif
-
-#if SOFTBR_WITH_PAIRING_CONFIRM
-extern "C" void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *ctx)
-{
-    std::lock_guard<std::mutex> l(s_pairing.mtx);
-    s_pairing.cb  = cb;
-    s_pairing.ctx = ctx;
-    s_pairing.confirm.store(confirm, std::memory_order_release);
-}
-
-extern "C" esp_err_t bt_classic_answer_pairing(const uint8_t addr[6], bool yes)
-{
-    BtcRuntime *rt = g_rt;
-    if (!addr) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    std::lock_guard<std::mutex> l(s_pairing.mtx);
-    if (!rt || !s_pairing.asking || memcmp(addr, s_pairing.addr, sizeof(s_pairing.addr)) != 0) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    s_pairing.answer.store(yes ? BTC_ANSWER_YES : BTC_ANSWER_NO, std::memory_order_release);
-    xSemaphoreGive(rt->rx_sem);
-    return ESP_OK;
-}
-#endif
-
-#if SOFTBR_WITH_SNIFF
-extern "C" esp_err_t bt_classic_set_sniff(uint32_t after_ms, uint16_t interval_ms)
-{
-    const uint32_t slots = interval_ms * 8u / 5u, ticks = (after_ms + (uint32_t)kSniffTickMs - 1u) / (uint32_t)kSniffTickMs;
-    if (slots < BTC_SNIFF_T_MIN || slots > BTC_SNIFF_T_MAX) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    s_sniff_t.store((uint16_t)slots, std::memory_order_relaxed);
-    s_sniff_after.store((uint16_t)(ticks > 0xFFFFu ? 0xFFFFu : ticks), std::memory_order_relaxed);
-    return ESP_OK;
-}
-
-extern "C" uint16_t bt_classic_sniff_ms(void)
-{
-    return (uint16_t)(s_sniff_now.load(std::memory_order_relaxed) * 5u / 8u);
 }
 #endif
 
@@ -3892,15 +3943,16 @@ extern "C" void btc_host_player_changed(void)
 }
 
 #if SOFTBR_WITH_BROWSING
-/* Local change: a source's library (btc_browse.h), NULL: none; or the one there is has changed. */
-extern "C" esp_err_t btc_host_library(const btc_library_t *l, bool changed)
+/* Local change: a source's library (btc_browse.h). f changes it while nobody reads it. */
+static std::mutex s_library_mtx; /* before the host runs; then proto_mtx keeps the readers away as well */
+
+template <typename F> static esp_err_t library_change(F f)
 {
     BtcRuntime *rt = g_rt;
     auto set = [&]() {
+        std::lock_guard<std::mutex> l(s_library_mtx);
         const uint16_t serial = (uint16_t)(s_library.serial + 1u);
-        if (!changed) {
-            s_library = l ? *l : btc_library_t{};
-        }
+        f();
         s_library.serial = serial;
     };
     if (!rt || !rt->initialized) {
@@ -3916,6 +3968,25 @@ extern "C" esp_err_t btc_host_library(const btc_library_t *l, bool changed)
     }
     btc_host_player_changed();
     return ESP_OK;
+}
+
+extern "C" esp_err_t btc_host_library(const btc_library_t *l, void (*keep)(const void *arg), const void *arg)
+{
+    BtcRuntime *rt = g_rt;
+    if (rt && rt->initialized && on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE; /* the caller may be a callback of the library itself, in the middle of a list */
+    }
+    return library_change([=]() {
+        if (keep) {
+            keep(arg);
+        }
+        s_library = l ? *l : btc_library_t{};
+    });
+}
+
+extern "C" esp_err_t btc_host_library_changed(void)
+{
+    return library_change([]() {});
 }
 #endif
 
@@ -4199,6 +4270,17 @@ extern "C" bool btc_host_is_sink(void)
     return is_sink();
 }
 
+/* AVRCP is there; for any task. */
+static bool avrcp_up(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt) {
+        return false;
+    }
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    return rt->status.avrcp_connected;
+}
+
 static esp_err_t sink_request(uint16_t req)
 {
     BtcRuntime *rt = g_rt;
@@ -4212,24 +4294,24 @@ static esp_err_t sink_request(uint16_t req)
 
 extern "C" esp_err_t btc_host_sink_key(bt_classic_media_cmd_t key)
 {
-    if (!is_sink() || !g_rt || !g_rt->status.avrcp_connected) {
+    if (!is_sink() || !avrcp_up()) {
         return ESP_ERR_INVALID_STATE;
     }
     return cmd_push(s_sink_keys, key) ? sink_request(kReqSinkKey) : ESP_ERR_NO_MEM; /* four wait already */
 }
 
-extern "C" esp_err_t btc_host_sink_battery(uint8_t level)
+extern "C" esp_err_t btc_host_sink_battery(unsigned level)
 {
     if (level > BTC_BATTERY_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    s_sink_battery.store(level, std::memory_order_release);
+    s_sink_battery.store((uint8_t)level, std::memory_order_release);
     return sink_request(kReqPlayer);
 }
 
 extern "C" esp_err_t btc_host_sink_get_track(void)
 {
-    if (!is_sink() || !g_rt || !g_rt->status.avrcp_connected) {
+    if (!is_sink() || !avrcp_up()) {
         return ESP_ERR_INVALID_STATE;
     }
     return sink_request(kReqSinkTrack);
@@ -4242,7 +4324,7 @@ extern "C" esp_err_t btc_host_sink_browse(const btc_browse_request_t *r)
         (r->op == BTC_BROWSE_LIST && (r->count == 0u || r->count - 1u > ~r->first))) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!is_sink() || !g_rt || !g_rt->status.avrcp_connected || s_browse_busy.exchange(true, std::memory_order_acq_rel)) {
+    if (!is_sink() || !avrcp_up() || s_browse_busy.exchange(true, std::memory_order_acq_rel)) {
         return ESP_ERR_INVALID_STATE;
     }
     s_browse_req = *r;

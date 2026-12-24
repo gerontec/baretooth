@@ -191,8 +191,9 @@ static Bytes sig(uint8_t code, uint8_t ident, const Bytes &d)
 }
 static Bytes le16(uint16_t v) { return { (uint8_t)v, (uint8_t)(v >> 8) }; }
 
-/* The scripted peer opens the browsing channel, with what it asks for in its configuration. */
-static uint16_t browse_open(Host &h, const Bytes &options, uint16_t *result = nullptr)
+/* The scripted peer opens the browsing channel, with what it asks for in its configuration. *ours: the number of our
+ * request, which then has no answer yet. */
+static uint16_t browse_open(Host &h, const Bytes &options, uint16_t *result = nullptr, uint8_t *ours = nullptr)
 {
     to_host(h, 1, sig(0x02, 0x51, le16(0x001B) + le16(kTheirs)));
     std::vector<Bytes> r = take(1);
@@ -205,7 +206,11 @@ static uint16_t browse_open(Host &h, const Bytes &options, uint16_t *result = nu
                                le16(kTheirs) + le16(0) + Bytes{ 0x01, 0x02 } + le16(662) + rfc(3, 8, 10, 0, 0, 662)) {
         return 0;
     }
-    to_host(h, 1, sig(0x05, r[1][1], le16(our) + le16(0) + le16(0) + rfc(3, 8, 10, 2000, 12000, 662)));
+    if (ours) {
+        *ours = r[1][1];
+    } else {
+        to_host(h, 1, sig(0x05, r[1][1], le16(our) + le16(0) + le16(0) + rfc(3, 8, 10, 2000, 12000, 662)));
+    }
     to_host(h, 1, sig(0x04, 0x52, le16(our) + le16(0) + options));
     return our;
 }
@@ -238,6 +243,123 @@ static Bytes features_of(Host &h)
 static bool holds(const Bytes &b, const Bytes &what)
 {
     return std::search(b.begin(), b.end(), what.begin(), what.end()) != b.end();
+}
+
+static uint16_t control_open(Host &h, Wire &w, Library *l)
+{
+    g_wire = &w;
+    source_init(h, l);
+    const uint16_t c = raw_open(h, 0x0017, kCtrl);
+    take(kCtrl);
+    return c;
+}
+
+/* What both sides ask for, in every order. */
+static int test_configuration(Library &l)
+{
+    static Host h;
+    const Bytes good = mtu(335) + rfc(3, 4, 20, 0, 0, 100);
+    uint8_t     ours = 0;
+    /* a second request before our own is answered: what makes no sense is not kept, and what was agreed is void */
+    for (const Bytes &wrong : { rfc(3, 2, 3, 0, 0, 0), rfc(3, 2, 3, 0, 0, 1), rfc(3, 2, 3, 0, 0, 2), rfc(3, 0, 3, 0, 0, 100),
+                                rfc(0, 0, 0, 0, 0, 0) }) {
+        for (const uint16_t more : { 0, 1 }) { /* 1: another part follows, which never comes */
+            Wire w;
+            control_open(h, w, &l);
+            const uint16_t cid = browse_open(h, good, nullptr, &ours);
+            std::vector<Bytes> r = take(1);
+            CHECK(cid != 0 && r.size() == 1 && rd_le(r[0], 8) == 0 && !h.up.br.e.open, "agreed");
+            to_host(h, 1, sig(0x04, 0x54, le16(cid) + le16(more) + wrong));
+            r = take(1);
+            CHECK(r.size() == 1 && r[0][0] == 0x05 && rd_le(r[0], 8) == (more ? 0 : 1), "not this");
+            to_host(h, 1, sig(0x05, ours, le16(cid) + le16(0) + le16(0) + rfc(3, 8, 10, 2000, 12000, 662)));
+            CHECK(h.up.br.e.open == (more != 0), "open with what was agreed, if it was not taken back");
+            if (!more) {
+                to_host(h, 1, sig(0x04, 0x55, le16(cid) + le16(0) + good));
+                r = take(1);
+                CHECK(r.size() == 1 && rd_le(r[0], 8) == 0, "agreed again");
+            }
+            CHECK(h.up.br.e.open && h.up.br.e.cfg.mps == 100 && h.up.br.e.cfg.window == 4 && h.up.br.e.cfg.tries == 20,
+                  "with the good values");
+        }
+    }
+    /* a good second one counts; an open channel keeps its own */
+    Wire w;
+    control_open(h, w, &l);
+    uint16_t cid = browse_open(h, good, nullptr, &ours);
+    to_host(h, 1, sig(0x04, 0x54, le16(cid) + le16(0) + rfc(3, 5, 6, 0, 0, 200)));
+    to_host(h, 1, sig(0x05, ours, le16(cid) + le16(0) + le16(0)));
+    CHECK(h.up.br.e.open && h.up.br.e.cfg.mps == 200 && h.up.br.e.cfg.window == 5 && h.up.br.e.cfg.tries == 6, "the later one");
+    take(1);
+    to_host(h, 1, sig(0x04, 0x55, le16(cid) + le16(0) + rfc(3, 5, 6, 0, 0, 100)));
+    std::vector<Bytes> r = take(1);
+    CHECK(r.size() == 1 && r[0] == sig(0x05, 0x55, le16(kTheirs) + le16(0) + le16(2)), "no change while it is open");
+    to_host(h, 1, sig(0x04, 0x56, le16(cid) + le16(0) + mtu(400) + rfc(3, 5, 6, 0, 0, 200)));
+    r = take(1);
+    CHECK(r.size() == 1 && rd_le(r[0], 8) == 0 && h.up.br.e.open, "but the same again");
+
+    /* a peer that has to think about ours, or takes less */
+    const Bytes less = mtu(400) + rfc(3, 2, 10, 0, 0, 120);
+    for (const bool takes : { true, false }) {
+        Wire v;
+        control_open(h, v, &l);
+        cid = browse_open(h, good, nullptr, &ours);
+        take(1);
+        to_host(h, 1, sig(0x05, ours, le16(cid) + le16(0) + le16(4)));
+        CHECK(take(1).empty() && !h.up.br.e.open && count_chans(h, BTC_CHAN_ROLE_BROWSE, BTC_CHAN_CONFIG) == 1, "pending");
+        to_host(h, 1, sig(0x05, ours, le16(cid) + le16(0) + le16(1) + less));
+        r = take(1);
+        CHECK(r.size() == 1 && r[0] == sig(0x04, r[0][1], le16(kTheirs) + le16(0) + mtu(400) + rfc(3, 2, 10, 0, 0, 120)),
+              "then that");
+        to_host(h, 1, sig(0x05, r[0][1], le16(cid) + le16(0) + le16(takes ? 0 : 1) + less));
+        r = take(1);
+        CHECK(h.up.br.e.open == takes && r.size() == (takes ? 0u : 1u) && (takes || r[0][0] == 0x06), "once");
+        if (!takes) { /* the next channel asks for the usual */
+            to_host(h, 1, sig(0x07, r[0][1], le16(kTheirs) + le16(cid)));
+            CHECK(browse_open(h, good) != 0 && h.up.br.e.open, "from the start");
+        }
+    }
+    for (const Bytes &silly : { rfc(3, 0, 10, 0, 0, 120), rfc(3, 9, 10, 0, 0, 120), rfc(3, 2, 10, 0, 0, 47),
+                                rfc(3, 2, 10, 0, 0, 663), rfc(4, 2, 10, 0, 0, 120), mtu(47), Bytes{ 0x04, 0x09, 3 }, Bytes{},
+                                Bytes{ 0x04, 0x08, 3, 2, 10, 0, 0, 0, 0, 120 } }) {
+        Wire v;
+        control_open(h, v, &l);
+        cid = browse_open(h, good, nullptr, &ours);
+        take(1);
+        to_host(h, 1, sig(0x05, ours, le16(cid) + le16(0) + le16(1) + silly));
+        r = take(1);
+        CHECK(r.size() == 1 && r[0][0] == 0x06, "nothing we could do");
+    }
+    {
+        Wire v;
+        control_open(h, v, &l);
+        cid = browse_open(h, good, nullptr, &ours);
+        take(1);
+        to_host(h, 1, sig(0x05, ours, le16(cid) + le16(0) + le16(2) + less));
+        r = take(1);
+        CHECK(r.size() == 1 && r[0][0] == 0x06, "a refusal without a way out, whatever else it says");
+    }
+    /* the end of a channel that the peer does not know any more */
+    Wire v;
+    control_open(h, v, &l);
+    cid = browse_open(h, good);
+    to_host(h, cid, { 1, 0, 0, 0 });
+    take(1);
+    to_host(h, cid, Line().frame(0x8000, { 1 })); /* damaged: made for another channel */
+    to_host(h, 1, sig(0x01, 0x66, le16(2) + le16(kTheirs) + le16(cid)));
+    CHECK(h.up.br.e.open, "still there");
+    Line ln;
+    ln.cid = cid;
+    to_host(h, cid, ln.frame(0x8000, { 1 }));
+    r = take(1);
+    CHECK(r.size() == 1 && r[0][0] == 0x06 && count_chans(h, BTC_CHAN_ROLE_BROWSE, BTC_CHAN_WAIT_DISCONN_RSP) == 1, "closed");
+    to_host(h, 1, sig(0x01, r[0][1], le16(0)));
+    to_host(h, 1, sig(0x01, r[0][1], le16(1) + le16(kTheirs) + le16(cid)));
+    to_host(h, 1, sig(0x01, r[0][1], le16(2) + le16(kTheirs + 1) + le16(cid + 1)));
+    CHECK(count_chans(h, BTC_CHAN_ROLE_BROWSE, BTC_CHAN_WAIT_DISCONN_RSP) == 1, "another reason, another channel");
+    to_host(h, 1, sig(0x01, r[0][1], le16(2) + le16(kTheirs) + le16(cid)));
+    CHECK(count_chans(h, BTC_CHAN_ROLE_BROWSE, BTC_CHAN_WAIT_DISCONN_RSP) == 0 && browse_open(h, good) != 0, "a new one");
+    return 0;
 }
 
 static int test_channel(void)
@@ -321,11 +443,22 @@ static int test_channel(void)
     r = take(1);
     CHECK(r.size() == 1 && r[0][0] == 0x06, "closed: there is no other mode");
 
+    if (test_configuration(l) != 0) return 1;
+    g_wire = &w;
+
     /* a sink has no library, whatever its owner says */
     sink_init(h);
     h.up.ops.library = &l.lib;
     raw_open(h, 0x0017, kCtrl);
     take(kCtrl);
+    {
+        const uint16_t sdp = raw_open(h, 0x0001, 0x0060);
+        to_host(h, sdp, { 0x06, 0, 1, 0, 15, 0x35, 0x03, 0x19, 0x11, 0x0F, 0x02, 0x00, 0x35, 0x05, 0x0A, 0, 0, 0xFF, 0xFF, 0 });
+        r = take(0x0060);
+        CHECK(r.size() == 1 && r[0][0] == 0x07 && holds(r[0], browsing) &&
+                  holds(r[0], Bytes{ 0x09, 0x03, 0x11, 0x09, 0x00, 0x41 }),
+              "the controller's record has the channel too");
+    }
     Line ln;
     ln.cid = browse_open(h, mtu(335) + rfc(3, 8, 10, 0, 0, 335));
     take(1);
@@ -624,11 +757,12 @@ static int test_controller(void)
     for (int i = 0; i < 21; i++) btc_upper_on_tick(&h.up);
     CHECK(last(BTC_BROWSE_EVT_OPENED, BTC_BROWSE_ERR_NO_ANSWER, 0) && s_told.size() == 1, "no answer");
     r = take(1);
-    CHECK(r.size() == 1 && r[0][0] == 0x06, "closed");
-    CHECK(request(h, BTC_BROWSE_OPEN) && take(1).empty(), "waits for the end of the old one");
-    to_host(h, 1, sig(0x07, r[0][1], le16(rd_le(r[0], 4)) + le16(rd_le(r[0], 6))));
-    btc_upper_on_tick(&h.up);
-    CHECK(s_told.size() == 1, "which is not the end of the request");
+    CHECK(r.empty() && count_chans(h, BTC_CHAN_ROLE_BROWSE, BTC_CHAN_WAIT_DISCONN_RSP) == 0, "there is nothing to close");
+    to_host(h, 1, sig(0x03, 0x77, le16(0x99) + le16(0x43) + le16(0) + le16(0)));
+    r = take(1);
+    CHECK(r.size() == 1 && r[0] == sig(0x06, r[0][1], le16(0x99) + le16(0x43)), "a late answer: the peer's end is closed");
+    to_host(h, 1, sig(0x03, 0x77, le16(0) + le16(0x43) + le16(4) + le16(0)));
+    CHECK(take(1).empty() && s_told.size() == 1 && request(h, BTC_BROWSE_OPEN), "asked for at once the next time");
 
     /* now it opens */
     Line ln;
@@ -752,9 +886,31 @@ static int test_controller(void)
     CHECK(last(BTC_BROWSE_EVT_PLAYS, 4, 0), "plays");
     const Bytes play5 = Bytes{ 0x00, 0x74, 3 } + be64(5) + be16(0x0103);
     CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5, true) && control(0x0A, 0x13) == play5 &&
+              control(0x09, 4) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && control(0x0A, 0x13) == play5 &&
               last(BTC_BROWSE_EVT_PLAYS, 0x13, 0) && commands().empty(),
-          "tried once only");
+          "another player may have been picked since; tried once for each request");
+    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5, true) && control(0x0A, 0x13) == play5 &&
+              control(0x0A, 0x11) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && last(BTC_BROWSE_EVT_PLAYS, 0x11, 0) &&
+              commands().empty(),
+          "it cannot be addressed");
     CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5) && !control(0x08, 0).empty() && last(BTC_BROWSE_EVT_PLAYS, 0, 0), "not implemented");
+
+    /* a player that can be browsed only when it is addressed */
+    CHECK(request(h, BTC_BROWSE_OPEN) && came() == players, "which players are there");
+    answer(0x71, Bytes{ 4 } + be16(1) + be16(1) + a_player(0x1234, 1, 0x08));
+    CHECK(came() == Bytes{ 0x70 } + be16(0x1234), "this one");
+    s_told.clear();
+    answer(0x70, { 0x13 });
+    CHECK(s_told.empty() && control(0x09, 4) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && came() == Bytes{ 0x70 } + be16(0x1234),
+          "addressed, and once more");
+    answer(0x70, { 0x13 });
+    CHECK(last(BTC_BROWSE_EVT_OPENED, 0x13, 0) && commands().empty() && request(h, BTC_BROWSE_OPEN), "once");
+    CHECK(came() == players, "from the start");
+    answer(0x71, Bytes{ 4 } + be16(1) + be16(1) + a_player(0x1234, 1, 0x08));
+    came();
+    answer(0x70, Bytes{ 4 } + be16(0x0103) + be32(40) + be16(0x6A) + Bytes{ 0 });
+    CHECK(last(BTC_BROWSE_EVT_OPENED, 4, 40), "open");
+    ln.sdus(h);
 
     /* a queue that stays full */
     h.lose_percent = 100;
@@ -809,6 +965,21 @@ static int test_controller(void)
     ln.sdus(h);
     to_host(h, 1, sig(0x06, 0x36, le16(ln.cid) + le16(kTheirs)));
     CHECK(request(h, BTC_BROWSE_LIST, 0, 1) && last(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_ERR_NO_CHANNEL, 0), "gone with it");
+
+    /* one that we close, and a request before the peer has let go of it */
+    take(1);
+    take(kTheirs);
+    CHECK(request(h, BTC_BROWSE_OPEN) && opens(662) && came() == players, "one more");
+    to_host(h, ln.cid, ln.frame(0x8000, { 1 }));
+    r = take(1);
+    CHECK(r.size() == 1 && r[0][0] == 0x06 && last(BTC_BROWSE_EVT_OPENED, BTC_BROWSE_ERR_NO_CHANNEL, 0), "nonsense: closed");
+    s_told.clear();
+    CHECK(request(h, BTC_BROWSE_OPEN), "the next");
+    btc_upper_on_tick(&h.up);
+    CHECK(take(1).empty(), "not while the old one is there");
+    to_host(h, 1, sig(0x07, r[0][1], le16(kTheirs) + le16(ln.cid)));
+    btc_upper_on_tick(&h.up);
+    CHECK(s_told.empty() && opens(662) && came() == players, "then it goes on");
     return 0;
 }
 

@@ -374,7 +374,11 @@ By default a device that may pair does (Just Works): while the board is discover
 Only the numbers prove that nobody sits between the two. They do because of the order of the messages: the side that
 answers commits to its random number before it sees the other's, so a third device cannot pick one that makes the digits
 match. Each message is therefore taken once and at its place; a second public key, a random number without a commitment or
-a PIN in the middle of it is refused with 0x24.
+a PIN in the middle of it is refused with 0x24, and so is a PIN from a device that has Secure Simple Pairing at all. The
+keys and random numbers of a pairing are wiped when it ends.
+
+Every question has a number of its own (`id`), which its answer gives back: a yes that comes after the question is over
+never counts for the next device.
 
 The link stays up while the users think: 25 s for ours, after which it counts as a no, and `softbr_a2dp_connect` waits as
 long. A device that is paired already is not asked about again.
@@ -396,9 +400,10 @@ meet at anchor points only, one slot pair every 500 ms for example. Between them
   leave room for six meetings within the supervision timeout; a longer or shorter one is answered with ours.
 - **Asked by us**: off until `softbr_a2dp_set_sniff(after_ms, interval_ms)`; then after that much time without a word.
   A refusal is taken for 10 s, then 20, 40 and so on; one that says "unsupported" for good.
-- **Left** before music starts, before a call's slots are put on the link (a request for them waits until then), before a
-  role switch and a disconnection, and when more than two frames go out within half a second: a volume or a key waits for
-  the next meeting, a conversation does not.
+- **Left** before music starts, before a call's slots are put on the link (a request of ours for them waits until then,
+  one of the other device is answered and Sniff mode left at once), before a role switch of ours and a disconnection, when
+  a new supervision timeout leaves no room for the interval, and when more than two frames go out within half a second: a
+  volume or a key waits for the next meeting, a conversation does not.
 
 What a key or a volume costs in Sniff mode is up to one interval of delay each way.
 

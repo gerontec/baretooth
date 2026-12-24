@@ -205,6 +205,7 @@ typedef struct btc_lmp {
     uint8_t tx_encap_idx;    /* 0..3 */
     bool    tx_encap_hdr_sent;
     bool    local_pk_sent;
+    bool    rx_encap_hdr;    /* local change: the peer has announced its key, which is on its way */
     uint8_t rx_encap_bytes;
     bool    peer_pk_rcvd;
 
@@ -328,7 +329,8 @@ enum { BTC_PAIR_COMPARE = 0, BTC_PAIR_ASK, BTC_PAIR_SHOW, BTC_PAIR_DONE };
 enum { BTC_ANSWER_NONE = 0, BTC_ANSWER_WAIT, BTC_ANSWER_YES, BTC_ANSWER_NO };
 void btc_lmp_set_confirm(btc_lmp_t *lmp, uint8_t confirm);
 /* The user's answer to the last question. A no to BTC_PAIR_SHOW calls the pairing off, a yes says nothing. No answer in
- * BTC_LMP_PAIR_TICKS ticks (25 to 30 s; the peer waits 30 s for our next message) is a no. False: nothing was asked. */
+ * BTC_LMP_PAIR_TICKS ticks (25 to 30 s; the peer waits 30 s for our next message) is a no. After a no BTC_PAIR_DONE
+ * comes at once, whenever the peer hears of it. False: nothing was asked. */
 #define BTC_LMP_PAIR_TICKS 50u
 bool btc_lmp_confirm(btc_lmp_t *lmp, bool yes);
 /* A pairing is at the point where one of the two users may be thinking it over. */

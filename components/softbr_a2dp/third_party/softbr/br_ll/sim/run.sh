@@ -30,6 +30,7 @@ gcc $CFLAGS -o "$OUT/sim_duplex" $BR_DIR/br_proto.c $BR_DIR/br_hop.c $BR_DIR/br_
 # Local change: Sniff mode, either side as the central: 500 ms as phones have it, one packet a meeting, 250 ppm both ways,
 # lost packets, the C3 and the clock's wrap
 "$OUT/sim_duplex" --quiet --sniff 800 4 1
+"$OUT/sim_duplex" --quiet --sniff 800 1 4 --loss 0
 "$OUT/sim_duplex" --quiet --sniff 800 4 1 --loss 5 --drift 250 --seed 2
 "$OUT/sim_duplex" --quiet --sniff 1344 1 0 --loss 5 --drift -250 --seed 3
 "$OUT/sim_duplex" --quiet --sniff 24 1 0 --c3 --clock-start 0xFF000000

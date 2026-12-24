@@ -58,6 +58,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   questions. A headset's set-up lost its order when the volume was set during it. When the link was lost during a call,
   the application was not told that the audio was gone. In 0.2.0 as well.
 - A gateway or hands-free unit without wide band speech still had it in its service record. In 0.2.0 as well.
+- **A device could ask for the old PIN pairing (`0000`) although both sides have Secure Simple Pairing**, or in the
+  middle of one, and so get past its keys. In 0.2.0 as well.
+- A pairing's keys and random numbers stayed in memory after it had ended. In 0.2.0 as well.
 - A pairing that the other device calls off half way ends at once, where the board waited for up to 45 s; messages of a
   pairing that come twice or out of order are refused.
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent

@@ -3212,6 +3212,19 @@ static int test_strangers_get_nothing(void)
     CHECK(conn_result(&u, 0x0003u) == 0x0003u && !btc_upper_rfcomm_open(&u), "no RFCOMM in clear, theirs or ours");
     g_link_encrypted = true;
     CHECK(conn_result(&u, 0x0003u) == 0u, "encrypted: RFCOMM");
+
+    /* a channel of ours that is closed before the peer has answered: its end has no number yet */
+    static std::vector<std::vector<uint8_t>> sigs;
+    ops.send_l2cap_pdu = [](void *, const uint8_t *p, uint16_t n) { sigs.emplace_back(p, p + n); return true; };
+    btc_upper_init(&u, &ops, 35u, true);
+    btc_upper_set_voice(&u, BTC_VOICE_REC_HFP_HF);
+    CHECK(btc_upper_rfcomm_open(&u) && sigs.size() == 1u && sigs[0][4] == 0x02u, "L2CAP_CONNECTION_REQ");
+    const uint8_t our = sigs[0][10];
+    btc_upper_rfcomm_close(&u);
+    CHECK(sigs.size() == 1u, "nothing to say yet");
+    const uint8_t rsp[16] = { 12u, 0u, 1u, 0u, 0x03u, sigs[0][5], 8u, 0u, 0x71u, 0u, our, 0u, 0u, 0u, 0u, 0u };
+    btc_upper_on_l2cap_pdu(&u, rsp, sizeof(rsp));
+    CHECK(sigs.size() == 2u && sigs[1][4] == 0x06u && sigs[1][8] == 0x71u && sigs[1][10] == our, "then its end");
     std::printf("PASS: an unencrypted link gets SDP only, no voice, and pairs only when allowed\n");
     return 0;
 }
@@ -3374,6 +3387,7 @@ static int test_lmp_unasked_answers(void)
     if (stranger_pdu(&h, in_rand, sizeof(in_rand), 8u, 0u, 0x18u) != 0) return 1;
     btc_lmp_set_peripheral(&h.slave, false);
     btc_lmp_start(&h.slave, central_bd, BTC_LMP_GOAL_CONNECT);
+    h.slave.peer_feat_rcvd = true; /* without simple pairing */
     h.wire.clear();
     btc_lmp_on_pdu(&h.slave, in_rand, sizeof(in_rand));
     CHECK(review_has(h, 3u, 8u), "on a link we open, pairing is answered");
@@ -3967,10 +3981,25 @@ static int test_lmp_sniff_mode(void)
         b.tick(1);
         b.h.wire.clear();
         b.in(0, { 43u << 1, 1u, 0u, 0u, 6u, 2u, 2u }); /* SCO, HV3, CVSD */
-        CHECK(b.both(2) && b.h.adds[0] == 1 && vc_last(b.h, 0) == (V{ 3u << 1, 43u }), "the call");
-        b.h.wire.clear();
-        btc_lmp_on_tick(&b.h.lmp[0]);
-        CHECK(vc_last(b.h, 0) == (V{ 24u << 1 | 1u }), "then LMP_unsniff_req");
+        CHECK(b.both(2) && b.h.adds[0] == 1 && b.h.wire.size() == 2u && b.h.wire[0].second == (V{ 3u << 1, 43u }), "the call");
+        CHECK(b.h.wire[1].second == (V{ 24u << 1 | 1u }), "then LMP_unsniff_req at once");
+        b.pump();
+        CHECK(b.both(0), "Active mode");
+    }
+    { /* the peripheral asks for two while we, the central, leave Sniff mode: one waits, the other is refused */
+        for (int esco = 0; esco < 2; esco++) {
+            SnBench b(true, true, 0u, 1u);
+            b.tick(1);
+            b.h.wire.clear();
+            const V one = { 43u << 1 | 1u, 1u, 0u, 0u, 6u, 2u, 2u };
+            const V two = { 127u << 1 | 1u, 12u, 0u, 1u, 0u, 0u, 6u, 0u, 7u, 7u, 30u, 0u, 30u, 0u, 2u, 0u };
+            b.in(1, one);
+            CHECK(b.h.adds[1] == 0 && b.h.wire.size() == 1u && vc_last(b.h, 1) == (V{ 24u << 1 }), "Active mode first");
+            b.in(1, esco ? two : one);
+            CHECK(b.h.adds[1] == 0 && b.h.wire.size() == 2u, "nor the second in Sniff mode");
+            CHECK(vc_last(b.h, 1) == (esco ? V{ 127u << 1 | 1u, 2u, 127u, 12u, 0x2Au } : V{ 4u << 1 | 1u, 43u, 0x2Au }),
+                  "one transaction at a time");
+        }
     }
     { /* a call asked for while our own request is out, and one that cannot be had after all */
         SnBench b(true, true, 0u, 1u);
@@ -3996,10 +4025,16 @@ static int test_lmp_sniff_mode(void)
             b.h.lmp[k].encrypted = false;
         }
         CHECK(b.both(2) && !btc_lmp_request_switch(&b.h.lmp[0]), "ours not in Sniff mode");
+        b.h.wire.clear();
         b.in(1, { 19u << 1 | 1u, 1u, 2u, 3u, 0u });
-        CHECK(b.switches == 0 && b.mode[1] == 1, "the peer's waits");
+        CHECK(vc_last(b.h, 1) == (V{ 4u << 1 | 1u, 19u, 0x21u }) && b.switches == 0 && b.both(2), "nor the peer's");
+        b.h.wire.clear();
+        CHECK(btc_lmp_sniff_leave(&b.h.lmp[1]), "leaving");
+        b.in(1, { 19u << 1 | 1u, 1u, 2u, 3u, 0u });
+        CHECK(vc_last(b.h, 1) == (V{ 4u << 1 | 1u, 19u, 0x21u }) && b.switches == 0, "nor before Sniff mode is over");
         b.pump();
-        CHECK(b.switches >= 1 && b.both(0) && b.wrong == 0, "until Sniff mode is over");
+        b.in(1, { 19u << 1 | 1u, 1u, 2u, 3u, 0u });
+        CHECK(b.switches == 1 && b.both(0) && b.wrong == 0, "then it is taken");
     }
     { /* a shorter supervision timeout: as asked for by us, by the peer, and in Sniff mode */
         SnBench b(true, true, 1u, 0u);
@@ -4007,8 +4042,10 @@ static int test_lmp_sniff_mode(void)
         b.tick(1);
         CHECK(b.both(2) && b.par[1].t == 532u, "six meetings fit into it");
         btc_lmp_set_sniff(&b.h.lmp[0], true, 0u, 800u);
+        b.h.wire.clear();
         b.in(0, { 55u << 1, 0xE8u, 0x03u }); /* 1000 */
-        b.tick(1);
+        CHECK(vc_last(b.h, 0) == (V{ 24u << 1 | 1u }), "at once");
+        b.pump();
         CHECK(b.both(0), "Sniff mode ends when two do not");
         b.in(0, { 55u << 1, 0x20u, 0x00u }); /* 32: 5 slots an interval */
         btc_lmp_set_sniff(&b.h.lmp[0], true, 1u, 800u);
@@ -4176,6 +4213,11 @@ static int test_pairing_with_the_user(void)
         CHECK(h.paired(), "paired after two");
         CHECK(last_is(h.ca.u, 2u, BTC_PAIR_DONE, 1u) && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 1u), "both hear that it is over");
         CHECK(!btc_lmp_confirm(&h.a, false) && !btc_lmp_pairing_waits(&h.a), "and nothing more is asked");
+        static const uint8_t kNone[48] = {};
+        for (const btc_lmp_t *l : { &h.a, &h.b }) {
+            CHECK(!std::memcmp(l->priv_d_le, kNone, 24) && !std::memcmp(l->dhkey_le, kNone, 24), "no secret is left of it");
+        }
+        CHECK(h.a.local_iocap[2] == 0x05u, "general bonding, against a man in the middle");
         /* a key from before: no questions */
         h.ca.u = {};
         h.cb.u = {};
@@ -4191,7 +4233,8 @@ static int test_pairing_with_the_user(void)
         switch (i) {
         case 0: btc_lmp_confirm(&h.a, false); h.pump(); break;
         case 1: btc_lmp_confirm(&h.b, false); h.pump();
-            CHECK(!h.cb.u.done, "the peripheral's no waits for the central's check");
+            CHECK(last_is(h.cb.u, 2u, BTC_PAIR_DONE, 0u) && !btc_lmp_pairing_waits(&h.b), "off the display at once");
+            CHECK(!h.cb.u.done && h.b.ssp_active, "the peripheral's no waits for the central's check");
             btc_lmp_confirm(&h.a, true); h.pump(); break;
         case 2: btc_lmp_confirm(&h.a, true); h.pump(); btc_lmp_confirm(&h.b, false); h.pump(); break;
         case 3:
@@ -4245,6 +4288,105 @@ static int test_pairing_with_the_user(void)
         CHECK(last_is(h.cb.u, 2u, BTC_PAIR_DONE, (uint32_t)yes), "the question about the PIN is over");
     }
 
+    /* nor does a second request get past the question, or start another pairing after the no */
+    {
+        PairBench h(DISPLAY, DISPLAY, 450u);
+        h.start();
+        const uint32_t number = h.b.passkey;
+        auto ask = [&](btc_lmp_t &l, uint8_t tid, uint8_t cap) {
+            const uint8_t p[5] = { (uint8_t)(127u << 1 | tid), 25u, cap, 0u, 0x03u };
+            h.wire.clear();
+            btc_lmp_on_pdu(&l, p, 5u);
+            const std::vector<uint8_t> r = h.wire.empty() ? std::vector<uint8_t>{} : h.wire.back().bytes;
+            h.wire.clear();
+            return r.size() == 5u && r[1] == 2u && r[2] == 127u && r[3] == 25u ? r[4] : (uint8_t)0u;
+        };
+        CHECK(ask(h.b, 0u, 3u) == 0x24u && ask(h.a, 1u, 3u) == 0x23u, "not in the middle of one");
+        CHECK(h.cb.u.asked.size() == 1u && h.b.passkey == number && h.b.pair_prompt != 0u, "the question stands");
+        btc_lmp_set_pairable(&h.b, false);
+        CHECK(ask(h.b, 0u, 3u) == 0x18u, "nor when it may not pair any more");
+        btc_lmp_set_pairable(&h.b, true);
+        const uint8_t key[3] = { (uint8_t)(127u << 1), 30u, 1u };
+        for (unsigned t = 0; t < BTC_LMP_PAIR_TICKS; t++) {
+            CHECK(!h.cb.u.done, "time to think");
+            btc_lmp_on_pdu(&h.b, key, 3u); /* LMP_keypress_notification: there are no keys to press */
+            btc_lmp_on_tick(&h.b);
+        }
+        btc_lmp_confirm(&h.a, true);
+        h.pump();
+        CHECK(h.failed() && h.cb.u.done && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 0u), "no more than that");
+        CHECK(ask(h.b, 0u, 3u) == 0x18u && h.cb.u.asked.size() == 2u, "one that failed is not tried again");
+
+        PairBench g(DISPLAY, DISPLAY, 451u);
+        btc_lmp_start_peripheral(&g.b, kPairA);
+        auto ask_g = [&](uint8_t cap) {
+            const uint8_t p[5] = { 127u << 1, 25u, cap, 0u, 0x03u };
+            g.wire.clear();
+            btc_lmp_on_pdu(&g.b, p, 5u);
+            return g.wire.empty() ? std::vector<uint8_t>{} : g.wire.back().bytes;
+        };
+        CHECK(ask_g(4u) == (std::vector<uint8_t>{ 127u << 1, 2u, 127u, 25u, 0x1Eu }) && !g.b.ssp_active, "no such capability");
+        g.b.ssp_active = g.b.ssp_we_initiated = true; /* our own request meets the central's */
+        CHECK(ask_g(1u)[1] == 26u && g.b.ssp_active && !g.b.ssp_we_initiated, "ours gives way");
+        CHECK(ask_g(1u) == (std::vector<uint8_t>{ 127u << 1, 2u, 127u, 25u, 0x24u }), "once");
+    }
+
+    /* the easy way round it: a PIN from a device that can do better, or has not said that it cannot */
+    {
+        const uint8_t rand0[17] = { 8u << 1 }, rand1[17] = { 8u << 1 | 1u };
+        auto taken = [](PairBench &h, btc_lmp_t &l, const uint8_t *p) {
+            h.wire.clear();
+            btc_lmp_on_pdu(&l, p, 17u);
+            const auto &r = h.wire.back().bytes;
+            return h.wire.size() == 1u && (r[0] >> 1) == 3u && r[1] == 8u ? 0u : (r[0] >> 1) == 4u && r[1] == 8u ? r[2] : 0xFFu;
+        };
+        PairBench h(DISPLAY, NONE, 460u);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        CHECK(taken(h, h.a, rand1) == 0x24u, "a link we opened: not before its features");
+        h.a.peer_feat_rcvd = h.a.peer_ssp_ctrl = true;
+        CHECK(taken(h, h.a, rand1) == 0x24u, "nor before its extended ones");
+        h.a.peer_ext_feat_rcvd = h.a.peer_ssp_host = true;
+        CHECK(taken(h, h.a, rand1) == 0x24u, "nor with simple pairing");
+        h.a.peer_ssp_host = false;
+        CHECK(taken(h, h.a, rand1) == 0u, "one from before 2.1");
+        CHECK(taken(h, h.b, rand0) == 0u, "one that comes to us and says nothing");
+        PairBench g(NONE, NONE, 461u);
+        btc_lmp_start_peripheral(&g.b, kPairA);
+        g.b.peer_feat_rcvd = g.b.peer_ssp_ctrl = g.b.peer_ext_feat_rcvd = g.b.peer_ssp_host = true;
+        CHECK(taken(g, g.b, rand0) == 0x24u, "or says that it can");
+        PairBench f(DISPLAY, DISPLAY, 462u);
+        f.start();
+        f.b.peer_ssp_host = f.a.peer_ssp_host = false;
+        CHECK(taken(f, f.b, rand0) == 0x24u && taken(f, f.a, rand1) == 0x24u, "nor in the middle of the other kind");
+        CHECK(f.b.pair_prompt != 0u && f.b.ssp_active && !f.b.legacy_active, "whose question stands");
+    }
+
+    /* an answer that makes no sense; and a pairing that fails leaves no secrets */
+    {
+        PairBench h(DISPLAY, DISPLAY, 470u);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        for (int i = 0; i < 2000 && !h.wire.empty(); i++) {
+            LmpPkt p = std::move(h.wire.front());
+            h.wire.pop_front();
+            if (!p.from_master && (p.bytes[0] >> 1) == 127u && p.bytes[1] == 26u) {
+                p.bytes[2] = 0x04u;
+            }
+            btc_lmp_on_pdu(p.from_master ? &h.b : &h.a, p.bytes.data(), (uint8_t)p.bytes.size());
+        }
+        CHECK(h.ca.u.done && !h.ca.u.ok && h.ca.u.err == 0x1Eu && h.ca.u.asked.empty() && h.failed(), "no such capability");
+        PairBench g(DISPLAY, DISPLAY, 471u);
+        g.start();
+        static const uint8_t kNone[24] = {};
+        CHECK(std::memcmp(g.a.dhkey_le, kNone, 24) != 0 && std::memcmp(g.b.priv_d_le, kNone, 24) != 0, "secrets");
+        btc_lmp_confirm(&g.a, false);
+        g.pump();
+        for (const btc_lmp_t *l : { &g.a, &g.b }) {
+            CHECK(!std::memcmp(l->priv_d_le, kNone, 24) && !std::memcmp(l->dhkey_le, kNone, 24) && l->passkey == 0u, "gone");
+        }
+    }
+
     /* the link goes while the question is out */
     {
         PairBench h(DISPLAY, DISPLAY, 500u);
@@ -4253,6 +4395,13 @@ static int test_pairing_with_the_user(void)
         btc_lmp_start_peripheral(&h.b, kPairA);
         CHECK(last_is(h.ca.u, 2u, BTC_PAIR_DONE, 0u) && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 0u), "off the display");
         CHECK(!btc_lmp_confirm(&h.a, true) && !btc_lmp_confirm(&h.b, true), "a late answer is for nothing");
+        static const uint8_t kNone[24] = {};
+        CHECK(!std::memcmp(h.a.priv_d_le, kNone, 24) && !std::memcmp(h.a.dhkey_le, kNone, 24), "nor is a secret left");
+        PairBench g(NONE, NONE, 501u);
+        g.start();
+        CHECK(g.paired() && std::memcmp(g.a.last_kc_prime, kNone, 16) != 0, "encrypted");
+        btc_lmp_link_ended(&g.a);
+        CHECK(!std::memcmp(g.a.last_kc_prime, kNone, 16) && !std::memcmp(g.a.latest_aco, kNone, 12) && !g.a.has_aco, "keys gone");
     }
     std::printf("PASS: pairing with the user's yes (numeric comparison, plain question, PIN)\n");
     return 0;
@@ -4463,6 +4612,9 @@ static int test_pairing_keeps_the_order(void)
         CHECK(central ? refused(h.wire, 65u) : (h.wire.size() == 1u && h.wire[0].bytes[2] == 0x05u && h.cb.u.done),
               "before ours it is not due; as the responder it is wrong");
 
+        put({ (uint8_t)((62u << 1) | tid), 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u });
+        CHECK(h.wire.empty() || refused(h.wire, 62u), "nor a part of a key that was not announced");
+
         /* right after the keys: a nonce nobody committed to, a check without nonces */
         PairBench g(BTC_CONFIRM_DISPLAY, BTC_CONFIRM_DISPLAY, 601u);
         btc_lmp_t &m = central ? g.a : g.b;
@@ -4507,6 +4659,16 @@ static int test_pairing_keeps_the_order(void)
     btc_lmp_start_peripheral(&h.b, kPairA);
     const std::vector<uint8_t> cap = { (uint8_t)(127u << 1), 25u, 0x03u, 0x00u, 0x02u }, hdr = { (uint8_t)(61u << 1), 1u, 1u, 48u };
     btc_lmp_on_pdu(&h.b, cap.data(), 5u);
+    h.wire.clear();
+    std::vector<uint8_t> part(17, (uint8_t)(62u << 1));
+    btc_lmp_on_pdu(&h.b, part.data(), 17u);
+    CHECK(refused(h.wire, 62u) && h.b.rx_encap_bytes == 0u, "a key that was not announced");
+    btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
+    h.a.ssp_active = h.a.ssp_we_initiated = true;
+    h.wire.clear();
+    const uint8_t early[4] = { (uint8_t)(61u << 1 | 1u), 1u, 1u, 48u };
+    btc_lmp_on_pdu(&h.a, early, 4u);
+    CHECK(refused(h.wire, 61u), "the initiator's key goes first");
     btc_lmp_on_pdu(&h.b, hdr.data(), 4u);
     for (unsigned i = 0; i < 3u; i++) {
         std::vector<uint8_t> p(17, (uint8_t)(62u << 1));

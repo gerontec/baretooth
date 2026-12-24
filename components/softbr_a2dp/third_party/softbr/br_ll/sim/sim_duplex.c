@@ -3023,8 +3023,8 @@ static int run_sniff(int central, int periph)
 		CHECK(sent <= wins * (W.loss_pct == 0u ? 1u : 3u) + 2u, "%u packets for %u meetings", (unsigned)sent, (unsigned)wins);
 		CHECK(g_sniff[1] < 4u || g_sniff[0] < 100u || W.p_lead_us != 0u || (g_sn.met - m0) * 100u >= wins * 95u,
 				"%u of %u windows with an answer", (unsigned)(g_sn.met - m0), (unsigned)wins);
-		CHECK(W.loss_pct > 0u || d1.exchanges - d0.exchanges <= wins * g_sniff[1] + 2u, "the peripheral listened %u times",
-				(unsigned)(d1.exchanges - d0.exchanges));
+		CHECK(W.loss_pct > 0u || d1.exchanges - d0.exchanges <= wins * g_sniff[1] + 2u + g_sniff[2],
+				"the peripheral listened %u times", (unsigned)(d1.exchanges - d0.exchanges));
 		if (k < 2) { /* five meetings in a row lost, up to 4.2 s: found again, with clocks 250 ppm apart as well */
 			p->deaf = true;
 			run_until(NULL, 5u * t_ms);
@@ -3044,6 +3044,24 @@ static int run_sniff(int central, int periph)
 			print_diag("sniff");
 			return 1;
 		}
+		/* 3-slot packets one after the other also with a timeout of four slots, which counts from their last slot */
+		if (g_sniff[2] >= 4u && W.loss_pct == 0u) {
+			static const uint8_t three = 3u, one = 1u;
+			send_vendor(c, BR_VS_SET_TX_SLOTS, &three, 1u);
+			if (stream(12u, 170u, 0u, 0u, 4u * t_ms + 100u, "in Sniff mode, 12 long packets")) {
+				return 1;
+			}
+			send_vendor(c, BR_VS_SET_TX_SLOTS, &one, 1u);
+		}
+#if SOFTBR_WITH_ROLE_SWITCH
+		{
+			const uint8_t rs[8] = { 0x00u, 0x0Bu, 0x00u, 0x10u, 0x00u, 0x00u, 0x00u, 0x00u };
+			const uint32_t r0 = by->h.role_evt;
+			send_vendor(by, BR_VS_ROLE_SWITCH, rs, sizeof(rs));
+			CHECK(by->h.last_status == 0x0Cu && by->eng->rs.phase == RS_NONE && by->h.role_evt == r0 + 1u,
+					"a role switch in Sniff mode: 0x%02X", by->h.last_status);
+		}
+#endif
 		if (k < 2) {
 			uint8_t afh[13] = { 0x00u, 0x0Bu, 1u };
 			for (int ch = k; ch < 79; ch += 2) {

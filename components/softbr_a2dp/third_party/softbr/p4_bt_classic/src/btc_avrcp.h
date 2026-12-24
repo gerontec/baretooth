@@ -26,6 +26,7 @@
 
 /* The AVCTP channel opened: the controller asks what the target notifies. */
 void btc_avrcp_opened(btc_upper_t *u);
+void btc_avrcp_closed(btc_upper_t *u); /* nothing is held any more */
 void btc_avrcp_on_pdu(btc_upper_t *u, const uint8_t *p, uint16_t len);
 /* About twice a second: changes of the player for a controller that registered, and keys that are held. */
 void btc_avrcp_tick(btc_upper_t *u);

@@ -25,8 +25,8 @@
  * both roles.
  *
  * "Needs SOFTBR_..." at a function names the menuconfig option it is built with (README, "Features"); without that
- * option an application that calls it does not link. All but the bonds and softbr_a2dp_diag_text need
- * SOFTBR_A2DP_SOURCE.
+ * option an application that calls it does not link. All but the bonds, pairing, Sniff mode and
+ * softbr_a2dp_diag_text need SOFTBR_A2DP_SOURCE.
  */
 #pragma once
 
@@ -326,8 +326,9 @@ typedef struct {
     bool      (*play)(void *ctx, uint64_t uid);                       /* play this one: note it and return; false: no */
     void       *ctx;
 } softbr_a2dp_library_t;
-/* NULL: none. Before a device connects: it asks for what there is at the start. The struct is copied.
- * ESP_ERR_TIMEOUT: a callback of the application keeps the host's task. */
+/* NULL: none. Before a device connects: it asks for what there is at the start. The struct is copied. From a task of
+ * your own: ESP_ERR_INVALID_STATE in a callback. ESP_ERR_TIMEOUT: a callback of the application keeps the host's task,
+ * and the library is the one it was. */
 esp_err_t softbr_a2dp_set_library(const softbr_a2dp_library_t *library);
 /* After any change of the library or of the list that plays: the device then forgets what it knew. */
 esp_err_t softbr_a2dp_library_changed(void);
@@ -359,25 +360,27 @@ typedef enum {
 } softbr_a2dp_pairing_event_t;
 typedef struct {
     softbr_a2dp_pairing_event_t event;
+    uint32_t id;     /* of the question, for the answer; DONE has that of the question it ends */
     uint8_t  addr[6];
     uint32_t number; /* 0..999999: always show six digits ("%06u") */
     bool     ok;
 } softbr_a2dp_pairing_t;
-/* On the library's own task: keep it short, and answer from it or later from any other. */
+/* On the host's task: keep it short, and answer from it or later from any other. */
 typedef void (*softbr_a2dp_pairing_cb_t)(const softbr_a2dp_pairing_t *pairing, void *ctx);
 /* May be called before softbr_a2dp_init, or softbr_a2dp_sink_init or softbr_voice_init. Devices already paired are not
  * asked about again. A device that we connect to and that has no display (headphones) pairs without a question: it was
  * picked already. ESP_ERR_INVALID_ARG: a mode other than AUTO needs a callback. */
 esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_pairing_cb_t cb, void *ctx);
-/* No answer within 25 s is a no. ESP_ERR_INVALID_STATE: this device is not asking (any more). */
-esp_err_t softbr_a2dp_answer_pairing(const uint8_t addr[6], bool yes);
+/* The answer to the question with this `id`, once; none within 25 s is a no. ESP_ERR_INVALID_STATE: that question is
+ * over, so a yes that comes late never counts for the next one. */
+esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes);
 
 /* ---- Sniff mode, for sources, sinks and calls alike ----
  * While nothing plays the two devices can agree to meet only every so often: both radios are off in between, and what is
  * sent waits for the next meeting. Music or a call ends it by itself. A request of the other device is taken unless
  * something plays. Ours: after after_ms without anything said (0, the default: we do not ask), every interval_ms
- * (8..1000; 500 is common). A shorter supervision timeout shortens it, and the other device may refuse. May be called
- * before the init functions. ESP_ERR_INVALID_ARG: the interval. Needs SOFTBR_SNIFF. */
+ * (8..1000; 500 is common; 0 with after_ms 0). A shorter supervision timeout shortens it, and the other device may
+ * refuse. May be called before the init functions. ESP_ERR_INVALID_ARG: the interval. Needs SOFTBR_SNIFF. */
 esp_err_t softbr_a2dp_set_sniff(uint32_t after_ms, uint16_t interval_ms);
 /* The interval of the link now, in ms; 0: not in Sniff mode. */
 uint16_t softbr_a2dp_sniff_interval(void);

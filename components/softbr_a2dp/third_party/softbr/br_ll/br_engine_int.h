@@ -431,6 +431,7 @@ struct br_engine {
 	uint8_t    inq_mode;          /* HCI_Write_Inquiry_Mode */
 	bool       eir_wait;
 	bool       eir_ahead;         /* the radio needs its window queued with the ID, before the FHS is heard */
+	bool       eir_missed;        /* the last window asked for after an FHS was refused */
 	uint32_t   eir_queued;        /* slot_tag of the window queued that way last, 0: none */
 	uint8_t    eir_seed;
 	int8_t     eir_rssi;

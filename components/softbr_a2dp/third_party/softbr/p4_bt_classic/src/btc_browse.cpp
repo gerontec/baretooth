@@ -634,6 +634,11 @@ void ct_response(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
     if (st != OK) {
         /* A list that ends before the last item asked for */
         const bool end = step == ITEMS && st == ERR_RANGE;
+        if (step == PLAYER && st == ERR_NOT_ADDRESSED && !b->addressed) {
+            b->addressed = true; /* tried once: some players can be browsed only then */
+            ask(u, ADDRESSING);
+            return;
+        }
         done(u, end ? (uint8_t)OK : st);
     } else if (step == PLAYER) {
         if (n < 7u) {
@@ -711,6 +716,7 @@ void btc_browse_closed(btc_upper_t *u)
     btc_browse_t *b = &u->br;
     btc_ertm_close(&b->e);
     b->cfg_ok = b->cfg_refused = b->ready = b->addressed = false;
+    b->our_mps = 0u;
     if (kController && b->step != IDLE) {
         done(u, BTC_BROWSE_ERR_NO_CHANNEL);
     }
@@ -810,7 +816,7 @@ void btc_browse_answer(btc_upper_t *u, uint8_t pdu, uint8_t status)
         }
     } else if (b->step == ADDRESSING && pdu == PDU_SET_ADDRESSED_PLAYER) {
         if (status == OK) {
-            ask(u, PLAYING);
+            ask(u, b->req.op == BTC_BROWSE_OPEN ? PLAYER : PLAYING);
         } else {
             done(u, status);
         }
@@ -831,15 +837,16 @@ extern "C" bool btc_upper_browse(btc_upper_t *u, const btc_browse_request_t *r)
         (r->op == BTC_BROWSE_LIST && (r->count == 0u || r->count - 1u > ~r->first))) {
         return false;
     }
-    b->req  = *r;
-    b->came = 0u;
+    b->req       = *r;
+    b->came      = 0u;
+    b->addressed = false;
     if (!(r->op == BTC_BROWSE_OPEN ? btc_upper_browse_ready(u) : b->ready)) {
         done(u, BTC_BROWSE_ERR_NO_CHANNEL);
         return true;
     }
     switch (r->op) {
     case BTC_BROWSE_OPEN:
-        b->ready = b->addressed = false;
+        b->ready = false;
         if (b->e.open) {
             ask(u, PLAYERS);
         } else if (!b->features_known) {

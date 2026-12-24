@@ -186,6 +186,9 @@ static int test_source(void)
 
     /* modes and battery */
     CHECK(btc_player_mode(2, 1, 0x0E) == 0 && btc_player_mode(3, 2, 0x06) == 0, "repeat (off, one, all), shuffle");
+    CHECK(btc_player_mode(2, 0, 0x01) != 0 && btc_player_mode(2, 1, 0x03) != 0 && btc_player_mode(2, 0, 0x0E) != 0 &&
+              btc_player_mode(0x102, 1, 0x0E) != 0 && btc_player_status(0x101, 0) != 0 && btc_player_battery(0x101) != 0,
+          "the values of a mode start at 1; numbers that would fit after a cut");
     CHECK(btc_player_mode(2, 4, 0x0E) != 0 && btc_player_mode(5, 1, 2) != 0 && btc_player_mode(0, 1, 2) != 0 &&
               btc_player_mode(1, 8, 0xFF) != 0 && btc_player_battery(5) != 0 && btc_player_status(5, 0) != 0,
           "wrong modes, values and levels are refused");
@@ -247,7 +250,18 @@ static int test_source(void)
     btc_upper_on_tick(&h.up);
     CHECK(h.cmds.back() == 0x89 && h.cmds.size() == 4u, "taken for released");
     CHECK(key(0x43) == 9 && h.cmds.back() == BTC_MEDIA_CMD_MUTE && key(0xC3) == 9 && h.cmds.size() == 5u, "mute");
-    CHECK(key(0x7E) == 8 && key(0x09) == 8 && h.cmds.size() == 5u, "other keys: not implemented");
+    h.cmds.clear();
+    CHECK(key(0x49) == 9 && key(0xC8) == 9 && h.cmds == std::vector<int>({ 8 }) && key(0xC9) == 9 &&
+              h.cmds == std::vector<int>({ 8, 0x88 }),
+          "the release of the other key is not this one's");
+    h.cmds.clear();
+    CHECK(key(0x49) == 9 && key(0x48) == 9 && h.cmds == std::vector<int>({ 8, 0x88, 9 }) && key(0xC9) == 9 &&
+              h.cmds.size() == 3u && key(0xC8) == 9 && h.cmds.back() == 0x89 && h.cmds.size() == 4u,
+          "one after the other without a release");
+    CHECK(key(0x7E) == 8 && key(0x09) == 8 && h.cmds.size() == 4u, "other keys: not implemented");
+    CHECK(key(0x49) == 9 && h.cmds.size() == 5u, "held");
+    to_host(h, 1, { 0x06, 0x53, 4, 0, (uint8_t)cid, (uint8_t)(cid >> 8), (uint8_t)kTheirs, (uint8_t)(kTheirs >> 8) });
+    CHECK(!h.avrcp && h.cmds.size() == 6u && h.cmds.back() == 0x88, "the channel goes: released");
     return 0;
 }
 

@@ -376,6 +376,16 @@ static bool enqueue_lmp_tx(br_engine_t *e, const uint8_t *pdu, uint8_t len)
 	return true;
 }
 
+/* Local change: the encryption key and what was made with it, when they are not needed any more. */
+static void enc_wipe(br_engine_t *e)
+{
+	memset(e->kc_prime, 0, sizeof(e->kc_prime));
+	memset(e->ks_buf, 0, sizeof(e->ks_buf));
+	memset(e->ks_rx_buf, 0, sizeof(e->ks_rx_buf));
+	e->ks_valid  = false;
+	e->ks_rx_len = 0u;
+}
+
 void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_disconn)
 {
 	br_state_t prev = e->state;
@@ -410,6 +420,7 @@ void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_dis
 	e->rs.offset_ok         = false;
 	e->enc_stop_pending     = false;
 	e->detach               = BR_DETACH_NONE; /* local change */
+	enc_wipe(e);            /* local change */
 	br_sco_reset(e);        /* local change, voice: ends with the ACL link */
 	br_slave_stop(e);
 
@@ -1244,6 +1255,9 @@ static void rs_link_fields(br_engine_t *e)
 	e->last_peer_rx_us  = br_i_now(e);
 	memset(&e->afh, 0, sizeof(e->afh));
 	e->afh_pending      = false;
+#if SOFTBR_WITH_SNIFF
+	memset(&e->sniff, 0, sizeof(e->sniff)); /* its anchor points were slots of the old clock */
+#endif
 	e->rs.phase         = RS_NONE;
 	e->rs.diag.done++;
 	e->rs.diag.last_k   = e->rs.k;
@@ -2196,9 +2210,12 @@ static bool eir_listen(br_engine_t *e, uint32_t fhs_clk)
 {
 	const uint32_t clk = (fhs_clk + 4u) & 0x0FFFFFFFu, tag = TAG_MAKE(PHASE_INQ_EIR, clk);
 	if (e->eir_queued != tag && !eir_window(e, clk)) {
-		e->eir_ahead = true; /* it answers again, after its backoff */
+		/* it answers again, after its backoff; one refusal may be another radio's packet in the way */
+		e->eir_ahead = e->eir_ahead || e->eir_missed;
+		e->eir_missed = true;
 		return false;
 	}
+	e->eir_missed       = false;
 	e->pair_in_flight   = true;
 	e->pair_rx_tag      = tag;
 	e->pair_tx_skipped  = false;
@@ -2605,7 +2622,7 @@ static void acl_pair_done(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind
 		e->sniff.met = !data; /* it may have more: asked again in this window */
 		/* data that the peripheral has acknowledged, or sent: it listens on */
 		if ((waits && !e->arq_waiting_ack) || data) {
-			br_i_sniff_data(e, e->last_poll_clk);
+			br_i_sniff_data(e, (rx_clk - 2u) & 0x0FFFFFFCu); /* the last slot of ours */
 		}
 	}
 #endif
@@ -3002,7 +3019,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	case BR_VS_STOP_ENC: {
 		e->enc_rx_on            = false;
 		e->enc_tx_on            = false;
-		e->ks_valid             = false;
+		enc_wipe(e);
 		e->l2cap_paused_for_enc = false;
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		break;
@@ -3199,6 +3216,12 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 			rs_refuse(e, 0x0Cu);
 			break;
 		}
+#if SOFTBR_WITH_SNIFF
+		if (e->sniff.mode != SNIFF_OFF) { /* "shall not be performed if the physical link is in Sniff ... mode" */
+			rs_refuse(e, 0x0Cu);
+			break;
+		}
+#endif
 		if (!periph && !e->ops.schedule_rx_reply) {
 			rs_refuse(e, 0x11u); /* this radio is never a peripheral, so not the new one of a switch either */
 			break;
@@ -3467,6 +3490,7 @@ bool br_engine_hci_from_host(br_engine_t *e, const uint8_t *h4, uint16_t len)
 			e->ops.radio_caps(e->ops.ctx, &caps);
 		}
 		e->eir_wait   = false;
+		e->eir_missed = false;
 		e->eir_queued = 0u;
 		e->eir_ahead  = e->inq_mode == 2u && caps.sched_lead_us > BR_EIR_LEAD_US;
 #endif

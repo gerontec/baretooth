@@ -56,7 +56,7 @@ bool      btc_host_is_sink(void);
 esp_err_t btc_host_sink_key(bt_classic_media_cmd_t key);
 esp_err_t btc_host_sink_get_track(void);
 /* Our battery (0..BTC_BATTERY_MAX) for this source and those to come. */
-esp_err_t btc_host_sink_battery(uint8_t level);
+esp_err_t btc_host_sink_battery(unsigned level);
 #if SOFTBR_WITH_BROWSING
 /* A request to the source's player (btc_browse.h), one at a time: its answer comes to on_browse, always, and there the
  * next request may be made. ESP_ERR_INVALID_STATE: no remote control channel, or one is under way. */

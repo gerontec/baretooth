@@ -88,6 +88,8 @@ jobs:
             features: SOFTBR_A2DP_SOURCE=n;SOFTBR_VOICE=n;SOFTBR_USB_PCM=n;SOFTBR_MEMORY_CUSTOM=y
           - name: a gateway without wideband speech
             features: SOFTBR_A2DP_SOURCE=n;SOFTBR_A2DP_SINK=n;SOFTBR_VOICE_HANDS_FREE=n;SOFTBR_VOICE_MSBC=n;SOFTBR_VOICE_CALL_OPTIONS=n;SOFTBR_EIR=n
+          - name: no incoming links
+            features: SOFTBR_INCOMING=n
           - name: the least
             features: SOFTBR_A2DP_SINK=n;SOFTBR_VOICE=n;SOFTBR_INCOMING=n;SOFTBR_SCAN=n;SOFTBR_BONDS=n;SOFTBR_PIN=n;SOFTBR_PAIRING_CONFIRM=n;SOFTBR_SNIFF=n;SOFTBR_HOP_MAP=n;SOFTBR_AVRCP=n;SOFTBR_SBC_INPUT=n;SOFTBR_32K=n;SOFTBR_DIAG=n
     steps:

@@ -159,17 +159,23 @@ int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t duration_ms,
 esp_err_t bt_classic_connect_device(const bt_classic_device_t *dev);
 esp_err_t bt_classic_connect_addr(const uint8_t addr[6], uint16_t clock_offset, uint8_t page_scan_rep);
 
-/* Local change: the user's say in a pairing (btc_lmp_set_confirm, whose values these are). cb runs on the event task: what
- * is BTC_PAIR_*, `number` 0..999999, `ok` of BTC_PAIR_DONE. May be set before bt_classic_init. Needs
- * SOFTBR_WITH_PAIRING_CONFIRM. */
-typedef void (*bt_classic_pairing_cb_t)(void *ctx, uint8_t what, const uint8_t addr[6], uint32_t number, bool ok);
+/* Local change: the user's say in a pairing (btc_lmp_set_confirm, whose values these are). cb runs on the event task. May
+ * be set before bt_classic_init. Needs SOFTBR_WITH_PAIRING_CONFIRM. */
+typedef struct {
+    uint8_t  what;   /* BTC_PAIR_* */
+    uint32_t id;     /* of the question; BTC_PAIR_DONE has that of the question it ends */
+    uint8_t  addr[6];
+    uint32_t number; /* 0..999999 */
+    bool     ok;     /* of BTC_PAIR_DONE */
+} bt_classic_pairing_t;
+typedef void (*bt_classic_pairing_cb_t)(void *ctx, const bt_classic_pairing_t *question);
 void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *ctx);
-/* The answer, from any task, the callback included. ESP_ERR_INVALID_STATE: this device is not asking. */
-esp_err_t bt_classic_answer_pairing(const uint8_t addr[6], bool yes);
+/* The answer, from any task, the callback included. ESP_ERR_INVALID_STATE: that question is over. */
+esp_err_t bt_classic_answer_pairing(uint32_t id, bool yes);
 
 /* Local change, Sniff mode (btc_lmp_set_sniff): ask for it after after_ms without traffic (0: only take the peer's
- * requests), with interval_ms from one meeting to the next. May be set before bt_classic_init. bt_classic_sniff_ms: the
- * interval in use, 0 in Active mode. Needs SOFTBR_WITH_SNIFF. */
+ * requests), with interval_ms from one meeting to the next (may be 0 when after_ms is). May be set before
+ * bt_classic_init. bt_classic_sniff_ms: the interval in use, 0 in Active mode. Needs SOFTBR_WITH_SNIFF. */
 esp_err_t bt_classic_set_sniff(uint32_t after_ms, uint16_t interval_ms);
 uint16_t bt_classic_sniff_ms(void);
 

@@ -542,6 +542,14 @@ void player_give(btc_upper_t *u)
     }
 }
 
+/* A copy, for what sends: that may take a while, and the player is held for moments only. */
+btc_player_t player_now(btc_upper_t *u)
+{
+    const btc_player_t p = *player_take(u);
+    player_give(u);
+    return p;
+}
+
 uint8_t play_status(const btc_upper_t *u, const btc_player_t *p)
 {
     const uint8_t stream = u->avdtp_streaming ? PLAY_PLAYING : PLAY_PAUSED;
@@ -700,7 +708,7 @@ void tg_register(btc_upper_t *u, uint8_t label, const uint8_t *q, uint16_t n)
         send_vendor(u, label, true, RSP_INTERIM, PDU_REGISTER_NOTIFICATION, r, sizeof(r));
         return;
     }
-    const btc_player_t *p = player_take(u);
+    const btc_player_t now = player_now(u), *p = &now;
     if (ev < sizeof(u->tg.label) && (tg_events(u, p) & bit(ev))) {
         tg_poll(u, p); /* a change since the last look goes with the registration it was for */
         if (ev == EVT_PLAYBACK_POS) {
@@ -716,7 +724,6 @@ void tg_register(btc_upper_t *u, uint8_t label, const uint8_t *q, uint16_t n)
     } else {
         reject(u, label, PDU_REGISTER_NOTIFICATION, ERR_INVALID_PARAMETER);
     }
-    player_give(u);
 }
 
 uint16_t put_attr(uint8_t *r, uint8_t id, const char *text)
@@ -832,6 +839,17 @@ void tg_modes(btc_upper_t *u, uint8_t label, uint8_t pdu, const uint8_t *q, uint
     }
 }
 
+/* The key that the controller holds is up. */
+void tg_release(btc_upper_t *u)
+{
+    const uint8_t key = u->tg.held;
+    u->tg.held       = 0u;
+    u->tg.held_ticks = 0u;
+    if (key != 0u && u->ops.on_media_cmd) {
+        u->ops.on_media_cmd(u->ops.ctx, (bt_classic_media_cmd_t)(key | BTC_MEDIA_CMD_RELEASED));
+    }
+}
+
 void tg_key(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
 {
     const uint8_t op       = (uint8_t)(p[6] & 0x7Fu);
@@ -850,11 +868,17 @@ void tg_key(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
     }
     if (key_is_held(key)) {
         /* Pressed again every second or so while it is held: told once, and its release. */
-        if (released ? u->tg.held == key : u->tg.held != key) {
-            u->ops.on_media_cmd(u->ops.ctx, (bt_classic_media_cmd_t)(released ? key | BTC_MEDIA_CMD_RELEASED : (unsigned)key));
+        const bool same = u->tg.held == key;
+        if (released && same) {
+            tg_release(u);
+        } else if (!released) {
+            if (!same) {
+                tg_release(u); /* the other one, whose release did not come */
+                u->tg.held = key;
+                u->ops.on_media_cmd(u->ops.ctx, (bt_classic_media_cmd_t)key);
+            }
+            u->tg.held_ticks = 0u;
         }
-        u->tg.held       = released ? (uint8_t)0u : key;
-        u->tg.held_ticks = 0u;
     } else if (!released) {
         u->ops.on_media_cmd(u->ops.ctx, (bt_classic_media_cmd_t)key);
     }
@@ -1017,6 +1041,12 @@ void btc_avrcp_opened(btc_upper_t *u)
     ct_ask(u, kAskCaps);
 }
 
+void btc_avrcp_closed(btc_upper_t *u)
+{
+    tg_release(u);
+    u->ct_held = 0u;
+}
+
 void btc_avrcp_on_pdu(btc_upper_t *u, const uint8_t *p, uint16_t len)
 {
     if (len < 3u) {
@@ -1052,11 +1082,7 @@ void btc_avrcp_tick(btc_upper_t *u)
         ct_press(u, u->ct_held, false);
     }
     if (u->tg.held != 0u && ++u->tg.held_ticks > kHeldTicks) {
-        const uint8_t key = u->tg.held;
-        u->tg.held = 0u;
-        if (u->ops.on_media_cmd) {
-            u->ops.on_media_cmd(u->ops.ctx, (bt_classic_media_cmd_t)(key | BTC_MEDIA_CMD_RELEASED));
-        }
+        tg_release(u);
     }
     ct_tick(u);
     btc_avrcp_player_changed(u);
@@ -1065,8 +1091,8 @@ void btc_avrcp_tick(btc_upper_t *u)
 void btc_avrcp_player_changed(btc_upper_t *u)
 {
     if (u->tg.regs != 0u) {
-        tg_poll(u, player_take(u));
-        player_give(u);
+        const btc_player_t now = player_now(u);
+        tg_poll(u, &now);
     }
 }
 

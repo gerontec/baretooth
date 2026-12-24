@@ -577,7 +577,8 @@ esp_err_t softbr_a2dp_set_track(const softbr_a2dp_track_t *t)
 }
 
 #if SOFTBR_WITH_BROWSING
-static softbr_a2dp_library_t s_library; /* the host's callbacks read it, under its lock as btc_host_library does */
+/* lib_count, lib_item and lib_play read it, lib_keep changes it: see btc_host_library */
+static softbr_a2dp_library_t s_library;
 
 static uint32_t lib_count(void *ctx, uint64_t folder)
 {
@@ -603,40 +604,43 @@ static bool lib_play(void *ctx, uint64_t uid)
     return l->play && l->play(l->ctx, uid);
 }
 
+static void lib_keep(const void *library)
+{
+    s_library = *(const softbr_a2dp_library_t *)library;
+}
+
 esp_err_t softbr_a2dp_set_library(const softbr_a2dp_library_t *library)
 {
     if (library && (!library->count || !library->item)) {
         return ESP_ERR_INVALID_ARG;
     }
-    const esp_err_t err = btc_host_library(NULL, false); /* from here on nobody reads s_library */
-    if (err != ESP_OK || !library) {
-        return err;
+    if (!library) {
+        return btc_host_library(NULL, NULL, NULL);
     }
-    s_library = *library;
-    const btc_library_t l = { .ctx = &s_library, .name = s_library.name, .count = lib_count, .item = lib_item,
+    const btc_library_t l = { .ctx = &s_library, .name = library->name, .count = lib_count, .item = lib_item,
                               .play = lib_play };
-    return btc_host_library(&l, false);
+    return btc_host_library(&l, lib_keep, library);
 }
 
 esp_err_t softbr_a2dp_library_changed(void)
 {
-    return btc_host_library(NULL, true);
+    return btc_host_library_changed();
 }
 #endif
 
 esp_err_t softbr_a2dp_set_play_status(softbr_a2dp_play_status_t status, uint32_t position_ms)
 {
-    return player(btc_player_status((uint8_t)status, position_ms)); /* the same numbering */
+    return player(btc_player_status((unsigned)status, position_ms)); /* the same numbering */
 }
 
 esp_err_t softbr_a2dp_set_player_mode(softbr_a2dp_mode_t mode, uint8_t value, uint8_t allowed)
 {
-    return player(btc_player_mode((uint8_t)mode, value, allowed));
+    return player(btc_player_mode((unsigned)mode, value, allowed));
 }
 
 esp_err_t softbr_a2dp_set_battery(softbr_a2dp_battery_t level)
 {
-    return player(btc_player_battery((uint8_t)level));
+    return player(btc_player_battery((unsigned)level));
 }
 #endif
 
@@ -687,10 +691,10 @@ static struct {
     void *ctx;
 } s_pairing;
 
-static void pairing_event(void *ctx, uint8_t what, const uint8_t addr[6], uint32_t number, bool ok)
+static void pairing_event(void *ctx, const bt_classic_pairing_t *q)
 {
-    softbr_a2dp_pairing_t p = { .event = (softbr_a2dp_pairing_event_t)what, .number = number, .ok = ok };
-    memcpy(p.addr, addr, sizeof(p.addr));
+    softbr_a2dp_pairing_t p = { .event = (softbr_a2dp_pairing_event_t)q->what, .id = q->id, .number = q->number, .ok = q->ok };
+    memcpy(p.addr, q->addr, sizeof(p.addr));
     (void)ctx;
     portENTER_CRITICAL(&s_pairing_mux);
     const softbr_a2dp_pairing_cb_t cb = s_pairing.cb;
@@ -714,9 +718,9 @@ esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_p
     return ESP_OK;
 }
 
-esp_err_t softbr_a2dp_answer_pairing(const uint8_t addr[6], bool yes)
+esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes)
 {
-    return bt_classic_answer_pairing(addr, yes);
+    return bt_classic_answer_pairing(id, yes);
 }
 #endif
 

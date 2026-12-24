@@ -22,6 +22,7 @@
 #define BTC_ERTM_SDU    662u
 #define BTC_ERTM_MPS    662u
 #define BTC_ERTM_FRAME  (BTC_ERTM_MPS + 6u)
+#define BTC_ERTM_MPS_MIN 48u /* less than any L2CAP takes: 64 frames would not be enough for an SDU */
 #define BTC_ERTM_WINDOW 8u  /* frames the peer may send before our answer */
 #define BTC_ERTM_TRIES  10u /* and how often it may send one */
 /* The timers go into our configuration response, in ms; the least the specification allows without a flush timeout. */

@@ -1031,7 +1031,7 @@ esp_err_t softbr_a2dp_sink_set_player_mode(softbr_a2dp_mode_t mode, uint8_t valu
 
 esp_err_t softbr_a2dp_sink_set_battery(softbr_a2dp_battery_t level)
 {
-    return s_sink ? btc_host_sink_battery((uint8_t)level) : ESP_ERR_INVALID_STATE;
+    return s_sink ? btc_host_sink_battery((unsigned)level) : ESP_ERR_INVALID_STATE;
 }
 #endif
 

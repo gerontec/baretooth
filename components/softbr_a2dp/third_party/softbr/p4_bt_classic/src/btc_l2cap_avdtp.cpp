@@ -278,10 +278,12 @@ static void send_chan_config_req(btc_upper_t *u, btc_l2cap_chan_t *c)
         uint8_t r[8u + RFC_LEN];
         wr_le16(&r[0], c->remote_cid);
         wr_le16(&r[2], 0x0000u);
+        const btc_browse_t *b    = &u->br;
+        const bool          less = b->our_mps != 0u;
         r[4] = 0x01u;
         r[5] = 0x02u;
-        wr_le16(&r[6], BTC_ERTM_SDU);
-        put_rfc(&r[8], BTC_ERTM_WINDOW, BTC_ERTM_TRIES, false, BTC_ERTM_MPS);
+        wr_le16(&r[6], less ? b->our_mtu : BTC_ERTM_SDU);
+        put_rfc(&r[8], less ? b->our_window : BTC_ERTM_WINDOW, BTC_ERTM_TRIES, false, less ? b->our_mps : BTC_ERTM_MPS);
         send_l2cap_sig(u, L2CAP_CONF_REQ, next_sig_ident(u), r, sizeof(r));
         return;
     }
@@ -328,10 +330,14 @@ static void close_chan(btc_upper_t *u, btc_l2cap_chan_t *c)
     if (!c || c->state == BTC_CHAN_CLOSED) {
         return;
     }
+    const bool asked = c->state == BTC_CHAN_WAIT_CONN_RSP;
     uint8_t req[4];
     wr_le16(&req[0], c->remote_cid);
     wr_le16(&req[2], c->local_cid);
     c->state = BTC_CHAN_WAIT_DISCONN_RSP;
+    if (asked) {
+        return; /* Local change: the peer's end has no number yet: L2CAP_CONN_RSP brings it, or its refusal */
+    }
     send_l2cap_sig(u, L2CAP_DISCONN_REQ, next_sig_ident(u), req, sizeof(req));
 }
 
@@ -339,7 +345,10 @@ static void close_chan(btc_upper_t *u, btc_l2cap_chan_t *c)
 #if SOFTBR_WITH_BROWSING
 static void browse_end(btc_upper_t *u, btc_l2cap_chan_t *c)
 {
-    if (c && c->state != BTC_CHAN_WAIT_DISCONN_RSP) {
+    if (c && c->state == BTC_CHAN_WAIT_CONN_RSP) {
+        c->state = BTC_CHAN_CLOSED; /* the peer may never answer; the next request must not wait for it */
+        btc_browse_closed(u);
+    } else if (c && c->state != BTC_CHAN_WAIT_DISCONN_RSP) {
         close_chan(u, c);
         btc_browse_closed(u);
     }
@@ -846,6 +855,7 @@ static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
             u->avrcp_regs   = 0u;
             u->ct_volume_set      = false;
             u->vol_notify_pending = false;
+            btc_avrcp_closed(u);
             if (u->ops.on_avrcp_state) {
                 u->ops.on_avrcp_state(u->ops.ctx, false);
             }
@@ -861,6 +871,39 @@ static void on_channel_closed(btc_upper_t *u, btc_chan_role_t old_role)
     }
 #endif
 }
+
+#if SOFTBR_WITH_BROWSING
+/* What a peer answers that finds our configuration too much; true: asked for next. */
+static bool browse_less(btc_upper_t *u, const uint8_t *o, uint16_t n)
+{
+    btc_browse_t *b   = &u->br;
+    uint8_t       win = BTC_ERTM_WINDOW;
+    uint16_t      mps = BTC_ERTM_MPS, mtu = BTC_ERTM_SDU;
+    bool          any = false;
+    for (uint16_t at = 0u; at + 2u <= n && at + 2u + o[at + 1u] <= n; at = (uint16_t)(at + 2u + o[at + 1u])) {
+        const uint8_t *v = &o[at + 2u];
+        if (o[at] == 0x01u && o[at + 1u] >= 2u) {
+            mtu = rd_le16(v);
+            any = true;
+        } else if (o[at] == 0x04u) {
+            if (o[at + 1u] < 9u || v[0] != 0x03u) {
+                return false;
+            }
+            win = v[1];
+            mps = rd_le16(&v[7]);
+            any = true;
+        }
+    }
+    if (!any || b->our_mps != 0u || win < 1u || win > BTC_ERTM_WINDOW || mps < BTC_ERTM_MPS_MIN || mps > BTC_ERTM_MPS ||
+        mtu < 48u || mtu > BTC_ERTM_SDU) {
+        return false;
+    }
+    b->our_window = win;
+    b->our_mps    = mps;
+    b->our_mtu    = mtu;
+    return true;
+}
+#endif
 
 /* ==== L2CAP Signaling Handler (`CID 0x0001`) ==== */
 static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t len)
@@ -960,7 +1003,18 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             uint16_t scid   = rd_le16(&d[2]);
             uint16_t result = rd_le16(&d[4]);
             btc_l2cap_chan_t *c = find_chan_by_local_cid(u, scid);
-            if (!c) break;
+            if (!c) {
+                if (result == 0x0000u) { /* Local change: given up in the meantime: the peer's end goes too */
+                    uint8_t req[4];
+                    wr_le16(&req[0], dcid);
+                    wr_le16(&req[2], scid);
+                    send_l2cap_sig(u, L2CAP_DISCONN_REQ, next_sig_ident(u), req, sizeof(req));
+                }
+                break;
+            }
+            /* Local change: closed before this answer came (close_chan), or no answer of ours at all. */
+            const bool closing = c->state == BTC_CHAN_WAIT_DISCONN_RSP;
+            if (!closing && c->state != BTC_CHAN_WAIT_CONN_RSP) break;
 
             if (result == 0x0001u) {
                 /* Connection Pending (e.g. speaker finishing internal check): keep waiting */
@@ -970,6 +1024,10 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             if (result == 0x0000u) {
                 c->remote_cid = dcid;
                 c->state      = BTC_CHAN_CONFIG;
+                if (closing) {
+                    close_chan(u, c);
+                    break;
+                }
                 if (c->role == BTC_CHAN_ROLE_AVCTP && u->avctp_extra) {
                     /* Local change: the peer's AVCTP channel crossed ours and was taken: ours goes. */
                     u->avctp_extra = false;
@@ -1017,6 +1075,9 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
              * "unknown options", and listed in the response. */
             uint8_t  unknown[16];
             uint16_t unknown_len = 0u;
+#if SOFTBR_WITH_BROWSING
+            bool     fixed = false; /* another mode, or other values, for a channel that is open */
+#endif
 
             while (opt_pos + 2u <= clen) {
                 uint8_t otype = d[opt_pos];
@@ -1028,11 +1089,16 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                     c->remote_mtu = (mtu < 48u) ? 48u : mtu;
 #if SOFTBR_WITH_BROWSING
                 } else if ((otype & 0x7Fu) == 0x04u && c->role == BTC_CHAN_ROLE_BROWSE) {
+                    btc_browse_t  *b   = &u->br;
                     const uint16_t mps = olen >= 9u ? rd_le16(&oval[7]) : 0u;
-                    u->br.cfg_ok = olen >= 9u && oval[0] == 0x03u && oval[1] >= 1u && oval[1] <= 63u && mps >= 48u;
-                    u->br.peer_window = olen >= 9u ? oval[1] : 0u;
-                    u->br.peer_tries  = olen >= 9u ? oval[2] : 0u;
-                    u->br.peer_mps    = mps;
+                    b->cfg_ok = olen >= 9u && oval[0] == 0x03u && oval[1] >= 1u && oval[1] <= 63u && mps >= BTC_ERTM_MPS_MIN;
+                    if (c->state == BTC_CHAN_OPEN) {
+                        fixed = !b->cfg_ok || oval[1] != b->peer_window || oval[2] != b->peer_tries || mps != b->peer_mps;
+                    } else if (b->cfg_ok) { /* nothing else is kept: the channel may open with what is there */
+                        b->peer_window = oval[1];
+                        b->peer_tries  = oval[2];
+                        b->peer_mps    = mps;
+                    }
 #endif
                 } else if ((otype & 0x7Fu) == 0x04u && olen >= 1u && oval[0] != 0x00u) {
                     /* Reject ERTM/Streaming mode -> negotiate Basic L2CAP mode (0x00) */
@@ -1056,6 +1122,15 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             }
 
 #if SOFTBR_WITH_BROWSING
+            if (fixed) {
+                uint8_t rsp[6];
+                wr_le16(&rsp[0], c->remote_cid);
+                wr_le16(&rsp[2], 0x0000u);
+                wr_le16(&rsp[4], 0x0002u); /* Rejected */
+                u->br.cfg_ok = true;
+                send_l2cap_sig(u, L2CAP_CONF_RSP, ident, rsp, sizeof(rsp));
+                break;
+            }
             if (c->role == BTC_CHAN_ROLE_BROWSE && (flags & 0x0001u) == 0u) {
                 /* This channel has to have enhanced retransmission mode: a peer that asks for another one is told once. */
                 btc_browse_t *b = &u->br;
@@ -1073,9 +1148,9 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                     put_rfc(&rsp[6], BTC_ERTM_WINDOW, BTC_ERTM_TRIES, true, BTC_ERTM_MPS);
                 }
                 b->cfg_refused = !b->cfg_ok;
+                c->remote_cfg_rcvd = b->cfg_ok; /* a refused one takes back what was agreed before */
                 send_l2cap_sig(u, L2CAP_CONF_RSP, ident, rsp, sizeof(rsp));
                 if (b->cfg_ok) {
-                    c->remote_cfg_rcvd = true;
                     send_chan_config_req(u, c);
                     check_chan_open_transition(u, c);
                 }
@@ -1120,7 +1195,13 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
                 check_chan_open_transition(u, c);
 #if SOFTBR_WITH_BROWSING
             } else if (result != 0x0000u && c->role == BTC_CHAN_ROLE_BROWSE) {
-                browse_end(u, c); /* the peer does not take the only mode there is */
+                /* Pending: another answer follows. A peer that takes less gets that, once; there is no other mode. */
+                if (result == 0x0001u && browse_less(u, &d[6], (uint16_t)(clen - 6u))) {
+                    c->local_cfg_sent = false;
+                    send_chan_config_req(u, c);
+                } else if (result != 0x0004u) {
+                    browse_end(u, c);
+                }
 #endif
             } else if (result == 0x0001u) {
                 /* Retry config with peer's suggested MTU or default 672 */
@@ -1209,6 +1290,15 @@ static void handle_l2cap_signaling(btc_upper_t *u, const uint8_t *p, uint16_t le
             break;
 
         case L2CAP_CMD_REJECT:
+            /* Local change: "invalid CID": the channel that we are closing is not there any more. */
+            if (clen >= 6u && rd_le16(&d[0]) == 0x0002u) {
+                btc_l2cap_chan_t *c = find_chan_by_local_cid(u, rd_le16(&d[4]));
+                if (c && c->state == BTC_CHAN_WAIT_DISCONN_RSP && c->remote_cid == rd_le16(&d[2])) {
+                    const btc_chan_role_t old_role = c->role;
+                    c->state = BTC_CHAN_CLOSED;
+                    on_channel_closed(u, old_role);
+                }
+            }
             break;
 
         default: {
@@ -1248,7 +1338,7 @@ static const uint8_t kA2dpProtocol[] = { 0x35, 0x10,
                                          0x35, 0x06, 0x19, 0x00, 0x19, 0x09, 0x01, 0x03 }; /* AVDTP 1.3 */
 static const uint8_t kA2dpProfile[]  = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0D, 0x09, 0x01, 0x03 };
 static const uint8_t kA2dpFeatures[] = { 0x09, 0x00, 0x01 }; /* Player */
-static const SdpAttr kA2dpAttrs[] = {
+static constexpr SdpAttr kA2dpAttrs[] = {
     { 0x0000u, kA2dpHandle, sizeof(kA2dpHandle) },     /* ServiceRecordHandle */
     { 0x0001u, kA2dpClasses, sizeof(kA2dpClasses) },   /* ServiceClassIDList */
     { 0x0004u, kA2dpProtocol, sizeof(kA2dpProtocol) }, /* ProtocolDescriptorList */
@@ -1266,7 +1356,7 @@ static const uint8_t kAvrcpProtocol[] = { 0x35, 0x10,
 static const uint8_t kAvrcpProfile[]  = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x0E, 0x09, 0x01, 0x05 };
 /* Local change: SupportedFeatures. Categories 1 (the player) and 2 (volume, both ways), and the player's settings. */
 static const uint8_t kAvrcpFeatures[] = { 0x09, 0x00, SOFTBR_WITH_TRACK_INFO ? 0x13 : 0x03 };
-static const SdpAttr kAvrcpAttrs[] = {
+static constexpr SdpAttr kAvrcpAttrs[] = {
     { 0x0000u, kAvrcpHandle, sizeof(kAvrcpHandle) },
     { 0x0001u, kAvrcpClasses, sizeof(kAvrcpClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
@@ -1281,7 +1371,7 @@ static const uint8_t kAvrcpBrowsing[] = { 0x35, 0x12, 0x35, 0x10,
                                           0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B,   /* L2CAP, PSM 0x001B */
                                           0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 }; /* AVCTP 1.4 */
 static const uint8_t kAvrcpBrowsingFeatures[] = { 0x09, 0x00, 0x53 };
-static const SdpAttr kAvrcpBrowsingAttrs[] = {
+static constexpr SdpAttr kAvrcpBrowsingAttrs[] = {
     { 0x0000u, kAvrcpHandle, sizeof(kAvrcpHandle) },
     { 0x0001u, kAvrcpClasses, sizeof(kAvrcpClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
@@ -1289,7 +1379,7 @@ static const SdpAttr kAvrcpBrowsingAttrs[] = {
     { 0x000Du, kAvrcpBrowsing, sizeof(kAvrcpBrowsing) },
     { 0x0311u, kAvrcpBrowsingFeatures, sizeof(kAvrcpBrowsingFeatures) },
 };
-static const SdpRecord kSdpBrowsingRecords[] = {
+[[maybe_unused]] static constexpr SdpRecord kSdpBrowsingRecords[] = { /* a source's */
     { 0x00010001u, kA2dpAttrs, (uint8_t)(sizeof(kA2dpAttrs) / sizeof(kA2dpAttrs[0])), kA2dpUuids,
       (uint8_t)(sizeof(kA2dpUuids) / sizeof(kA2dpUuids[0])) },
     { 0x00010002u, kAvrcpBrowsingAttrs, (uint8_t)(sizeof(kAvrcpBrowsingAttrs) / sizeof(kAvrcpBrowsingAttrs[0])),
@@ -1297,7 +1387,7 @@ static const SdpRecord kSdpBrowsingRecords[] = {
 };
 #endif
 
-[[maybe_unused]] static const SdpRecord kSdpRecords[] = { /* a source's */
+[[maybe_unused]] static constexpr SdpRecord kSdpRecords[] = { /* a source's */
     { 0x00010001u, kA2dpAttrs, (uint8_t)(sizeof(kA2dpAttrs) / sizeof(kA2dpAttrs[0])), kA2dpUuids,
       (uint8_t)(sizeof(kA2dpUuids) / sizeof(kA2dpUuids[0])) },
     { 0x00010002u, kAvrcpAttrs, (uint8_t)(sizeof(kAvrcpAttrs) / sizeof(kAvrcpAttrs[0])), kAvrcpUuids,
@@ -1312,7 +1402,7 @@ static const uint8_t kBrowseGroup[]  = { 0x35, 0x03, 0x19, 0x10, 0x02 }; /* Publ
 static const uint8_t kSnkHandle[]    = { 0x0A, 0x00, 0x01, 0x00, 0x03 };
 static const uint8_t kSnkClasses[]   = { 0x35, 0x03, 0x19, 0x11, 0x0B };
 static const uint8_t kSnkFeatures[]  = { 0x09, 0x00, 0x03 }; /* Headphone, Speaker */
-static const SdpAttr kSnkAttrs[] = {
+static constexpr SdpAttr kSnkAttrs[] = {
     { 0x0000u, kSnkHandle, sizeof(kSnkHandle) },
     { 0x0001u, kSnkClasses, sizeof(kSnkClasses) },
     { 0x0004u, kA2dpProtocol, sizeof(kA2dpProtocol) },
@@ -1325,12 +1415,15 @@ static const uint16_t kSnkUuids[] = { 0x110Bu, 0x0100u, 0x0019u, 0x1002u, 0x110D
 static const uint8_t kCtHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x04 };
 static const uint8_t kCtClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x0E, 0x19, 0x11, 0x0F };
 static const uint8_t kCtFeatures[] = { 0x09, 0x00, SOFTBR_WITH_BROWSING ? 0x41 : 0x01 }; /* Category 1; browsing */
-static const SdpAttr kCtAttrs[] = {
+static constexpr SdpAttr kCtAttrs[] = {
     { 0x0000u, kCtHandle, sizeof(kCtHandle) },
     { 0x0001u, kCtClasses, sizeof(kCtClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
     { 0x0005u, kBrowseGroup, sizeof(kBrowseGroup) },
     { 0x0009u, kAvrcpProfile, sizeof(kAvrcpProfile) },
+#if SOFTBR_WITH_BROWSING
+    { 0x000Du, kAvrcpBrowsing, sizeof(kAvrcpBrowsing) },
+#endif
     { 0x0311u, kCtFeatures, sizeof(kCtFeatures) },
 };
 static const uint16_t kCtUuids[] = { 0x110Eu, 0x110Fu, 0x0100u, 0x0017u, 0x1002u };
@@ -1338,7 +1431,7 @@ static const uint16_t kCtUuids[] = { 0x110Eu, 0x110Fu, 0x0100u, 0x0017u, 0x1002u
 static const uint8_t kTgHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x05 };
 static const uint8_t kTgClasses[]  = { 0x35, 0x03, 0x19, 0x11, 0x0C };
 static const uint8_t kTgFeatures[] = { 0x09, 0x00, 0x02 }; /* Category 2 */
-static const SdpAttr kTgAttrs[] = {
+static constexpr SdpAttr kTgAttrs[] = {
     { 0x0000u, kTgHandle, sizeof(kTgHandle) },
     { 0x0001u, kTgClasses, sizeof(kTgClasses) },
     { 0x0004u, kAvrcpProtocol, sizeof(kAvrcpProtocol) },
@@ -1349,7 +1442,7 @@ static const SdpAttr kTgAttrs[] = {
 static const uint16_t kTgUuids[] = { 0x110Cu, 0x0100u, 0x0017u, 0x1002u, 0x110Eu };
 
 #define SDP_RECS(a, u) a, (uint8_t)(sizeof(a) / sizeof(a[0])), u, (uint8_t)(sizeof(u) / sizeof(u[0]))
-static const SdpRecord kSdpSinkRecords[] = {
+static constexpr SdpRecord kSdpSinkRecords[] = {
     { 0x00010003u, SDP_RECS(kSnkAttrs, kSnkUuids) },
     { 0x00010004u, SDP_RECS(kCtAttrs, kCtUuids) },
     { 0x00010005u, SDP_RECS(kTgAttrs, kTgUuids) },
@@ -1369,7 +1462,7 @@ static const uint8_t kHfpAgProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_AG);
 static const uint8_t kHfpProfile[]    = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x1E, 0x09, 0x01, 0x08 };
 static const uint8_t kHfpAgNetwork[]  = { 0x08, 0x01 };
 static const uint8_t kHfpAgFeatures[] = { 0x09, 0x00, SOFTBR_WITH_CALL_OPTIONS != 0 ? 0x01 : 0x00 };
-static const SdpAttr kHfpAgAttrs[] = {
+static constexpr SdpAttr kHfpAgAttrs[] = {
     { 0x0000u, kHfpAgHandle, sizeof(kHfpAgHandle) },
     { 0x0001u, kHfpAgClasses, sizeof(kHfpAgClasses) },
     { 0x0004u, kHfpAgProtocol, sizeof(kHfpAgProtocol) },
@@ -1384,7 +1477,7 @@ static const uint8_t kHspAgHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x12 };
 static const uint8_t kHspAgClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x12, 0x19, 0x12, 0x03 };
 static const uint8_t kHspAgProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HSP_AG);
 static const uint8_t kHspProfile[]    = { 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x08, 0x09, 0x01, 0x02 };
-static const SdpAttr kHspAgAttrs[] = {
+static constexpr SdpAttr kHspAgAttrs[] = {
     { 0x0000u, kHspAgHandle, sizeof(kHspAgHandle) },
     { 0x0001u, kHspAgClasses, sizeof(kHspAgClasses) },
     { 0x0004u, kHspAgProtocol, sizeof(kHspAgProtocol) },
@@ -1397,7 +1490,7 @@ static const uint8_t kHfpHfHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x13 };
 static const uint8_t kHfpHfClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1E, 0x19, 0x12, 0x03 };
 static const uint8_t kHfpHfProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_HF);
 static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00, SOFTBR_WITH_CALL_OPTIONS != 0 ? 0x1E : 0x14 };
-static const SdpAttr kHfpHfAttrs[] = {
+static constexpr SdpAttr kHfpHfAttrs[] = {
     { 0x0000u, kHfpHfHandle, sizeof(kHfpHfHandle) },
     { 0x0001u, kHfpHfClasses, sizeof(kHfpHfClasses) },
     { 0x0004u, kHfpHfProtocol, sizeof(kHfpHfProtocol) },
@@ -1412,7 +1505,7 @@ static const uint8_t kHspHsHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x14 };
 static const uint8_t kHspHsClasses[]  = { 0x35, 0x09, 0x19, 0x11, 0x08, 0x19, 0x11, 0x31, 0x19, 0x12, 0x03 };
 static const uint8_t kHspHsProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HSP_HS);
 static const uint8_t kHspHsVolume[]   = { 0x28, 0x01 };
-static const SdpAttr kHspHsAttrs[] = {
+static constexpr SdpAttr kHspHsAttrs[] = {
     { 0x0000u, kHspHsHandle, sizeof(kHspHsHandle) },
     { 0x0001u, kHspHsClasses, sizeof(kHspHsClasses) },
     { 0x0004u, kHspHsProtocol, sizeof(kHspHsProtocol) },
@@ -1422,7 +1515,7 @@ static const SdpAttr kHspHsAttrs[] = {
 };
 static const uint16_t kHspHsUuids[] = { 0x1108u, 0x1131u, 0x1203u, 0x0100u, 0x0003u, 0x1002u };
 
-static const SdpRecord kSdpVoiceRecords[] = {
+static constexpr SdpRecord kSdpVoiceRecords[] = {
     { 0x00010011u, SDP_RECS(kHfpAgAttrs, kHfpAgUuids) },
     { 0x00010012u, SDP_RECS(kHspAgAttrs, kHspAgUuids) },
     { 0x00010013u, SDP_RECS(kHfpHfAttrs, kHfpHfUuids) },
@@ -1465,36 +1558,27 @@ static const SdpRecord *sdp_records(const btc_upper_t *u, size_t *n)
 }
 
 /* The longest answer: a sequence of all the records of a role with every attribute (per attribute three bytes of ID,
- * per sequence two of header). Local change: 224 bytes (upstream 128) for the three of a sink. */
-#define SDP_ANSWER_MAX 224u
-static_assert(2u + (2u + 5u * 3u + sizeof(kA2dpHandle) + sizeof(kA2dpClasses) + sizeof(kA2dpProtocol) +
-                    sizeof(kA2dpProfile) + sizeof(kA2dpFeatures)) +
-                      (2u + 4u * 3u + sizeof(kAvrcpHandle) + sizeof(kAvrcpClasses) + sizeof(kAvrcpProtocol) +
-                       sizeof(kAvrcpProfile)) <= SDP_ANSWER_MAX,
-              "both records fit in an answer");
-static_assert(2u + 3u * (2u + 6u * 3u + sizeof(kBrowseGroup) + sizeof(kAvrcpProtocol) + sizeof(kAvrcpProfile) + 3u) +
-                      sizeof(kSnkHandle) + sizeof(kSnkClasses) + sizeof(kCtHandle) + sizeof(kCtClasses) +
-                      sizeof(kTgHandle) + sizeof(kTgClasses) <= SDP_ANSWER_MAX &&
-                  sizeof(kA2dpProtocol) == sizeof(kAvrcpProtocol) && sizeof(kA2dpProfile) == sizeof(kAvrcpProfile),
-              "the sink's three records fit in an answer");
+ * per sequence two of header). Local change: worked out from the records (upstream: 128 bytes). */
+static constexpr size_t sdp_answer_size(const SdpRecord *recs, size_t n)
+{
+    size_t total = 2u;
+    for (size_t r = 0; r < n; r++) {
+        total += 2u;
+        for (size_t i = 0; i < recs[r].n_attrs; i++) {
+            total += 3u + recs[r].attrs[i].len;
+        }
+    }
+    return total;
+}
+static constexpr size_t sdp_larger(size_t a, size_t b) { return a > b ? a : b; }
+#define SDP_ANSWER(recs) sdp_answer_size(recs, sizeof(recs) / sizeof(recs[0]))
+static constexpr size_t SDP_ANSWER_MAX =
+    sdp_larger(sdp_larger(SDP_ANSWER(kSdpRecords), SDP_ANSWER(kSdpSinkRecords)),
+               sdp_larger(sdp_answer_size(&kSdpVoiceRecords[0], 2u), sdp_answer_size(&kSdpVoiceRecords[2], 2u)));
 #if SOFTBR_WITH_BROWSING
-static_assert(2u + (2u + 5u * 3u + sizeof(kA2dpHandle) + sizeof(kA2dpClasses) + sizeof(kA2dpProtocol) +
-                    sizeof(kA2dpProfile) + sizeof(kA2dpFeatures)) +
-                      (2u + 6u * 3u + sizeof(kAvrcpHandle) + sizeof(kAvrcpClasses) + sizeof(kAvrcpProtocol) +
-                       sizeof(kAvrcpProfile) + sizeof(kAvrcpBrowsing) + sizeof(kAvrcpBrowsingFeatures)) <= SDP_ANSWER_MAX,
-              "and with a library");
+static_assert(SDP_ANSWER(kSdpBrowsingRecords) <= SDP_ANSWER_MAX, "a source's records with a library fit too");
 #endif
-/* Local change: each voice pair fits too. */
-static_assert(2u + (2u + 7u * 3u + sizeof(kHfpAgHandle) + sizeof(kHfpAgClasses) + sizeof(kHfpAgProtocol) +
-                    sizeof(kBrowseGroup) + sizeof(kHfpProfile) + sizeof(kHfpAgNetwork) + sizeof(kHfpAgFeatures)) +
-                      (2u + 5u * 3u + sizeof(kHspAgHandle) + sizeof(kHspAgClasses) + sizeof(kHspAgProtocol) +
-                       sizeof(kBrowseGroup) + sizeof(kHspProfile)) <= SDP_ANSWER_MAX,
-              "the voice AG's two records fit in an answer");
-static_assert(2u + (2u + 6u * 3u + sizeof(kHfpHfHandle) + sizeof(kHfpHfClasses) + sizeof(kHfpHfProtocol) +
-                    sizeof(kBrowseGroup) + sizeof(kHfpProfile) + sizeof(kHfpHfFeatures)) +
-                      (2u + 6u * 3u + sizeof(kHspHsHandle) + sizeof(kHspHsClasses) + sizeof(kHspHsProtocol) +
-                       sizeof(kBrowseGroup) + sizeof(kHspProfile) + sizeof(kHspHsVolume)) <= SDP_ANSWER_MAX,
-              "the voice HF's two records fit in an answer");
+static_assert(SDP_ANSWER_MAX - 2u < 0x100u, "a sequence has a one-byte length");
 
 static uint32_t rd_be32(const uint8_t *p)
 {
@@ -1654,7 +1738,6 @@ static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t 
     out[1] = (uint8_t)(at - 2u);
     return at;
 }
-static_assert(SDP_ANSWER_MAX - 2u < 0x100u, "one record's attribute list has a one-byte length"); /* Local change */
 
 static void sdp_send_error(btc_upper_t *u, const btc_l2cap_chan_t *c, uint16_t tx_id, uint16_t code)
 {

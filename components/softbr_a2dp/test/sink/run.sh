@@ -93,6 +93,11 @@ for t in test_browse test_avrcp test_sink_host; do
     "$B/$t.browse"
 done
 
+# Browsing in a build for a sink only.
+for f in btc_l2cap_avdtp btc_avrcp btc_browse; do
+    $CXX $CXXFLAGS $DEFS $BROWSE -DSOFTBR_WITH_SOURCE=0 $INC -c "$BTC/src/$f.cpp" -o "$B/$f.sinkonly.o"
+done
+
 # The source sends what upstream's sent, frame for frame.
 $CXX $CXXFLAGS $INC "$T/test_source_unchanged.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
     -o "$B/test_source_unchanged"

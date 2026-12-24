@@ -23,7 +23,8 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   It cannot help with a device that says it has no display, which an attacker's can say as well: the callback then gets
   `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the connection, no question at all, and an application that wants
   only checked pairings says no to the first and does not connect to such devices. Peers without SSP fall back to legacy
-  Bluetooth 2.0 PIN pairing (default `"0000"`, retrying `"1234"`); `SOFTBR_PIN` off refuses it.
+  Bluetooth 2.0 PIN pairing (default `"0000"`, retrying `"1234"`); `SOFTBR_PIN` off refuses it. A peer that has SSP
+  cannot ask for the PIN instead (up to 0.2.0 it could).
 - **A device that says it lost the key (`btc_lmp.cpp`)**: when this board makes the connection and the other side has no
   link key or the wrong one, the board pairs again by itself, so that headphones that were reset still work. A device
   that fakes the address of known headphones can use this to take their place, get the audio (in a call, the

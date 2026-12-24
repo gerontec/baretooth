@@ -96,6 +96,9 @@ typedef struct {
     bool     cfg_ok, cfg_refused;
     uint8_t  peer_window, peer_tries;
     uint16_t peer_mps;
+    /* Ours, when the peer took less than we asked for (once); mps 0: not so */
+    uint8_t  our_window;
+    uint16_t our_mps, our_mtu;
     uint16_t mtu; /* the peer's, for our answers */
     /* Target: the folders from the root to the present one */
     uint64_t path[BTC_BROWSE_DEPTH];

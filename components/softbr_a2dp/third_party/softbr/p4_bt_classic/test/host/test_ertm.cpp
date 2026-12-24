@@ -259,6 +259,7 @@ struct Line {
     btc_ertm_t e{};
     Peer *peer = nullptr;
     double full = 0;
+    int    left = -1; /* frames that there is room for */
     std::deque<bytes> to_peer;
     std::vector<bytes> got;
     std::deque<bytes> echo; /* SDUs to send from deliver */
@@ -270,7 +271,8 @@ struct Line {
 static bool cb_send(void *ctx, const uint8_t *p, uint16_t len)
 {
     Line *l = (Line *)ctx;
-    if ((l->rng() % 1000) < l->full * 1000) return false;
+    if ((l->rng() % 1000) < l->full * 1000 || l->left == 0) return false;
+    l->left -= l->left > 0;
     CHECK(len >= 8 && len <= 672 && p[0] + (p[1] << 8) == len - 4 && p[2] + (p[3] << 8) == l->e.cfg.remote_cid);
     l->to_peer.push_back(bytes(p + 4, p + len));
     l->frames++;
@@ -554,6 +556,60 @@ static void rules(void)
             CHECK(h.ticks(i ? 25 : 5) && h.sent() == (list{ S(0, 0, 1) }));
         }
         CHECK(h.ctl(S(0, 1)) && btc_ertm_idle(&h.l.e));
+    }
+    { /* busy before anything was sent, and nothing comes from it any more: asked all the same */
+        Hand h;
+        const uint8_t s[1] = { 9 };
+        CHECK(h.ctl(S(2, 0)) && h.ticks(100) && h.sent().empty());
+        CHECK(btc_ertm_send(&h.l.e, s, 1) && h.sent().empty() && !btc_ertm_due(&h.l.e));
+        CHECK(h.ticks(5) && h.sent() == (list{ S(0, 0, 1) }));
+        CHECK(h.ctl(S(0, 0, 0, 1)) && h.sent() == (list{ I(0, 0) }));
+    }
+    { /* busy, and a frame of its own acknowledges all that went out: asked for the rest */
+        Hand h(100, 1);
+        bytes s = text(h.rng, 98 + 7);
+        CHECK(btc_ertm_send(&h.l.e, s.data(), (uint16_t)s.size()) && h.sent() == (list{ I(0, 0, 1) }));
+        CHECK(h.ctl(S(2, 0)) && h.ctl(I(0, 1), { 1 }) && h.sent() == (list{ S(0, 1) }));
+        CHECK(h.ticks(5) && h.sent() == (list{ S(0, 1, 1) }));
+        CHECK(h.ctl(S(0, 1, 0, 1)) && h.sent() == (list{ I(1, 1, 2) }));
+    }
+    { /* busy, and the answer to the poll is a frame, which does not say whether it still is */
+        Hand h;
+        const uint8_t s[1] = { 9 };
+        CHECK(btc_ertm_send(&h.l.e, s, 1) && h.ctl(S(2, 0)) && h.ticks(5));
+        CHECK(h.sent() == (list{ I(0, 0), S(0, 0, 1) }) && h.ctl(I(0, 0, 0, 1), { 1 }));
+        CHECK(h.sent() == (list{ S(0, 1) }) && h.ticks(5) && h.sent() == (list{ S(0, 1, 1) }));
+    }
+    { /* SREJ with P gets its F also while our own poll is open, and when there was no room for the frame */
+        Hand h(100, 4, 10);
+        bytes s = text(h.rng, 98 + 100 + 7);
+        CHECK(btc_ertm_send(&h.l.e, s.data(), (uint16_t)s.size()) && h.ticks(5) && h.sent().size() == 4);
+        CHECK(h.ctl(S(3, 1, 1)) && h.sent() == (list{ S(0, 0, 0, 1) }));
+        CHECK(h.ctl(S(0, 1, 0, 1)) && h.sent() == (list{ I(1, 0, 3), I(2, 0, 2) }));
+        h.l.full = 1;
+        CHECK(h.ctl(S(3, 1, 1)) && h.sent().empty());
+        h.l.full = 0;
+        CHECK(h.ticks(1) && h.sent() == (list{ S(0, 0, 0, 1) }));
+        CHECK(h.ctl(S(3, 1)) && h.sent() == (list{ I(1, 0, 3) })); /* without P nothing is owed */
+    }
+    { /* the timer is that of the oldest frame, and stops when all have arrived */
+        Hand h(100);
+        bytes s = text(h.rng, 98 + 7);
+        h.l.left = 1;
+        CHECK(btc_ertm_send(&h.l.e, s.data(), (uint16_t)s.size()) && h.ticks(2) && h.sent() == (list{ I(0, 0, 1) }));
+        h.l.left = -1;
+        CHECK(h.ticks(2) && h.sent() == (list{ I(1, 0, 2) }) && h.ticks(1) && h.sent() == (list{ S(0, 0, 1) }));
+        CHECK(h.ctl(S(0, 2, 0, 1)) && h.l.e.timer == 0);
+        CHECK(btc_ertm_send(&h.l.e, s.data(), 1) && h.ticks(3) && h.ctl(S(0, 3)) && h.l.e.timer == 0);
+        CHECK(h.sent() == (list{ I(2, 0) }) && btc_ertm_send(&h.l.e, s.data(), 1) && h.ticks(4) && h.sent() == (list{ I(3, 0) }));
+    }
+    { /* a configuration that makes no sense, should one come this far: no frames of nothing */
+        for (uint16_t mps : { 0, 1, 2, 47 }) {
+            Hand h(mps, 0);
+            bytes s = text(h.rng, BTC_ERTM_SDU);
+            CHECK(btc_ertm_send(&h.l.e, s.data(), BTC_ERTM_SDU) && h.sent() == (list{ I(0, 0, 1) }));
+            CHECK(h.l.e.tx_frames == 14);
+        }
     }
     { /* a REJ is no answer to the poll, which is asked again */
         Hand h;

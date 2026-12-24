@@ -119,13 +119,13 @@ extern "C" esp_err_t btc_player_no_track(void)
     });
 }
 
-extern "C" esp_err_t btc_player_status(uint8_t status, uint32_t position_ms)
+extern "C" esp_err_t btc_player_status(unsigned status, uint32_t position_ms)
 {
     if (status > 4u && status != BTC_PLAYER_AUTO) {
         return ESP_ERR_INVALID_ARG;
     }
     return change([=](btc_player_t &p) {
-        p.status = status;
+        p.status = (uint8_t)status;
         if (position_ms != 0xFFFFFFFFu) {
             p.position_ms = position_ms;
             p.jump_serial++;
@@ -133,9 +133,11 @@ extern "C" esp_err_t btc_player_status(uint8_t status, uint32_t position_ms)
     });
 }
 
-extern "C" esp_err_t btc_player_mode(uint8_t mode, uint8_t value, uint8_t allowed)
+extern "C" esp_err_t btc_player_mode(unsigned mode, uint8_t value, uint8_t allowed)
 {
-    if (mode < 1u || mode > BTC_PLAYER_MODES || (allowed != 0u && (value > 7u || !(allowed & (1u << value))))) {
+    /* The values start at 1. */
+    if (mode < 1u || mode > BTC_PLAYER_MODES || (allowed & 1u) != 0u ||
+        (allowed != 0u && (value > 7u || !(allowed & (1u << value))))) {
         return ESP_ERR_INVALID_ARG;
     }
     return change([=](btc_player_t &p) {
@@ -144,12 +146,12 @@ extern "C" esp_err_t btc_player_mode(uint8_t mode, uint8_t value, uint8_t allowe
     });
 }
 
-extern "C" esp_err_t btc_player_battery(uint8_t level)
+extern "C" esp_err_t btc_player_battery(unsigned level)
 {
     if (level > BTC_BATTERY_MAX) {
         return ESP_ERR_INVALID_ARG;
     }
-    return change([=](btc_player_t &p) { p.battery = level; });
+    return change([=](btc_player_t &p) { p.battery = (uint8_t)level; });
 }
 
 extern "C" void btc_player_streaming(bool on)

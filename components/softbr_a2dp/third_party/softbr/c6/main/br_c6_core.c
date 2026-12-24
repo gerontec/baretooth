@@ -1446,8 +1446,10 @@ static bool classify_h2c(const uint8_t *h4, uint16_t len, br_h2c_kind_t *out_kin
 	case BR_HCI_OP_CREATE_CONN_CANCEL:
 	case BR_HCI_OP_WRITE_SCAN_ENABLE:
 	case BR_HCI_OP_WRITE_COD: /* local change: the class of device a scanning board shows (br_slave.c) */
-#if SOFTBR_WITH_EIR
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
 	case BR_HCI_OP_WRITE_INQUIRY_MODE:
+#endif
+#if SOFTBR_WITH_EIR && SOFTBR_WITH_INCOMING
 	case BR_HCI_OP_WRITE_EIR:
 #endif
 		*out_kind = BR_H2C_TAKE;

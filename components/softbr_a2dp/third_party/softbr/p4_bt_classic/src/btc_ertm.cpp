@@ -97,9 +97,7 @@ bool data_due(const btc_ertm_t *e)
     return !e->polling && !e->peer_busy && e->tx_next < e->tx_frames && e->tx_next - e->tx_acked < e->cfg.window;
 }
 
-/* Everything that may go out now. What finds no room or is held back stays due, for btc_ertm_resume or the next tick;
- * our acknowledgement stays with it, since the frame will have it too. */
-void flush(btc_ertm_t *e)
+void send_due(btc_ertm_t *e)
 {
     if (e->final_due) {
         /* The peer goes on from the number in this one, so another gap is worth another REJ. */
@@ -127,6 +125,16 @@ void flush(btc_ertm_t *e)
     }
     if (e->ack_due) {
         (void)supervisory(e, RR, 0u);
+    }
+}
+
+/* Everything that may go out now. What finds no room or is held back stays due, for btc_ertm_resume or the next tick;
+ * our acknowledgement stays with it, since the frame will have it too. */
+void flush(btc_ertm_t *e)
+{
+    send_due(e);
+    if (e->peer_busy && !e->polling && e->tx_frames > 0u && e->timer == 0u) {
+        e->timer = kTicksRetransmission; /* it says when it is ready; asked for it as well, since that may get lost */
     }
 }
 
@@ -183,7 +191,7 @@ bool on_supervisory(btc_ertm_t *e, uint16_t control)
 {
     const uint8_t kind  = (uint8_t)((control >> 2) & 3u);
     const uint8_t next  = seq(control >> 8);
-    const bool    poll  = (control & kPoll) != 0u;
+    bool          poll  = (control & kPoll) != 0u;
     const bool    final = (control & kFinal) != 0u && e->polling;
 
     if (kind == SREJ) { /* frame `next` alone is missing; with P those before it have arrived */
@@ -199,9 +207,11 @@ bool on_supervisory(btc_ertm_t *e, uint16_t control)
             if (!again(e)) {
                 return false;
             }
-            (void)information(e, n, poll ? kFinal : (uint16_t)0u); /* no room: the timer asks */
+            const bool sent = information(e, n, poll ? kFinal : (uint16_t)0u); /* no room: the timer asks */
             e->timer = kTicksRetransmission;
+            poll     = poll && !sent;
         }
+        e->final_due = e->final_due || poll;
         return true;
     }
 
@@ -214,8 +224,7 @@ bool on_supervisory(btc_ertm_t *e, uint16_t control)
         answered(e);
     }
     if (kind == RNR) {
-        /* It says when it is ready; asked for it as well, since that may get lost. */
-        e->timer = !e->polling && e->tx_frames > 0u ? kTicksRetransmission : e->timer;
+        e->timer = e->polling ? e->timer : (uint8_t)0u; /* flush starts it */
         return true;
     }
     return (kind == REJ && !e->polling) || final ? go_back(e) : true;
@@ -312,8 +321,8 @@ void btc_ertm_open(btc_ertm_t *e, const btc_ertm_cfg_t *cfg, const btc_ertm_ops_
     memset(e, 0, sizeof(*e));
     e->ops        = *ops;
     e->cfg        = *cfg;
-    e->cfg.mps    = cfg->mps > BTC_ERTM_MPS ? BTC_ERTM_MPS : cfg->mps;
-    e->cfg.window = cfg->window > 63u ? 63u : cfg->window;
+    e->cfg.mps    = cfg->mps > BTC_ERTM_MPS ? BTC_ERTM_MPS : cfg->mps < BTC_ERTM_MPS_MIN ? BTC_ERTM_MPS_MIN : cfg->mps;
+    e->cfg.window = cfg->window > 63u ? 63u : cfg->window < 1u ? 1u : cfg->window;
     e->open       = true;
 }
 
