@@ -33,6 +33,8 @@ enum : uint8_t {
     PDU_LIST_MODE_VALUES       = 0x12u,
     PDU_GET_MODES              = 0x13u,
     PDU_SET_MODES              = 0x14u,
+    PDU_MODE_TEXTS             = 0x15u, /* GetPlayerApplicationSettingAttributeText, and the same of the values */
+    PDU_MODE_VALUE_TEXTS       = 0x16u,
     PDU_INFORM_CHARSET         = 0x17u,
     PDU_INFORM_BATTERY         = 0x18u,
     PDU_GET_ELEMENT_ATTRIBUTES = 0x20u,
@@ -839,6 +841,48 @@ void tg_modes(btc_upper_t *u, uint8_t label, uint8_t pdu, const uint8_t *q, uint
     }
 }
 
+/* What the modes and their values are called, for a controller with a display: PDUs 0x15 and 0x16. */
+void tg_mode_texts(btc_upper_t *u, uint8_t label, uint8_t pdu, const uint8_t *q, uint16_t n)
+{
+    static const char *const kTexts[1u + BTC_PLAYER_MODES][4] = {
+        { "Equalizer", "Repeat", "Shuffle", "Scan" },
+        { "Off", "On" }, { "Off", "One", "All", "Folder" }, { "Off", "All", "Folder" }, { "Off", "All", "Folder" },
+    };
+    const uint8_t mode = pdu == PDU_MODE_TEXTS || n == 0u ? (uint8_t)0u : q[0]; /* 0: the modes themselves */
+    bool ok = pdu == PDU_MODE_TEXTS || (mode >= 1u && mode <= BTC_PLAYER_MODES);
+    if (ok && mode != 0u) {
+        q++;
+        n--;
+    }
+    ok = ok && n >= 1u && q[0] >= 1u && n >= 1u + (uint32_t)q[0];
+    uint8_t  r[1u + 4u * (4u + 9u)] = {};
+    uint16_t at   = 1u;
+    uint8_t  seen = 0u;
+    const btc_player_t *p = player_take(u);
+    for (uint8_t i = 0u; ok && i < q[0]; i++) {
+        const uint8_t id   = q[1u + i];
+        const char   *text = id >= 1u && id <= 4u ? kTexts[mode][id - 1u] : nullptr;
+        if (text == nullptr || (seen & (1u << id)) != 0u ||
+            (mode == 0u ? p->allowed[id - 1u] == 0u : (p->allowed[mode - 1u] & (1u << id)) == 0u)) {
+            continue; /* the others are answered */
+        }
+        const size_t len = strlen(text);
+        seen  = (uint8_t)(seen | (1u << id));
+        r[at] = id;
+        wr16(&r[at + 1u], kUtf8);
+        r[at + 3u] = (uint8_t)len;
+        memcpy(&r[at + 4u], text, len);
+        at = (uint16_t)(at + 4u + len);
+        r[0]++;
+    }
+    player_give(u);
+    if (r[0] == 0u) {
+        reject(u, label, pdu, ERR_INVALID_PARAMETER);
+        return;
+    }
+    send_vendor(u, label, true, RSP_STABLE, pdu, r, at);
+}
+
 /* The key that the controller holds is up. */
 void tg_release(btc_upper_t *u)
 {
@@ -961,6 +1005,13 @@ void tg_command(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
     case PDU_SET_MODES:
         if (player) {
             tg_modes(u, label, pdu, q, n);
+            return;
+        }
+        break;
+    case PDU_MODE_TEXTS:
+    case PDU_MODE_VALUE_TEXTS:
+        if (player) {
+            tg_mode_texts(u, label, pdu, q, n);
             return;
         }
         break;

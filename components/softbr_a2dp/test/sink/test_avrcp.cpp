@@ -202,6 +202,24 @@ static int test_source(void)
     ASK(0x01, 0x13, (Bytes{ 1, 4 }), 0x0A, Bytes{ 0x01 }, "of one it does not have");
     ASK(0x01, 0x13, (Bytes{ 3, 2 }), 0x0A, Bytes{ 0x01 }, "a list cut short");
     ASK(0x01, 0x13, (Bytes{ 200 } + Bytes(200, 2)), 0x0A, Bytes{ 0x01 }, "a list too long");
+    auto text = [](uint8_t id, const char *t) {
+        const size_t n = std::strlen(t);
+        return Bytes{ id, 0, 0x6A, (uint8_t)n } + Bytes(t, t + n);
+    };
+    ASK(0x01, 0x15, (Bytes{ 2, 2, 3 }), 0x0C, Bytes{ 2 } + text(2, "Repeat") + text(3, "Shuffle"), "what they are called");
+    ASK(0x01, 0x15, (Bytes{ 5, 1, 0, 3, 200, 3 }), 0x0C, Bytes{ 1 } + text(3, "Shuffle"), "only what there is, and once");
+    ASK(0x01, 0x15, (Bytes{ 2, 1, 4 }), 0x0A, Bytes{ 0x01 }, "none of them there");
+    ASK(0x01, 0x15, Bytes{}, 0x0A, Bytes{ 0x01 }, "of which?");
+    ASK(0x01, 0x15, Bytes{ 0 }, 0x0A, Bytes{ 0x01 }, "of none");
+    ASK(0x01, 0x15, (Bytes{ 2, 2 }), 0x0A, Bytes{ 0x01 }, "a list cut short");
+    ASK(0x01, 0x16, (Bytes{ 2, 3, 1, 2, 3 }), 0x0C, Bytes{ 3 } + text(1, "Off") + text(2, "One") + text(3, "All"),
+        "and repeat's values");
+    ASK(0x01, 0x16, (Bytes{ 3, 3, 3, 2, 4 }), 0x0C, Bytes{ 1 } + text(2, "All"), "shuffle has no folders here");
+    ASK(0x01, 0x16, (Bytes{ 1, 1, 1 }), 0x0A, Bytes{ 0x01 }, "an equalizer it does not have");
+    ASK(0x01, 0x16, (Bytes{ 0, 1, 2 }), 0x0A, Bytes{ 0x01 }, "no mode at all");
+    ASK(0x01, 0x16, (Bytes{ 5, 1, 1 }), 0x0A, Bytes{ 0x01 }, "beyond them");
+    ASK(0x01, 0x16, Bytes{ 2 }, 0x0A, Bytes{ 0x01 }, "of which value?");
+    ASK(0x01, 0x16, Bytes{}, 0x0A, Bytes{ 0x01 }, "of what?");
     ASK(0x03, 0x31, (Bytes{ 0x08, 0, 0, 0, 0 }), 0x0F, (Bytes{ 0x08, 2, 2, 1, 3, 2 }), "their changes");
     const uint8_t ml = s_label;
     ASK(0x03, 0x31, (Bytes{ 0x06, 0, 0, 0, 0 }), 0x0F, (Bytes{ 0x06, 1 }), "the battery's");

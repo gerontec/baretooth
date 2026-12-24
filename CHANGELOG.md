@@ -13,7 +13,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   take AAC; off by default.
 - `softbr_a2dp_diag_text` shows how many frames the other side has confirmed.
 - **Track information from a source**: title, artist, album, genre, length and position, repeat and shuffle, play status
-  and battery, for car radios and speakers that show them (`softbr_a2dp_set_track`, `softbr_a2dp_set_play_status`,
+  and battery, for car radios and speakers that show them, with the names of repeat, shuffle and the other modes for
+  their menus (`softbr_a2dp_set_track`, `softbr_a2dp_set_play_status`,
   `softbr_a2dp_set_player_mode`, `softbr_a2dp_set_battery`). A source now also hears of the volume buttons on the
   headphones when they only offer it as a notification.
 - **More from the source on a sink**: titles of up to 127 bytes (63 before), also from players that send them in parts,
