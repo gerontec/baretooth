@@ -136,9 +136,9 @@ static voice_link_ops_t link_ops(VHost *h)
 static uint8_t records_of(voice_side_t side, bool hsp_only)
 {
     if (side == VOICE_SIDE_AG) {
-        return hsp_only ? BTC_VOICE_REC_HSP_AG : (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG);
+        return hsp_only ? BTC_VOICE_REC_HSP_AG : (BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG | BTC_VOICE_WIDE_BAND);
     }
-    return hsp_only ? BTC_VOICE_REC_HSP_HS : (BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS);
+    return hsp_only ? BTC_VOICE_REC_HSP_HS : (BTC_VOICE_REC_HFP_HF | BTC_VOICE_REC_HSP_HS | BTC_VOICE_WIDE_BAND);
 }
 
 static void setup(VHost &a, voice_side_t sa, bool hsp_a, VHost &b, voice_side_t sb, bool hsp_b)
@@ -209,7 +209,7 @@ static void test_records()
         static uint16_t with;
         g_wire.sdp_mtu = 0;
         btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG | BTC_VOICE_AG_RECOGNITION |
-                                        BTC_VOICE_AG_RING_TONE);
+                                        BTC_VOICE_AG_RING_TONE | BTC_VOICE_WIDE_BAND);
         hf.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
             with = 0;
             (void)voice_sdp_find(l, n, VOICE_UUID_HFP_AG, nullptr, nullptr, &with);
@@ -217,6 +217,19 @@ static void test_records()
         CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
         pump();
         CHECK(with == 0x002D, "the AG's features %04X", with);
+        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_ECHO_CANCELLING);
+        CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
+        pump();
+        CHECK(with == 0x0003, "the AG's features with echo cancelling, without wide band %04X", with);
+        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG);
+        btc_upper_set_voice(&hf.up, BTC_VOICE_REC_HFP_HF | BTC_VOICE_ECHO_CANCELLING);
+        ag.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
+            with = 0;
+            (void)voice_sdp_find(l, n, VOICE_UUID_HFP_HF, nullptr, nullptr, &with);
+        };
+        CHECK(btc_upper_sdp_query(&ag.up, VOICE_UUID_HFP_HF), "query");
+        pump();
+        CHECK(with == 0x001F, "the HF's features with echo cancelling, without wide band %04X", with);
     }
     /* a question for a class the side does not serve: an empty answer, nothing found */
     static bool empty;
@@ -314,6 +327,33 @@ static void test_connect(voice_side_t starter, bool ag_hsp_only, bool hf_hsp_onl
                 hsp ? "HSP" : "HFP SLC", hsp ? "CVSD" : "mSBC");
 }
 
+/* A peer that asks for both of our channels at once: the one that opens first has the profile of its own channel. */
+static void test_two_channels()
+{
+    for (const bool hfp_first : { true, false }) {
+        VHost ag, hf;
+        setup(ag, VOICE_SIDE_AG, false, hf, VOICE_SIDE_HF, false);
+        CHECK(btc_upper_rfcomm_open(&hf.up), "L2CAP");
+        pump();
+        const uint8_t a = hfp_first ? VOICE_CH_HFP_AG : VOICE_CH_HSP_AG, b = hfp_first ? VOICE_CH_HSP_AG : VOICE_CH_HFP_AG;
+        CHECK(rfcomm_connect(&hf.v.rf, a), "a channel asked for");
+        while (hf.v.rf.pending_open != 0u && !g_wire.q.empty()) {
+            pump(1);
+        }
+        CHECK(ag.v.dlci == 0u && rfcomm_connect(&hf.v.rf, b), "the other one before the first is open");
+        pump();
+        ticks(ag, hf, 10);
+        const uint8_t ch = rfcomm_server_channel(ag.v.dlci);
+        CHECK(ag.v.dlci != 0u && ag.v.hfp.role == (ch == VOICE_CH_HFP_AG ? HFP_ROLE_AG : HFP_ROLE_HSP_AG) &&
+                  ag.v.profile == ag.v.hfp.role,
+              "channel %u, its profile: %u", ch, ag.v.hfp.role);
+        voice_link_disconnect(&hf.v);
+        pump();
+        ticks(ag, hf, 12);
+    }
+    std::printf("voice link: a peer that opens the HFP and the HSP channel at once: the profile of the one that opens\n");
+}
+
 /* An SDP answer from another stack's AG: 128-bit UUIDs, the RFCOMM channel after other protocols, two records. */
 static void test_sdp_foreign()
 {
@@ -344,6 +384,7 @@ static void test_sdp_foreign()
 int main()
 {
     test_records();
+    test_two_channels();
     test_sdp_foreign();
     test_connect(VOICE_SIDE_HF, false, false, false);
     test_connect(VOICE_SIDE_AG, false, false, false);

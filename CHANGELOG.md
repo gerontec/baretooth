@@ -23,7 +23,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   (`softbr_voice_tones`), the phone's voice recognition (`softbr_voice_assistant`), a ring tone from the gateway, the
   headset's battery at the phone and the phone's signal, battery and roaming at the headset. On by default,
   `SOFTBR_VOICE_CALL_OPTIONS` leaves it out.
-- A hands-free unit can dial: `softbr_voice_dial_number`.
+- A hands-free unit can dial: `softbr_voice_dial_number`. It knows the numbers of all calls, also of those that ran before
+  it connected, sees when the phone joins two of them, and can end or hold one of the two.
+- The name of the phone's network (`network`, `SOFTBR_VOICE_EVT_NETWORK`), and for applications that cancel echo
+  themselves a word to the other side to leave its own off (`echo_cancelling`, `SOFTBR_VOICE_EVT_ECHO`).
 - **Names and services while searching** (extended inquiry response), both ways: `softbr_a2dp_scan` knows most devices'
   names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
   search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.
@@ -49,6 +52,12 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   simulator a board is found in 0.07 s to 0.3 s on average instead of 1 s. In 0.2.0 as well.
 - A board that is searched for answers the first time it is asked, not after a random wait first.
 - Asking for a call's audio while it was already up negotiated the codec again.
+- **A gateway's audio could come up after its call had ended**, and stay up; the audio of a call that began while the
+  last one's was being released never came. In 0.2.0 as well.
+- A gateway offered the codec twice for every request, and counted as connected before the headset had asked its last
+  questions. A headset's set-up lost its order when the volume was set during it. When the link was lost during a call,
+  the application was not told that the audio was gone. In 0.2.0 as well.
+- A gateway or hands-free unit without wide band speech still had it in its service record. In 0.2.0 as well.
 - A pairing that the other device calls off half way ends at once, where the board waited for up to 45 s; messages of a
   pairing that come twice or out of order are refused.
 - **ESP32-C6: the answer to a 3-slot packet of less than about 120 bytes was never heard**, so the packet was sent

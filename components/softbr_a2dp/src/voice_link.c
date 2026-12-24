@@ -256,7 +256,6 @@ static bool rf_accept(void *ctx, uint8_t ch)
             }
         }
     }
-    v->profile = (uint8_t)prof;
     return true;
 }
 
@@ -323,6 +322,10 @@ static void rf_on_open(void *ctx, uint8_t dlci, bool ok)
             rfcomm_disconnect(&v->rf, dlci); /* a second DLC: not needed */
         }
         return;
+    }
+    if (!dlci_is_ours(v, dlci)) {
+        /* by the channel: a peer may have asked for two of ours at once */
+        v->profile = (uint8_t)profile_of_local(v, rfcomm_server_channel(dlci)); /* one there is: rf_accept */
     }
     start_hfp(v, dlci);
 }

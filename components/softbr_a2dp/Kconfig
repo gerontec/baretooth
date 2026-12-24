@@ -55,7 +55,7 @@ menu "Soft-BR A2DP"
             help
                 The optional parts of HFP: a waiting or held call next to the active one, touch tones, the phone's voice
                 recognition, a ring tone from the gateway, the headset's battery level at the phone and the phone's
-                signal, battery and roaming at the headset. Off: one call at a time, answered, refused and ended.
+                signal, battery, roaming and network name at the headset. Off: one call at a time, answered, refused and ended.
 
         config SOFTBR_INCOMING
             bool "Be found and connected to (the peripheral role)"

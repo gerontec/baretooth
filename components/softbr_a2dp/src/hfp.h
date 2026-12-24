@@ -5,8 +5,9 @@
  * the AT commands and result codes over one RFCOMM channel. Service level connection, codec negotiation (CVSD and
  * mSBC), a small call model (one call: incoming, outgoing, active), volume, and the audio connection's start and
  * end, which the caller sets up (ops.audio). With SOFTBR_WITH_CALL_OPTIONS also a second call (waiting, held, joined:
- * AT+CHLD), DTMF, voice recognition, the in-band ring tone, the headset's battery (HF indicators) and the phone's
- * indicators. No heap, no locks: every call from one task.
+ * AT+CHLD, with AT+CLCC for the numbers), DTMF, voice recognition, the in-band ring tone, the headset's battery (HF
+ * indicators), echo cancelling (AT+NREC), the phone's indicators and network. No heap, no locks: every call from one
+ * task.
  *
  * Unknown AT commands are answered with ERROR; an HF whose command is not answered gives it up after
  * HFP_CMD_TICKS and goes on, so neither side waits for ever.
@@ -57,12 +58,11 @@ typedef enum {
 #define HFP_HFF_HF_IND      (1u << 8)
 #define HFP_HFF_ESCO_S4     (1u << 9)
 
-/* What this implementation does: no echo cancelling, and no S4/T2 settings (they need EDR eSCO packets, which these
- * radios cannot send). The AG says voice recognition and in-band ring tone when the caller has them
- * (hfp_ag_set_options). */
+/* What this implementation does: no S4/T2 settings (they need EDR eSCO packets, which these radios cannot send). Voice
+ * recognition, in-band ring tone and echo cancelling are said when the caller has them (hfp_set_options). */
 #if SOFTBR_WITH_CALL_OPTIONS
-#define HFP_AG_OPTIONS (HFP_AGF_3WAY | HFP_AGF_HF_IND)
-#define HFP_HF_OPTIONS (HFP_HFF_3WAY | HFP_HFF_VR | HFP_HFF_HF_IND)
+#define HFP_AG_OPTIONS (HFP_AGF_3WAY | HFP_AGF_ECC | HFP_AGF_HF_IND)
+#define HFP_HF_OPTIONS (HFP_HFF_3WAY | HFP_HFF_VR | HFP_HFF_ECC | HFP_HFF_HF_IND)
 #else
 #define HFP_AG_OPTIONS 0u
 #define HFP_HF_OPTIONS 0u
@@ -84,16 +84,21 @@ typedef enum {
     HFP_OTHER_NONE = 0,
     HFP_OTHER_WAITING, /* it rings while the call is active: callsetup 1 */
     HFP_OTHER_HELD,    /* callheld 1, or 2 when no call is active */
-    HFP_OTHER_JOINED,  /* AG only: both active (the HF sees one call) */
+    HFP_OTHER_JOINED,  /* both active; an HF learns it from AT+CLCC, the indicators show one call */
 } hfp_other_t;
 
-/* What to do with two calls: the numbers of AT+CHLD (HFP 1.8 4.22). */
+/* What to do with two calls: up to HFP_CHLD_CONNECT the numbers of AT+CHLD (HFP 1.8 4.22), then those that name a call
+ * (AT+CHLD=1<idx>, 2<idx>, "enhanced call control"). */
 typedef enum {
     HFP_CHLD_END_OTHER = 0, /* end the held call, or refuse the waiting one */
     HFP_CHLD_END_CURRENT,   /* end the active call and take the other one */
     HFP_CHLD_SWAP,          /* hold the active call and take the other one; with one call: hold it, or take it back */
     HFP_CHLD_JOIN,          /* all of them together */
-} hfp_chld_t;
+    HFP_CHLD_CONNECT,       /* the two with each other, without us */
+    HFP_CHLD_END_ONE,       /* of joined calls: end the current one, the other one goes on */
+    HFP_CHLD_PRIVATE,       /* of joined calls: the current one goes on, the other one is held */
+    HFP_CHLD_PRIVATE_OTHER, /* of joined calls: the other one goes on, the current one is held */
+} hfp_chld_t;             /* (HFP_CHLD_END_OTHER also ends the other one of joined calls) */
 
 /* The phone's indicators that the caller sets (AG) or hears of (HF); as in +CIND. */
 typedef enum { HFP_IND_SERVICE = 0, HFP_IND_SIGNAL, HFP_IND_ROAM, HFP_IND_BATTERY, HFP_INDS } hfp_ind_t;
@@ -104,7 +109,7 @@ typedef enum {
     HFP_EV_AUDIO_REQ,     /* AG: the HF asked for audio (AT+BCC, or HSP's button with no audio up) */
     HFP_EV_CALL,          /* value: hfp_call_t, the call's new state (both roles) */
     HFP_EV_RING,          /* HF/HS: RING; value 1: the AG plays its ring tone over the audio connection */
-    HFP_EV_CLIP,          /* HF: the caller's number (text) */
+    HFP_EV_CLIP,          /* HF: the current call's number (text): with every RING, or when AT+CLCC told it */
     HFP_EV_ANSWER,        /* AG: the HF answered (ATA) */
     HFP_EV_HANGUP,        /* AG: the HF ended or refused the call (AT+CHUP) */
     HFP_EV_DIAL,          /* AG: the HF dials (text: the number, empty for redial) */
@@ -118,6 +123,8 @@ typedef enum {
     HFP_EV_VR,            /* voice recognition on or off (value), by the peer */
     HFP_EV_BATTERY,       /* AG: the HF's battery (value 0..100) */
     HFP_EV_IND,           /* HF: value hfp_ind_t << 8 | the indicator's value */
+    HFP_EV_ECHO,          /* AG: the HF wants our echo cancelling (value 1; so it is at the start) or not (0) */
+    HFP_EV_NETWORK,       /* HF: the network's name (text) */
     HFP_EV_COUNT
 } hfp_event_t;
 
@@ -138,13 +145,21 @@ typedef struct {
 #define HFP_LINE_MAX   256u
 #define HFP_QUEUE      8u
 #define HFP_NUMBER_MAX 24u
-/* Ticks an AG waits for AT+CHLD=? before the service level connection counts as up without it */
+/* Ticks an AG waits for AT+CHLD=? and AT+BIND? before the service level connection counts as up without them */
 #define HFP_CHLD_TICKS 4u
+/* Ticks between an HF's looks at joined calls: no indicator says that one of them ended */
+#define HFP_LIST_TICKS 10u
 
 /* The HF's view of the AG's indicators: their positions in +CIND (0: the AG has none of that name). */
 typedef struct {
     uint8_t call, callsetup, callheld, service, signal, roam, battchg;
 } hfp_ind_map_t;
+
+/* A call of +CLCC (idx 0: none) */
+typedef struct {
+    uint8_t idx, state;
+    char    number[HFP_NUMBER_MAX];
+} hfp_listed_t;
 
 typedef struct {
     hfp_ops_t ops;
@@ -160,7 +175,8 @@ typedef struct {
     uint8_t   codec_wait;    /* AG: +BCS sent for this codec, waiting for AT+BCS */
     uint8_t   codecs_failed; /* AG: bit n, the audio connection could not be set up with codec n (this SLC) */
     bool      audio_on;      /* the caller said the audio connection is up (hfp_audio_state) */
-    bool      want_audio;    /* AG: set the audio up once the codec is agreed */
+    bool      want_audio;    /* AG: the audio connection is wanted: up, or on its way */
+    uint8_t   audio_step;    /* AG: 1 being set up (ops.audio), 2 being released, 0 neither */
     uint8_t   call;          /* hfp_call_t */
     uint8_t   spk_gain, mic_gain;
     bool      cmer;          /* AG: indicator events on (AT+CMER) */
@@ -172,7 +188,8 @@ typedef struct {
     uint8_t   slc_step;
     char      q[HFP_QUEUE][40];
     uint8_t   q_head, q_n;
-    bool      q_user[HFP_QUEUE]; /* the caller's command: its answer is an HFP_EV_RESULT */
+    uint8_t   q_kind[HFP_QUEUE]; /* Q_*: the caller's (its answer is an HFP_EV_RESULT), a step of the set-up, ours */
+    uint8_t   ask;           /* HF: bit n, command n of hf_ask goes when no other waits */
     bool      waiting;
     uint8_t   wait_ticks;
     hfp_ind_map_t ind;
@@ -190,7 +207,9 @@ typedef struct {
     bool      ccwa;          /* AG: call waiting notices on (AT+CCWA) */
     bool      in_band;       /* the AG plays its ring tone over the audio connection (+BSIR) */
     bool      vr;            /* voice recognition runs */
-    uint8_t   slc_ticks;     /* AG: until the connection counts as up without AT+CHLD=? */
+    uint8_t   slc_ticks;     /* AG: until the connection counts as up without the HF's last questions */
+    uint8_t   slc_asked;     /* AG: bit 0: AT+CHLD=? came, bit 1: AT+BIND? */
+    bool      ring_audio;    /* AG: the audio is up for the ring tone only */
     uint8_t   inds[HFP_INDS]; /* AG: what +CIND says */
     uint8_t   ind_off;       /* AG: bit n, indicator n of +CIND switched off (AT+BIA) */
     bool      waiting_call;  /* HF: the call that comes in does so next to an active one */
@@ -198,8 +217,22 @@ typedef struct {
     uint8_t   settle;        /* HF: ticks until a state that is probably passing counts */
     bool      batt_on;       /* HF: the AG takes the battery level (+BIND: 2,1) */
     uint8_t   batt;          /* HF: our battery 0..100, 0xFF not told */
+    uint8_t   idx, other_idx; /* HF: the calls' numbers in +CLCC, 0 not known */
+    uint8_t   list_ticks;    /* HF: since the last look at joined calls */
+    hfp_listed_t list[2];    /* HF: what +CLCC has said so far: the current call and the other one */
+    const char *network;     /* AG: the name for AT+COPS?, NULL: a default */
 #endif
 } hfp_t;
+
+#if SOFTBR_WITH_CALL_OPTIONS
+/* What the caller has: AG: voice recognition, a ring tone of its own over the audio connection, a network's name (up
+ * to 16 characters are sent; it must stay valid). Either: echo cancelling and noise reduction (an HF then asks the AG to
+ * leave its own off). */
+typedef struct {
+    bool voice_recognition, in_band_ring, echo_cancelling;
+    const char *network;
+} hfp_options_t;
+#endif
 
 void hfp_init(hfp_t *h, hfp_role_t role, const hfp_ops_t *ops);
 /* Codecs taken, bit n for codec n (default: CVSD and mSBC). Before hfp_connected. */
@@ -216,9 +249,10 @@ void hfp_audio_state(hfp_t *h, bool on);
  * part with HSP's button), and end it (AG: ops.audio; HF/HS: nothing to send in HFP, the caller releases it). */
 bool hfp_audio_connect(hfp_t *h);
 bool hfp_audio_disconnect(hfp_t *h);
-/* AG: the audio connection could not be set up with this codec (mSBC needs eSCO, which the peer or the link did not
+/* AG: the audio connection could not be set up with this codec. mSBC (it needs eSCO, which the peer or the link did not
  * give): codec negotiation again without it for the rest of the service level connection (CVSD, which every HF
- * takes). False for CVSD or without codec negotiation: nothing else to try. */
+ * takes). False for CVSD, without codec negotiation or when no audio is wanted any more: nothing else is tried. To be
+ * called for every ops.audio(up) that does not end in hfp_audio_state. */
 bool hfp_ag_codec_failed(hfp_t *h, uint8_t codec);
 /* Volume 0..15: the AG tells the HF (+VGS, +VGM), the HF tells the AG (AT+VGS, AT+VGM). */
 bool hfp_set_speaker(hfp_t *h, uint8_t gain);
@@ -237,9 +271,10 @@ bool hfp_hf_hangup(hfp_t *h);
 bool hfp_hf_dial(hfp_t *h, const char *number);
 bool hfp_hs_button(hfp_t *h);
 #if SOFTBR_WITH_CALL_OPTIONS
-/* AG: what the caller has, before hfp_connected: voice recognition, a ring tone of its own over the audio connection. */
-void hfp_ag_set_options(hfp_t *h, bool voice_recognition, bool in_band_ring);
-/* Two calls: AG: done and told to the HF; HF: asked for. False: not possible now. */
+/* Before hfp_connected; kept for later connections. */
+void hfp_set_options(hfp_t *h, const hfp_options_t *o);
+/* Two calls: AG: done and told to the HF; HF: asked for. False: not possible now, or (HF) the AG has no enhanced call
+ * control, which those from HFP_CHLD_END_ONE on and HFP_CHLD_END_OTHER for joined calls need. */
 bool hfp_chld(hfp_t *h, hfp_chld_t what);
 /* HF: a tone for the active call. */
 bool hfp_hf_dtmf(hfp_t *h, char tone);
@@ -250,7 +285,8 @@ bool hfp_hf_battery(hfp_t *h, uint8_t percent);
 /* AG: service 0..1, signal 0..5, roaming 0..1, battery 0..5. */
 bool hfp_ag_indicator(hfp_t *h, hfp_ind_t which, uint8_t value);
 #endif
-/* HF: room for another command (hfp_hf_dtmf and the like return false without it). */
+/* HF: a good moment for another command: one under way and one that waits at most, so that what is urgent (the answer
+ * to a codec offer, hanging up) does not wait long. */
 bool hfp_hf_room(const hfp_t *h);
 /* HF/HS: any AT command of the caller's ("AT+..." without the CR); its answer comes as HFP_EV_RESULT. */
 bool hfp_send_command(hfp_t *h, const char *cmd);

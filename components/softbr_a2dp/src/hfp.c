@@ -180,6 +180,9 @@ static void exchange_numbers(hfp_t *h)
     memcpy(n, h->number, sizeof(n));
     memcpy(h->number, h->other_number, sizeof(n));
     memcpy(h->other_number, n, sizeof(n));
+    const uint8_t i = h->idx;
+    h->idx       = h->other_idx;
+    h->other_idx = i;
 }
 
 static void tell_other(hfp_t *h)
@@ -245,6 +248,18 @@ static void ag_exchange(hfp_t *h)
 }
 #endif
 
+/* A number as the results can carry it: without quotes and control characters */
+static void keep_number(char *out, const char *number)
+{
+    size_t n = 0u;
+    for (; number && *number && n + 1u < HFP_NUMBER_MAX; number++) {
+        if (*number != '"' && (unsigned char)*number >= ' ') {
+            out[n++] = *number;
+        }
+    }
+    out[n] = '\0';
+}
+
 static void ag_number(char *out, size_t cap, const char *what, const char *number)
 {
     snprintf(out, cap, "%s\"%s\",%d", what, number, number[0] == '+' ? 145 : 129);
@@ -267,15 +282,23 @@ static bool codec_neg(const hfp_t *h)
            (h->peer_features & HFP_HFF_CODEC_NEG);
 }
 
-/* AG: the audio connection, after codec negotiation when both sides have it. */
+enum { AUDIO_STEADY = 0, AUDIO_SETTING, AUDIO_RELEASING };
+
+static void ag_open_audio(hfp_t *h, uint8_t codec)
+{
+    h->codec      = codec;
+    h->audio_step = AUDIO_SETTING;
+    audio(h, true, codec);
+}
+
+/* AG: starts the audio connection, after codec negotiation when both sides have it. */
 static bool ag_audio(hfp_t *h)
 {
     if (!h->slc) {
         return false;
     }
     if (!codec_neg(h)) {
-        h->codec = HFP_CODEC_CVSD;
-        audio(h, true, HFP_CODEC_CVSD);
+        ag_open_audio(h, HFP_CODEC_CVSD);
         return true;
     }
     const uint8_t both = (uint8_t)(h->peer_codecs & h->local_codecs & ~h->codecs_failed);
@@ -283,10 +306,30 @@ static bool ag_audio(hfp_t *h)
     char b[16];
     snprintf(b, sizeof(b), "+BCS: %u", (unsigned)pick);
     h->codec_wait = pick;
-    h->want_audio = true;
     h->wait_ticks = HFP_CMD_TICKS;
     ag_result(h, b);
     return true;
+}
+
+/* AG: audio is wanted from now on. Nothing to do while it is up or on its way; one that is being released comes again
+ * after that (hfp_audio_state). */
+static bool ag_need_audio(hfp_t *h)
+{
+    if (!h->slc) {
+        return false;
+    }
+    h->want_audio = true;
+    return h->audio_on || h->codec_wait != 0u || h->audio_step != AUDIO_STEADY || ag_audio(h);
+}
+
+/* AG: not any more. One that is being set up is released as soon as it is up; a codec offer runs out without one. */
+static void ag_drop_audio(hfp_t *h)
+{
+    h->want_audio = false;
+    if (h->audio_on && h->audio_step != AUDIO_RELEASING) {
+        h->audio_step = AUDIO_RELEASING;
+        audio(h, false, h->codec);
+    }
 }
 
 static void ag_slc_up(hfp_t *h)
@@ -301,12 +344,29 @@ static void ag_slc_up(hfp_t *h)
     event(h, HFP_EV_CONNECTED, 0, NULL);
 }
 
+/* The HF's last question of the set-up: AT+CMER, with three-way calling AT+CHLD=?, with HF indicators AT+BIND? (4.2.1) */
+static void ag_slc_step(hfp_t *h)
+{
+    if (!h->cmer) {
+        return;
+    }
+#if SOFTBR_WITH_CALL_OPTIONS
+    if (((h->local_features & HFP_AGF_3WAY) && (h->peer_features & HFP_HFF_3WAY) && !(h->slc_asked & 1u)) ||
+        ((h->local_features & HFP_AGF_HF_IND) && (h->peer_features & HFP_HFF_HF_IND) && !(h->slc_asked & 2u))) {
+        h->slc_ticks = HFP_CHLD_TICKS; /* up without them if the HF never asks */
+        return;
+    }
+#endif
+    ag_slc_up(h);
+}
+
 static void ag_answered(hfp_t *h)
 {
+#if SOFTBR_WITH_CALL_OPTIONS
+    h->ring_audio = false;
+#endif
     ag_set_call(h, HFP_CALL_ACTIVE);
-    if (!h->audio_on) {
-        (void)ag_audio(h);
-    }
+    (void)ag_need_audio(h);
 }
 
 /* The call ends: with one that waits, that one rings now; a held one stays held. */
@@ -317,19 +377,22 @@ static void ag_hangup(hfp_t *h)
         ag_exchange(h);
         h->other_number[0] = '\0';
         ag_set_calls(h, HFP_CALL_INCOMING, HFP_OTHER_NONE, false);
+        if (h->in_band) {
+            (void)ag_need_audio(h);
+        } else {
+            ag_drop_audio(h); /* as for any call that rings */
+        }
         ag_ring(h);
         return;
     }
     ag_set_calls(h, HFP_CALL_IDLE, h->other == HFP_OTHER_HELD ? HFP_OTHER_HELD : HFP_OTHER_NONE, false);
-    if (h->other == HFP_OTHER_HELD) {
-        return;
+    if (h->other == HFP_OTHER_HELD && !h->ring_audio) {
+        return; /* the audio of a held call stays */
     }
 #else
     ag_set_call(h, HFP_CALL_IDLE);
 #endif
-    if (h->audio_on) {
-        audio(h, false, h->codec);
-    }
+    ag_drop_audio(h);
 }
 
 #if SOFTBR_WITH_CALL_OPTIONS
@@ -339,9 +402,10 @@ static bool ag_chld_ok(const hfp_t *h, int what)
     if (h->call == HFP_CALL_INCOMING) {
         return what == HFP_CHLD_END_OTHER || what == HFP_CHLD_END_CURRENT || what == HFP_CHLD_SWAP;
     }
+    const bool joined = h->call == HFP_CALL_ACTIVE && h->other == HFP_OTHER_JOINED;
     switch (what) {
     case HFP_CHLD_END_OTHER:
-        return other;
+        return other || joined;
     case HFP_CHLD_END_CURRENT:
         return other || h->call != HFP_CALL_IDLE;
     case HFP_CHLD_SWAP:
@@ -349,9 +413,33 @@ static bool ag_chld_ok(const hfp_t *h, int what)
                (h->call == HFP_CALL_IDLE && h->other == HFP_OTHER_HELD);
     case HFP_CHLD_JOIN:
         return h->call == HFP_CALL_ACTIVE && h->other == HFP_OTHER_HELD;
+    case HFP_CHLD_CONNECT:
+        return joined || (h->call == HFP_CALL_ACTIVE && h->other == HFP_OTHER_HELD);
+    case HFP_CHLD_END_ONE:
+        return h->call == HFP_CALL_ACTIVE;
+    case HFP_CHLD_PRIVATE:
+    case HFP_CHLD_PRIVATE_OTHER:
+        return joined;
     default:
         return false;
     }
+}
+
+/* What AT+CHLD=<n> asks for, -1 nothing that is possible: 1<idx> ends a call, 2<idx> holds the others. */
+static int ag_chld_of(const hfp_t *h, int n)
+{
+    const bool joined = h->other == HFP_OTHER_JOINED;
+    if (n <= HFP_CHLD_CONNECT) {
+        return n == HFP_CHLD_END_OTHER && joined ? -1 : n; /* none is held */
+    }
+    const int idx = n % 10, cur = h->idx2 ? 2 : 1;
+    if (h->call != HFP_CALL_IDLE && idx == cur) {
+        return n / 10 == 1 ? HFP_CHLD_END_ONE : n / 10 == 2 ? HFP_CHLD_PRIVATE : -1;
+    }
+    if (h->call == HFP_CALL_INCOMING || idx != 3 - cur) {
+        return -1;
+    }
+    return n / 10 == 1 ? HFP_CHLD_END_OTHER : n / 10 != 2 ? -1 : joined ? HFP_CHLD_PRIVATE_OTHER : HFP_CHLD_SWAP;
 }
 
 /* AT+CHLD, or the same by the caller (HFP 1.8 4.22), when ag_chld_ok says so. */
@@ -370,8 +458,8 @@ static void ag_chld(hfp_t *h, int what)
     case HFP_CHLD_END_OTHER:
         ag_set_calls(h, h->call, HFP_OTHER_NONE, false);
         h->other_number[0] = '\0';
-        if (h->call == HFP_CALL_IDLE && h->audio_on) {
-            audio(h, false, h->codec);
+        if (h->call == HFP_CALL_IDLE) {
+            ag_drop_audio(h);
         }
         return;
     case HFP_CHLD_END_CURRENT:
@@ -401,23 +489,40 @@ static void ag_chld(hfp_t *h, int what)
     case HFP_CHLD_JOIN:
         ag_set_calls(h, HFP_CALL_ACTIVE, HFP_OTHER_JOINED, false);
         return;
+    case HFP_CHLD_CONNECT:
+        h->other_number[0] = '\0';
+        ag_set_calls(h, HFP_CALL_IDLE, HFP_OTHER_NONE, false);
+        ag_drop_audio(h);
+        return;
+    case HFP_CHLD_END_ONE:
+        if (h->other != HFP_OTHER_JOINED) {
+            ag_hangup(h);
+            return;
+        }
+        ag_exchange(h);
+        h->other_number[0] = '\0';
+        break;
+    case HFP_CHLD_PRIVATE_OTHER:
+        ag_exchange(h);
+        /* fall through */
+    case HFP_CHLD_PRIVATE:
+        ag_set_calls(h, HFP_CALL_ACTIVE, HFP_OTHER_HELD, false);
+        return;
     default:
         return;
     }
     /* the other call is the one now */
     ag_set_calls(h, HFP_CALL_ACTIVE, HFP_OTHER_NONE, false);
-    if (!h->audio_on) {
-        (void)ag_audio(h);
-    }
+    (void)ag_need_audio(h);
 }
 
 static void ag_vr(hfp_t *h, bool on)
 {
     h->vr = on;
-    if (on && !h->audio_on) {
-        (void)ag_audio(h);
-    } else if (!on && h->audio_on && ind_call(h) == 0 && ind_setup(h) == 0) {
-        audio(h, false, h->codec);
+    if (on) {
+        (void)ag_need_audio(h);
+    } else if (ind_call(h) == 0 && ind_setup(h) == 0) {
+        ag_drop_audio(h);
     }
 }
 
@@ -426,22 +531,21 @@ static bool ag_option(hfp_t *h, const char *c)
 {
     char b[24];
     if (starts(c, "+CHLD=?")) {
-        ag_result(h, "+CHLD: (0,1,2,3)");
+        ag_result(h, "+CHLD: (0,1,1x,2,2x,3,4)");
         ag_ok(h);
-        if (h->cmer) {
-            ag_slc_up(h);
-        }
+        h->slc_asked |= 1u;
+        ag_slc_step(h);
     } else if (starts(c, "+CHLD=")) {
-        const int n = num(c + 6);
-        const char *after = c + 7;
-        if (n < 0 || n > HFP_CHLD_JOIN || *after != '\0') {
-            ag_error(h, CME_NOT_SUPPORTED); /* 1<n> and 2<n>, for one call of several, need enhanced call control */
-        } else if (!ag_chld_ok(h, n)) {
+        const int n = num(c + 6), digits = n < 10 ? 1 : 2;
+        const int what = n < 0 ? -1 : ag_chld_of(h, n);
+        if (n < 0 || c[6 + digits] != '\0') {
+            ag_error(h, CME_NOT_SUPPORTED);
+        } else if (!ag_chld_ok(h, what)) {
             ag_error(h, CME_NOT_ALLOWED);
         } else {
             ag_ok(h);
-            event(h, HFP_EV_CHLD, n, NULL);
-            ag_chld(h, n);
+            event(h, HFP_EV_CHLD, what, NULL);
+            ag_chld(h, what);
         }
     } else if (starts(c, "+CCWA=")) {
         h->ccwa = num(c + 6) == 1;
@@ -468,6 +572,14 @@ static bool ag_option(hfp_t *h, const char *c)
                 ag_vr(h, on == 1);
             }
         }
+    } else if (starts(c, "+NREC=") && (h->local_features & HFP_AGF_ECNR)) {
+        const int on = num(c + 6);
+        if (on < 0 || on > 1) {
+            ag_error(h, CME_NOT_SUPPORTED);
+        } else {
+            ag_ok(h);
+            event(h, HFP_EV_ECHO, on, NULL);
+        }
     } else if (starts(c, "+BIND=?")) {
         snprintf(b, sizeof(b), "+BIND: (%d)", HF_IND_BATTERY);
         ag_result(h, b);
@@ -476,6 +588,8 @@ static bool ag_option(hfp_t *h, const char *c)
         snprintf(b, sizeof(b), "+BIND: %d,1", HF_IND_BATTERY);
         ag_result(h, b);
         ag_ok(h);
+        h->slc_asked |= 2u;
+        ag_slc_step(h);
     } else if (starts(c, "+BIND=")) {
         ag_ok(h); /* what the HF has; it tells the values of those we take */
     } else if (starts(c, "+BIEV=")) {
@@ -518,6 +632,26 @@ static void ag_clcc(hfp_t *h, int idx, bool in, int state, bool joined, const ch
     ag_result(h, b);
 }
 
+/* The network's name: 16 characters at most (4.8), without the quotes that would end it. */
+static void ag_network(hfp_t *h)
+{
+    const char *p = "Soft-BR";
+#if SOFTBR_WITH_CALL_OPTIONS
+    p = h->network ? h->network : p;
+#endif
+    char b[40];
+    size_t n = (size_t)snprintf(b, sizeof(b), "+COPS: 0,0,\"");
+    for (size_t i = 0; i < 16u && *p; p++) {
+        if (*p != '"' && (unsigned char)*p >= ' ') {
+            b[n++] = *p;
+            i++;
+        }
+    }
+    b[n++] = '"';
+    b[n]   = '\0';
+    ag_result(h, b);
+}
+
 /* An outgoing call, next to one that goes on hold for it if there is one. */
 static void ag_dial(hfp_t *h, const char *number)
 {
@@ -529,11 +663,9 @@ static void ag_dial(hfp_t *h, const char *number)
     }
     h->in = false;
 #endif
-    snprintf(h->number, sizeof(h->number), "%s", number);
+    keep_number(h->number, number);
     ag_set_calls(h, HFP_CALL_DIALING, other, false);
-    if (!h->audio_on) {
-        (void)ag_audio(h);
-    }
+    (void)ag_need_audio(h);
 }
 
 static void ag_command(hfp_t *h, const char *s)
@@ -554,17 +686,17 @@ static void ag_command(hfp_t *h, const char *s)
         event(h, HFP_EV_BUTTON, num(c + 6), NULL);
         if (h->call == HFP_CALL_INCOMING) {
             ag_answered(h);
-        } else if (h->audio_on) {
+        } else if (h->want_audio) {
             if (is_hsp(h)) {
                 h->call = HFP_CALL_IDLE;
             }
-            audio(h, false, h->codec);
+            ag_drop_audio(h);
         } else {
             if (is_hsp(h)) {
                 h->call = HFP_CALL_ACTIVE;
             }
             event(h, HFP_EV_AUDIO_REQ, 0, NULL);
-            (void)ag_audio(h);
+            (void)ag_need_audio(h);
         }
     } else if (starts(c, "+VGS=") || starts(c, "+VGM=")) {
         const int g = num(c + 5);
@@ -609,7 +741,10 @@ static void ag_command(hfp_t *h, const char *s)
         h->peer_codecs = m;
         ag_ok(h);
         if (h->codec_wait != 0u && (m & (1u << h->codec_wait)) == 0u) {
-            (void)ag_audio(h); /* the codec offered is gone: again with what is left */
+            h->codec_wait = 0u; /* the codec offered is gone: again with what is left */
+            if (h->want_audio) {
+                (void)ag_audio(h);
+            }
         }
     } else if (starts(c, "+CIND=?")) {
         ag_result(h, kCindTest);
@@ -628,14 +763,7 @@ static void ag_command(hfp_t *h, const char *s)
     } else if (starts(c, "+CMER=")) {
         h->cmer = nth_num(c + 6, 3) == 1;
         ag_ok(h);
-        if (h->cmer && !((h->local_features & HFP_AGF_3WAY) && (h->peer_features & HFP_HFF_3WAY))) {
-            ag_slc_up(h); /* without three-way calling the connection is up here */
-        }
-#if SOFTBR_WITH_CALL_OPTIONS
-        if (h->cmer && !h->slc) {
-            h->slc_ticks = HFP_CHLD_TICKS; /* with it, after AT+CHLD=?, or without if the HF never asks */
-        }
-#endif
+        ag_slc_step(h);
     } else if (starts(c, "+CMEE=")) {
         h->cmee = num(c + 6) == 1;
         ag_ok(h);
@@ -650,7 +778,7 @@ static void ag_command(hfp_t *h, const char *s)
                starts(c, "+BTRH?")) {
         ag_ok(h);
     } else if (starts(c, "+COPS?")) {
-        ag_result(h, "+COPS: 0,0,\"Soft-BR\"");
+        ag_network(h);
         ag_ok(h);
     } else if (starts(c, "+CLCC")) {
         static const uint8_t st[] = { 0, 4, 2, 3, 0 }; /* +CLCC status per hfp_call_t */
@@ -699,6 +827,11 @@ static void ag_command(hfp_t *h, const char *s)
                 n[i++] = *p;
             }
             n[i] = '\0';
+            keep_number(n, n);
+            if (n[0] == '\0' || n[0] == '>') {
+                ag_error(h, CME_NOT_SUPPORTED); /* no number, or one from the phone's memory (ATD>n) */
+                return;
+            }
         }
         ag_ok(h);
         event(h, HFP_EV_DIAL, 0, n);
@@ -710,12 +843,12 @@ static void ag_command(hfp_t *h, const char *s)
         }
         ag_ok(h);
         event(h, HFP_EV_AUDIO_REQ, 0, NULL);
-        (void)ag_audio(h);
+        (void)ag_need_audio(h);
     } else if (starts(c, "+BCS=")) {
         const int id = num(c + 5);
         if (h->codec_wait == 0u || id != (int)h->codec_wait) {
             ag_error(h, CME_NOT_ALLOWED);
-            if (h->codec_wait != 0u) {
+            if (h->codec_wait != 0u && h->want_audio) {
                 (void)ag_audio(h);
             }
             return;
@@ -725,12 +858,11 @@ static void ag_command(hfp_t *h, const char *s)
         h->codec_wait = 0u;
         h->wait_ticks = 0u;
         event(h, HFP_EV_CODEC, id, NULL);
-        if (h->want_audio) {
-            h->want_audio = false;
-            audio(h, true, h->codec);
+        if (h->want_audio && !h->audio_on) {
+            ag_open_audio(h, h->codec);
         }
     } else {
-        /* AT+NREC (no echo cancelling here), vendor commands, anything else */
+        /* AT+NREC without echo cancelling, vendor commands, anything else */
         h->unknown++;
         ag_error(h, CME_NOT_SUPPORTED);
     }
@@ -738,29 +870,101 @@ static void ag_command(hfp_t *h, const char *s)
 
 /* ==== HF ==== */
 
-static bool hf_queue(hfp_t *h, const char *cmd, bool user, bool first)
+enum { Q_OURS = 0, Q_SETUP, Q_USER };
+
+static bool hf_put(hfp_t *h, const char *cmd, uint8_t kind, uint8_t at)
 {
     if (h->q_n >= HFP_QUEUE) {
         return false;
     }
-    uint8_t i;
-    if (first) {
-        h->q_head = (uint8_t)((h->q_head + HFP_QUEUE - 1u) % HFP_QUEUE);
-        i = h->q_head;
-    } else {
-        i = (uint8_t)((h->q_head + h->q_n) % HFP_QUEUE);
+    for (uint8_t k = h->q_n; k > at; k--) {
+        const uint8_t to = (uint8_t)((h->q_head + k) % HFP_QUEUE), from = (uint8_t)((to + HFP_QUEUE - 1u) % HFP_QUEUE);
+        memcpy(h->q[to], h->q[from], sizeof(h->q[to]));
+        h->q_kind[to] = h->q_kind[from];
     }
+    const uint8_t i = (uint8_t)((h->q_head + at) % HFP_QUEUE);
     snprintf(h->q[i], sizeof(h->q[i]), "%s", cmd);
-    h->q_user[i] = user;
+    h->q_kind[i] = kind;
     h->q_n++;
     return true;
 }
 
-static void hf_next(hfp_t *h)
+/* The last place is kept for hf_queue_urgent. */
+static bool hf_queue(hfp_t *h, const char *cmd, uint8_t kind)
 {
-    if (h->waiting || h->q_n == 0u || !h->up) {
+    return h->q_n + 1u < HFP_QUEUE && hf_put(h, cmd, kind, h->q_n);
+}
+
+/* Next after the command under way */
+static bool hf_queue_urgent(hfp_t *h, const char *cmd)
+{
+    return hf_put(h, cmd, Q_OURS, h->waiting ? 1u : 0u);
+}
+
+/* Commands of ours that go when nothing else waits: they take no place from the caller's, none is lost, and a value
+ * that changed meanwhile is told once, as it is then. */
+enum { ASK_SPEAKER = 0, ASK_MIC, ASK_BATTERY, ASK_NREC, ASK_NAMES, ASK_NETWORK, ASK_CALLS, ASKS };
+#if SOFTBR_WITH_CALL_OPTIONS
+static const char kListCalls[] = "AT+CLCC";
+#endif
+
+static void hf_ask(hfp_t *h)
+{
+    int i = 0;
+    while (i < ASKS && (h->ask & (1u << i)) == 0u) {
+        i++;
+    }
+    if (i == ASKS) {
         return;
     }
+    h->ask = (uint8_t)(h->ask & ~(1u << i));
+    char b[24] = "";
+    switch (i) {
+    case ASK_SPEAKER:
+        snprintf(b, sizeof(b), "AT+VGS=%u", (unsigned)h->spk_gain);
+        break;
+    case ASK_MIC:
+        snprintf(b, sizeof(b), "AT+VGM=%u", (unsigned)h->mic_gain);
+        break;
+#if SOFTBR_WITH_CALL_OPTIONS
+    case ASK_BATTERY:
+        snprintf(b, sizeof(b), "AT+BIEV=%d,%u", HF_IND_BATTERY, (unsigned)h->batt);
+        break;
+    case ASK_NREC:
+        snprintf(b, sizeof(b), "AT+NREC=0");
+        break;
+    case ASK_NAMES:
+        snprintf(b, sizeof(b), "AT+COPS=3,0");
+        break;
+    case ASK_NETWORK:
+        snprintf(b, sizeof(b), "AT+COPS?");
+        break;
+    case ASK_CALLS:
+        snprintf(b, sizeof(b), "%s", kListCalls);
+        break;
+#endif
+    default:
+        return;
+    }
+    (void)hf_queue(h, b, Q_OURS);
+}
+
+static void hf_next(hfp_t *h)
+{
+    if (h->waiting || !h->up) {
+        return;
+    }
+    if (h->q_n == 0u) {
+        hf_ask(h);
+    }
+    if (h->q_n == 0u) {
+        return;
+    }
+#if SOFTBR_WITH_CALL_OPTIONS
+    if (strcmp(h->q[h->q_head], kListCalls) == 0) {
+        memset(h->list, 0, sizeof(h->list));
+    }
+#endif
     put(h, h->q[h->q_head]);
     put(h, "\r");
     h->waiting    = true;
@@ -774,14 +978,12 @@ static bool hf_both(const hfp_t *h, unsigned agf, unsigned hff)
 }
 
 #if SOFTBR_WITH_CALL_OPTIONS
-static bool hf_tell_battery(hfp_t *h)
+static void hf_tell_battery(hfp_t *h)
 {
-    if (!h->batt_on || h->batt > 100u) {
-        return false;
+    if (h->slc && h->batt_on && h->batt <= 100u) {
+        h->ask = (uint8_t)(h->ask | (1u << ASK_BATTERY));
+        hf_next(h);
     }
-    char b[24];
-    snprintf(b, sizeof(b), "AT+BIEV=%d,%u", HF_IND_BATTERY, (unsigned)h->batt);
-    return hf_queue(h, b, false, false);
 }
 #endif
 
@@ -791,33 +993,33 @@ static void hf_slc_step(hfp_t *h)
     switch (h->slc_step) {
     case SLC_BRSF:
         snprintf(b, sizeof(b), "AT+BRSF=%u", (unsigned)h->local_features);
-        hf_queue(h, b, false, false);
+        hf_queue(h, b, Q_SETUP);
         break;
     case SLC_BAC:
         if ((h->peer_features & HFP_AGF_CODEC_NEG) && (h->local_features & HFP_HFF_CODEC_NEG)) {
-            hf_queue(h, (h->local_codecs & (1u << HFP_CODEC_MSBC)) ? "AT+BAC=1,2" : "AT+BAC=1", false, false);
+            hf_queue(h, (h->local_codecs & (1u << HFP_CODEC_MSBC)) ? "AT+BAC=1,2" : "AT+BAC=1", Q_SETUP);
             break;
         }
         h->slc_step++;
         /* fall through */
     case SLC_CIND_TEST:
-        hf_queue(h, "AT+CIND=?", false, false);
+        hf_queue(h, "AT+CIND=?", Q_SETUP);
         break;
     case SLC_CIND_READ:
-        hf_queue(h, "AT+CIND?", false, false);
+        hf_queue(h, "AT+CIND?", Q_SETUP);
         break;
     case SLC_CMER:
-        hf_queue(h, "AT+CMER=3,0,0,1", false, false);
+        hf_queue(h, "AT+CMER=3,0,0,1", Q_SETUP);
         break;
     case SLC_BIND_TEST:
-        hf_queue(h, "AT+BIND=?", false, false);
+        hf_queue(h, "AT+BIND=?", Q_SETUP);
         break;
     case SLC_BIND_READ:
-        hf_queue(h, "AT+BIND?", false, false);
+        hf_queue(h, "AT+BIND?", Q_SETUP);
         break;
     case SLC_CHLD:
         if (hf_both(h, HFP_AGF_3WAY, HFP_HFF_3WAY)) {
-            hf_queue(h, "AT+CHLD=?", false, false);
+            hf_queue(h, "AT+CHLD=?", Q_SETUP);
             break;
         }
         h->slc_step++;
@@ -825,7 +1027,7 @@ static void hf_slc_step(hfp_t *h)
     case SLC_BIND:
         if (hf_both(h, HFP_AGF_HF_IND, HFP_HFF_HF_IND)) {
             snprintf(b, sizeof(b), "AT+BIND=%d", HF_IND_BATTERY);
-            hf_queue(h, b, false, false);
+            hf_queue(h, b, Q_SETUP);
             break;
         }
         h->slc_step = SLC_DONE;
@@ -834,18 +1036,17 @@ static void hf_slc_step(hfp_t *h)
         h->slc = true;
         event(h, HFP_EV_CONNECTED, 0, NULL);
         if (h->peer_features & HFP_AGF_EXT_ERR) {
-            hf_queue(h, "AT+CMEE=1", false, false);
+            hf_queue(h, "AT+CMEE=1", Q_OURS);
         }
-        hf_queue(h, "AT+CLIP=1", false, false);
+        hf_queue(h, "AT+CLIP=1", Q_OURS);
         if (hf_both(h, HFP_AGF_3WAY, HFP_HFF_3WAY)) {
-            hf_queue(h, "AT+CCWA=1", false, false);
+            hf_queue(h, "AT+CCWA=1", Q_OURS);
         }
-        snprintf(b, sizeof(b), "AT+VGS=%u", (unsigned)h->spk_gain);
-        hf_queue(h, b, false, false);
-        snprintf(b, sizeof(b), "AT+VGM=%u", (unsigned)h->mic_gain);
-        hf_queue(h, b, false, false);
+        h->ask = (uint8_t)(h->ask | (1u << ASK_SPEAKER) | (1u << ASK_MIC));
 #if SOFTBR_WITH_CALL_OPTIONS
-        (void)hf_tell_battery(h);
+        hf_tell_battery(h);
+        h->ask = (uint8_t)(h->ask | (1u << ASK_NAMES) | (1u << ASK_NETWORK) |
+                           (hf_both(h, HFP_AGF_ECNR, HFP_HFF_ECNR) ? 1u << ASK_NREC : 0u));
 #endif
         break;
     default:
@@ -853,7 +1054,26 @@ static void hf_slc_step(hfp_t *h)
     }
 }
 
+/* The first text in quotes of s */
+static void quoted(const char *s, char *out, size_t cap)
+{
+    const char *q = strchr(s, '"');
+    size_t n = 0u;
+    if (q) {
+        for (q++; *q && *q != '"' && n + 1u < cap; q++) {
+            out[n++] = *q;
+        }
+    }
+    out[n] = '\0';
+}
+
 #if SOFTBR_WITH_CALL_OPTIONS
+static void hf_unknown(hfp_t *h)
+{
+    h->number[0] = '\0';
+    h->idx       = 0u;
+}
+
 /* Whose numbers they are when the calls change to c and o. The indicators do not say which call is left when one of two
  * goes: then our own request does, or the number is not known any more. */
 static void hf_numbers(hfp_t *h, uint8_t c, uint8_t o)
@@ -861,22 +1081,102 @@ static void hf_numbers(hfp_t *h, uint8_t c, uint8_t o)
     const bool was_active = h->call == HFP_CALL_ACTIVE;
     if (was_active && (c == HFP_CALL_DIALING || c == HFP_CALL_ALERTING) && h->other != HFP_OTHER_HELD) {
         exchange_numbers(h); /* the active one goes on hold for a call that is dialled */
-        h->number[0] = '\0';
+        hf_unknown(h);
     } else if (o == HFP_OTHER_HELD && h->other != HFP_OTHER_HELD && was_active) {
-        exchange_numbers(h); /* the waiting call was taken, or the only one put on hold */
+        if (h->other != HFP_OTHER_JOINED || h->chld == HFP_CHLD_PRIVATE_OTHER) {
+            exchange_numbers(h); /* the waiting call was taken, or the only one put on hold */
+        }
     } else if (o == HFP_OTHER_NONE && h->other != HFP_OTHER_NONE) {
         if (c == HFP_CALL_ACTIVE && (h->call == HFP_CALL_IDLE || h->chld == HFP_CHLD_END_CURRENT)) {
             exchange_numbers(h); /* the other one is the current call now */
         } else if (h->other == HFP_OTHER_HELD && h->chld != HFP_CHLD_END_OTHER) {
-            h->number[0] = '\0';
+            hf_unknown(h);
         }
         h->other_number[0] = '\0';
+        h->other_idx       = 0u;
     }
     if (c == HFP_CALL_IDLE && o == HFP_OTHER_NONE) {
-        h->number[0] = '\0';
+        hf_unknown(h);
     }
     if (o != h->other) {
         h->chld = 0xFFu;
+    }
+}
+
+/* A look at the AG's list of calls, for what the indicators do not say. */
+static void hf_look(hfp_t *h)
+{
+    if (hf_both(h, HFP_AGF_ECS, HFP_HFF_ECS)) {
+        h->ask = (uint8_t)(h->ask | (1u << ASK_CALLS));
+        h->list_ticks = 0u;
+        hf_next(h);
+    }
+}
+
+/* +CLCC: idx,direction,state,mode,joined[,number,type]: one line for each call */
+static void hf_listed(hfp_t *h, const char *s)
+{
+    const int idx = num(s), state = nth_num(s, 2);
+    if (idx < 1 || idx > 9 || (unsigned)state > 5u) {
+        return;
+    }
+    /* 0 active, 2 dialled, 3 alerting, 4 coming in; 1 held, 5 waiting, which the other call is before a joined one */
+    const bool aside = state == 1 || state == 5;
+    hfp_listed_t *l = &h->list[aside || h->list[0].idx != 0u ? 1 : 0];
+    if (l->idx != 0u && !(aside && l->state == 0u)) {
+        return;
+    }
+    l->idx   = (uint8_t)idx;
+    l->state = (uint8_t)state;
+    quoted(s, l->number, sizeof(l->number));
+}
+
+/* A number from the list; true: it is another one than we had. */
+static bool hf_take_number(const hfp_listed_t *l, uint8_t *idx, char *number)
+{
+    const bool other_call_now = *idx != 0u && *idx != l->idx;
+    *idx = l->idx;
+    if (strcmp(number, l->number) == 0 || (l->number[0] == '\0' && !other_call_now)) {
+        return false;
+    }
+    memcpy(number, l->number, HFP_NUMBER_MAX);
+    return true;
+}
+
+/* The list is complete: the numbers of the calls, and whether they are joined. What does not go with the indicators is
+ * left: a change is under way, and another look follows it. */
+static void hf_list_done(hfp_t *h)
+{
+    static const uint8_t kState[] = { [HFP_CALL_IDLE] = 0xFFu, [HFP_CALL_INCOMING] = 4u, [HFP_CALL_DIALING] = 2u,
+                                      [HFP_CALL_ALERTING] = 3u, [HFP_CALL_ACTIVE] = 0u };
+    static const uint8_t kOther[] = { [HFP_OTHER_NONE] = 0xFFu, [HFP_OTHER_WAITING] = 5u, [HFP_OTHER_HELD] = 1u,
+                                      [HFP_OTHER_JOINED] = 0u };
+    hfp_listed_t *cur = &h->list[0], *oth = &h->list[1];
+    const bool cur_ok = cur->idx != 0u && cur->state == kState[h->call];
+    bool tell = false;
+    if (h->call == HFP_CALL_ACTIVE && cur_ok && (h->other == HFP_OTHER_NONE || h->other == HFP_OTHER_JOINED)) {
+        const uint8_t o = oth->idx != 0u && oth->state == 0u ? HFP_OTHER_JOINED : HFP_OTHER_NONE;
+        if (o == HFP_OTHER_JOINED && h->idx == oth->idx) {
+            hfp_listed_t *const l = cur; /* the one we have as the current call stays that */
+            cur = oth;
+            oth = l;
+        }
+        tell     = o != h->other;
+        h->other = o;
+        if (o == HFP_OTHER_NONE) {
+            h->other_number[0] = '\0';
+            h->other_idx       = 0u;
+        }
+    }
+    const bool number = cur_ok && hf_take_number(cur, &h->idx, h->number);
+    if (oth->idx != 0u && oth->state == kOther[h->other]) {
+        tell = hf_take_number(oth, &h->other_idx, h->other_number) || tell;
+    }
+    if (number) {
+        event(h, HFP_EV_CLIP, 0, h->number);
+    }
+    if (tell) {
+        tell_other(h);
     }
 }
 #endif
@@ -897,8 +1197,12 @@ static void hf_calls(hfp_t *h, bool settled)
     if (h->i_setup != 1u || h->i_call == 0u) {
         h->waiting_call = false;
     }
+    /* joined calls: from the list, or at once when we asked for it; no indicator has them */
+    const bool joined = c == HFP_CALL_ACTIVE && hf_both(h, HFP_AGF_ECS, HFP_HFF_ECS) &&
+                        (h->other == HFP_OTHER_JOINED || (h->other == HFP_OTHER_HELD && h->chld == HFP_CHLD_JOIN));
     const uint8_t o = h->i_held != 0u ? HFP_OTHER_HELD
-                      : h->waiting_call && c == HFP_CALL_ACTIVE ? HFP_OTHER_WAITING : HFP_OTHER_NONE;
+                      : h->waiting_call && c == HFP_CALL_ACTIVE ? HFP_OTHER_WAITING
+                      : joined ? HFP_OTHER_JOINED : HFP_OTHER_NONE;
     if (!settled && c == HFP_CALL_IDLE && o == HFP_OTHER_HELD &&
         (h->call == HFP_CALL_DIALING || h->call == HFP_CALL_ALERTING ||
          (h->call == HFP_CALL_ACTIVE && h->other != HFP_OTHER_HELD))) {
@@ -912,6 +1216,7 @@ static void hf_calls(hfp_t *h, bool settled)
     (void)settled;
 #endif
 #if SOFTBR_WITH_CALL_OPTIONS
+    const bool look = c != h->call || o != h->other;
     hf_numbers(h, c, o);
 #endif
     if (c != h->call) {
@@ -923,31 +1228,30 @@ static void hf_calls(hfp_t *h, bool settled)
         h->other = o;
         tell_other(h);
     }
+    if (h->call == HFP_CALL_IDLE && h->other == HFP_OTHER_NONE) {
+        h->ask = (uint8_t)(h->ask & ~(1u << ASK_CALLS));
+    } else if (look) {
+        hf_look(h);
+    }
 #endif
 }
 
-/* The first text in quotes of s */
-static void quoted(const char *s, char *out, size_t cap)
-{
-    const char *q = strchr(s, '"');
-    size_t n = 0u;
-    if (q) {
-        for (q++; *q && *q != '"' && n + 1u < cap; q++) {
-            out[n++] = *q;
-        }
-    }
-    out[n] = '\0';
-}
-
 #if SOFTBR_WITH_CALL_OPTIONS
+static const uint8_t kIndMost[HFP_INDS] = { [HFP_IND_SERVICE] = 1u, [HFP_IND_SIGNAL] = 5u, [HFP_IND_ROAM] = 1u,
+                                            [HFP_IND_BATTERY] = 5u };
+
 /* The AG's other indicators: told when the position is one we know. */
 static void hf_indicator(hfp_t *h, uint8_t pos, int value)
 {
     const uint8_t at[HFP_INDS] = { [HFP_IND_SERVICE] = h->ind.service, [HFP_IND_SIGNAL] = h->ind.signal,
                                    [HFP_IND_ROAM] = h->ind.roam, [HFP_IND_BATTERY] = h->ind.battchg };
     for (int i = 0; i < HFP_INDS; i++) {
-        if (at[i] == pos && value >= 0 && value <= 255) {
+        if (at[i] == pos && value <= kIndMost[i]) {
             event(h, HFP_EV_IND, (i << 8) | value, NULL);
+            if (h->slc && ((i == HFP_IND_SERVICE && value == 1) || i == HFP_IND_ROAM)) {
+                h->ask = (uint8_t)(h->ask | (1u << ASK_NETWORK)); /* perhaps another one */
+                hf_next(h);
+            }
         }
     }
 }
@@ -956,12 +1260,22 @@ static void hf_indicator(hfp_t *h, uint8_t pos, int value)
 static void hf_option(hfp_t *h, const char *s)
 {
     if (starts(s, "+CCWA:")) {
-        quoted(s, h->other_number, sizeof(h->other_number));
+        if (h->other != HFP_OTHER_HELD) { /* a third call: the held one's number stays */
+            quoted(s, h->other_number, sizeof(h->other_number));
+        }
         if (h->i_call != 0u) {
             h->waiting_call = true;
         }
         if (h->other == HFP_OTHER_WAITING) {
             tell_other(h); /* the indicator came first */
+        }
+    } else if (starts(s, "+CLCC:")) {
+        hf_listed(h, s + 6);
+    } else if (starts(s, "+COPS:")) {
+        char name[HFP_NUMBER_MAX];
+        quoted(s, name, sizeof(name));
+        if (name[0]) {
+            event(h, HFP_EV_NETWORK, 0, name);
         }
     } else if (starts(s, "+BSIR:")) {
         h->in_band = num(s + 6) == 1;
@@ -974,8 +1288,8 @@ static void hf_option(hfp_t *h, const char *s)
     } else if (starts(s, "+BIND:") && !strchr(s, '(') && num(s + 6) == HF_IND_BATTERY) {
         const bool was = h->batt_on;
         h->batt_on = nth_num(s + 6, 1) == 1;
-        if (h->batt_on && !was && h->slc && hf_tell_battery(h)) {
-            hf_next(h);
+        if (h->batt_on && !was) {
+            hf_tell_battery(h);
         }
     }
 }
@@ -1016,7 +1330,7 @@ static void hf_done(hfp_t *h, bool ok)
     if (!h->waiting) {
         return;
     }
-    const bool user = h->q_user[h->q_head];
+    const uint8_t kind = h->q_kind[h->q_head];
     const char *cmd = h->q[h->q_head];
     if (ok && starts(cmd, "AT+BCS=")) {
         h->codec = (uint8_t)num(cmd + 7);
@@ -1030,15 +1344,27 @@ static void hf_done(hfp_t *h, bool ok)
             event(h, HFP_EV_VR, on ? 1 : 0, NULL);
         }
     }
+    const bool listed = ok && strcmp(cmd, kListCalls) == 0;
+    const bool look   = ok && starts(cmd, "AT+CHLD=") && h->other == HFP_OTHER_JOINED;
+    if (!ok) {
+        h->chld = 0xFFu; /* refused or without an answer: perhaps that */
+    }
 #endif
     h->waiting    = false;
     h->wait_ticks = 0u;
     h->q_head     = (uint8_t)((h->q_head + 1u) % HFP_QUEUE);
     h->q_n--;
-    if (user) {
+    if (kind == Q_USER) {
         event(h, HFP_EV_RESULT, ok ? 0 : 1, NULL);
     }
-    if (h->slc_step != 0u && h->slc_step < SLC_DONE && !user) {
+#if SOFTBR_WITH_CALL_OPTIONS
+    if (listed) {
+        hf_list_done(h);
+    } else if (look) {
+        hf_look(h); /* no indicator tells what became of joined calls */
+    }
+#endif
+    if (h->slc_step != 0u && h->slc_step < SLC_DONE && kind == Q_SETUP) {
         /* an ERROR does not stop the setup: an old AG may not know AT+BRSF or AT+BAC */
         h->slc_step++;
         hf_slc_step(h);
@@ -1056,9 +1382,6 @@ static void hf_line(hfp_t *h, const char *s)
     if (strcmp(s, "OK") == 0) {
         hf_done(h, true);
     } else if (strcmp(s, "ERROR") == 0 || starts(s, "+CME ERROR")) {
-#if SOFTBR_WITH_CALL_OPTIONS
-        h->chld = 0xFFu; /* perhaps that */
-#endif
         hf_done(h, false);
     } else if (strcmp(s, "RING") == 0) {
 #if SOFTBR_WITH_CALL_OPTIONS
@@ -1097,7 +1420,7 @@ static void hf_line(hfp_t *h, const char *s)
         }
     } else if (starts(s, "+CIEV:")) {
         const int i = num(s + 6), v = nth_num(s + 6, 1);
-        if (i <= 0 || v < 0) {
+        if (i <= 0 || i > 255 || v < 0) {
             return;
         }
         if (i == h->ind.call) {
@@ -1114,12 +1437,13 @@ static void hf_line(hfp_t *h, const char *s)
             if (v == 1 && h->i_held == 1u && h->call == HFP_CALL_ACTIVE && h->other == HFP_OTHER_HELD) {
                 exchange_numbers(h); /* told again: the calls were swapped (4.22.1) */
                 tell_other(h);
+                hf_look(h);
             }
 #endif
             h->i_held = hf_value(v);
         } else {
 #if SOFTBR_WITH_CALL_OPTIONS
-            hf_indicator(h, (uint8_t)(i > 255 ? 0 : i), v);
+            hf_indicator(h, (uint8_t)i, v);
 #endif
             return;
         }
@@ -1135,12 +1459,8 @@ static void hf_line(hfp_t *h, const char *s)
         } else {
             snprintf(b, sizeof(b), "%s", (h->local_codecs & (1u << HFP_CODEC_MSBC)) ? "AT+BAC=1,2" : "AT+BAC=1");
         }
-        if (h->waiting) {
-            hf_queue(h, b, false, false);
-        } else {
-            hf_queue(h, b, false, true);
-            hf_next(h);
-        }
+        (void)hf_queue_urgent(h, b);
+        hf_next(h);
     } else if ((starts(s, "+VGS") || starts(s, "+VGM")) && (s[4] == ':' || s[4] == '=')) {
         const int g = num(s + 5);
         if (g >= 0 && g <= 15) {
@@ -1153,7 +1473,7 @@ static void hf_line(hfp_t *h, const char *s)
             event(h, spk ? HFP_EV_SPK_GAIN : HFP_EV_MIC_GAIN, g, NULL);
         }
     } else {
-        /* anything else (+CLCC, +COPS, +CHLD, ...) is not needed here */
+        /* anything else (+CHLD, ...) is not needed here */
 #if SOFTBR_WITH_CALL_OPTIONS
         hf_option(h, s);
 #endif
@@ -1198,12 +1518,14 @@ void hfp_connected(hfp_t *h)
     memcpy(inds, h->inds, sizeof(inds));
     const uint8_t batt = h->batt;
     const bool in_band = hfp_is_ag(h) && h->in_band;
+    const char *const network = h->network;
 #endif
     hfp_init(h, (hfp_role_t)role, &ops);
 #if SOFTBR_WITH_CALL_OPTIONS
     memcpy(h->inds, inds, sizeof(inds));
     h->batt    = batt;
     h->in_band = in_band;
+    h->network = network;
 #endif
     h->local_codecs   = codecs;
     h->local_features = feat;
@@ -1295,9 +1617,8 @@ void hfp_tick(hfp_t *h)
             h->timeouts++;
             h->codec_wait = 0u;
             h->codec      = HFP_CODEC_CVSD;
-            if (h->want_audio) {
-                h->want_audio = false;
-                audio(h, true, HFP_CODEC_CVSD);
+            if (h->want_audio && !h->audio_on) {
+                ag_open_audio(h, HFP_CODEC_CVSD);
             }
         }
         return;
@@ -1306,10 +1627,29 @@ void hfp_tick(hfp_t *h)
     if (h->settle != 0u && --h->settle == 0u) {
         hf_calls(h, true);
     }
+    if (h->other == HFP_OTHER_JOINED && ++h->list_ticks >= HFP_LIST_TICKS) {
+        hf_look(h);
+    }
 #endif
     if (h->waiting && h->wait_ticks != 0u && --h->wait_ticks == 0u) {
         h->timeouts++;
         hf_done(h, false); /* no answer: given up, the next one goes */
+    }
+}
+
+static void ag_audio_state(hfp_t *h, bool on)
+{
+    const uint8_t step = h->audio_step;
+    h->audio_step = AUDIO_STEADY;
+    if (on) {
+        if (step == AUDIO_SETTING && !h->want_audio) {
+            ag_drop_audio(h); /* the call ended meanwhile */
+        }
+        h->want_audio = h->audio_step == AUDIO_STEADY; /* the HF may have set it up */
+    } else if (step == AUDIO_RELEASING && h->want_audio) {
+        (void)ag_audio(h); /* the next call began meanwhile */
+    } else {
+        h->want_audio = false; /* the HF released it, or it broke */
     }
 }
 
@@ -1329,6 +1669,9 @@ void hfp_audio_state(hfp_t *h, bool on)
         event(h, HFP_EV_VR, 0, NULL);
     }
 #endif
+    if (hfp_is_ag(h)) {
+        ag_audio_state(h, on);
+    }
 }
 
 bool hfp_audio_connect(hfp_t *h)
@@ -1336,24 +1679,23 @@ bool hfp_audio_connect(hfp_t *h)
     if (!h->up) {
         return false;
     }
-    if (h->audio_on) {
+    if (h->audio_on && h->audio_step == AUDIO_STEADY) {
         return true;
     }
     switch (h->role) {
     case HFP_ROLE_AG:
-        return hfp_is_ag(h) && ag_audio(h);
+        return hfp_is_ag(h) && ag_need_audio(h);
     case HFP_ROLE_HSP_AG:
-        h->codec = HFP_CODEC_CVSD;
-        h->call  = HFP_CALL_ACTIVE;
-        audio(h, true, HFP_CODEC_CVSD);
-        return true;
+        h->call = HFP_CALL_ACTIVE;
+        return hfp_is_ag(h) && ag_need_audio(h);
     case HFP_ROLE_HF:
         if (hfp_is_ag(h) || !h->slc) {
             return false;
         }
         if ((h->peer_features & HFP_AGF_CODEC_NEG) && (h->local_features & HFP_HFF_CODEC_NEG)) {
-            hf_queue(h, "AT+BCC", false, false);
+            const bool ok = hf_queue(h, "AT+BCC", Q_OURS);
             hf_next(h);
+            return ok;
         } else {
             h->codec = HFP_CODEC_CVSD;
             audio(h, true, HFP_CODEC_CVSD); /* without codec negotiation the HF may set it up itself */
@@ -1368,17 +1710,28 @@ bool hfp_audio_connect(hfp_t *h)
 
 bool hfp_ag_codec_failed(hfp_t *h, uint8_t codec)
 {
-    if (!hfp_is_ag(h) || h->role != HFP_ROLE_AG || !h->slc || !codec_neg(h) || codec == HFP_CODEC_CVSD || codec >= 8u) {
+    if (!hfp_is_ag(h) || h->audio_on) {
         return false;
     }
-    h->codecs_failed = (uint8_t)(h->codecs_failed | (1u << codec));
-    return ag_audio(h);
+    h->audio_step = AUDIO_STEADY;
+    if (codec != HFP_CODEC_CVSD && codec < 8u) {
+        h->codecs_failed = (uint8_t)(h->codecs_failed | (1u << codec));
+        if (h->want_audio && h->slc && codec_neg(h)) {
+            return ag_audio(h);
+        }
+    }
+    h->want_audio = false;
+    return false;
 }
 
 bool hfp_audio_disconnect(hfp_t *h)
 {
-    if (!h->up || !h->audio_on) {
+    if (!h->up || (!h->audio_on && !h->want_audio)) {
         return false;
+    }
+    if (hfp_is_ag(h)) {
+        ag_drop_audio(h);
+        return true;
     }
     if (h->role == HFP_ROLE_HSP_HS) {
         return hfp_hs_button(h); /* the AG releases it */
@@ -1407,8 +1760,7 @@ static bool hf_gain(hfp_t *h, const char *what, uint8_t gain, bool spk)
         ag_result(h, b);
         return true;
     }
-    snprintf(b, sizeof(b), "AT+%s=%u", what, (unsigned)gain);
-    hf_queue(h, b, false, false);
+    h->ask = (uint8_t)(h->ask | (spk ? 1u << ASK_SPEAKER : 1u << ASK_MIC)); /* after the set-up, if it goes on */
     hf_next(h);
     return true;
 }
@@ -1430,7 +1782,7 @@ bool hfp_ag_incoming(hfp_t *h, const char *number)
     }
 #if SOFTBR_WITH_CALL_OPTIONS
     if (h->role == HFP_ROLE_AG && h->call == HFP_CALL_ACTIVE && h->other == HFP_OTHER_NONE) {
-        snprintf(h->other_number, sizeof(h->other_number), "%s", number ? number : "");
+        keep_number(h->other_number, number);
         h->other_in = true;
         if (h->ccwa) {
             char b[24 + HFP_NUMBER_MAX];
@@ -1444,7 +1796,7 @@ bool hfp_ag_incoming(hfp_t *h, const char *number)
     if (h->call != HFP_CALL_IDLE) {
         return false;
     }
-    snprintf(h->number, sizeof(h->number), "%s", number ? number : "");
+    keep_number(h->number, number);
 #if SOFTBR_WITH_CALL_OPTIONS
     h->in = true;
     if (h->other == HFP_OTHER_NONE) {
@@ -1453,8 +1805,9 @@ bool hfp_ag_incoming(hfp_t *h, const char *number)
 #endif
     ag_set_call(h, HFP_CALL_INCOMING);
 #if SOFTBR_WITH_CALL_OPTIONS
-    if (h->in_band && !is_hsp(h) && !h->audio_on) {
-        (void)ag_audio(h); /* the ring tone comes over it (4.13.1) */
+    h->ring_audio = h->in_band && !h->want_audio && !is_hsp(h);
+    if (h->in_band && !is_hsp(h)) {
+        (void)ag_need_audio(h); /* the ring tone comes over it (4.13.1) */
     }
 #endif
     ag_ring(h);
@@ -1497,7 +1850,16 @@ bool hfp_ag_answered(hfp_t *h)
 
 bool hfp_ag_ended(hfp_t *h)
 {
-    if (!hfp_is_ag(h) || !h->up || h->call == HFP_CALL_IDLE) {
+    if (!hfp_is_ag(h) || !h->up) {
+        return false;
+    }
+#if SOFTBR_WITH_CALL_OPTIONS
+    if (h->call == HFP_CALL_IDLE && h->other == HFP_OTHER_HELD) {
+        ag_chld(h, HFP_CHLD_END_OTHER);
+        return true;
+    }
+#endif
+    if (h->call == HFP_CALL_IDLE) {
         return false;
     }
     ag_hangup(h);
@@ -1509,7 +1871,7 @@ static bool hf_cmd(hfp_t *h, const char *cmd)
     if (hfp_is_ag(h) || h->role != HFP_ROLE_HF || !h->slc) {
         return false;
     }
-    const bool ok = hf_queue(h, cmd, false, false);
+    const bool ok = hf_queue(h, cmd, Q_OURS);
     hf_next(h);
     return ok;
 }
@@ -1517,7 +1879,19 @@ static bool hf_cmd(hfp_t *h, const char *cmd)
 static bool hf_chld(hfp_t *h, hfp_chld_t what)
 {
     char b[16];
-    snprintf(b, sizeof(b), "AT+CHLD=%u", (unsigned)what);
+    unsigned n = (unsigned)what;
+#if SOFTBR_WITH_CALL_OPTIONS
+    const bool joined = h->other == HFP_OTHER_JOINED;
+    if (n > HFP_CHLD_CONNECT || (what == HFP_CHLD_END_OTHER && joined)) {
+        const bool other = what == HFP_CHLD_END_OTHER || what == HFP_CHLD_PRIVATE_OTHER;
+        const uint8_t idx = other ? h->other_idx : h->idx;
+        if (!joined || idx == 0u || !hf_both(h, HFP_AGF_ECC, HFP_HFF_ECC)) {
+            return false;
+        }
+        n = (what == HFP_CHLD_END_OTHER || what == HFP_CHLD_END_ONE ? 10u : 20u) + idx;
+    }
+#endif
+    snprintf(b, sizeof(b), "AT+CHLD=%u", n);
     if (!hf_cmd(h, b)) {
         return false;
     }
@@ -1529,7 +1903,7 @@ static bool hf_chld(hfp_t *h, hfp_chld_t what)
 
 bool hfp_hf_room(const hfp_t *h)
 {
-    return h->q_n < HFP_QUEUE;
+    return h->q_n < 2u;
 }
 
 bool hfp_hf_answer(hfp_t *h)
@@ -1551,7 +1925,12 @@ bool hfp_hf_hangup(hfp_t *h)
     if (h->call == HFP_CALL_IDLE && other_call(h) == HFP_OTHER_HELD) {
         return hf_chld(h, HFP_CHLD_END_OTHER); /* AT+CHUP is for the active one */
     }
-    return hf_cmd(h, "AT+CHUP");
+    if (h->role != HFP_ROLE_HF || !h->slc) {
+        return false;
+    }
+    const bool ok = hf_queue_urgent(h, "AT+CHUP");
+    hf_next(h);
+    return ok;
 }
 
 bool hfp_hf_dial(hfp_t *h, const char *number)
@@ -1570,25 +1949,30 @@ bool hfp_hs_button(hfp_t *h)
     if (hfp_is_ag(h) || h->role != HFP_ROLE_HSP_HS || !h->up) {
         return false;
     }
-    hf_queue(h, "AT+CKPD=200", false, false);
+    const bool ok = hf_queue(h, "AT+CKPD=200", Q_OURS);
     hf_next(h);
-    return true;
+    return ok;
 }
 
 #if SOFTBR_WITH_CALL_OPTIONS
-void hfp_ag_set_options(hfp_t *h, bool voice_recognition, bool in_band_ring)
+void hfp_set_options(hfp_t *h, const hfp_options_t *o)
 {
-    if (h->role != HFP_ROLE_AG) {
-        return;
+    unsigned f = h->local_features;
+    if (h->role == HFP_ROLE_AG) {
+        f &= ~(HFP_AGF_VR | HFP_AGF_INBAND_RING | HFP_AGF_ECNR);
+        f |= (o->voice_recognition ? HFP_AGF_VR : 0u) | (o->in_band_ring ? HFP_AGF_INBAND_RING : 0u) |
+             (o->echo_cancelling ? HFP_AGF_ECNR : 0u);
+        h->in_band = o->in_band_ring;
+        h->network = o->network;
+    } else if (h->role == HFP_ROLE_HF) {
+        f = (f & ~HFP_HFF_ECNR) | (o->echo_cancelling ? HFP_HFF_ECNR : 0u);
     }
-    h->local_features = (uint16_t)((h->local_features & ~(HFP_AGF_VR | HFP_AGF_INBAND_RING)) |
-                                   (voice_recognition ? HFP_AGF_VR : 0u) | (in_band_ring ? HFP_AGF_INBAND_RING : 0u));
-    h->in_band = in_band_ring;
+    h->local_features = (uint16_t)f;
 }
 
 bool hfp_chld(hfp_t *h, hfp_chld_t what)
 {
-    if (!h->slc || (unsigned)what > HFP_CHLD_JOIN) {
+    if (!h->slc || (unsigned)what > HFP_CHLD_PRIVATE_OTHER) {
         return false;
     }
     if (hfp_is_ag(h)) {
@@ -1642,19 +2026,15 @@ bool hfp_hf_battery(hfp_t *h, uint8_t percent)
         return true;
     }
     h->batt = percent;
-    if (h->slc && hf_tell_battery(h)) {
-        hf_next(h);
-    }
+    hf_tell_battery(h);
     return true;
 }
 
 bool hfp_ag_indicator(hfp_t *h, hfp_ind_t which, uint8_t value)
 {
-    static const uint8_t most[HFP_INDS] = { [HFP_IND_SERVICE] = 1u, [HFP_IND_SIGNAL] = 5u, [HFP_IND_ROAM] = 1u,
-                                            [HFP_IND_BATTERY] = 5u };
     static const uint8_t pos[HFP_INDS] = { [HFP_IND_SERVICE] = IND_SERVICE, [HFP_IND_SIGNAL] = IND_SIGNAL,
                                            [HFP_IND_ROAM] = IND_ROAM, [HFP_IND_BATTERY] = IND_BATTCHG };
-    if (!hfp_is_ag(h) || (unsigned)which >= HFP_INDS || value > most[which]) {
+    if (!hfp_is_ag(h) || (unsigned)which >= HFP_INDS || value > kIndMost[which]) {
         return false;
     }
     if (h->inds[which] != value) {
@@ -1670,7 +2050,7 @@ bool hfp_send_command(hfp_t *h, const char *cmd)
     if (hfp_is_ag(h) || !h->up || !cmd || strlen(cmd) >= sizeof(h->q[0])) {
         return false;
     }
-    hf_queue(h, cmd, true, false);
+    const bool ok = hf_queue(h, cmd, Q_USER);
     hf_next(h);
-    return true;
+    return ok;
 }

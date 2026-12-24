@@ -26,16 +26,19 @@ Our SDP records, AG side or HF side (both at once would not fit one SDP answer o
 
 | Record | Classes | RFCOMM channel | Profile | Features (SDP) |
 |---|---|---|---|---|
-| HFP Audio Gateway | 0x111F, 0x1203 | 1 | 0x111E 1.8 | 0x0021 (three-way calling, wide band speech), and 0x0004 and 0x0008 with voice recognition and a ring tone; Network 1 |
+| HFP Audio Gateway | 0x111F, 0x1203 | 1 | 0x111E 1.8 | 0x0021 (three-way calling, wide band speech), and 0x0002, 0x0004 and 0x0008 with echo cancelling, voice recognition and a ring tone; Network 1 |
 | HSP Audio Gateway | 0x1112, 0x1203 | 2 | 0x1108 1.2 | none |
-| HFP Hands-Free | 0x111E, 0x1203 | 3 | 0x111E 1.8 | 0x003E (three-way calling, CLI, voice recognition, volume, wide band) |
+| HFP Hands-Free | 0x111E, 0x1203 | 3 | 0x111E 1.8 | 0x003E (three-way calling, CLI, voice recognition, volume, wide band), and 0x0001 with echo cancelling |
 | HSP Headset | 0x1108, 0x1131, 0x1203 | 4 | 0x1108 1.2 | Remote volume control true |
 
-AT+BRSF features: AG 0x761 (three-way calling, reject, enhanced call status, extended errors, codec negotiation, HF
-indicators) and, when the application says it has them, 0x04 (voice recognition) and 0x08 (in-band ring tone); HF 0x1BE
-(three-way calling, CLI, voice recognition, remote volume, enhanced call status, codec negotiation, HF indicators). No
-echo cancelling (AT+NREC gets ERROR), no S4 or T2 settings (they need EDR eSCO packets, which these radios cannot
-send). Without `SOFTBR_VOICE_CALL_OPTIONS` the AG says 0x360, the HF 0xB4, and the SDP records 0x0020 and 0x0034.
+Wide band speech (0x0020) is in both only with `cfg.wide_band` and a build that has mSBC.
+
+AT+BRSF features: AG 0x7E1 (three-way calling, reject, enhanced call status and control, extended errors, codec
+negotiation, HF indicators) and, when the application says it has them, 0x02 (echo cancelling), 0x04 (voice recognition)
+and 0x08 (in-band ring tone); HF 0x1FE (three-way calling, CLI, voice recognition, remote volume, enhanced call status
+and control, codec negotiation, HF indicators) and 0x01 with echo cancelling. No S4 or T2 settings (they need EDR eSCO
+packets, which these radios cannot send). Without `SOFTBR_VOICE_CALL_OPTIONS` the AG says 0x360, the HF 0xB4, and the SDP
+records 0x0020 and 0x0034.
 
 ## Two calls, tones and the rest of HFP's options
 
@@ -43,22 +46,42 @@ send). Without `SOFTBR_VOICE_CALL_OPTIONS` the AG says 0x360, the HF 0xB4, and t
 
 | Part | As the gateway | As the hands-free unit |
 |---|---|---|
-| A second call | `softbr_voice_ring` or `softbr_voice_dial` during a call; `+CCWA`, `callheld`, `AT+CHLD=0` to `3`, `AT+CLCC` with both calls | `SOFTBR_VOICE_EVT_OTHER_CALL`; `softbr_voice_calls`; `softbr_voice_answer` takes a waiting call and holds the first |
+| A second call | `softbr_voice_ring` or `softbr_voice_dial` during a call; `+CCWA`, `callheld`, `AT+CHLD=0` to `4` and, for one of two joined calls, `1<index>` and `2<index>`; `AT+CLCC` with both calls | `SOFTBR_VOICE_EVT_OTHER_CALL`; `softbr_voice_calls`; `softbr_voice_answer` takes a waiting call and holds the first |
 | Tones | `SOFTBR_VOICE_EVT_TONE` | `softbr_voice_tones` |
 | Voice recognition | `cfg.assistant`, `softbr_voice_assistant`, `SOFTBR_VOICE_EVT_ASSISTANT` | the same function and event |
 | Ring tone from the gateway | `cfg.in_band_ring`: the audio connection starts with the ringing, the microphone callback plays the tone | value 1 of `SOFTBR_VOICE_EVT_RING`: play none of our own |
 | Battery and indicators | `SOFTBR_VOICE_EVT_BATTERY`; `softbr_voice_set_indicator` | `softbr_voice_set_battery`; `SOFTBR_VOICE_EVT_INDICATOR` |
+| The network's name | `cfg.network` | `SOFTBR_VOICE_EVT_NETWORK` |
+| Echo cancelling | `cfg.echo_cancelling`: our callbacks do it; `SOFTBR_VOICE_EVT_ECHO` 0 when the headset asks us to leave it off | `cfg.echo_cancelling`: the phone is asked to leave its own off (`AT+NREC=0`) |
 
 The library has one current call and one other next to it (waiting, held or joined). What the gateway's indicators say
 is worked out from the two. Their order is chosen so that no change passes through a state without a call: `call`, then
 the start of a set-up, then `callheld`, then the end of a set-up.
 
 A hands-free unit works the other way round, from indicators that arrive one at a time and in another order from each
-make of phone. Two of its rules are worth knowing:
+make of phone. Three of its rules are worth knowing:
 - After a second dialled call is over, the indicators look the same for a moment whether it was answered or failed. The
   unit waits up to a second before it says that there is no active call.
 - The indicators do not say which of two calls is left when one ends. If this unit asked for it, it knows whose number
   stays; otherwise it says no number rather than the wrong one.
+- What no indicator shows, it asks for: the phone's list of calls (`AT+CLCC`) after every change, for the numbers of
+  dialled calls and of calls that ran before it came, and to learn that two calls were joined. While they are joined it
+  asks again every 5 s, since nothing tells it when one of them ends. A phone needs "enhanced call status" for this.
+
+## Audio follows the call
+
+The gateway keeps apart whether audio is wanted and whether it is up, because setting it up and releasing it both take
+time (codec negotiation, then LMP). A call that ends while its audio is still being set up has it released as soon as it is
+up, or not set up at all when the codec is not agreed yet; a call that begins while the last one's audio is being
+released gets its own after that. Audio that the other side releases is not set up again by itself. A ringing call has audio
+only when the ring tone comes over it; the audio of a held call stays.
+
+A hands-free unit has one command under way at a time and room for six more. A caller's command is refused when they are
+taken. Our own (volume, battery, the questions above) wait apart and go once with their latest value. The answer to a
+codec offer and hanging up go next whatever waits.
+
+The connection counts as up for the gateway when the unit has asked its last question of the set-up: `AT+CMER`, then
+`AT+CHLD=?` with three-way calling, and `AT+BIND?` with HF indicators. A unit that leaves the last ones out gets 2 s.
 
 Tones and other commands go one at a time, each after the answer to the one before. Next to audio with an ESP32-C3 or S3
 as the central that takes about 0.65 s for each, because it gives the ACL only some of the instances.
@@ -91,7 +114,9 @@ ours while its own is refused could still fail both, and then the retry runs.
   garbage and a 600-byte line, the HF against a silent AG and an old one (no BRSF, its own indicator order).
   With the call options: two calls through every change, each side's events in order and the numbers; tones, voice
   recognition by either side, the in-band ring, battery, `AT+BIA`, `+CME ERROR` numbers; a unit against other orders of
-  the indicators, a gateway against a unit that never sends `AT+CHLD=?`.
+  the indicators and lists of calls of every shape, a gateway against a unit that never sends `AT+CHLD=?`. Audio that is
+  still being set up or released when the call ends or the next one begins; a full queue; the set-up's order whatever
+  else is asked for. 139 faults planted one at a time in this code each make it fail.
 - `test_voice_host.cpp`: two Classic hosts of ours (btc_upper) with voice records over an in-memory L2CAP link: the
   records as a client sees them (whole, and in parts at a 48-byte MTU), an SDP answer of another stack (128-bit
   UUIDs), either side connecting, HSP fallback both ways, both sides at once, closed by the starter, the link lost.
@@ -439,6 +464,15 @@ runs: the C3 as the gateway, the C6 as the gateway, and the C3 as the gateway wi
 - The ring tone: audio was up within 0.14 s of the call, and went on through the answer.
 
 mSBC audio stayed up through all of it (tones measured at 25 to 33 dB, the blocks around a change included).
+
+The same day, with the call list, the calls that are named by their index, and audio that follows the call (45 steps with
+the C3 as the gateway, the same 45 with the C6, 10 with a ring tone of its own; each count below is of the gateway's events):
+- Joined calls shown as joined at the unit; one of them alone with the other held, either way round; one ended, the other
+  going on; two connected with each other, which ended both here.
+- Hanging up with another call waiting: the first ends, the second rings, and its audio comes up once when it is taken.
+- A call answered and ended within 40 ms has no audio afterwards. One that ends with the next answered at once: its audio
+  down once, the next one's up once. One codec offer for every request.
+- The gateway's network name at the unit, and `AT+NREC=0` at the gateway.
 
 ## State and what is next
 

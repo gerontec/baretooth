@@ -336,7 +336,7 @@ static void on_pn(rfcomm_t *r, bool command, const uint8_t *v, uint8_t n)
             (void)put_rsp(r, dlci, CTL_DM);
             return;
         }
-        if (d->state == RFCOMM_DLC_CLOSED || d->state == RFCOMM_DLC_PN) {
+        if (d->state == RFCOMM_DLC_CLOSED) {
             const bool credits = (v[1] >> 4) == 0x0Fu;
             uint16_t n1 = our_n1(r);
             if (peer_n1 != 0u && peer_n1 < n1) {
@@ -347,11 +347,7 @@ static void on_pn(rfcomm_t *r, bool command, const uint8_t *v, uint8_t n)
             d->tx_credits  = credits ? (uint8_t)(v[7] & 0x07u) : 0u;
             d->rx_credits  = credits ? RFCOMM_CREDITS : 0u;
             d->pn_done     = true;
-            if (d->state == RFCOMM_DLC_PN) {
-                d->state = RFCOMM_DLC_CLOSED; /* the peer asks for the same DLC: its parameters, its SABM */
-                d->timer = 0u;
-            }
-        }
+        } /* else: one that we open or that is open already; the answer says what holds, and ours goes on */
         const uint8_t rsp[8] = { dlci, d->credit_flow ? 0xE0u : 0x00u, (uint8_t)(v[2] & 0x3Fu), 0u, (uint8_t)d->n1,
                                  (uint8_t)(d->n1 >> 8), 0u, d->credit_flow ? RFCOMM_CREDITS : 0u };
         (void)put_mcc(r, MCC_PN, false, rsp, sizeof(rsp));

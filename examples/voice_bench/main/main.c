@@ -230,6 +230,11 @@ static volatile int64_t s_slc_at, s_audio_down_at, s_rang_at;
 static volatile uint8_t s_codec;
 static volatile uint32_t s_audio_ups;
 
+#if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
+static const char *const kCalls[] = { "end the other", "end this one and take the other", "swap", "join",
+                                      "connect the two", "end this one", "hold the other", "hold this one" };
+#endif
+
 static void on_event(softbr_voice_event_t ev, int value, const char *text, void *ctx)
 {
     (void)ctx;
@@ -297,8 +302,8 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
                  text ? text : "");
         break;
     case SOFTBR_VOICE_EVT_CALLS:
-        ESP_LOGI(TAG, "the HF asks for %d (%s)", value, value == 0 ? "end the other" : value == 1 ? "end this one" :
-                 value == 2 ? "swap" : "join");
+        ESP_LOGI(TAG, "the HF asks for %d (%s)", value,
+                 (unsigned)value < sizeof(kCalls) / sizeof(kCalls[0]) ? kCalls[value] : "?");
         break;
     case SOFTBR_VOICE_EVT_TONE:
         ESP_LOGI(TAG, "tone %c", value);
@@ -311,6 +316,12 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
         break;
     case SOFTBR_VOICE_EVT_INDICATOR:
         ESP_LOGI(TAG, "the phone's indicator %d: %d", value >> 8, value & 0xFF);
+        break;
+    case SOFTBR_VOICE_EVT_ECHO:
+        ESP_LOGI(TAG, "the headset wants our echo cancelling: %s", value ? "yes" : "no");
+        break;
+    case SOFTBR_VOICE_EVT_NETWORK:
+        ESP_LOGI(TAG, "network \"%s\"", text ? text : "");
         break;
 #endif
     default:
@@ -350,7 +361,9 @@ static void help(void)
            "  default), s status, n [NUMBER] dial (HF: the number, or the last one again), z AFTER INTERVAL ms: ask for\n"
            "  Sniff mode when nothing was said for that long (0: do not)\n");
 #if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
-    printf("  R NUMBER ring from a number (AG), x 0..3 two calls: end the other, end this one, swap, join, k TONES (HF),\n"
+    printf("  R NUMBER ring from a number (AG), k TONES (HF),\n"
+           "  x 0..7 two calls: end the other, end this one and take the other, swap, join, connect them with each\n"
+           "  other, and of joined ones: end this one, hold the other, hold this one\n"
            "  v 0|1 voice recognition, b PERCENT our battery (HF), i WHICH LEVEL the phone's indicator (AG)\n");
 #endif
 }
@@ -582,6 +595,10 @@ void app_main(void)
 #endif
 #if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
     cfg.assistant = AG;
+    cfg.network = AG ? "softbr" : NULL;
+#ifdef VOICE_BENCH_ECHO_CANCELLING
+    cfg.echo_cancelling = true; /* says so only: the bench has none */
+#endif
 #ifdef VOICE_BENCH_RING_TONE
     cfg.in_band_ring = AG;
 #endif

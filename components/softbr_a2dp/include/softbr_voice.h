@@ -62,6 +62,11 @@ typedef struct {
      * have voice recognition, and a headset may start it (SOFTBR_VOICE_EVT_ASSISTANT). */
     bool in_band_ring;
     bool assistant;
+    /* These need SOFTBR_VOICE_CALL_OPTIONS too. echo_cancelling: our audio callbacks cancel echo and noise. HF: the phone
+     * is asked to leave its own off; AG: a headset may ask us to (SOFTBR_VOICE_EVT_ECHO). network: AG: the name of the
+     * mobile network for the headset's display, 16 characters at most; it must stay valid. NULL: "Soft-BR". */
+    bool echo_cancelling;
+    const char *network;
 } softbr_voice_config_t;
 
 #define SOFTBR_VOICE_CONFIG_DEFAULT() { \
@@ -77,16 +82,23 @@ typedef struct {
     .class_of_device = 0,               \
     .in_band_ring = false,              \
     .assistant = false,                 \
+    .echo_cancelling = false,           \
+    .network = NULL,                    \
 }
 
 /* Two calls at a time, as phones have them: the call of SOFTBR_VOICE_EVT_CALL and another one next to it. What to do
  * with them (softbr_voice_calls): */
 typedef enum {
-    SOFTBR_VOICE_CALLS_END_OTHER = 0, /* end the held call, or refuse the waiting one */
+    SOFTBR_VOICE_CALLS_END_OTHER = 0, /* end the held call, or refuse the waiting one; joined: end the other one */
     SOFTBR_VOICE_CALLS_END_CURRENT,   /* end the current call and take the other one */
     SOFTBR_VOICE_CALLS_SWAP,          /* hold the current call and take the other one; with one call: hold it, or
                                        * take it back */
     SOFTBR_VOICE_CALLS_JOIN,          /* all of them together */
+    SOFTBR_VOICE_CALLS_CONNECT,       /* the two with each other, without us */
+    /* For joined calls. HF: these and END_OTHER only with a phone that has "enhanced call control". */
+    SOFTBR_VOICE_CALLS_END_ONE,       /* end the current one, the other one goes on */
+    SOFTBR_VOICE_CALLS_PRIVATE,       /* go on with the current one alone, hold the other one */
+    SOFTBR_VOICE_CALLS_PRIVATE_OTHER, /* go on with the other one alone, hold the current one */
 } softbr_voice_calls_t;
 
 /* The phone's indicators a headset may show, and their highest values (the lowest is 0) */
@@ -104,20 +116,24 @@ typedef enum {
     SOFTBR_VOICE_EVT_AUDIO,      /* value: the codec of the audio connection that is up (1 CVSD, 2 mSBC), 0: down */
     SOFTBR_VOICE_EVT_CALL,       /* value: 0 none, 1 incoming, 2 dialing, 3 alerting, 4 active */
     SOFTBR_VOICE_EVT_RING,       /* HF: the AG rings; value 1: its ring tone comes over the audio connection */
-    SOFTBR_VOICE_EVT_CLIP,       /* HF: the caller's number (text) */
+    SOFTBR_VOICE_EVT_CLIP,       /* HF: the number of the current call (text): the caller's, with every ring; with
+                                  * SOFTBR_VOICE_CALL_OPTIONS also of a call that is dialled or ran before we came */
     SOFTBR_VOICE_EVT_DIAL,       /* AG: the HF dials (text, empty: the last number again) */
     SOFTBR_VOICE_EVT_BUTTON,     /* AG: an HSP headset pressed its button */
     SOFTBR_VOICE_EVT_SPEAKER,    /* value 0..15: the speaker gain the peer set */
     SOFTBR_VOICE_EVT_MIC,        /* value 0..15: the microphone gain */
     /* With SOFTBR_VOICE_CALL_OPTIONS: */
     SOFTBR_VOICE_EVT_OTHER_CALL, /* the call next to the current one. value: 0 none, 1 waiting (it rings), 2 held,
-                                  * 3 joined (AG only: a headset sees one call); text: its number when known */
+                                  * 3 joined (HF: up to 5 s late when the phone did it); text: its number when known */
     SOFTBR_VOICE_EVT_CALLS,      /* AG: the headset asked for this (value: softbr_voice_calls_t). It is done as far as
                                   * the headset is concerned; events for the calls follow */
     SOFTBR_VOICE_EVT_TONE,       /* AG: the headset sends a tone (value: '0'..'9', '*', '#', 'A'..'D') */
     SOFTBR_VOICE_EVT_ASSISTANT,  /* voice recognition began (value 1) or ended (0), by either side */
     SOFTBR_VOICE_EVT_BATTERY,    /* AG: the headset's battery, value 0..100 */
     SOFTBR_VOICE_EVT_INDICATOR,  /* HF: value: softbr_voice_indicator_t << 8 | its level */
+    SOFTBR_VOICE_EVT_ECHO,       /* AG with echo_cancelling: value 0: the headset does it, leave ours off for this
+                                  * connection; 1: ours is wanted, as at the start of every connection */
+    SOFTBR_VOICE_EVT_NETWORK,    /* HF: the name of the phone's mobile network (text) */
 } softbr_voice_event_t;
 
 /* From the library's tasks; keep them short. text may be NULL. Connect, disconnect and set_scan return

@@ -314,6 +314,56 @@ static bool raw_has_mcc(const end_t *e, uint8_t type)
     return false;
 }
 
+/* The peer asks for the parameters of the very channel that we are opening, and never answers our own question: the
+ * attempt still ends. */
+static void test_crossed_pn(void)
+{
+    memset(&E[0], 0, sizeof(E[0]));
+    E[0].raw = true;
+    E[0].accept_all = true;
+    const rfcomm_ops_t ops = { &E[0], w_send, w_accept, w_open, w_close, w_data, w_session };
+    rfcomm_init(&E[0].r, &ops);
+    rfcomm_l2cap_open(&E[0].r, true, 672);
+    CHECK(rfcomm_connect(&E[0].r, 1), "connect");
+    uint8_t f[64];
+    rfcomm_input(&E[0].r, f, frame(f, 0x03, 0x73, -1, "", 0)); /* UA: the session is up, our PN follows */
+    CHECK(raw_has_mcc(&E[0], 0x83), "our PN");
+    const uint8_t dlci = E[0].rawf[E[0].raw_n - 1][5];
+    const uint8_t pn[] = { 0x83, 0x11, dlci, 0xF0, 0x00, 0x00, 0x30, 0x00, 0x00, 0x07 };
+    rfcomm_input(&E[0].r, f, frame(f, 0x01, 0xEF, -1, pn, sizeof(pn)));
+    CHECK(raw_has_mcc(&E[0], 0x81), "an answer to its PN");
+    for (unsigned t = 0; t < 2u * RFCOMM_T1_TICKS + 2u; t++) {
+        rfcomm_tick(&E[0].r);
+    }
+    CHECK(E[0].open_fail == 1 && E[0].opens == 0, "the attempt ends: failed %d", E[0].open_fail);
+    /* the same, but it answers ours too: open as ever */
+    rfcomm_l2cap_closed(&E[0].r);
+    rfcomm_init(&E[0].r, &ops);
+    rfcomm_l2cap_open(&E[0].r, true, 672);
+    E[0].open_fail = E[0].raw_n = 0;
+    CHECK(rfcomm_connect(&E[0].r, 1), "connect");
+    rfcomm_input(&E[0].r, f, frame(f, 0x03, 0x73, -1, "", 0));
+    rfcomm_input(&E[0].r, f, frame(f, 0x01, 0xEF, -1, pn, sizeof(pn)));
+    const uint8_t rsp[] = { 0x81, 0x11, dlci, 0xE0, 0x00, 0x00, 0x30, 0x00, 0x00, 0x05 };
+    rfcomm_input(&E[0].r, f, frame(f, 0x01, 0xEF, -1, rsp, sizeof(rsp)));
+    const uint8_t addr = (uint8_t)((dlci << 2) | 0x03u);
+    CHECK(raw_has(&E[0], addr, 0x3F), "our SABM");
+    rfcomm_input(&E[0].r, f, frame(f, addr, 0x73, -1, "", 0));
+    const uint8_t msc[] = { 0xE3, 0x05, addr, 0x8D };
+    rfcomm_input(&E[0].r, f, frame(f, 0x01, 0xEF, -1, msc, sizeof(msc)));
+    for (unsigned t = 0; t < 2u * RFCOMM_T1_TICKS + 2u; t++) {
+        rfcomm_tick(&E[0].r);
+    }
+    CHECK(E[0].opens == 1 && E[0].open_fail == 0, "open: %d, failed %d", E[0].opens, E[0].open_fail);
+    const rfcomm_dlc_t before = E[0].r.dlc[0];
+    CHECK(before.dlci == dlci && before.n1 == 0x30u && before.tx_credits == 5u, "N1 %u, credits %u", before.n1,
+          before.tx_credits);
+    rfcomm_input(&E[0].r, f, frame(f, 0x01, 0xEF, -1, pn, sizeof(pn)));
+    CHECK(E[0].r.dlc[0].tx_credits == 5u && E[0].r.dlc[0].state == before.state, "a PN for an open channel leaves it: %u",
+          E[0].r.dlc[0].tx_credits);
+    printf("RFCOMM: the peer's PN for the channel that we open: ours goes on or runs out\n");
+}
+
 static void test_scripted_peer(void)
 {
     /* We are the responder; the peer opens the session and DLCI 2 without PN (no credits) and sends no MSC. */
@@ -551,8 +601,8 @@ static void test_hfp_pair(bool msbc_both)
     hp_t *ag = &H[0], *hf = &H[1];
     CHECK(ag->h.slc && hf->h.slc, "SLC up: AG %d HF %d", ag->h.slc, hf->h.slc);
     CHECK(ag->ev[HFP_EV_CONNECTED] == 1 && hf->ev[HFP_EV_CONNECTED] == 1, "connected events");
-    CHECK(strstr(hf->out, OPTIONS ? "AT+BRSF=446\r" : "AT+BRSF=180\r") &&
-          strstr(ag->out, OPTIONS ? "+BRSF: 1889\r\n" : "+BRSF: 864\r\n"), "BRSF exchange");
+    CHECK(strstr(hf->out, OPTIONS ? "AT+BRSF=510\r" : "AT+BRSF=180\r") &&
+          strstr(ag->out, OPTIONS ? "+BRSF: 2017\r\n" : "+BRSF: 864\r\n"), "BRSF exchange");
     CHECK(strstr(hf->out, msbc_both ? "AT+BAC=1,2\r" : "AT+BAC=1\r") != NULL, "BAC");
     CHECK(strstr(hf->out, "AT+CIND=?\r") && strstr(hf->out, "AT+CIND?\r") && strstr(hf->out, "AT+CMER=3,0,0,1\r"),
           "CIND, CMER");
@@ -653,7 +703,8 @@ static char *since(int i)
 static void options_up(bool vr, bool ring)
 {
     hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
-    hfp_ag_set_options(&H[0].h, vr, ring);
+    const hfp_options_t o = { .voice_recognition = vr, .in_band_ring = ring };
+    hfp_set_options(&H[0].h, &o);
     hfp_connected(&H[0].h);
     hfp_connected(&H[1].h);
     hp_pump();
@@ -707,8 +758,8 @@ static void test_two_calls(void)
     hp_pump();
     s = since(0);
     CHECK(strstr(s, "+CLCC: 1,1,0,0,0,\"111\"") && strstr(s, "+CLCC: 2,1,1,0,0,\"222\""), "CLCC with one held: %s", s);
-    CHECK(hfp_chld(hf, HFP_CHLD_JOIN) && both("o3 ", "o0 ") && !hfp_chld(ag, HFP_CHLD_SWAP), "joined");
-    CHECK(hfp_hf_hangup(hf) && both("c0 o0 ", "c0 ") && H[0].audio_down == 1, "both ended, audio %d", H[0].audio_down);
+    CHECK(hfp_chld(hf, HFP_CHLD_JOIN) && both("o3 ", "o3 ") && !hfp_chld(ag, HFP_CHLD_SWAP), "joined");
+    CHECK(hfp_hf_hangup(hf) && both("c0 o0 ", "c0 o0 ") && H[0].audio_down == 1, "both ended, audio %d", H[0].audio_down);
     hfp_audio_state(ag, false);
 
     /* the active call ends while another waits: that one rings */
@@ -741,6 +792,293 @@ static void test_two_calls(void)
     CHECK(!ag->call && !ag->other && !hf->call && !hf->other, "no calls left");
     printf("HFP two calls: waiting (+CCWA), refused, taken, swapped, joined, ended; a second one dialled, failed, "
            "answered\n");
+}
+
+/* A call and another one joined to it, on both sides */
+static void join_two(void)
+{
+    hfp_t *ag = &H[0].h, *hf = &H[1].h;
+    CHECK(hfp_ag_incoming(ag, "111") && hfp_ag_answered(ag) && hfp_ag_incoming(ag, "222"), "two calls");
+    hp_pump();
+    CHECK(hfp_hf_answer(hf), "taken");
+    hp_pump();
+    CHECK(hfp_chld(hf, HFP_CHLD_JOIN), "joined");
+    hp_pump();
+    CHECK(states(0, "c1 c4 o1 o2 o3 ") && states(1, "c1 c4 o1 o2 o3 "), "joined on both sides");
+    CHECK(strcmp(hf->number, "222") == 0 && strcmp(hf->other_number, "111") == 0 && hf->idx == 2u && hf->other_idx == 1u,
+          "%s (%u) with %s (%u)", hf->number, hf->idx, hf->other_number, hf->other_idx);
+    hfp_audio_state(ag, true);
+    (void)since(0);
+    (void)since(1);
+}
+
+/* The list of calls (+CLCC): numbers that the indicators do not bring, joined calls and one of them alone
+ * (AT+CHLD=1<idx>, 2<idx>), calls connected with each other. */
+static void test_call_list(void)
+{
+    options_up(false, false);
+    hfp_t *ag = &H[0].h, *hf = &H[1].h;
+    CHECK((ag->peer_features & HFP_HFF_ECC) && (hf->peer_features & HFP_AGF_ECC), "enhanced call control on both sides");
+    CHECK(!hfp_chld(hf, HFP_CHLD_END_ONE) && !hfp_chld(hf, HFP_CHLD_PRIVATE) && !hfp_chld(ag, HFP_CHLD_PRIVATE) &&
+          !hfp_chld(ag, HFP_CHLD_CONNECT) && !hfp_chld(ag, HFP_CHLD_END_ONE), "nothing to do without calls");
+
+    /* the current one goes on alone, joined again; then the other one */
+    join_two();
+    CHECK(hfp_chld(hf, HFP_CHLD_PRIVATE) && both("o2 ", "o2 ") && H[0].last_value[HFP_EV_CHLD] == HFP_CHLD_PRIVATE &&
+          strstr(since(1), "AT+CHLD=22\r"), "private with the current one");
+    CHECK(strcmp(ag->number, "222") == 0 && strcmp(hf->number, "222") == 0 && strcmp(hf->other_number, "111") == 0,
+          "%s, held %s", hf->number, hf->other_number);
+    CHECK(!hfp_chld(hf, HFP_CHLD_PRIVATE), "only of joined calls");
+    CHECK(hfp_chld(hf, HFP_CHLD_JOIN) && both("o3 ", "o3 "), "joined again");
+    (void)since(1);
+    CHECK(hfp_chld(hf, HFP_CHLD_PRIVATE_OTHER) && both("o2 ", "o2 ") && strstr(since(1), "AT+CHLD=21\r") &&
+          strcmp(ag->number, "111") == 0, "private with the other one");
+    CHECK(strcmp(hf->number, "111") == 0 && strcmp(hf->other_number, "222") == 0 && hf->idx == 1u && hf->other_idx == 2u,
+          "%s, held %s", hf->number, hf->other_number);
+    /* AT+CHLD=2<idx> of the held one swaps, 1<idx> ends it */
+    CHECK(hfp_send_command(hf, "AT+CHLD=22") && both("o2 ", "o2 ") && H[0].last_value[HFP_EV_CHLD] == HFP_CHLD_SWAP &&
+          strcmp(hf->number, "222") == 0, "swapped by its number");
+    CHECK(hfp_send_command(hf, "AT+CHLD=22") && both("", "") && H[1].last_value[HFP_EV_RESULT] == 1, "it is alone already");
+    CHECK(hfp_send_command(hf, "AT+CHLD=11") && both("o0 ", "o0 ") && H[0].last_value[HFP_EV_CHLD] == HFP_CHLD_END_OTHER &&
+          strcmp(hf->number, "222") == 0, "the held one ended by its number: %s", hf->number);
+    CHECK(hfp_hf_hangup(hf) && both("c0 ", "c0 "), "ended");
+    hfp_audio_state(ag, false);
+
+    /* one of two joined ones ends: no indicator says so, the HF sees it in the list */
+    join_two();
+    CHECK(hfp_chld(hf, HFP_CHLD_END_ONE) && both("o0 ", "o0 ") && strstr(since(1), "AT+CHLD=12\r") &&
+          H[0].last_value[HFP_EV_CHLD] == HFP_CHLD_END_ONE, "the current one ended");
+    CHECK(strcmp(ag->number, "111") == 0 && strcmp(hf->number, "111") == 0 && hf->idx == 1u && H[0].audio_down == 1 &&
+          strcmp(H[1].last_text, "111") == 0, "%s goes on, and the caller hears of it", hf->number);
+    CHECK(hfp_hf_hangup(hf) && both("c0 ", "c0 "), "ended");
+    hfp_audio_state(ag, false);
+    join_two();
+    CHECK(hfp_chld(hf, HFP_CHLD_END_OTHER) && both("o0 ", "o0 ") && strstr(since(1), "AT+CHLD=11\r") &&
+          strcmp(ag->number, "222") == 0 && strcmp(hf->number, "222") == 0, "the other one ended");
+    CHECK(hfp_hf_hangup(hf) && both("c0 ", "c0 "), "ended");
+    hfp_audio_state(ag, false);
+    join_two();
+    CHECK(hfp_send_command(hf, "AT+CHLD=0") && both("", "") && H[1].last_value[HFP_EV_RESULT] == 1, "none is held");
+    CHECK(hfp_chld(ag, HFP_CHLD_END_ONE) && both("o0 ", ""), "ended on the phone");
+    hp_ticks(HFP_LIST_TICKS);
+    CHECK(both("", "o0 ") && strcmp(hf->number, "111") == 0, "seen within %u ticks", (unsigned)HFP_LIST_TICKS);
+    (void)since(1);
+    hp_ticks(3 * (int)HFP_LIST_TICKS);
+    CHECK(since(1)[0] == '\0', "no more questions with one call");
+    CHECK(hfp_hf_hangup(hf) && both("c0 ", "c0 "), "ended");
+    hfp_audio_state(ag, false);
+
+    /* connected with each other: we are out, joined or with one held */
+    join_two();
+    int down = H[0].audio_down;
+    CHECK(hfp_chld(hf, HFP_CHLD_CONNECT) && both("c0 o0 ", "c0 o0 ") && H[0].audio_down == down + 1, "both without us");
+    hfp_audio_state(ag, false);
+    CHECK(hfp_ag_incoming(ag, "1") && hfp_ag_answered(ag) && hfp_ag_incoming(ag, "2"), "two calls");
+    CHECK(!hfp_chld(ag, HFP_CHLD_CONNECT) && hfp_chld(ag, HFP_CHLD_SWAP) && hfp_chld(ag, HFP_CHLD_CONNECT), "one held");
+    hp_pump();
+    CHECK(!ag->call && !ag->other && !hf->call && !hf->other && hf->number[0] == '\0', "no calls left");
+    H[0].states[0] = H[1].states[0] = '\0';
+
+    /* one ends next to a held or a waiting one; numbers that no call has; one that rings next to a held one */
+    CHECK(hfp_ag_incoming(ag, "1") && hfp_ag_answered(ag) && hfp_ag_incoming(ag, "2") && both("c1 c4 o1 ", "c1 c4 o1 "), "two");
+    CHECK(hfp_chld(ag, HFP_CHLD_END_ONE) && both("c1 o0 ", "c1 o0 ") && strcmp(ag->number, "2") == 0, "the waiting one rings");
+    CHECK(hfp_hf_answer(hf) && both("c4 ", "c4 ") && hfp_chld(hf, HFP_CHLD_SWAP), "answered, put on hold");
+    hp_ticks(3);
+    CHECK(both("c0 o2 ", "c0 o2 ") && hfp_ag_incoming(ag, "3") && both("c1 ", "c1 "), "a third one rings");
+    for (int i = 1; i <= 3; i++) {
+        char b[32];
+        snprintf(b, sizeof(b), "AT+CHLD=1%d", i);
+        CHECK(hfp_send_command(hf, b) && both("", "") && H[1].last_value[HFP_EV_RESULT] == 1, "%s while it rings", b);
+    }
+    CHECK(hfp_hf_answer(hf) && both("c4 ", "c4 ") && strcmp(hf->number, "3") == 0 && strcmp(hf->other_number, "2") == 0,
+          "%s, held %s", hf->number, hf->other_number);
+    CHECK(hfp_send_command(hf, "AT+CHLD=13") && both("", "") && H[1].last_value[HFP_EV_RESULT] == 1, "there is no call 3");
+    CHECK(hfp_chld(ag, HFP_CHLD_END_ONE) && both("c0 ", "c0 "), "the current one ends, the other one stays on hold");
+    CHECK(hfp_hf_hangup(hf) && both("o0 ", "o0 "), "and that one too");
+
+    /* a ringing call: the numbers of the list do not refuse it by mistake */
+    CHECK(hfp_ag_incoming(ag, "1") && both("c1 ", "c1 "), "rings");
+    CHECK(hfp_send_command(hf, "AT+CHLD=11") && both("", "") && H[1].last_value[HFP_EV_RESULT] == 1, "not an active one");
+    CHECK(hfp_hf_hangup(hf) && both("c0 ", "c0 "), "refused");
+    static const char *const bad[] = { "AT+CHLD=5", "AT+CHLD=10", "AT+CHLD=20", "AT+CHLD=31", "AT+CHLD=111", "AT+CHLD=1x",
+                                       "AT+CHLD=01", "AT+CHLD=" };
+    CHECK(hfp_ag_incoming(ag, "1") && hfp_ag_answered(ag) && both("c1 c4 ", "c1 c4 "), "a call");
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK(hfp_send_command(hf, bad[i]) && both("", "") && H[1].last_value[HFP_EV_RESULT] == 1, "%s refused", bad[i]);
+    }
+
+    /* connected during a call: whose it is */
+    hfp_disconnected(hf);
+    H[1].last_text[0] = H[1].states[0] = '\0';
+    H[1].ev[HFP_EV_CLIP] = 0;
+    ag->slc = false;
+    hfp_connected(hf);
+    hp_pump();
+    CHECK(states(1, "c4 ") && strcmp(hf->number, "1") == 0 && H[1].ev[HFP_EV_CLIP] == 1, "the number of the call that runs");
+
+    /* a gateway that has no list is not asked */
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    H[0].h.local_features &= (uint16_t)~(HFP_AGF_ECS | HFP_AGF_ECC);
+    hfp_connected(&H[0].h);
+    hfp_connected(&H[1].h);
+    hp_pump();
+    CHECK(hfp_ag_incoming(ag, "1") && hfp_ag_answered(ag) && hfp_ag_incoming(ag, "2") && hfp_chld(ag, HFP_CHLD_SWAP), "two");
+    hp_pump();
+    CHECK(hfp_chld(hf, HFP_CHLD_JOIN), "joined");
+    hp_pump();
+    hp_ticks(30);
+    CHECK(!strstr(H[1].out, "+CLCC") && hf->other == HFP_OTHER_NONE && !hfp_chld(hf, HFP_CHLD_END_ONE), "one call for the HF");
+    printf("HFP list of calls: numbers, joined calls, one of them alone or ended (AT+CHLD=1x, 2x), connected (4)\n");
+}
+
+/* Echo cancelling and the network's name */
+static void test_echo_and_network(void)
+{
+    for (unsigned m = 0; m < 4u; m++) {
+        hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+        const hfp_options_t o0 = { .echo_cancelling = (m & 1u) != 0u, .network = m == 0u ? NULL : "Net \"of\" the\r whole world" };
+        const hfp_options_t o1 = { .echo_cancelling = (m & 2u) != 0u, .network = "not an AG's" };
+        hfp_set_options(&H[0].h, &o0);
+        hfp_set_options(&H[1].h, &o1);
+        const hfp_options_t all = { true, true, true, NULL };
+        const uint16_t f0 = H[0].h.local_features, f1 = H[1].h.local_features;
+        hfp_set_options(&H[0].h, &all);
+        hfp_set_options(&H[1].h, &all);
+        CHECK(H[0].h.local_features == (f0 | HFP_AGF_VR | HFP_AGF_INBAND_RING | HFP_AGF_ECNR) &&
+              H[1].h.local_features == (f1 | HFP_HFF_ECNR), "all of it");
+        hfp_set_options(&H[0].h, &o0);
+        hfp_set_options(&H[1].h, &o1);
+        CHECK(H[0].h.local_features == f0 && H[1].h.local_features == f1, "and back");
+        for (int again = 1; again <= 2; again++) {
+            hfp_connected(&H[0].h);
+            hfp_connected(&H[1].h);
+            hp_pump();
+            CHECK(H[0].h.slc && H[1].h.slc && H[1].ev[HFP_EV_NETWORK] == again, "the network, connection %d", again);
+            CHECK(strcmp(H[1].last_text, m == 0u ? "Soft-BR" : "Net of the whole") == 0, "\"%s\"", H[1].last_text);
+            CHECK(H[0].ev[HFP_EV_ECHO] == (m == 3u ? again : 0) && H[0].last_value[HFP_EV_ECHO] == 0, "echo: %d with %u",
+                  H[0].ev[HFP_EV_ECHO], m);
+        }
+        CHECK(hfp_send_command(&H[1].h, "AT+NREC=1"), "NREC");
+        hp_pump();
+        CHECK(H[1].last_value[HFP_EV_RESULT] == ((m & 1u) ? 0 : 1) && H[0].last_value[HFP_EV_ECHO] == ((m & 1u) ? 1 : 0),
+              "on again, if it has it");
+        CHECK(hfp_send_command(&H[1].h, "AT+NREC=2"), "NREC");
+        hp_pump();
+        CHECK(H[1].last_value[HFP_EV_RESULT] == 1, "no such value");
+        const int names = H[1].ev[HFP_EV_NETWORK];
+        CHECK(hfp_ag_indicator(&H[0].h, HFP_IND_SERVICE, 0) && hfp_ag_indicator(&H[0].h, HFP_IND_SERVICE, 1) &&
+              hfp_ag_indicator(&H[0].h, HFP_IND_SIGNAL, 2), "the network goes and comes");
+        hp_pump();
+        CHECK(H[1].ev[HFP_EV_NETWORK] == names + 1, "asked for again: %d", H[1].ev[HFP_EV_NETWORK] - names);
+    }
+    printf("HFP echo cancelling (AT+NREC) with each side having it or not, the network's name (AT+COPS)\n");
+}
+
+/* A phone's lists: three calls, odd lines, lists that come too late. */
+static void list_in(const char *s)
+{
+    hfp_input(&H[1].h, (const uint8_t *)s, strlen(s));
+}
+static void test_list_scripted(void)
+{
+    options_up(false, false);
+    hfp_t *hf = &H[1].h;
+    H[1].other = -1; /* the phone is ours to play from here */
+    H[1].out_n = 0;
+    list_in("\r\n+CIEV: 2,1\r\n");
+    CHECK(states(1, "c4 ") && strcmp(H[1].out, "AT+CLCC\r") == 0, "asked: %s", H[1].out);
+    /* three joined and one held: the first active one, and the held one */
+    list_in("\r\n+CIEV: 4,1\r\n");
+    CHECK(states(1, "o2 "), "one held");
+    list_in("\r\n+CLCC: 4,0,0,0,1,\"40\",129\r\n\r\n+CLCC: 5,0,0,0,1,\"50\",129\r\n\r\n+CLCC: 6,0,0,0,1,\"60\",129\r\n"
+            "\r\n+CLCC: 7,1,1,0,0,\"+70\",145,\"Name\"\r\n\r\nOK\r\n");
+    CHECK(strcmp(hf->number, "40") == 0 && hf->idx == 4u && strcmp(hf->other_number, "+70") == 0 && hf->other_idx == 7u &&
+          states(1, "o2 "), "%s, held %s", hf->number, hf->other_number);
+    /* held ones before the active one, a number that is withheld */
+    list_in("\r\n+CLCC: 1,1,1,0,0,\"10\",129\r\n\r\n+CLCC: 2,1,0,0,0\r\n\r\nOK\r\n");
+    CHECK(hf->number[0] == '\0' && hf->idx == 2u && strcmp(hf->other_number, "10") == 0 && states(1, "o2 "), "withheld");
+    /* a list from before the last indicator changes nothing */
+    list_in("\r\n+CIEV: 4,0\r\n");
+    CHECK(states(1, "o0 "), "the held one ended");
+    list_in("\r\n+CLCC: 9,1,4,0,0,\"99\",129\r\n\r\n+CLCC: 8,1,1,0,0,\"88\",129\r\n\r\nOK\r\n");
+    CHECK(hf->number[0] == '\0' && hf->idx == 0u && hf->other_idx == 0u && states(1, ""), "not ours: %s", hf->number);
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+    list_in("\r\n+CLCC: 2,1,0,0,0,\"21\",129\r\n\r\nOK\r\n");
+    CHECK(strcmp(hf->number, "21") == 0 && hf->idx == 2u && states(1, ""), "the one that is left: %s", hf->number);
+    /* nonsense before the call; no line at all; a line with the number withheld: what we had stays */
+    static const char *const lists[] = {
+        ("\r\n+CLCC:\r\n\r\n+CLCC: x,0,0,0,0,\"1\",129\r\n\r\n+CLCC: 0,0,0,0,0,\"1\",129\r\n\r\n+CLCC: 10,0,0,0,0,\"1\",129"
+        "\r\n\r\n+CLCC: 1,0,6,0,0,\"1\",129\r\n\r\n+CLCC: 1,0,256,0,0,\"1\",129\r\n\r\n+CLCC: 3\r\n\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\nOK\r\n"),
+        "\r\nOK\r\n", "\r\n+CLCC: 2,1,0,0,0\r\n\r\nOK\r\n",
+        "\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\n+CLCC: 3,1,5,0,0,\"33\",129\r\n\r\nOK\r\n", /* 3: no indicator had it */
+        "\r\n+CLCC: 4,1,0,0,0,\"44\",129\r\n\r\nERROR\r\n",
+    };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+        CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+        list_in(lists[i]);
+        CHECK(states(1, "") && strcmp(hf->number, "22") == 0 && hf->idx == 2u, "list %u: %s", (unsigned)i, hf->number);
+    }
+    /* one that waits, before the active one in the list */
+    list_in("\r\n+CCWA: \"\",128\r\n\r\n+CIEV: 3,1\r\n");
+    CHECK(states(1, "o1 ") && hf->other_number[0] == '\0', "it waits");
+    list_in("\r\n+CLCC: 1,1,5,0,0,\"55\",129\r\n\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\nOK\r\n");
+    CHECK(states(1, "o1 ") && strcmp(hf->other_number, "55") == 0 && strcmp(hf->number, "22") == 0, "%s waits", hf->other_number);
+    /* taken: a held one before two joined ones */
+    list_in("\r\n+CIEV: 4,1\r\n\r\n+CIEV: 3,0\r\n");
+    CHECK(states(1, "o2 "), "held");
+    list_in("\r\n+CLCC: 2,1,1,0,0,\"22\",129\r\n\r\n+CLCC: 1,1,0,0,1,\"55\",129\r\n\r\n+CLCC: 3,1,0,0,1,\"33\",129\r\n\r\nOK\r\n");
+    CHECK(states(1, "") && strcmp(hf->number, "55") == 0 && strcmp(hf->other_number, "22") == 0 && hf->idx == 1u &&
+          hf->other_idx == 2u, "%s, held %s", hf->number, hf->other_number);
+    /* one more that waits, after the held one: which stays the other call */
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+    list_in("\r\n+CLCC: 1,1,0,0,0,\"55\",129\r\n\r\n+CLCC: 2,1,1,0,0,\"23\",129\r\n\r\n+CLCC: 3,1,5,0,0,\"33\",129\r\n\r\nOK\r\n");
+    CHECK(strcmp(hf->other_number, "23") == 0 && hf->other_idx == 2u && states(1, "o2 "), "held %s", hf->other_number);
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+    list_in("\r\n+CLCC: 1,1,0,0,0,\"55\",129\r\n\r\n+CLCC: 2,1,1,0,0,\"22\",129\r\n\r\nOK\r\n");
+    CHECK(strcmp(hf->other_number, "22") == 0 && states(1, "o2 "), "held %s", hf->other_number);
+    /* swapped, then joined before the list came: the current one stays that */
+    H[1].out_n = 0;
+    list_in("\r\n+CIEV: 4,1\r\n");
+    CHECK(states(1, "o2 ") && strcmp(hf->number, "22") == 0 && strcmp(H[1].out, "AT+CLCC\r") == 0, "swapped, and asked");
+    CHECK(hfp_chld(hf, HFP_CHLD_JOIN), "to be joined");
+    list_in("\r\n+CIEV: 4,0\r\n\r\n+CLCC: 1,1,0,0,1,\"55\",129\r\n\r\n+CLCC: 2,1,0,0,1,\"22\",129\r\n\r\nOK\r\n\r\nOK\r\n");
+    CHECK(states(1, "o3 ") && strcmp(hf->number, "22") == 0 && hf->idx == 2u && hf->other_idx == 1u, "joined: %s", hf->number);
+    /* joined ones stay so through a repeated indicator, an empty list and a broken one; one question every few seconds */
+    list_in("\r\nOK\r\n\r\nOK\r\n\r\n+CIEV: 4,0\r\n\r\n+CIEV: 2,1\r\n");
+    H[1].out_n = 0;
+    for (int i = 0; i < 3 * (int)HFP_LIST_TICKS; i++) {
+        hfp_tick(hf);
+        list_in(i < 15 ? "\r\nOK\r\n" : "\r\n+CLCC: 1,1,0,0,0,\"55\",129\r\n\r\nERROR\r\n");
+    }
+    CHECK(states(1, "") && hf->other == HFP_OTHER_JOINED && H[1].out_n == 3u * strlen("AT+CLCC\r"), "still joined: %s", H[1].out);
+    /* the caller's commands go before our questions */
+    CHECK(hfp_send_command(hf, "AT+CLCC") && hfp_hf_dtmf(hf, '1') && hfp_hf_dtmf(hf, '2'), "two tones wait");
+    list_in("\r\n+CIEV: 1,1\r\n");
+    H[1].out_n = 0;
+    list_in("\r\nOK\r\n\r\nOK\r\n\r\nOK\r\n");
+    CHECK(strcmp(H[1].out, "AT+VTS=1\rAT+VTS=2\rAT+COPS?\r") == 0, "in order: %s", H[1].out);
+    list_in("\r\nOK\r\n\r\n+CIEV: 2,0\r\n");
+    CHECK(states(1, "c0 o0 "), "all ended");
+    list_in("\r\n+CIEV: 2,1\r\n\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\nOK\r\n");
+    CHECK(states(1, "c4 ") && strcmp(hf->number, "22") == 0, "a new one");
+    /* joined on the phone, then one leaves: the one that stays is the current one, with a number again */
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+    list_in("\r\n+CLCC: 1,0,0,0,1,\"11\",129\r\n\r\n+CLCC: 2,0,0,0,1,\"22\",129\r\n\r\nOK\r\n");
+    CHECK(states(1, "o3 ") && strcmp(hf->number, "22") == 0 && strcmp(hf->other_number, "11") == 0 && hf->idx == 2u,
+          "the current one stays current: %s", hf->number);
+    H[1].out_n = 0;
+    hp_ticks(HFP_LIST_TICKS);
+    CHECK(strcmp(H[1].out, "AT+CLCC\r") == 0, "another look");
+    list_in("\r\n+CLCC: 1,0,0,0,0,\"11\",129\r\n\r\nOK\r\n");
+    CHECK(states(1, "o0 ") && strcmp(hf->number, "11") == 0 && hf->idx == 1u && hf->other_number[0] == '\0', "11 stays");
+    /* all over while a list is asked for: no question after it */
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+    list_in("\r\n+CIEV: 4,1\r\n\r\n+CIEV: 4,0\r\n\r\n+CIEV: 2,0\r\n");
+    H[1].out_n = 0;
+    H[1].out[0] = '\0';
+    list_in("\r\nOK\r\n");
+    CHECK(H[1].out_n == 0u && states(1, "o2 o0 c0 ") && hf->idx == 0u, "nothing left to ask: %s", H[1].out);
+    printf("HFP lists of a scripted phone: three joined and one held, withheld, late and broken ones\n");
 }
 
 /* Tones, voice recognition, the in-band ring, battery and indicators, errors with their numbers. */
@@ -855,8 +1193,8 @@ static void test_options_scripted(void)
     hfp_connected(&H[1].h);
     hp_t *hf = &H[1];
     static const char *const up[] = { "\r\n+BRSF: 1\r\n\r\nOK\r\n",
-                                      "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),(\"callheld\",(0-2))"
-                                      "\r\n\r\nOK\r\n",
+                                      ("\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),(\"callheld\",(0-2))"
+                                       "\r\n\r\nOK\r\n"),
                                       "\r\n+CIND: 1,1,1,0\r\n\r\nOK\r\n", "\r\nOK\r\n", "\r\n+CHLD: (0,1,2)\r\n\r\nOK\r\n" };
     for (size_t i = 0; i < sizeof(up) / sizeof(up[0]); i++) {
         hfp_input(&hf->h, (const uint8_t *)up[i], strlen(up[i]));
@@ -924,6 +1262,22 @@ static void test_hsp_pair(void)
     hp_pump();
     CHECK(ag->audio_down == 1, "button again: audio released");
     hfp_audio_state(&ag->h, false);
+    /* a headset that sets the audio up and releases it by itself: the button does the other thing each time */
+    hfp_audio_state(&ag->h, true);
+    CHECK(hfp_hs_button(&hs->h), "button 3");
+    hp_pump();
+    CHECK(ag->audio_down == 2 && ag->audio_up == 1, "the headset's own audio released: %d", ag->audio_down);
+    hfp_audio_state(&ag->h, false);
+    hfp_audio_state(&ag->h, true);
+    hfp_audio_state(&ag->h, false);
+    CHECK(hfp_hs_button(&hs->h), "button 4");
+    hp_pump();
+    CHECK(ag->audio_down == 2 && ag->audio_up == 2, "audio again: %d", ag->audio_up);
+    hfp_audio_state(&ag->h, true);
+    CHECK(hfp_audio_disconnect(&ag->h), "released");
+    hfp_audio_state(&ag->h, false);
+    ag->audio_up   = 1;
+    ag->audio_down = 1;
     CHECK(hfp_ag_incoming(&ag->h, NULL), "ring");
     hp_pump();
     CHECK(hs->ev[HFP_EV_RING] == 1, "RING");
@@ -989,6 +1343,411 @@ static void test_ag_robust(void)
            "stalls (%u ERRORs)\n", ag->h.errors_sent);
 }
 
+static void feed(int i, const char *s)
+{
+    hfp_input(&H[i].h, (const uint8_t *)s, strlen(s));
+    hp_pump();
+}
+
+static int count_of(const char *s, const char *what)
+{
+    int n = 0;
+    for (const char *p = strstr(s, what); p; p = strstr(p + 1, what)) {
+        n++;
+    }
+    return n;
+}
+
+static void pair_up(uint8_t hf_codecs)
+{
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    hfp_set_codecs(&H[1].h, hf_codecs);
+    hfp_connected(&H[0].h);
+    hfp_connected(&H[1].h);
+    hp_pump();
+    H[0].out_n = 0u;
+    H[0].out[0] = '\0';
+}
+
+/* The audio connection follows the call also while it is set up or released, whose ends come later. */
+static void test_audio_wanted(void)
+{
+    const uint8_t two = (1u << HFP_CODEC_CVSD) | (1u << HFP_CODEC_MSBC);
+    hp_t *ag = &H[0], *hf = &H[1];
+    /* the call ends before its audio is up: released as soon as it is */
+    pair_up(two);
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_answered(&ag->h), "a call");
+    hp_pump();
+    CHECK(ag->audio_up == 1 && ag->audio_down == 0, "set up once: %d", ag->audio_up);
+    CHECK(hfp_ag_ended(&ag->h), "ended before the audio");
+    hp_pump();
+    CHECK(ag->audio_down == 0, "nothing to release yet");
+    hfp_audio_state(&ag->h, true);
+    CHECK(ag->audio_down == 1, "released when it is up");
+    hfp_audio_state(&ag->h, false);
+    hp_ticks(3 * HFP_CMD_TICKS);
+    CHECK(ag->audio_up == 1 && ag->audio_down == 1 && !ag->h.audio_on, "and stays so: %d %d", ag->audio_up,
+          ag->audio_down);
+    /* the call ends while the codec is agreed */
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_ended(&ag->h), "a call, ended at once");
+    hp_pump();
+    hp_ticks(3 * HFP_CMD_TICKS);
+    CHECK(ag->audio_up == 1, "no audio for it: %d", ag->audio_up);
+    /* the same with an HF that never answers the offer */
+    hf->mute = true;
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_ended(&ag->h), "a call, ended at once");
+    hp_ticks(3 * HFP_CMD_TICKS);
+    CHECK(ag->audio_up == 1, "no audio after the offer ran out: %d", ag->audio_up);
+    CHECK(hfp_ag_outgoing(&ag->h), "a call");
+    hp_ticks(3 * HFP_CMD_TICKS);
+    CHECK(ag->audio_up == 2 && ag->audio_codec == HFP_CODEC_CVSD, "one that goes on gets CVSD: %d", ag->audio_up);
+    hf->mute = false;
+    hfp_audio_state(&ag->h, true);
+
+    /* the next call begins while the audio of the last one is being released */
+    pair_up(two);
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_answered(&ag->h), "a call");
+    hp_pump();
+    hfp_audio_state(&ag->h, true);
+    CHECK(hfp_ag_ended(&ag->h) && ag->audio_down == 1, "ended: released");
+    CHECK(hfp_audio_disconnect(&ag->h) && ag->audio_down == 1, "once");
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_answered(&ag->h), "the next call");
+    hp_pump();
+    CHECK(ag->audio_up == 1, "not before the old one is gone: %d", ag->audio_up);
+    hfp_audio_state(&ag->h, false);
+    hp_pump();
+    CHECK(ag->audio_up == 2 && ag->audio_down == 1, "then its own: %d %d", ag->audio_up, ag->audio_down);
+    hfp_audio_state(&ag->h, true);
+    CHECK(ag->h.audio_on && ag->audio_down == 1, "which stays");
+    /* the HF takes the audio away during the call (the phone's side then plays it): not set up again by itself */
+    hfp_audio_state(&ag->h, false);
+    hp_ticks(3 * HFP_CMD_TICKS);
+    CHECK(ag->audio_up == 2, "not again by itself: %d", ag->audio_up);
+    CHECK(hfp_audio_connect(&ag->h), "but when asked");
+    hp_pump();
+    CHECK(ag->audio_up == 3, "again: %d", ag->audio_up);
+    /* the link cannot be set up: the next request starts afresh */
+    CHECK(hfp_ag_codec_failed(&ag->h, HFP_CODEC_MSBC), "mSBC failed");
+    hp_pump();
+    CHECK(ag->audio_up == 4 && ag->audio_codec == HFP_CODEC_CVSD, "CVSD next: %d", ag->audio_up);
+    CHECK(!hfp_ag_codec_failed(&ag->h, HFP_CODEC_CVSD), "nothing after CVSD");
+    CHECK(hfp_audio_connect(&ag->h), "asked again");
+    hp_pump();
+    CHECK(ag->audio_up == 5, "tried again: %d", ag->audio_up);
+    /* it fails after the call ended: not tried with another codec */
+    CHECK(hfp_ag_ended(&ag->h), "ended");
+    CHECK(!hfp_ag_codec_failed(&ag->h, HFP_CODEC_CVSD), "nothing wanted");
+    pair_up(two);
+    CHECK(hfp_ag_outgoing(&ag->h), "a call");
+    hp_pump();
+    CHECK(hfp_ag_ended(&ag->h) && !hfp_ag_codec_failed(&ag->h, HFP_CODEC_MSBC), "mSBC failed after the call");
+    hp_pump();
+    CHECK(ag->audio_up == 1 && count_of(ag->out, "+BCS") == 1, "not tried with another codec: %d", ag->audio_up);
+
+    /* what the caller asks for twice, and takes back before it is there */
+    pair_up(two);
+    CHECK(hfp_audio_connect(&ag->h) && hfp_audio_connect(&ag->h), "asked twice");
+    CHECK(count_of(ag->out, "+BCS") == 1, "one offer: %d", count_of(ag->out, "+BCS"));
+    CHECK(hfp_audio_disconnect(&ag->h), "taken back");
+    hp_pump();
+    CHECK(ag->audio_up == 0, "no audio: %d", ag->audio_up);
+    CHECK(!hfp_audio_disconnect(&ag->h), "nothing to take back");
+    CHECK(hfp_audio_connect(&hf->h), "the HF asks");
+    hp_pump();
+    CHECK(ag->audio_up == 1 && count_of(ag->out, "+BCS") == 2, "one offer for its AT+BCC: %d",
+          count_of(ag->out, "+BCS"));
+    CHECK(hfp_audio_connect(&ag->h) && ag->audio_up == 1, "on its way already");
+    hfp_audio_state(&ag->h, true);
+    CHECK(hfp_audio_connect(&ag->h) && ag->audio_up == 1, "up already");
+    /* the HF sets it up itself (4.11.3 lets it only ask, but some do): kept until the call ends */
+    pair_up(two);
+    hfp_audio_state(&ag->h, true);
+    CHECK(ag->audio_down == 0, "kept");
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_ended(&ag->h) && ag->audio_down == 1 && ag->audio_up == 0, "released");
+
+    /* without codec negotiation */
+    pair_up(two);
+    ag->h.peer_features &= ~(uint32_t)HFP_HFF_CODEC_NEG;
+    CHECK(hfp_ag_outgoing(&ag->h) && ag->audio_up == 1 && ag->audio_codec == HFP_CODEC_CVSD, "CVSD at once");
+    CHECK(hfp_audio_connect(&ag->h) && ag->audio_up == 1, "once");
+    CHECK(hfp_ag_ended(&ag->h) && ag->audio_down == 0, "ended before it is up");
+    hfp_audio_state(&ag->h, true);
+    CHECK(ag->audio_down == 1, "released when it is up");
+    CHECK(hfp_ag_outgoing(&ag->h) && ag->audio_up == 1, "the next call waits for that");
+    hfp_audio_state(&ag->h, false);
+    CHECK(ag->audio_up == 2, "then has its own");
+
+#if SOFTBR_WITH_CALL_OPTIONS
+    /* a call that waits rings when the first ends: with the audio only if the ring tone comes over it */
+    for (int ring = 0; ring < 2; ring++) {
+        options_up(false, ring != 0);
+        CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_answered(&ag->h), "a call");
+        hp_pump();
+        hfp_audio_state(&ag->h, true);
+        CHECK(hfp_ag_incoming(&ag->h, "77") && hfp_ag_ended(&ag->h), "another waits, the first ends");
+        hp_pump();
+        CHECK(ag->h.call == HFP_CALL_INCOMING && ag->audio_down == !ring, "ring tone %d: released %d", ring,
+              ag->audio_down);
+        if (!ring) {
+            hfp_audio_state(&ag->h, false);
+        }
+        CHECK(hfp_ag_ended(&ag->h), "refused");
+        hp_pump();
+        CHECK(ag->h.call == HFP_CALL_IDLE && ag->audio_down == 1 && ag->audio_up == 1, "no audio left: %d %d",
+              ag->audio_up, ag->audio_down);
+    }
+    /* a held call: its audio stays, also when another rang meanwhile; the end of the held one releases it */
+    options_up(false, true);
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_answered(&ag->h), "a call");
+    hp_pump();
+    hfp_audio_state(&ag->h, true);
+    CHECK(hfp_chld(&hf->h, HFP_CHLD_SWAP), "hold");
+    hp_pump();
+    CHECK(ag->h.call == HFP_CALL_IDLE && ag->h.other == HFP_OTHER_HELD, "held: %u %u", ag->h.call, ag->h.other);
+    CHECK(hfp_ag_incoming(&ag->h, "5") && hfp_ag_ended(&ag->h), "another rings and goes");
+    CHECK(ag->audio_down == 0 && ag->h.other == HFP_OTHER_HELD, "the held one's audio stays");
+    CHECK(hfp_ag_ended(&ag->h), "the held one ends");
+    hp_pump();
+    CHECK(ag->h.other == HFP_OTHER_NONE && hf->h.other == HFP_OTHER_NONE && ag->audio_down == 1, "all over: %u %u %d",
+          ag->h.other, hf->h.other, ag->audio_down);
+    CHECK(!hfp_ag_ended(&ag->h), "nothing left to end");
+    /* the ring tone's audio goes with a call that is not taken, and stays with one that is */
+    options_up(false, true);
+    CHECK(hfp_ag_incoming(&ag->h, "5"), "rings");
+    hp_pump();
+    CHECK(ag->audio_up == 1, "audio for the ring tone");
+    hfp_audio_state(&ag->h, true);
+    CHECK(hfp_hf_answer(&hf->h), "taken");
+    hp_pump();
+    CHECK(ag->audio_up == 1 && ag->audio_down == 0 && count_of(ag->out, "+BCS") == 1, "stays, and is not offered again");
+    /* a held call without audio (the HF took it away): the ring tone's goes again */
+    CHECK(hfp_chld(&hf->h, HFP_CHLD_SWAP), "hold");
+    hp_pump();
+    hfp_audio_state(&ag->h, false);
+    CHECK(ag->h.other == HFP_OTHER_HELD && hfp_ag_incoming(&ag->h, "6"), "held, another rings");
+    hp_pump();
+    hfp_audio_state(&ag->h, true);
+    CHECK(ag->audio_up == 2 && hfp_ag_ended(&ag->h) && ag->audio_down == 1, "audio for the ring tone only: %d %d",
+          ag->audio_up, ag->audio_down);
+    /* the same, but taken: it is that call's audio from then on, and stays for the held one */
+    hfp_audio_state(&ag->h, false);
+    CHECK(hfp_ag_incoming(&ag->h, "6"), "another rings");
+    hp_pump();
+    hfp_audio_state(&ag->h, true);
+    CHECK(ag->audio_up == 3 && hfp_ag_answered(&ag->h) && hfp_ag_ended(&ag->h), "taken, ended");
+    CHECK(ag->h.other == HFP_OTHER_HELD && ag->audio_down == 1, "one is held: %u %d", ag->h.other, ag->audio_down);
+#else
+    (void)hf;
+#endif
+    printf("HFP AG: the audio follows the call while it is set up or released: ended early, the next one early, "
+           "refused, taken back\n");
+}
+
+/* The set-up's order (4.2.1), whatever else is asked for during it. */
+static void test_set_up_order(void)
+{
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    H[1].other = -1; /* the AG is scripted */
+    hp_t *ag = &H[0], *hf = &H[1];
+    CHECK(hfp_set_speaker(&hf->h, 3) || true, "gain before the connection");
+    hfp_connected(&hf->h);
+    CHECK(hfp_set_speaker(&hf->h, 5) && hfp_set_speaker(&hf->h, 6) && hfp_set_mic(&hf->h, 4), "gains during it");
+    CHECK(hfp_send_command(&hf->h, "AT+XYZ"), "a command of the caller's during it");
+    const char *want[] = { "AT+BRSF=", "AT+XYZ", "AT+CIND=?", "AT+CIND?", "AT+CMER=" };
+    const char *answer[] = { "\r\n+BRSF: 0\r\n\r\nOK\r\n", "\r\nOK\r\n",
+                             "\r\n+CIND: (\"call\",(0,1)),(\"callsetup\",(0-3)),(\"signal\",(0-5))\r\n\r\nOK\r\n",
+                             "\r\n+CIND: 0,0,2\r\n\r\nOK\r\n", "\r\nOK\r\n" };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        CHECK(!hf->h.slc && strncmp(hf->out, want[i], strlen(want[i])) == 0, "step %zu: \"%s\", not \"%s\"", i,
+              hf->out, want[i]);
+        hf->out_n = 0u;
+        hf->out[0] = '\0';
+        feed(1, answer[i]);
+    }
+    CHECK(hf->h.slc && !hfp_ag_answered(&ag->h), "up");
+    for (int i = 0; i < 12; i++) {
+        feed(1, "\r\nOK\r\n");
+    }
+    CHECK(count_of(hf->out, "AT+VGS=") == 1 && strstr(hf->out, "AT+VGS=6\r") && strstr(hf->out, "AT+VGM=4\r"),
+          "the gains, once, as they are: %s", hf->out);
+    feed(1, "\r\n+CIEV: 0,1\r\n\r\n+CIEV: 3,4\r\n");
+#if SOFTBR_WITH_CALL_OPTIONS
+    CHECK(hf->ev[HFP_EV_IND] == 2 && hf->last_value[HFP_EV_IND] == ((HFP_IND_SIGNAL << 8) | 4),
+          "position 0 is no indicator that the AG lacks: %d", hf->ev[HFP_EV_IND]);
+    CHECK(hf->h.i_held == 0u, "nor its callheld");
+#endif
+
+#if SOFTBR_WITH_CALL_OPTIONS
+    /* the AG: up after both of the HF's last questions, in either order, or some time after the last sign of it */
+    static const char *const last[2][2] = { { "AT+CHLD=?\r", "AT+BIND=2\rAT+BIND=?\rAT+BIND?\r" },
+                                            { "AT+BIND=2\rAT+BIND=?\rAT+BIND?\r", "AT+CHLD=?\r" } };
+    for (int k = 0; k < 4; k++) {
+        hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+        H[0].other = -1;
+        hfp_connected(&ag->h);
+        feed(0, "AT+BRSF=510\rAT+BAC=1,2\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
+        CHECK(!ag->h.slc && !hfp_ag_incoming(&ag->h, "1"), "order %d: not up after AT+CMER", k);
+        if (k < 2) {
+            feed(0, last[k][0]);
+            CHECK(!ag->h.slc, "order %d: not up after one question", k);
+            feed(0, last[k][1]);
+            CHECK(ag->h.slc && ag->ev[HFP_EV_CONNECTED] == 1, "order %d: up after both", k);
+        } else {
+            for (unsigned t = 1; t < HFP_CHLD_TICKS; t++) {
+                hfp_tick(&ag->h);
+            }
+            if (k == 3) {
+                feed(0, last[0][0]); /* it goes on: the time starts again */
+                for (unsigned t = 1; t < HFP_CHLD_TICKS; t++) {
+                    hfp_tick(&ag->h);
+                }
+            }
+            CHECK(!ag->h.slc, "order %d: not yet", k);
+            hfp_tick(&ag->h);
+            CHECK(ag->h.slc && ag->ev[HFP_EV_CONNECTED] == 1, "order %d: up without the rest", k);
+        }
+        feed(0, "AT+CHLD=?\rAT+BIND?\r");
+        CHECK(ag->ev[HFP_EV_CONNECTED] == 1, "order %d: told once", k);
+    }
+    /* an HF with only one of the two */
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    H[0].other = -1;
+    hfp_connected(&ag->h);
+    feed(0, "AT+BRSF=2\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
+    CHECK(!ag->h.slc, "three-way calling: not up before AT+CHLD=?");
+    feed(0, "AT+CHLD=?\r");
+    CHECK(ag->h.slc, "without HF indicators: up after it");
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    H[0].other = -1;
+    hfp_connected(&ag->h);
+    feed(0, "AT+BRSF=256\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
+    CHECK(!ag->h.slc, "HF indicators: not up before AT+BIND?");
+    feed(0, "AT+BIND?\r");
+    CHECK(ag->h.slc, "without three-way calling: up after it");
+    /* an HF that asks AT+CHLD=? early: not up before AT+CMER */
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    H[0].other = -1;
+    hfp_connected(&ag->h);
+    feed(0, "AT+BRSF=2\rAT+CHLD=?\rAT+CIND=?\rAT+CIND?\r");
+    CHECK(!ag->h.slc, "AT+CHLD=? early");
+    feed(0, "AT+CMER=3,0,0,1\r");
+    CHECK(ag->h.slc, "up after AT+CMER then");
+#endif
+    printf("HFP: the set-up keeps its order with gains and commands asked for during it; the AG waits for the HF's last "
+           "question\n");
+}
+
+/* More commands than fit while the AG is slow: refused, not lost; what is urgent still goes next. */
+static void test_full_queue(void)
+{
+    pair_up((1u << HFP_CODEC_CVSD) | (1u << HFP_CODEC_MSBC));
+    hp_t *hf = &H[1];
+    hp_ticks(2);
+    H[1].other = -1;
+    hf->ev[HFP_EV_RESULT] = 0;
+    int taken = 0;
+    for (int i = 0; i < 12; i++) {
+        char b[32];
+        snprintf(b, sizeof(b), "AT+X%d", i);
+        taken += hfp_send_command(&hf->h, b) ? 1 : 0;
+    }
+    CHECK(taken == (int)HFP_QUEUE - 1, "%d taken", taken);
+    CHECK(!hfp_hf_dial(&hf->h, "1") && !hfp_hf_room(&hf->h) && !hfp_audio_connect(&hf->h), "no more");
+    CHECK(hfp_set_speaker(&hf->h, 1) && hfp_set_speaker(&hf->h, 2) && hfp_set_mic(&hf->h, 9), "gains are kept");
+    hf->out_n = 0u;
+    hf->out[0] = '\0';
+    feed(1, "\r\n+BCS: 2\r\n");
+    CHECK(!hfp_hf_hangup(&hf->h), "the last place is taken");
+    feed(1, "\r\nOK\r\n");
+    CHECK(strcmp(hf->out, "AT+BCS=2\r") == 0, "the codec goes next: %s", hf->out);
+    feed(1, "\r\nOK\r\n");
+    CHECK(hf->h.codec == HFP_CODEC_MSBC && hfp_hf_hangup(&hf->h), "agreed; hanging up");
+    feed(1, "\r\nOK\r\n");
+    CHECK(strstr(hf->out, "AT+X1\rAT+CHUP\r") != NULL, "goes next: %s", hf->out);
+    for (int i = 0; i < 12; i++) {
+        feed(1, "\r\nOK\r\n");
+    }
+    CHECK(hf->ev[HFP_EV_RESULT] == taken, "every command taken has its result: %d", hf->ev[HFP_EV_RESULT]);
+    CHECK(strstr(hf->out, "AT+X6\rAT+VGS=2\rAT+VGM=9\r") && count_of(hf->out, "AT+VGS=") == 1,
+          "the gains when nothing waits, as they are: %s", hf->out);
+    CHECK(hf->h.q_n == 0u && hfp_hf_room(&hf->h) && hfp_hf_dial(&hf->h, "1"), "room again");
+    printf("HFP HF: %d commands wait at most, the next is refused; a codec offer and hanging up go next, gains once\n",
+           taken);
+}
+
+/* Numbers and values that would break a line or an indicator */
+static void test_bad_values(void)
+{
+    pair_up((1u << HFP_CODEC_CVSD) | (1u << HFP_CODEC_MSBC));
+    hp_t *ag = &H[0], *hf = &H[1];
+    CHECK(hfp_ag_incoming(&ag->h, "+65\"1\r\n2\t3"), "a number with a quote and line ends");
+    hp_pump();
+    CHECK(strcmp(ag->h.number, "+65123") == 0 && strcmp(hf->h.number, "+65123") == 0 &&
+          strstr(ag->out, "+CLIP: \"+65123\",145\r\n"), "without them: \"%s\" \"%s\"", ag->h.number, hf->h.number);
+    CHECK(hfp_ag_ended(&ag->h), "ended");
+    CHECK(hfp_ag_incoming(&ag->h, "123456789012345678901234567890"), "a long one");
+    hp_pump();
+    CHECK(strcmp(hf->h.number, "12345678901234567890123") == 0, "cut: %s", hf->h.number);
+    CHECK(hfp_ag_ended(&ag->h), "ended");
+    hp_pump();
+#if SOFTBR_WITH_CALL_OPTIONS
+    CHECK(hf->h.number[0] == '\0', "the number goes with the call: %s", hf->h.number);
+#endif
+    const uint32_t e0 = ag->h.errors_sent;
+    const int d0 = ag->ev[HFP_EV_DIAL];
+    feed(0, "ATD;\rATD>1;\rATD\"\";\r");
+    CHECK(ag->h.errors_sent == e0 + 3u && ag->h.call == HFP_CALL_IDLE && ag->ev[HFP_EV_DIAL] == d0,
+          "no number, one from the memory: ERROR, %u", (unsigned)(ag->h.errors_sent - e0));
+    feed(0, "ATD12\"3;\r");
+    CHECK(ag->h.call == HFP_CALL_DIALING && strcmp(ag->h.number, "123") == 0 && strcmp(ag->last_text, "123") == 0,
+          "dialled: %s %s", ag->h.number, ag->last_text);
+    CHECK(hfp_ag_ended(&ag->h), "ended");
+    hp_pump();
+    /* the HF: positions that no indicator has, values out of range */
+    const uint8_t call = hf->h.call;
+    feed(1, "\r\n+CIEV: 258,1\r\n\r\n+CIEV: 0,1\r\n\r\n+CIEV: -254,1\r\n\r\n+CIEV: 2,2\r\n\r\n+CIEV: 3,9\r\n");
+    hp_ticks(4);
+    CHECK(hf->h.call == call, "no call from them: %u", hf->h.call);
+#if SOFTBR_WITH_CALL_OPTIONS
+    memset(hf->ev, 0, sizeof(hf->ev));
+    const int before = hf->ev[HFP_EV_IND];
+    feed(1, "\r\n+CIEV: 5,6\r\n\r\n+CIEV: 1,2\r\n\r\n+CIEV: 261,3\r\n\r\n+CIEV: 0,1\r\n");
+    CHECK(hf->ev[HFP_EV_IND] == before, "no indicator from them: %d", hf->ev[HFP_EV_IND]);
+    feed(1, "\r\n+CIEV: 5,3\r\n");
+    CHECK(hf->ev[HFP_EV_IND] == before + 1, "one that is right");
+    /* AT+CHLD=2 without an answer is forgotten; a third call leaves the held one's number */
+    pair_up(1u << HFP_CODEC_CVSD);
+    CHECK(hfp_ag_outgoing(&ag->h) && hfp_ag_answered(&ag->h), "a call");
+    hp_pump();
+    H[1].other = -1;
+    CHECK(hfp_chld(&hf->h, HFP_CHLD_SWAP) && hf->h.chld != 0xFFu, "hold, asked");
+    hp_ticks(HFP_CMD_TICKS + 1);
+    CHECK(hf->h.chld == 0xFFu, "no answer: forgotten");
+    H[1].other = 0;
+    CHECK(hfp_ag_incoming(&ag->h, "77"), "another call");
+    hp_pump();
+    CHECK(hfp_chld(&hf->h, HFP_CHLD_SWAP), "taken, the first held");
+    hp_pump();
+    CHECK(hf->h.other == HFP_OTHER_HELD, "held: %u", hf->h.other);
+    char held[HFP_NUMBER_MAX];
+    snprintf(held, sizeof(held), "%s", "42");
+    memcpy(hf->h.other_number, held, sizeof(held));
+    feed(1, "\r\n+CCWA: \"99\",129\r\n");
+    CHECK(strcmp(hf->h.other_number, "42") == 0, "the held one's number stays: %s", hf->h.other_number);
+    /* a call is dialled while another one waits: its number is not the waiting one's */
+    pair_up(1u << HFP_CODEC_CVSD);
+    CHECK(hfp_ag_incoming(&ag->h, "11") && hfp_ag_answered(&ag->h) && hfp_ag_incoming(&ag->h, "22"), "one waits");
+    hp_pump();
+    H[1].other = -1;
+    CHECK(hf->h.other == HFP_OTHER_WAITING && strcmp(hf->h.other_number, "22") == 0, "waiting: %s", hf->h.other_number);
+    feed(1, "\r\n+CIEV: 3,2\r\n");
+    CHECK(hf->h.call == HFP_CALL_DIALING && hf->h.number[0] == '\0' && strcmp(hf->h.other_number, "11") == 0,
+          "dialled: %u \"%s\" \"%s\"", hf->h.call, hf->h.number, hf->h.other_number);
+#endif
+    printf("HFP: numbers without quotes and line ends, ATD without a number refused, +CIEV positions and values "
+           "checked\n");
+}
+
 /* The HF against an AG that answers nothing, and one that does not know BRSF or BAC (an old AG). */
 static void test_hf_robust(void)
 {
@@ -1029,6 +1788,7 @@ int main(void)
     test_refuse_and_timeout();
     test_mux_collision();
     test_scripted_peer();
+    test_crossed_pn();
     test_hfp_pair(true);
     test_hfp_pair(false);
     test_hfp_msbc_fallback();
@@ -1036,10 +1796,17 @@ int main(void)
     test_two_calls();
     test_call_options();
     test_options_scripted();
+    test_call_list();
+    test_echo_and_network();
+    test_list_scripted();
 #endif
     test_hsp_pair();
     test_ag_robust();
     test_hf_robust();
+    test_audio_wanted();
+    test_set_up_order();
+    test_full_queue();
+    test_bad_values();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

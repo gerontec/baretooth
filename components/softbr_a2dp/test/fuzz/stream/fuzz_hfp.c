@@ -103,7 +103,7 @@ static void cb_event(void *ctx, hfp_event_t ev, int value, const char *text)
     hfp_ctx_t *c = (hfp_ctx_t *)ctx;
     check(ev > 0 && ev < HFP_EV_COUNT, "an event that exists");
     check(ev != HFP_EV_BATTERY || (value >= 0 && value <= 100), "a battery level");
-    check(ev != HFP_EV_CHLD || (value >= 0 && value <= HFP_CHLD_JOIN), "a request for two calls");
+    check(ev != HFP_EV_CHLD || (value >= 0 && value <= HFP_CHLD_PRIVATE_OTHER), "a request for two calls");
     if (text != NULL) {
         volatile size_t l = strlen(text);
         (void)l;
@@ -148,13 +148,13 @@ static void reach_slc(hfp_t *h, bool options)
 {
     hfp_connected(h);
     if (h->role == HFP_ROLE_AG) {
-        feed_str(h, options ? "AT+BRSF=446\r" : "AT+BRSF=180\r");
+        feed_str(h, options ? "AT+BRSF=511\r" : "AT+BRSF=180\r");
         feed_str(h, "AT+BAC=1,2\rAT+CIND=?\rAT+CIND?\rAT+CMER=3,0,0,1\r");
         if (options) {
             feed_str(h, "AT+CHLD=?\rAT+BIND=2\rAT+BIND=?\rAT+BIND?\rAT+CLIP=1\rAT+CCWA=1\rAT+CMEE=1\r");
         }
     } else if (h->role == HFP_ROLE_HF) {
-        feed_str(h, options ? "\r\n+BRSF: 1901\r\n\r\nOK\r\n" : "\r\n+BRSF: 864\r\n\r\nOK\r\n");
+        feed_str(h, options ? "\r\n+BRSF: 2031\r\n\r\nOK\r\n" : "\r\n+BRSF: 864\r\n\r\nOK\r\n");
         feed_str(h, "\r\nOK\r\n");
         feed_str(h, "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),"
                     "(\"callheld\",(0-2)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5))\r\n\r\nOK\r\n");
@@ -176,7 +176,10 @@ static void setup_state(hfp_t *h, hfp_ctx_t *ctx, uint8_t mode)
         hfp_set_codecs(h, (uint8_t)(1u << HFP_CODEC_CVSD));
     }
 #if SOFTBR_WITH_CALL_OPTIONS
-    hfp_ag_set_options(h, (mode & 0x40u) != 0u, (mode & 0x20u) != 0u);
+    const hfp_options_t o = { .voice_recognition = (mode & 0x40u) != 0u, .in_band_ring = (mode & 0x20u) != 0u,
+                              .echo_cancelling = (mode & 0x40u) != 0u,
+                              .network = (mode & 0x20u) != 0u ? "a \"network\" with a long name" : NULL };
+    hfp_set_options(h, &o);
     (void)hfp_hf_battery(h, 50u);
 #endif
     const uint8_t st = (uint8_t)((mode >> 3) % 6u);
@@ -223,6 +226,8 @@ static const char *const kLines[] = {
     "+CME ERROR: %d", "+BRSF: %d", "+CIND: 1,%d,1,0,5", "+CIEV: 1,%d", "+CIEV: 2,%d", "+CIEV: 3,%d", "+CIEV: 4,%d",
     "+CIEV: 5,%d", "+CLIP: \"%d\",129", "+CCWA: \"%d\",129,1", "+BCS: %d", "+BSIR: %d", "+BVRA: %d", "+BIND: (1,2)",
     "+BIND: 2,%d", "+VGS: %d",
+    "+CLCC: 1,0,%d,0,1,\"5551\",129", "+CLCC: 2,1,%d,0,1,\"5552\",145", "+CLCC: %d,0,0,0,0", "+COPS: 0,0,\"%d\"",
+    "AT+NREC=%d", "AT+COPS?", "AT+CHLD=1%d", "AT+CHLD=2%d",
 };
 
 static void feed_line(hfp_t *h, uint8_t which, int arg)
@@ -240,7 +245,7 @@ static void option(hfp_t *h, uint8_t what, uint8_t arg)
     switch (what % 6u) {
     case 0u:
     case 1u:
-        (void)hfp_chld(h, (hfp_chld_t)(arg % 5u));
+        (void)hfp_chld(h, (hfp_chld_t)(arg % 9u));
         break;
     case 2u:
         (void)hfp_hf_dtmf(h, (char)arg);

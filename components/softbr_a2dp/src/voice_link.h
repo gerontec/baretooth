@@ -65,7 +65,7 @@ typedef struct {
      * could not be made. */
     void (*event)(void *ctx, hfp_event_t ev, int value, const char *text);
     /* May be NULL. The profile is about to start on h (a new one for every connection): the caller's settings, as
-     * hfp_ag_set_options, hfp_ag_indicator or hfp_hf_battery. */
+     * hfp_set_options, hfp_ag_indicator or hfp_hf_battery. */
     void (*prepare)(void *ctx, hfp_t *h);
 } voice_link_ops_t;
 

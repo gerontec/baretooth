@@ -224,7 +224,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_VOICE_HANDS_FREE` | `SOFTBR_WITH_HANDS_FREE` | the hands-free unit and headset | 5.5 KB |
 | `SOFTBR_VOICE_GATEWAY` | `SOFTBR_WITH_GATEWAY` | the audio gateway | 4.9 KB |
 | `SOFTBR_VOICE_MSBC` | `SOFTBR_WITH_MSBC` | wideband speech; calls use CVSD | 23.5 KB |
-| `SOFTBR_VOICE_CALL_OPTIONS` | `SOFTBR_WITH_CALL_OPTIONS` | a second call, touch tones, voice recognition, battery levels | 11.3 KB |
+| `SOFTBR_VOICE_CALL_OPTIONS` | `SOFTBR_WITH_CALL_OPTIONS` | a second call, touch tones, voice recognition, battery levels, the network's name | 13.7 KB |
 | `SOFTBR_INCOMING` | `SOFTBR_WITH_INCOMING` | being found and connected to: headphones that connect back by themselves do not get through | 24.9 KB |
 | `SOFTBR_SCAN` | `SOFTBR_WITH_SCAN` | searching: connect by address or to the device used last | 6.6 KB |
 | `SOFTBR_EIR` | `SOFTBR_WITH_EIR` | names and services while searching: `softbr_a2dp_scan` then asks each audio device for its name, about a second each | 4.0 KB |
