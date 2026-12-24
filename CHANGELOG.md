@@ -54,6 +54,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - Asking for a call's audio while it was already up negotiated the codec again.
 - **A gateway's audio could come up after its call had ended**, and stay up; the audio of a call that began while the
   last one's was being released never came. In 0.2.0 as well.
+- **ESP32-C3 and S3 as the gateway: a call's audio could take over three seconds to end**, and the next call had none until
+  then. In 0.2.0 as well.
 - A gateway offered the codec twice for every request, and counted as connected before the headset had asked its last
   questions. A headset's set-up lost its order when the volume was set during it. When the link was lost during a call,
   the application was not told that the audio was gone. In 0.2.0 as well.

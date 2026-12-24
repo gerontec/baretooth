@@ -33,7 +33,9 @@
  * instance. So it queues no windows and gives the ACL a whole instance when it has something to do: that instance's
  * voice slots stay empty (the host gets a lost packet), the ACL pair takes the slots after them, and the slots
  * before the next instance stay free. At most one instance in BR_SCO_YIELD_WORK while the ACL has work, one in
- * BR_SCO_YIELD_IDLE for its polls otherwise (the voice packets keep the link supervised). Local change (voice2): our
+ * BR_SCO_YIELD_IDLE for its polls otherwise (the voice packets keep the link supervised). Every second one while the
+ * peripheral is not heard on the voice link: at the end of a call it leaves first, and its LMP_accepted_ext, for which
+ * we have to poll, took up to 3.6 s (sim_duplex --voice-end). Local change (voice2): our
  * own packet still goes out in such an instance, alone (no reception in slot 1, so slot 2 may start): only the peer's
  * packet of it is lost.
  */
@@ -47,7 +49,7 @@
 #define SCO_RX_DUR_US 500u    /* central: the RX window of the peripheral's answer, as for ACL pairs */
 #define BR_SCO_YIELD_WORK 4u    /* instances: at most a quarter of them lost while the ACL has work */
 #define BR_SCO_YIELD_IDLE 128u  /* 480 ms between polls otherwise */
-#define SCO_QUIET         32u   /* peripheral: instances without the central (sco_given) */
+#define SCO_QUIET         32u   /* instances without the other side: more for the ACL (sco_given, central_fill) */
 
 static inline int32_t cdiff(uint32_t a, uint32_t b)
 {
@@ -382,7 +384,7 @@ static void missed(br_engine_t *e, uint32_t inst, bool past, bool busy)
 static void instance_rx(br_engine_t *e, const br_sco_item_t *it, bool heard, bool good, bool bad, const uint8_t *pay)
 {
 	br_sco_t *s = &e->sco;
-	if (heard) {
+	if (good || bad || (heard && s->esco)) { /* SCO: a NULL is what the ACL answers to our HV3 when the link is gone */
 		s->quiet = 0u;
 	} else if (!it->window && s->quiet < 0xFFFFu) {
 		s->quiet++;
@@ -723,7 +725,7 @@ static void central_fill(br_engine_t *e, bool acl_wants, bool hold)
 			return; /* more than an instance ahead: later */
 		}
 		if (gap && !late && acl_wants && !acl_n && s->last_valid &&
-		    s->since_yield >= (br_i_acl_work(e) ? BR_SCO_YIELD_WORK : BR_SCO_YIELD_IDLE)) {
+		    s->since_yield >= (s->quiet >= SCO_QUIET ? 1u : br_i_acl_work(e) ? BR_SCO_YIELD_WORK : BR_SCO_YIELD_IDLE)) {
 			central_yield(e, cand);
 			return; /* the ACL's turn */
 		}

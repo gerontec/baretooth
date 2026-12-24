@@ -322,7 +322,7 @@ typedef struct {
 	uint32_t yield_clk;
 	uint32_t yield_last;     /* the last instance given with it (yield_clk, or the next one with acl_second) */
 	uint16_t since_yield;
-	uint16_t quiet;          /* local change: instances in a row in which the voice link was not heard (sco_given) */
+	uint16_t quiet;          /* local change: instances in a row in which the voice link was not heard (SCO_QUIET) */
 	bool     acl_second;     /* BR_SCO_FLAG_ACL_SECOND (a test): the ACL in the second free central slot */
 	/* peripheral, written from the interrupt: whether the reserved slot of instance isr_inst brought a good packet */
 	volatile uint32_t isr_inst;

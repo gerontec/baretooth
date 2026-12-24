@@ -333,8 +333,14 @@ EV5 at Tesco 12 (`offer-t12`), refuses eSCO (`refuse-esco`) or asks at the same 
 the central and as the peripheral (with the C3 central: the central only); then the voice phases on what was agreed,
 the link removed by LMP. Outcomes: insist-w2 eSCO W 2 (C3 central: SCO after three counters), offer-t12 eSCO Tesco 6
 W 2 (C3 central: W 0), refuse-esco SCO, race the central's request; with `--audio msbc` mSBC refused goes to CVSD
-(the tones checked), in both roles (the second run used to start with CVSD left over from the first). A peer's answer to a C3 central waits for the central's next poll (up to 480 ms while its ACL is
-idle), so removal took about 0.5 s there.
+(the tones checked), in both roles (the second run used to start with CVSD left over from the first).
+
+**The end of a call with a C3 central** (`sim_duplex --voice esco --c3 --voice-end`, 2026-12-24): the peripheral lets go of
+the voice slots when it accepts `LMP_remove_eSCO_link_req`, and its answer waits for a poll of the central. That still
+kept the slots for voice nobody sent, with one instance in 128 for its polls: the answer took up to 0.46 s from a C6 and
+3.6 s from a C3, and 3.4 s once on the boards, in which the application sees every packet lost and the next call cannot
+begin. A central that has not heard voice for 32 instances (120 ms) now gives every second one to the ACL, until it hears
+voice again: 0.13 s from a C6, 0.15 s on average and 0.31 s at most from a C3, the same with SCO and with 5 to 10 % loss.
 
 ## On the boards
 

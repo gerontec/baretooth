@@ -1340,8 +1340,10 @@ Evidence tags used throughout:
   Instead `central_yield` gives it a whole instance now and then: that instance's voice slots stay empty (the host
   gets a lost packet, the payload for it is dropped), the ACL pair goes in its slot 2 (1-slot packets, a 1-slot
   window) and slot 4 stays free before the next instance; at most one instance in 4 while the ACL has work, one in
-  128 for its polls otherwise. After a removal the ACL waits a free central slot after what is still queued. The port
-  defines `BTC_RX_HOLDS_NEXT_SLOT`, so LMP offers and keeps eSCO without a window and holds the peer to 1-slot packets
+  128 for its polls otherwise, and every second one while the peripheral has not been heard on the voice link for 32
+  instances (2026-12-24: at the end of a call it leaves that first, and its answer needs our poll; `docs/voice.md`).
+  After a removal the ACL waits a free central slot after what is still queued. The port defines
+  `BTC_RX_HOLDS_NEXT_SLOT`, so LMP offers and keeps eSCO without a window and holds the peer to 1-slot packets
   (LMP_max_slot 1) while the link is up.
 - **Evidence**: **hardware measured** (2026-12-19, C6 AG and C3 HF, mSBC over eSCO EV3 T 6 W 0): before, the C3
   asserted within 100 ms of every audio start (eSCO with a window, and SCO); after, no crash; the C3 received every

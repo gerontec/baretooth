@@ -32,6 +32,8 @@
  *       (it wants a 2-slot window, always), offer-t12 (it asks first for 2-EV3 at Tesco 12, then EV5), refuse-esco (it
  *       refuses every eSCO request: 0x1A) or race (it asks at the same moment as we do). Node 0 is the central, then
  *       the peripheral (with --c3 the central only: the C3's limits are the central's). The voice mode is the outcome
+ * --voice-end <rounds> (local change): with --voice, the peripheral lets go of the voice slots first and then has an
+ *   answer to send, as at the end of a call; the central gets it within 400 ms.
  * --voice-late <ms> (local change): with --voice, the peripheral reserves the voice slots that long before the central,
  * as it does until its LMP_accepted is heard, with the central idle; at each offset an instance has. The link has to hold.
  * --afh-change (local change): with --voice, a phase without loss and without map changes, then one with six hop map
@@ -2036,6 +2038,7 @@ static int v_mode; /* 0 off, 1 sco, 2 esco, 3 esco with a window */
 static bool g_acl_second; /* --acl-second */
 static bool g_afh_change; /* --afh-change */
 static uint32_t g_voice_late; /* --voice-late: ms */
+static uint32_t g_voice_end;  /* --voice-end: rounds */
 static uint8_t g_pool = 4u;
 
 static void voice_counts(host_t *h, uint32_t *rx, uint32_t *good)
@@ -2594,6 +2597,41 @@ static int afh_phase(uint32_t ms)
 	return 0;
 }
 
+/* The end of a call: the peripheral has let go of the voice slots and its answer (LMP_accepted_ext) is on its way, the
+ * central knows nothing of it. How long until it gets it. */
+static int voice_end(uint32_t rounds)
+{
+	const uint8_t esco = v_mode >= 2 ? 1u : 0u;
+	const uint8_t add[10] = { 0x00u, 0x0Bu, esco, 2u, 6u, 2u, (v_mode == 3 && !W.c3) ? 2u : 0u, 0u, BR_SCO_PKT_BYTES,
+		0x55u };
+	int64_t sum = 0, most = 0;
+	for (uint32_t i = 0; i < rounds; i++) {
+		W.n[P].h.voice = false;
+		send_vendor(&W.n[P], BR_VS_SCO_REMOVE, add, 2u);
+		const int64_t t0 = W.now;
+		if (stream(0u, 0u, 1u, 16u, 6000u, "the peripheral's answer after its voice")) {
+			return 1;
+		}
+		const int64_t t = W.now - t0;
+		sum += t;
+		most = t > most ? t : most;
+		W.n[C].h.voice = false;
+		send_vendor(&W.n[C], BR_VS_SCO_REMOVE, add, 2u);
+		run_until(NULL, 100u + 7u * i);
+		for (int k = NODES - 1; k >= 0; k--) {
+			node_t *n = &W.n[k];
+			send_vendor(n, BR_VS_SCO_ADD, add, 10u);
+			CHECK(n->h.last_status == 0u, "BR_VS_SCO_ADD refused on node %d (0x%02X)", k, n->h.last_status);
+			voice_on(n);
+		}
+		run_until(NULL, 700u + 11u * i);
+	}
+	printf("  voice let go by the peripheral first: its answer comes after %.0f ms, %.0f ms at most (%u rounds)\n",
+			(double)sum / 1e6 / rounds, (double)most / 1e6, (unsigned)rounds);
+	CHECK(most < 400LL * 1000000LL, "%.0f ms until the central got the answer", (double)most / 1e6);
+	return 0;
+}
+
 static int run_voice(int central, int periph)
 {
 	C = central;
@@ -2663,6 +2701,10 @@ static int run_voice(int central, int periph)
 		return 1;
 	}
 	print_sco("voice");
+	if (g_voice_end != 0u && voice_end(g_voice_end)) {
+		print_sco("fail");
+		return 1;
+	}
 	if (g_acl_second || g_afh_change) {
 		for (int k = 0; k < NODES; k++) {
 			br_sco_diag_t d;
@@ -3182,6 +3224,8 @@ int main(int argc, char **argv)
 			g_acl_second = true;
 		} else if (!strcmp(argv[i], "--afh-change")) {
 			g_afh_change = true;
+		} else if (!strcmp(argv[i], "--voice-end") && i + 1 < argc) {
+			g_voice_end = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--voice-late") && i + 1 < argc) {
 			g_voice_late = (uint32_t)atoi(argv[++i]);
 #if SIM_LMP
