@@ -92,9 +92,9 @@ Sources (read on 2026-12-23):
   - **ESP32-C3 peripheral limit**: the C3 listens to every second central slot (every fourth 625 us slot, 2.5 ms) at
     best; as a peripheral source to a C6 central, which takes 1-slot packets only, that caps it near 86 kbit/s (bitpool
     10 with packets lost, not supported).
-- **Role switch**: built in, off by default; it runs both ways in the simulator. On hardware, one switch between a C3
-  and a C6 went through, after which the C3 stopped ([`docs/peripheral-role.md`](docs/peripheral-role.md), "Role
-  switch").
+- **Role switch**: built in, off by default; it runs both ways in the simulator and between a C3 and a C6. Music goes on
+  after it, but with much less room than before ([`docs/peripheral-role.md`](docs/peripheral-role.md), "Role switch",
+  R4 to R7).
 
 ### Tested devices
 

@@ -578,6 +578,9 @@ struct br_engine {
 
 	/* Baseband E0 Encryption state */
 	bool     l2cap_paused_for_enc;
+	/* Local change: encryption is about to pause or stop, or has: no ACL-U data goes out before it is on again (Core Spec
+	 * Vol 2 Part C 4.2.5.1, 4.2.5.5), so what was sent encrypted once never goes in clear; voice is silent in clear. */
+	bool     enc_hold;
 	/* Longest ACL packet the peer allows us, in slots. "After a new connection ... the value shall be 1 slot"
 	 * (Core Spec Vol 2 Part C 4.1.10); the host raises it with BR_VS_SET_TX_SLOTS when the peer has sent
 	 * LMP_max_slot or accepted LMP_max_slot_req. */
@@ -668,6 +671,12 @@ void br_i_afh_pend(br_engine_t *e, uint32_t instant_clk, bool enable, const uint
 void br_i_chan_count(br_engine_t *e, uint8_t ch, bool heard);
 void br_i_accept_payload(br_engine_t *e, bool multislot, const uint8_t *body, uint16_t body_len); /* SEQN checked by the caller */
 void br_i_link_fields_init(br_engine_t *e);
+
+/* Local change: the host's ACL data may go out now */
+static inline bool br_i_acl_open(const br_engine_t *e)
+{
+	return !e->l2cap_paused_for_enc && !e->enc_hold && e->peer_flow_go;
+}
 void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len);
 uint32_t br_i_now(const br_engine_t *e);
 

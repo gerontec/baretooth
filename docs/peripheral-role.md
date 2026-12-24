@@ -763,11 +763,17 @@ now ask to become the central, and answers a peer that asks it to switch (Core S
 - The baseband's sequence numbers and the packet in flight are kept on both sides: nothing is lost or delivered twice.
   Both directions start at one slot again (Part C 4.1.10); the hosts ask for three as after a setup.
 - AFH: off on the new piconet; the new central sends its own map (`btc_host.cpp`, as after a setup).
-- Encryption has to be off for the switch. Pause and resume (Part C 4.2.5.5) are not implemented (the feature bit stays
-  0), so the side that wants to switch stops it: LMP_encryption_mode_req for no encryption, then the central's
-  LMP_stop_encryption_req (`BR_VS_STOP_ENC_LMP`, sent encrypted; its acknowledgement turns E0 off both ways). After the
-  switch, or a failed one, the side that is then the central starts it again with a new EN_RAND (Kc' changes, the link
-  key and the ACO stay). The peripheral tries a packet that fails under the new state with the old one until the central
+- Encryption has to be off for the switch. With a peer that has the feature the side that wants to switch pauses it
+  (Part C 4.2.5.5): LMP_pause_encryption_req of either side, which the peripheral answers with its own, then the central's
+  LMP_stop_encryption_req (`BR_VS_STOP_ENC_LMP`, sent encrypted; its acknowledgement turns E0 off both ways). With others it
+  is stopped, by LMP_encryption_mode_req for no encryption and the same LMP_stop_encryption_req. After the switch, or a
+  failed one, the side that asked brings it back: LMP_start_encryption_req with a new EN_RAND as the central,
+  LMP_resume_encryption_req as the peripheral, or mode, key size and start after a stop (Kc' changes, the link key and the
+  ACO stay). The same without a switch makes a new key before the cipher's clock comes round (4.2.5.8).
+- From the request until encryption is on again the engine keeps the host's ACL data back (`enc_hold`), so that nothing
+  that would have been encrypted goes out in clear; with the stop, frames that waited did go out in clear before. A call
+  goes on during a pause, but with silent packets as long as they are in clear.
+- The peripheral tries a packet that fails under the new state with the old one until the central
   has sent one in the new state, for start (as before) and now for stop: the central sends LMP_stop_encryption_req again
   encrypted when our acknowledgement is lost.
 - Our reading of the spec, where we had to pick: which old channel the FHS goes on (the old central slot it starts
@@ -811,8 +817,9 @@ later were still in it.
 
 `sim_duplex --switch`: node 1 pages node 0, then (a) the peripheral asks and becomes the central, (b) the central asks and
 the peripheral accepts, (c) the responder goes deaf once the switch is agreed, and the new peripheral goes deaf once it
-has taken the FHS (both sides back on the old piconet each time, which goes on), (d) encryption on, stopped by the
-central, the switch, started again by the new central, (e) AFH on 40 channels, the switch on them, then the new
+has taken the FHS (both sides back on the old piconet each time, which goes on), (d) encryption on, a pause and a stop
+that are refused, stopped by the central, the switch, started again by the new central, with frames that wait meanwhile and
+arrive encrypted afterwards, (e) AFH on 40 channels, the switch on them, then the new
 central's map of 26 channels. Streams both ways in 1-slot and 3-slot packets after each step. `--switch-no-reply`:
 (f) the central has no peripheral role (as the C3); the peripheral asks, the central's controller refuses (0x11), the
 peripheral's FHS go unanswered and it falls back (0x35). The simulator's `--c6` receiver is the peripheral's; as the
@@ -829,15 +836,15 @@ central either node takes 3-slot packets, which the C6 hardware does not yet.
 | Sweep of 80 seeds (0 to 6 % loss, 0 to 50 ppm, three receivers) | no failure; 9 of 320 switches needed a second try |
 
 `host/Makefile` runs six of these. The LMP side has its own host test (`test_lmp_role_switch`: asked by either side,
-encryption stopped and started again, refused by a peer that cannot, a failed switch with encryption back and a second
+encryption paused and resumed, or stopped and started again, refused by a peer that cannot, a failed switch with encryption back and a second
 request, two requests at once, where the central's wins with 0x23, and a central whose controller cannot (0x11): the
 peripheral's second request is refused with 0x21 and encryption comes back each time).
 
 ### Hardware (C3 source, C6 sink)
 
-The bench has one radio that can be a peripheral, the C6, so no switch can go through there: the new peripheral would
-have to be the C3. What the runs show is the C6's half of a switch and the way both sides come back from one that
-cannot happen. In each run the C3 pages the C6 with a LAP that is not one of ours (`-DSOFTBR_TEST_LAP`), streams the
+In runs R1 to R3 the C6 was the one radio on the bench that could be a peripheral, so no switch could go through: the new
+peripheral would have had to be the C3. What they show is the C6's half of a switch and the way both sides come back from
+one that cannot happen. With the C3's peripheral role switches complete: R4 to R7 below. In each of R1 to R3 the C3 pages the C6 with a LAP that is not one of ours (`-DSOFTBR_TEST_LAP`), streams the
 test tone for 300 s, and the C6 sends what it decodes over USB to the bench computer (`tools/sink_capture.py`,
 `tools/tone_check.py`).
 
@@ -855,3 +862,30 @@ are on USB, after the board), and nothing crashed or rebooted. The old link carr
 the 32 slots of FHS without a lost packet: the C3 sent its packets again until the C6 was back. The C6 as the new
 central sends its FHS in every other slot pair (8 in the 32 slots, where the simulator has 16). The new peripheral
 listens in every slot, so that leaves 8 chances; why the C6 takes every other pair was not looked into.
+
+Both chips as the peripheral (2026-12-25), `-DSOFTBR_ROLE_SWITCH=1 -DSOFTBR_ROLE_SWITCH_ASK=2` on both, the sink asks
+right after the link is up. R4 and R5 pause encryption and also make a new key every 40 s (a test build); R6 and R7 are
+the version before, which stops and starts it.
+
+| Run | Source, central before | Sink, central after | Switch | Audio after it |
+|---|---|---|---|---|
+| R4 | C3 | C6 | done (0x00) 0.20 s after it was asked for; encryption paused and resumed, once more for a new key | bitpool 10, 1114 packets sent and 721 dropped in 75 s, 19 underruns |
+| R5 | C6 | C3 | the same, and two new keys | bitpool 10 for 35 s, then slowly up to 17; 0 dropped, 0 lost, 0 underruns |
+| R6 | C3 | C6 | done (0x00), encryption stopped and started | bitpool 10, 671 sent and 547 dropped in 50 s |
+| R7 | C6 | C3 | the same | bitpool 10 for 35 s, then slowly up to 15; 0 dropped |
+
+So the switch itself works between the two chips, but the link carries much less after it than before one (C3 to C6
+bitpool 28, C6 to C3 17 to 20). As the central the C6 takes 1-slot packets only, which bounds R4 and R6; the rest has not
+been looked into. One more reason for the switch to stay off by default.
+
+### A new key on hardware
+
+`BTC_LMP_KEY_TICKS` cut from 20 h to 40 s (2026-12-25), music for 90 s, then a call of a minute with a tone each way, then
+music; both directions between the C3 and the C6, asked for by the central and by the peripheral.
+
+| | From the request until it is on again | Encryption off | Heard |
+|---|---|---|---|
+| Music, pause and resume | 41 to 55 ms | 11 to 38 ms | no break, 0 packets lost |
+| Music, stop and start (a peer without the feature) | 59 to 83 ms | 34 to 68 ms | no break, 0 packets lost |
+| Call, pause and resume | 112 to 580 ms | 37 to 113 ms | at most 5 blocks of 20 ms broken or silent |
+| Call, a peer without the feature | not asked for | | the link ends at the key's last age (22.5 h) and is set up again |

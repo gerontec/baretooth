@@ -421,7 +421,7 @@ void init_state(btc_lmp_t *lmp, FuzzCtx *fctx, uint8_t mode)
         btc_lmp_set_voice(lmp, true);
         btc_lmp_start(lmp, kPeerAddr, BTC_LMP_GOAL_CONNECT);
         static const uint8_t kVer[]  = { static_cast<uint8_t>(38u << 1), 0x09u, 0xE5u, 0x02u, 0x50u, 0x01u };
-        static const uint8_t kFeat[] = { static_cast<uint8_t>(40u << 1), 0x2Du, 0x28u, 0x09u, 0xC0u, 0x08u, 0x18u, 0x18u, 0x80u };
+        static const uint8_t kFeat[] = { static_cast<uint8_t>(40u << 1), 0x2Du, 0x28u, 0x09u, 0xC0u, 0x08u, 0x1Cu, 0x18u, 0x80u };
         static const uint8_t kExt[]  = { static_cast<uint8_t>(127u << 1), 4u, 1u, 1u, 0x01u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
         static const uint8_t kAcc[]  = { static_cast<uint8_t>(3u << 1), 51u };
         btc_lmp_on_pdu(lmp, kVer, sizeof(kVer));

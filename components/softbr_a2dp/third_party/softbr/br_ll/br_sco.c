@@ -272,6 +272,16 @@ static void take_payload(br_sco_t *s)
 	s->tx_count = (uint16_t)(s->tx_count - s->len);
 }
 
+/* What goes out: nothing of the host's in clear while encryption pauses (enc_hold). */
+static const uint8_t *clear_or_silent(br_engine_t *e)
+{
+	br_sco_t *s = &e->sco;
+	if (e->enc_hold && !e->enc_tx_on) {
+		memset(s->tx_pay, s->idle, s->len);
+	}
+	return s->tx_pay;
+}
+
 /* Instance clk's packet of the host, taken once whether the instance is sent, queued again after a refusal, missed
  * or given to the ACL: what the host sends stays paced by what it gets. SEQN goes on only for a packet built. */
 static void inst_payload(br_sco_t *s, uint32_t clk, bool build)
@@ -295,6 +305,10 @@ static void deliver(br_engine_t *e)
 		return;
 	}
 	s->rx_open = false;
+	if (e->enc_hold && !s->esco) {
+		s->rx_got = false; /* no CRC: one side in cipher and the other not is loud noise */
+		s->rx_bad = false;
+	}
 	uint8_t h4[4 + BR_SCO_PKT_BYTES];
 	uint8_t psf = 0u; /* Packet_Status_Flag: 0 correct, 1 possibly invalid, 2 nothing received */
 	if (s->rx_got) {
@@ -572,7 +586,7 @@ static bool central_queue(br_engine_t *e, uint32_t clk, bool win)
 		br_crypto_e0_keystream(e->kc_prime, e->local_bdaddr, clk, ks, sizeof(ks));
 	}
 	br_radio_tx_req_t tx;
-	(void)br_air_build_sync_tx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(clk), &hdr, s->tx_pay, s->len,
+	(void)br_air_build_sync_tx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(clk), &hdr, clear_or_silent(e), s->len,
 			s->esco, e->enc_tx_on ? br_i_e0_cipher : NULL, e->enc_tx_on ? &e0 : NULL, ch, tx_us, e->knobs.tx_mode,
 			&tx);
 	const uint8_t phase = win ? PHASE_SCO_WIN : PHASE_SCO;
@@ -633,7 +647,7 @@ static bool central_queue_tx_only(br_engine_t *e, uint32_t clk)
 		br_crypto_e0_keystream(e->kc_prime, e->local_bdaddr, clk, ks, sizeof(ks));
 	}
 	br_radio_tx_req_t tx;
-	(void)br_air_build_sync_tx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(clk), &hdr, s->tx_pay, s->len,
+	(void)br_air_build_sync_tx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(clk), &hdr, clear_or_silent(e), s->len,
 			s->esco, e->enc_tx_on ? br_i_e0_cipher : NULL, e->enc_tx_on ? &e0 : NULL, ch, tx_us, e->knobs.tx_mode,
 			&tx);
 	tx.slot_tag = TAG_MAKE(PHASE_SCO, clk);
@@ -784,7 +798,7 @@ static bool periph_queue(br_engine_t *e, uint32_t clk, bool win, uint32_t early,
 	const uint32_t at  = expect + BR_SLOT_US;
 	br_pkt_hdr_t h = { .lt_addr = s->lt_addr, .type = BR_PKT_HV3, .flow = 1u, .arqn = 0u,
 	                   .seqn = s->esco ? s->tx_seqn : 0u };
-	(void)br_air_build_sync_tx(e->peer_dac_sw, e->peer_uap, seed, &h, s->tx_pay, s->len, s->esco,
+	(void)br_air_build_sync_tx(e->peer_dac_sw, e->peer_uap, seed, &h, clear_or_silent(e), s->len, s->esco,
 			e->enc_tx_on ? br_i_e0_cipher : NULL, e->enc_tx_on ? &e0 : NULL, rch, at, e->knobs.tx_mode,
 			&it->reply[0]);
 	h.type = BR_PKT_NULL;

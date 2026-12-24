@@ -470,6 +470,8 @@ enum {
     LMP_EXT_REMOVE_ESCO_LINK_REQ    = 13, /* local change, voice */
     LMP_EXT_CHANNEL_CLASS_REQ       = 16,
     LMP_EXT_CHANNEL_CLASS           = 17,
+    LMP_EXT_PAUSE_ENCRYPTION_REQ    = 23, /* local change */
+    LMP_EXT_RESUME_ENCRYPTION_REQ   = 24, /* local change */
     LMP_EXT_IO_CAPABILITY_REQ       = 25,
     LMP_EXT_IO_CAPABILITY_RES       = 26,
     LMP_EXT_NUMERIC_COMP_FAILED     = 27,
@@ -485,11 +487,12 @@ enum {
  *    controller can switch (local change, local_features0).
  *  - Byte 3 = 0x40: RSSI (0x40). Bits 1..2 (EDR 2M/3M) = 0!
  *  - Byte 4 = 0x08: AFH capable slave (0x08). EDR eSCO = 0!
- *  - Byte 5 = 0x18: AFH capable master (0x08) + AFH classification master (0x10). EDR 3/5-slot = 0!
+ *  - Byte 5 = 0x1C: pause encryption (0x04, local change) + AFH capable master (0x08) + AFH classification master
+ *    (0x10). EDR 3/5-slot = 0!
  *  - Byte 6 = 0x18: SSP Controller Support (0x08) + Encapsulated PDU (0x10).
  *  - Byte 7 = 0x80: Extended features (0x80). */
 static const uint8_t kLocalFeaturesPage0[8] = {
-    0x05u, 0x00u, 0x00u, 0x40u, 0x08u, 0x18u, 0x18u, 0x80u
+    0x05u, 0x00u, 0x00u, 0x40u, 0x08u, 0x1Cu, 0x18u, 0x80u
 };
 static const uint8_t kLocalFeaturesPage1[8] = {
     0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u /* SSP Host Support = 1 */
@@ -544,6 +547,7 @@ static void peer_voice_features(btc_lmp_t *lmp, const uint8_t f[8])
     lmp->peer_feat_sco  = (f[1] & 0x28u) == 0x28u;
     lmp->peer_feat_esco = (f[3] & 0x80u) != 0u;
     lmp->peer_sniff     = (f[0] & 0x80u) != 0u;
+    lmp->peer_pause     = (f[5] & 0x04u) != 0u;
 }
 
 static uint8_t my_init_tid(const btc_lmp_t *lmp)
@@ -1624,11 +1628,163 @@ static void send_comb_key(btc_lmp_t *lmp)
 
 } /* namespace */
 
+/* ==== Encryption off for a moment (local change; Core Spec Vol 2 Part C 4.2.5.4 to 4.2.5.8) ====
+ * For a role switch, or for a new key before the cipher's clock comes round. With a peer that has the feature it is paused:
+ * LMP_pause_encryption_req of either side (the peripheral answers the central's with its own), the central's
+ * LMP_stop_encryption_req; then resumed by the side that asked for it: LMP_start_encryption_req with a new EN_RAND by the
+ * central, or LMP_resume_encryption_req by the peripheral, which the central answers with that. Neither the mode nor the
+ * key's size is up for discussion again, which is why the peer knows that the link has not gone clear for good. With other
+ * peers it is stopped (LMP_encryption_mode_req for no encryption, then the central's LMP_stop_encryption_req) and started
+ * (LMP_encryption_mode_req, key size, LMP_start_encryption_req). The controller sends nothing of the user meanwhile
+ * (br_engine.c, enc_hold). */
+
+static void ep_enter(btc_lmp_t *lmp, uint8_t state)
+{
+    lmp->ep_state = state;
+    lmp->ep_ticks = 0u;
+}
+
+static void tx_ext(btc_lmp_t *lmp, uint8_t ext_op, uint8_t tid)
+{
+    uint8_t p[2] = { (uint8_t)((LMP_ESCAPE_4 << 1) | (tid & 1u)), ext_op };
+    tx_pdu(lmp, p, 2u);
+}
+
+static void tx_enc_mode(btc_lmp_t *lmp, uint8_t mode)
+{
+    uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_MODE_REQ << 1) | my_init_tid(lmp)), mode };
+    lmp->ep_off_asked = lmp->ep_off_asked || mode == 0u;
+    tx_pdu(lmp, p, 2u);
+}
+
+/* Asks for encryption to go off; ep_is_off when it has. */
+static void ep_begin(btc_lmp_t *lmp)
+{
+    lmp->ep_ours = true;
+    ep_enter(lmp, BTC_EP_ASKED);
+    if (lmp->peer_pause) {
+        tx_ext(lmp, LMP_EXT_PAUSE_ENCRYPTION_REQ, my_init_tid(lmp));
+    } else {
+        tx_enc_mode(lmp, 0u);
+    }
+}
+
+/* And on again, with a new key. */
+static void ep_end(btc_lmp_t *lmp)
+{
+    ep_enter(lmp, BTC_EP_RESUMING);
+    if (is_periph(lmp)) {
+        if (lmp->peer_pause) {
+            tx_ext(lmp, LMP_EXT_RESUME_ENCRYPTION_REQ, 1u);
+        } else {
+            tx_enc_mode(lmp, 1u);
+        }
+    } else if (lmp->peer_pause && lmp->has_link_key) {
+        lmp->enc_started = true;
+        send_start_enc_to_controller(lmp);
+    } else {
+        begin_encryption_flow(lmp);
+    }
+}
+
+static void sw_send_request(btc_lmp_t *lmp);
+
+/* Encryption is off, on either side. */
+static void ep_is_off(btc_lmp_t *lmp)
+{
+    lmp->encrypted   = false;
+    lmp->enc_started = false; /* may be started again */
+    if (lmp->ep_state == BTC_EP_ASKED || lmp->ep_state == BTC_EP_STOPPING) {
+        ep_enter(lmp, BTC_EP_PAUSED);
+    }
+    if (sw_st(lmp) == BTC_SW_STOP_ENC) {
+        sw_send_request(lmp); /* the switch can be asked for */
+    } else if (lmp->ep_state == BTC_EP_PAUSED && lmp->ep_ours) {
+        ep_end(lmp);
+    }
+}
+
+/* Our request was refused: encryption stays on. No switch; a new key is asked for again later (key_next). */
+static void ep_refused(btc_lmp_t *lmp, uint8_t err)
+{
+    ep_enter(lmp, BTC_EP_OFF);
+    lmp->ep_ours = false;
+    if (sw_st(lmp) == BTC_SW_STOP_ENC) {
+        lmp->sw_state          = BTC_SW_IDLE;
+        lmp->enc_before_switch = false;
+        lmp->sw_last_status    = err;
+    }
+}
+
+/* LMP_pause_encryption_req: the peer's own, or the peripheral's answer to ours. Both sides may have asked at once: the
+ * central stops encryption after the first it gets, and a second one is the answer to its own, on the way by then. */
+static void ep_on_pause(btc_lmp_t *lmp, uint8_t tid)
+{
+    if (!lmp->encrypted || (is_periph(lmp) ? !lmp->ops.peripheral_encryption : !lmp->ops.stop_encryption)) {
+        tx_not_accepted_ext(lmp, LMP_ESCAPE_4, LMP_EXT_PAUSE_ENCRYPTION_REQ, 0x24u, tid);
+        return;
+    }
+    if (lmp->ep_state == BTC_EP_STOPPING) {
+        return;
+    }
+    const bool asked = lmp->ep_state == BTC_EP_ASKED;
+    lmp->ep_ours = asked;
+    ep_enter(lmp, BTC_EP_STOPPING);
+    if (!is_periph(lmp)) {
+        lmp->ops.stop_encryption(lmp->ops.ctx);
+    } else if (!asked) {
+        tx_ext(lmp, LMP_EXT_PAUSE_ENCRYPTION_REQ, 1u);
+    }
+}
+
+static void ep_on_pause_refused(btc_lmp_t *lmp, uint8_t err)
+{
+    if (lmp->ep_state == BTC_EP_ASKED) {
+        ep_refused(lmp, err);
+    } else if (lmp->ep_state == BTC_EP_STOPPING && lmp->ep_ours && is_periph(lmp)) {
+        /* "the Central shall reject the Peripheral-initiated procedure" (2.5.1): its own goes on, and waits for our answer */
+        ep_refused(lmp, err);
+        ep_enter(lmp, BTC_EP_STOPPING);
+        tx_ext(lmp, LMP_EXT_PAUSE_ENCRYPTION_REQ, 1u);
+    }
+}
+
+/* LMP_resume_encryption_req, from the peripheral. */
+static void ep_on_resume(btc_lmp_t *lmp, uint8_t tid)
+{
+    if (is_periph(lmp) || !lmp->has_link_key ||
+        (lmp->ep_state != BTC_EP_PAUSED && lmp->ep_state != BTC_EP_RESUMING)) {
+        tx_not_accepted_ext(lmp, LMP_ESCAPE_4, LMP_EXT_RESUME_ENCRYPTION_REQ, 0x24u, tid);
+    } else if (!lmp->enc_started) { /* else both asked for the pause, and ours to resume is on its way */
+        lmp->enc_started = true;
+        ep_enter(lmp, BTC_EP_RESUMING);
+        send_start_enc_to_controller(lmp);
+    }
+}
+
+/* The key's age; see BTC_LMP_KEY_TICKS. */
+static void ep_tick(btc_lmp_t *lmp)
+{
+    if (lmp->ep_state != BTC_EP_OFF) {
+        lmp->ep_ticks = (uint8_t)(lmp->ep_ticks + (lmp->ep_ticks < 0xFFu ? 1u : 0u));
+    }
+    if (!lmp->encrypted) {
+        return;
+    }
+    lmp->key_ticks++;
+    const uint32_t due = lmp->key_next != 0u ? lmp->key_next : is_periph(lmp) ? BTC_LMP_KEY_PERIPH : BTC_LMP_KEY_TICKS;
+    if (lmp->key_ticks < due || lmp->ep_state != BTC_EP_OFF || !lmp->setup_finished || !lmp->setup_ok ||
+        lmp->ssp_active || pin_active(lmp) || sw_st(lmp) != BTC_SW_IDLE ||
+        (sync_st(lmp) != BTC_SYNC_IDLE && (!lmp->peer_pause || lmp->key_ticks < BTC_LMP_KEY_LATE))) {
+        return; /* a call goes on through a pause, not through a stop */
+    }
+    lmp->key_next = lmp->key_ticks + BTC_LMP_KEY_RETRY;
+    ep_begin(lmp);
+}
+
 /* ==== Role switch (local change; Core Spec Vol 2 Part C 4.4.2) ====
- * Encryption has to be off for the switch. Pausing it (Part C 4.2.5.5) is not supported (the feature bit is 0), so it
- * is stopped (LMP_encryption_mode_req for no encryption, then the central's LMP_stop_encryption_req) and started again
- * by whichever side is the central afterwards (LMP_encryption_mode_req, key size, LMP_start_encryption_req with a new
- * EN_RAND). The PDUs that carry a clock (LMP_slot_offset, LMP_switch_req) are built by the controller. */
+ * Encryption has to be off for the switch (above). The PDUs that carry a clock (LMP_slot_offset, LMP_switch_req) are built
+ * by the controller. */
 
 static void sw_send_request(btc_lmp_t *lmp)
 {
@@ -1644,8 +1800,7 @@ static void sw_start(btc_lmp_t *lmp)
     if (lmp->encrypted) {
         lmp->enc_before_switch = true;
         lmp->sw_state = BTC_SW_STOP_ENC;
-        uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_MODE_REQ << 1) | my_init_tid(lmp)), 0u };
-        tx_pdu(lmp, p, 2u);
+        ep_begin(lmp);
         return;
     }
     sw_send_request(lmp);
@@ -1660,13 +1815,7 @@ static void sw_encryption_again(btc_lmp_t *lmp)
     if (!was_on || lmp->encrypted) {
         return;
     }
-    lmp->enc_started = false;
-    if (!is_periph(lmp)) {
-        begin_encryption_flow(lmp);
-    } else {
-        uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_MODE_REQ << 1) | my_init_tid(lmp)), 1u };
-        tx_pdu(lmp, p, 2u);
-    }
+    ep_end(lmp);
 }
 
 /* ==== Sniff mode (local change; Core Spec Vol 2 Part C 4.5.3) ==== */
@@ -1959,7 +2108,8 @@ extern "C" uint16_t btc_lmp_sniff_slots(const btc_lmp_t *lmp)
 
 extern "C" bool btc_lmp_link_useless(const btc_lmp_t *lmp)
 {
-    return lmp && ((lmp->setup_finished && !lmp->setup_ok) || lmp->clear_ticks >= BTC_LMP_CLEAR_TICKS);
+    return lmp && ((lmp->setup_finished && !lmp->setup_ok) || lmp->clear_ticks >= BTC_LMP_CLEAR_TICKS ||
+                   lmp->ep_ticks >= BTC_LMP_EP_TICKS || lmp->key_ticks >= BTC_LMP_KEY_END);
 }
 
 extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
@@ -1970,6 +2120,10 @@ extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
         pair_done(lmp, false);
         lmp->encrypted         = false;
         lmp->enc_before_switch = false;
+        lmp->ep_state          = BTC_EP_OFF;
+        lmp->ep_ours           = false;
+        lmp->ep_ticks          = 0u;
+        lmp->key_ticks         = 0u;
         pair_wipe(lmp);
         lmp->has_aco = false; /* and the keys of the link's encryption; the link key is the host's */
         memset(lmp->latest_aco, 0, sizeof(lmp->latest_aco));
@@ -2080,7 +2234,7 @@ extern "C" bool btc_lmp_request_switch(btc_lmp_t *lmp)
 {
     if (!lmp || !switch_ok(lmp) || !lmp->peer_role_switch || sw_st(lmp) != BTC_SW_IDLE ||
         !lmp->ops.request_switch || !lmp->ops.role_switch || sync_st(lmp) != BTC_SYNC_IDLE ||
-        sn_st(lmp) != BTC_SN_OFF) {
+        sn_st(lmp) != BTC_SN_OFF || lmp->ep_state != BTC_EP_OFF) {
         return false;
     }
     sw_start(lmp);
@@ -2298,6 +2452,10 @@ extern "C" void btc_lmp_on_encryption_state(btc_lmp_t *lmp, uint8_t status, bool
     }
     if (status == 0u && enc_on) {
         lmp->clear_ticks = 0u; /* local change: the next pause has its full time (btc_lmp_on_tick) */
+        ep_enter(lmp, BTC_EP_OFF);
+        lmp->ep_ours     = false;
+        lmp->key_ticks   = 0u;
+        lmp->key_next    = 0u;
     }
     if (is_periph(lmp)) {
         /* the peripheral's side follows the central's requests; the central sends LMP_host_connection_req */
@@ -2309,12 +2467,7 @@ extern "C" void btc_lmp_on_encryption_state(btc_lmp_t *lmp, uint8_t status, bool
         return;
     }
     if (status == 0u && !enc_on && lmp->setup_finished) {
-        /* local change: our LMP_stop_encryption_req went through */
-        lmp->encrypted   = false;
-        lmp->enc_started = false;
-        if (sw_st(lmp) == BTC_SW_STOP_ENC) {
-            sw_send_request(lmp);
-        }
+        ep_is_off(lmp); /* local change: our LMP_stop_encryption_req went through */
         return;
     }
     if (status == 0u && enc_on) {
@@ -2327,6 +2480,7 @@ extern "C" void btc_lmp_on_encryption_state(btc_lmp_t *lmp, uint8_t status, bool
         }
     } else {
         finish_setup(lmp, false, status ? status : 0x1Fu);
+        lmp->setup_ok = false; /* local change: also when it was finished before (a resume): btc_lmp_link_useless */
     }
 }
 
@@ -2346,6 +2500,7 @@ extern "C" void btc_lmp_on_tick(btc_lmp_t *lmp)
     }
     lmp->clear_ticks = lmp->encrypted ? 0u : (uint8_t)(lmp->clear_ticks + (lmp->clear_ticks < 0xFFu ? 1u : 0u));
     pair_tick(lmp);
+    ep_tick(lmp); /* local change */
     if (sniff_on(lmp)) {
         sniff_tick(lmp); /* local change */
     }
@@ -2557,6 +2712,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             sync_on_req(lmp, &p, tid, pdu[8], pdu[9], lcp, lpc);
             break;
         }
+        case LMP_EXT_PAUSE_ENCRYPTION_REQ:
+            ep_on_pause(lmp, tid); /* local change */
+            break;
+        case LMP_EXT_RESUME_ENCRYPTION_REQ:
+            ep_on_resume(lmp, tid); /* local change */
+            break;
         case LMP_EXT_REMOVE_ESCO_LINK_REQ:
             if (len < 4u) {
                 break;
@@ -2582,6 +2743,10 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (len >= 5u && pdu[2] == LMP_ESCAPE_4 && pdu[3] == LMP_EXT_REMOVE_ESCO_LINK_REQ &&
                 sync_st(lmp) == BTC_SYNC_REMOVING) {
                 sync_gone(lmp, 0x16u);
+                break;
+            }
+            if (len >= 5u && pdu[2] == LMP_ESCAPE_4 && pdu[3] == LMP_EXT_PAUSE_ENCRYPTION_REQ) {
+                ep_on_pause_refused(lmp, pdu[4]); /* local change */
                 break;
             }
             /* [escape | TID][not_accepted_ext][escape opcode][extended opcode][error]. Only a refusal of our pairing
@@ -2732,6 +2897,10 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         }
         if (sw_st(lmp) == BTC_SW_REQ_SENT && !is_periph(lmp)) {
             tx_not_accepted(lmp, LMP_SWITCH_REQ, 0x23u, tid);
+            break;
+        }
+        if (lmp->ep_state == BTC_EP_RESUMING) {
+            tx_not_accepted(lmp, LMP_SWITCH_REQ, 0x2Au, tid); /* local change: encryption is on its way back */
             break;
         }
         if (sync_st(lmp) != BTC_SYNC_IDLE) {
@@ -3017,6 +3186,10 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid);
         } else if (mode <= 2u) {
             tx_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, tid);
+            if (mode == 0u && lmp->encrypted) { /* local change; both may have asked at once */
+                lmp->ep_ours = lmp->ep_ours && lmp->ep_state == BTC_EP_ASKED;
+                ep_enter(lmp, BTC_EP_STOPPING);
+            }
             /* local change: as the central the rest is ours (4.2.5.1, 4.2.5.4): stop it, or the key size and the start */
             if (!is_periph(lmp) && mode == 0u && lmp->encrypted && lmp->ops.stop_encryption) {
                 lmp->ops.stop_encryption(lmp->ops.ctx);
@@ -3086,8 +3259,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     }
 
     case LMP_STOP_ENCRYPTION_REQ:
-        if (!is_periph(lmp) || sync_st(lmp) != BTC_SYNC_IDLE) {
-            /* local change: the central's to send (4.2.5.4), and not during a call */
+        if (!is_periph(lmp) || (sync_st(lmp) != BTC_SYNC_IDLE && lmp->ep_state != BTC_EP_STOPPING &&
+                                lmp->ep_state != BTC_EP_ASKED)) {
+            /* local change: the central's to send (4.2.5.4), and not during a call; to pause it is */
             tx_not_accepted(lmp, LMP_STOP_ENCRYPTION_REQ, 0x24u, tid);
             break;
         }
@@ -3096,10 +3270,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             lmp->ops.peripheral_encryption(lmp->ops.ctx, false, NULL);
         }
         tx_accepted(lmp, LMP_STOP_ENCRYPTION_REQ, tid);
-        lmp->enc_started = false; /* local change: may be started again */
-        if (sw_st(lmp) == BTC_SW_STOP_ENC) {
-            sw_send_request(lmp); /* local change: encryption is off, the switch can be asked for */
-        }
+        ep_is_off(lmp); /* local change */
         break;
 
     /* ---- Secure Simple Pairing (SSP P-192 ECDH) ---- */
@@ -3271,15 +3442,17 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             }
             break;
         case LMP_ENCRYPTION_MODE_REQ: {
-            if (sw_st(lmp) == BTC_SW_STOP_ENC) {
+            if (lmp->ep_off_asked) {
                 /* local change: our request for no encryption; the central stops it (ours, or the peer's
-                 * LMP_stop_encryption_req) */
-                if (!is_periph(lmp) && lmp->ops.stop_encryption) {
+                 * LMP_stop_encryption_req). When both asked at once it is off already, and this must not count as the
+                 * answer to our request to have it on again. */
+                lmp->ep_off_asked = false;
+                if (lmp->ep_state == BTC_EP_ASKED && !is_periph(lmp) && lmp->ops.stop_encryption) {
                     lmp->ops.stop_encryption(lmp->ops.ctx);
                 }
                 break;
             }
-            if (is_periph(lmp) || !lmp->enc_started) {
+            if (is_periph(lmp) || !lmp->enc_started || lmp->encrypted) {
                 break; /* local change: asked for as the peripheral, the central goes on; or not asked for at all */
             }
             uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_KEY_SIZE_REQ << 1) | my_init_tid(lmp)), lmp->enc_key_size };
@@ -3394,10 +3567,11 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             }
             break;
         case LMP_ENCRYPTION_MODE_REQ:
-            if (sw_st(lmp) == BTC_SW_STOP_ENC) {
-                lmp->sw_state = BTC_SW_IDLE; /* local change: encryption stays on, no switch */
-                lmp->enc_before_switch = false;
-                lmp->sw_last_status = err;
+            if (lmp->ep_off_asked) { /* local change */
+                lmp->ep_off_asked = false;
+                if (lmp->ep_state == BTC_EP_ASKED) {
+                    ep_refused(lmp, err);
+                }
                 break;
             }
             if (is_periph(lmp) || !lmp->enc_started) {
@@ -3412,6 +3586,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
                 lmp->enc_retry_in = BTC_LMP_ENC_RETRY_TICKS;
             } else {
                 finish_setup(lmp, false, err);
+                lmp->setup_ok = false; /* local change: also when it was to come back on after a pause */
             }
             break;
         case LMP_SCO_LINK_REQ:

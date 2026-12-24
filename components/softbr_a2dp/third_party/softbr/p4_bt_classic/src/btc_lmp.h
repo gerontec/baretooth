@@ -239,6 +239,14 @@ typedef struct btc_lmp {
     uint8_t sw_state;             /* BTC_SW_* */
     uint8_t sw_tries;             /* our requests on this link */
     bool    enc_before_switch;    /* encryption was on: started again after the switch (or after a failed one) */
+    /* Local change, pausing encryption for a switch or a new key (Core Spec Vol 2 Part C 4.2.5.5 to 4.2.5.8) */
+    bool     peer_pause;          /* the peer's features: pause encryption; without it, it is stopped and started */
+    uint8_t  ep_state;            /* BTC_EP_* */
+    bool     ep_ours;             /* we asked for it, so we also end it */
+    bool     ep_off_asked;        /* our LMP_encryption_mode_req for no encryption has no answer yet */
+    uint8_t  ep_ticks;            /* btc_lmp_on_tick calls in this state */
+    uint32_t key_ticks;           /* ... since encryption was started: the age of its key */
+    uint32_t key_next;            /* the age at which we ask for a new one again after a refusal; 0: not refused */
     uint16_t peer_slot_offset;
     uint8_t sw_last_status;       /* of the last HCI_Role_Change: 0 done, else the error (0xFF none yet) */
     bool    no_pairing;           /* local change: btc_lmp_set_pairable(false); kept from one start to the next */
@@ -340,6 +348,7 @@ void btc_lmp_set_central_rx_slots(btc_lmp_t *lmp, uint8_t slots); /* local chang
 
 /* Local change, role switch. can: the controller can take either role of a switch; ask: ask for it as the peripheral
  * of a link (once its setup is done, if the peer supports it). Kept from one start to the next; off after init. */
+enum { BTC_EP_OFF = 0, BTC_EP_ASKED, BTC_EP_STOPPING, BTC_EP_PAUSED, BTC_EP_RESUMING };
 enum { BTC_SW_IDLE = 0, BTC_SW_STOP_ENC, BTC_SW_REQ_SENT, BTC_SW_AGREED };
 void btc_lmp_set_role_switch(btc_lmp_t *lmp, bool can, bool ask);
 /* HCI_Role_Change from the controller: status 0, the roles are exchanged (central: we are the central now); else the
@@ -410,6 +419,18 @@ void btc_lmp_on_tick(btc_lmp_t *lmp);
  * to 45 s; an answer in a pairing may take 30 s). For links that others open: the host ends them, since such a link keeps everybody
  * else out. */
 #define BTC_LMP_CLEAR_TICKS 80u
+/* Local change, the encryption key's age in btc_lmp_on_tick calls (0.5 s). The cipher's clock comes round after 2^28 ticks
+ * of the Bluetooth clock, 23.3 h, and "the Link Manager shall refresh the encryption key within" that time (Core Spec Vol 2
+ * Part C 4.2.5.8). The central asks for a new key at 20 h; the peripheral at 21 h if it has not; during a call it waits
+ * until 22 h. "If the encryption key has not been refreshed ... the link shall be terminated": at 22.5 h. */
+#ifndef BTC_LMP_KEY_TICKS
+#define BTC_LMP_KEY_TICKS   144000u
+#endif
+#define BTC_LMP_KEY_PERIPH  (BTC_LMP_KEY_TICKS + BTC_LMP_KEY_TICKS / 20u)
+#define BTC_LMP_KEY_LATE    (BTC_LMP_KEY_TICKS + BTC_LMP_KEY_TICKS / 10u)
+#define BTC_LMP_KEY_END     (BTC_LMP_KEY_TICKS + BTC_LMP_KEY_TICKS / 8u)
+#define BTC_LMP_KEY_RETRY   (BTC_LMP_KEY_TICKS / 240u) /* after a refusal: 5 min */
+#define BTC_LMP_EP_TICKS    60u /* a pause that gets no further: the LMP response timeout, 30 s */
 bool btc_lmp_link_useless(const btc_lmp_t *lmp);
 
 /* The trace of the link since its btc_lmp_start, oldest record first; returns how many were written to `out`

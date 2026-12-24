@@ -227,6 +227,7 @@ void br_engine_reset(br_engine_t *e)
 	e->acl_head = e->acl_tail = e->acl_count = 0;
 	e->rx_reasm_active      = false;
 	e->l2cap_paused_for_enc = false;
+	e->enc_hold             = false; /* local change */
 	e->enc_rx_on            = false;
 	e->enc_tx_on            = false;
 	e->afh_pending          = false;
@@ -364,11 +365,28 @@ static void deliver_acl_sdu_to_host(br_engine_t *e, const uint8_t *sdu, uint16_t
 	}
 }
 
+/* Local change, enc_hold: "a device shall finalize the transmission of the current ACL-U data packet" and then ask for
+ * encryption to pause or stop, or answer that (Core Spec Vol 2 Part C 4.2.5.1, 4.2.5.5): the PDU waits for the packet's
+ * acknowledgement as it is. A refusal, of either side, leaves encryption on. */
+static void enc_hold_by(br_engine_t *e, const uint8_t *pdu, uint16_t len)
+{
+	if (!e->enc_tx_on || len < 2u) {
+		return;
+	}
+	const uint8_t op = (uint8_t)(pdu[0] >> 1);
+	if ((op == 15u && pdu[1] == 0u) || (op == 127u && pdu[1] == 23u)) {
+		e->enc_hold = true; /* LMP_encryption_mode_req for none, LMP_pause_encryption_req */
+	} else if ((op == 4u && pdu[1] == 15u) || (op == 127u && pdu[1] == 2u && len >= 4u && pdu[2] == 127u && pdu[3] == 23u)) {
+		e->enc_hold = false; /* LMP_not_accepted(_ext) */
+	}
+}
+
 static bool enqueue_lmp_tx(br_engine_t *e, const uint8_t *pdu, uint8_t len)
 {
 	if (len == 0u || len > BR_MAX_DM1_BYTES || e->lmp_count >= BR_LMP_TX_QUEUE) {
 		return false;
 	}
+	enc_hold_by(e, pdu, len);
 	e->lmp_q[e->lmp_tail].len = len;
 	memcpy(e->lmp_q[e->lmp_tail].data, pdu, len);
 	e->lmp_tail = (uint8_t)((e->lmp_tail + 1u) % BR_LMP_TX_QUEUE);
@@ -411,6 +429,7 @@ void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_dis
 	e->acl_head = e->acl_tail = e->acl_count = 0;
 	e->rx_reasm_active      = false;
 	e->l2cap_paused_for_enc = false;
+	e->enc_hold             = false; /* local change */
 	e->enc_rx_on            = false;
 	e->enc_tx_on            = false;
 	e->afh_pending          = false;
@@ -709,7 +728,7 @@ bool br_i_peek_next_acl(const br_engine_t *e, br_next_pkt_t *nx)
 		nx->encrypt    = e->enc_tx_on && !nx->is_enc_req;
 		nx->type       = BR_PKT_DM1;
 		nx->body_len   = lmp_body(lmp, nx->body);
-	} else if (!e->l2cap_paused_for_enc && e->peer_flow_go && count > 0u && e->detach == BR_DETACH_NONE) {
+	} else if (br_i_acl_open(e) && count > 0u && e->detach == BR_DETACH_NONE) {
 		const acl_sdu_slot_t *sdu = &e->acl_q[head];
 		nx->is_lmp     = false;
 		nx->is_l2cap   = true;
@@ -817,7 +836,7 @@ void br_i_prepare_next_acl_tx(br_engine_t *e, uint32_t tx_clk,
 	}
 
 	/* Priority 2: L2CAP ACL SDU fragment (when not paused for encryption handshake and Slave FLOW==GO) */
-	if (!e->l2cap_paused_for_enc && e->peer_flow_go && e->acl_count > 0u && e->detach == BR_DETACH_NONE) {
+	if (br_i_acl_open(e) && e->acl_count > 0u && e->detach == BR_DETACH_NONE) {
 		acl_sdu_slot_t *sdu = &e->acl_q[e->acl_head];
 		uint8_t pkt_type;
 		uint16_t chunk;
@@ -1520,7 +1539,7 @@ static bool sniff_pick(br_engine_t *e, uint32_t now, bool has_work, uint32_t *tx
 bool br_i_acl_work(const br_engine_t *e)
 {
 	return e->arq_waiting_ack || (e->lmp_count > 0u) ||
-	       (!e->l2cap_paused_for_enc && e->peer_flow_go && e->acl_count > 0u) ||
+	       (br_i_acl_open(e) && e->acl_count > 0u) ||
 	       (e->peer_arqn_to_send == 1u) || e->peer_data_recent;
 }
 
@@ -1570,7 +1589,7 @@ static void schedule_step(br_engine_t *e)
 		/* local change, voice: its slots first, the ACL in the room they leave */
 		const uint32_t t = br_i_now(e);
 		const bool wants = e->pair_in_flight || e->arq_waiting_ack || e->lmp_count > 0u ||
-		                   (!e->l2cap_paused_for_enc && e->peer_flow_go && e->acl_count > 0u) ||
+		                   (br_i_acl_open(e) && e->acl_count > 0u) ||
 		                   e->peer_arqn_to_send == 1u || e->peer_data_recent ||
 		                   (int32_t)(clk_to_us(e, (e->last_poll_clk + (e->knobs.poll_interval_slots >= 4u ?
 		                             (uint32_t)(e->knobs.poll_interval_slots & ~1u) * 2u : 8u)) & 0x0FFFFFFFu) - t) < 3500;
@@ -2369,6 +2388,7 @@ void br_i_link_fields_init(br_engine_t *e)
 	e->arq_waiting_ack    = false;
 	e->last_peer_rx_us    = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us;
 	e->rx_slots_allowed   = 1u;
+	e->enc_hold           = false; /* local change */
 	e->lmp_head = e->lmp_tail = e->lmp_count = 0;
 	e->acl_head = e->acl_tail = e->acl_count = 0;
 	e->rx_reasm_active    = false;
@@ -2435,12 +2455,14 @@ void br_i_accept_payload(br_engine_t *e, bool multislot, const uint8_t *body, ui
 
 	if (llid == BR_LLID_LMP) {
 		e->stats.lmp_rx_cnt++;
+		enc_hold_by(e, pay, plen); /* local change */
 		/* Check atomic E0 startup completion: LMP_accepted(17) or LMP_not_accepted(17, err) */
 		if (e->l2cap_paused_for_enc && plen >= 2u) {
 			uint8_t op = (uint8_t)(pay[0] >> 1);
 			if (op == 3u && pay[1] == 17u) {
 				e->enc_tx_on            = true;
 				e->l2cap_paused_for_enc = false;
+				e->enc_hold             = false; /* local change */
 				br_i_send_enc_state(e, 0x00u, true);
 			} else if (op == 4u && pay[1] == 17u) {
 				uint8_t err = (plen >= 3u) ? pay[2] : 0x1Fu;
@@ -3159,6 +3181,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 			memcpy(e->kc_prime, &param[8], 16);
 		}
 		e->sl.enc_stop_tentative = e->enc_rx_on && param[7] == 0u; /* local change: see br_slave.c */
+		e->enc_hold = param[7] == 0u && (e->enc_hold || e->enc_tx_on); /* local change */
 		e->enc_rx_on = (param[7] != 0u);
 		e->enc_tx_on = (param[7] != 0u);
 		e->ks_valid  = false;
@@ -3290,6 +3313,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		}
 		e->enc_stop_pending     = true;
 		e->l2cap_paused_for_enc = true;
+		e->enc_hold             = true;
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		br_i_schedule_next_step(e);
 		break;

@@ -1902,6 +1902,57 @@ static int start_enc(void)
 	return 0;
 }
 
+/* Local change: frames of both hosts that wait while encryption is off, or about to go off; none may arrive. */
+static uint32_t g_held[NODES];
+
+static int hold_begin(const char *what)
+{
+	for (int k = 0; k < NODES; k++) {
+		g_held[k] = W.n[1 - k].h.sdu_rx + 3u;
+		for (int i = 0; i < 3; i++) {
+			CHECK(send_sdu(&W.n[k], 300u), "%s: no room for a frame", what);
+		}
+	}
+	run_until(NULL, 400u);
+	for (int k = 0; k < NODES; k++) {
+		CHECK(W.n[1 - k].h.sdu_rx + 3u == g_held[k], "%s: node %d sent a frame", what, k);
+	}
+	return 0;
+}
+
+static bool held_arrived(void) { return W.n[1].h.sdu_rx == g_held[0] && W.n[0].h.sdu_rx == g_held[1]; }
+
+static int stop_enc(void)
+{
+	const uint8_t h2[2] = { 0x00u, 0x0Bu };
+	send_vendor(&W.n[C], BR_VS_STOP_ENC_LMP, h2, 2u);
+	CHECK(W.n[C].h.last_status == 0u, "BR_VS_STOP_ENC_LMP refused (0x%02X)", W.n[C].h.last_status);
+	CHECK(run_until(enc_off_both, 3000u), "encryption did not stop (central %d, peripheral %d)", (int)W.n[C].h.enc_on,
+			(int)W.n[P].h.enc_on);
+	return 0;
+}
+
+/* One side asks for a pause (or for no encryption), the other one refuses: nothing goes out in between, then all does. */
+static int hold_refused(int by)
+{
+	static const uint8_t ask[2][2]  = { { (127u << 1), 23u }, { (15u << 1), 0u } };
+	static const uint8_t no[2][5]   = { { (127u << 1), 2u, 127u, 23u, 0x23u }, { (4u << 1), 15u, 0x25u } };
+	const uint8_t tid = (uint8_t)(by == C ? 0u : 1u);
+	for (int i = 0; i < 2; i++) {
+		uint8_t a[2] = { (uint8_t)(ask[i][0] | tid), ask[i][1] }, r[5];
+		memcpy(r, no[i], 5);
+		r[0] = (uint8_t)(r[0] | tid);
+		send_lmp(&W.n[by], a, 2u);
+		run_until(NULL, 150u); /* the other side has it, also if a packet or two are lost: until then it may send */
+		if (hold_begin(i ? "(d) no encryption asked for" : "(d) a pause asked for")) {
+			return 1;
+		}
+		send_lmp(&W.n[1 - by], r, i ? 3u : 5u);
+		CHECK(run_until(held_arrived, 3000u), "(d) refused: the frames did not go on");
+	}
+	return 0;
+}
+
 /* Node b opens the link to node a; then the switches, both ways, with streams in between. */
 static int run_switch(int b, int a)
 {
@@ -1979,25 +2030,29 @@ static int run_switch(int b, int a)
 		return 1;
 	}
 
-	/* (d) encryption: stopped by the central, the switch, started again by the new central */
-	if (start_enc() || stream(30u, 600u, 30u, 600u, 10000u, "(d) encrypted before")) {
+	/* (d) encryption: stopped by the central, the switch, started again by the new central; no frame in clear */
+	const uint8_t none[2] = { (15u << 1), 0u }, on[2] = { (15u << 1), 1u };
+	send_lmp(&W.n[C], none, 2u);
+	if (stream(3u, 300u, 3u, 300u, 3000u, "(d) no encryption asked for, without any") || start_enc()) {
 		return 1;
 	}
-	const uint8_t h2[2] = { 0x00u, 0x0Bu };
-	send_vendor(&W.n[C], BR_VS_STOP_ENC_LMP, h2, 2u);
-	CHECK(W.n[C].h.last_status == 0u, "BR_VS_STOP_ENC_LMP refused (0x%02X)", W.n[C].h.last_status);
-	CHECK(run_until(enc_off_both, 3000u), "encryption did not stop (central %d, peripheral %d)", (int)W.n[C].h.enc_on,
-			(int)W.n[P].h.enc_on);
-	if (stream(20u, 300u, 20u, 300u, 8000u, "(d) after the stop") || switch_roles(P, "(d) the switch") ||
-	    start_enc() || both_ways("(d) encrypted by the new central")) {
+	send_lmp(&W.n[C], on, 2u);
+	if (stream(30u, 600u, 30u, 600u, 10000u, "(d) encrypted before")) {
+		return 1;
+	}
+	if (hold_refused(C) || hold_refused(P) || stop_enc() || hold_begin("(d) after the stop") ||
+	    switch_roles(P, "(d) the switch") || start_enc()) {
+		print_diag("switch d");
+		return 1;
+	}
+	CHECK(run_until(held_arrived, 3000u), "(d) the frames that waited did not arrive");
+	printf("  (d) frames from before the switch            ok    after it, encrypted\n");
+	if (both_ways("(d) encrypted by the new central")) {
 		print_diag("switch d");
 		return 1;
 	}
 
-	/* (e) AFH: the central's map, the switch on its channels, then the new central's map (encryption off first) */
-	send_vendor(&W.n[C], BR_VS_STOP_ENC_LMP, h2, 2u);
-	CHECK(W.n[C].h.last_status == 0u, "BR_VS_STOP_ENC_LMP refused (0x%02X)", W.n[C].h.last_status);
-	CHECK(run_until(enc_off_both, 3000u), "encryption did not stop");
+	/* (e) AFH: the central's map, the switch on its channels (encryption off for it), then the new central's map */
 	uint8_t afh[13] = { 0x00u, 0x0Bu, 1u };
 	for (int ch = 0; ch < 79; ch += 2) {
 		afh[3 + ch / 8] = (uint8_t)(afh[3 + ch / 8] | (1u << (ch % 8)));
@@ -2007,7 +2062,7 @@ static int run_switch(int b, int a)
 	if (stream(40u, 600u, 40u, 600u, 12000u, "(e) AFH on 40 channels")) {
 		return 1;
 	}
-	if (switch_roles(C, "(e) the switch under AFH") || stream(20u, 300u, 20u, 300u, 8000u, "(e) after, no AFH")) {
+	if (stop_enc() || switch_roles(C, "(e) the switch under AFH") || start_enc() || stream(20u, 300u, 20u, 300u, 8000u, "(e) after, no AFH")) {
 		print_diag("switch e");
 		return 1;
 	}
@@ -2037,6 +2092,7 @@ static int run_switch(int b, int a)
 static int v_mode; /* 0 off, 1 sco, 2 esco, 3 esco with a window */
 static bool g_acl_second; /* --acl-second */
 static bool g_afh_change; /* --afh-change */
+static bool g_clear;      /* --clear: a link without encryption */
 static uint32_t g_voice_late; /* --voice-late: ms */
 static uint32_t g_voice_end;  /* --voice-end: rounds */
 static uint8_t g_pool = 4u;
@@ -2117,6 +2173,37 @@ static int voice_phase(uint32_t ms, bool acl, const char *what)
 		CHECK(h->v_dup == 0u, "%s: node %d: a packet twice or out of order", what, k);
 	}
 	return 0;
+}
+
+/* Local change: encryption off and on during a call (a new key): the voice goes on, but silent as long as it is in clear.
+ * An HV3 has no CRC: what comes meanwhile counts as lost, as one side may still use the cipher and the other not. */
+static int voice_pause(void)
+{
+	if (stop_enc()) {
+		return 1;
+	}
+	run_until(NULL, 20u);
+	uint32_t rx0[NODES], good0[NODES], wrong0[NODES], lost0[NODES];
+	for (int k = 0; k < NODES; k++) {
+		voice_counts(&W.n[k].h, &rx0[k], &good0[k]);
+		wrong0[k] = W.n[k].h.v_corrupt;
+		lost0[k]  = W.n[k].h.v_lost;
+	}
+	run_until(NULL, 300u);
+	for (int k = 0; k < NODES; k++) {
+		const host_t *h = &W.n[k].h;
+		const uint32_t rx = h->v_rx - rx0[k], silent = v_mode == 1 ? h->v_lost - lost0[k] : h->v_corrupt - wrong0[k];
+		CHECK(rx > 70u && h->v_good == good0[k], "a pause in a call: node %d heard %u packets of voice in clear", k,
+				(unsigned)(h->v_good - good0[k]));
+		CHECK((double)silent > (0.9 - 2.5 * W.loss_pct / 100.0) * (double)rx - (W.c3 ? 0.03 * rx : 0.0),
+				"a pause in a call: node %d: %u of %u packets silent", k, (unsigned)silent, (unsigned)rx);
+	}
+	if (start_enc()) {
+		return 1;
+	}
+	run_until(NULL, 20u);
+	printf("  encryption off and on in the call            ok    silent in clear\n");
+	return voice_phase(2000u, false, "voice with the new key");
 }
 
 /* The packets start on node n: its host sends two, then one for each it gets. */
@@ -2641,7 +2728,7 @@ static int run_voice(int central, int periph)
 	static const char *const names[] = { "", "SCO, HV3", "eSCO, EV3, no window", "eSCO, EV3, 2-slot window" };
 	printf("run: voice (%s), node %d central (radio items %u), node %d peripheral (8)\n",
 			g_peer_case ? "negotiated" : names[v_mode], C, (unsigned)g_pool, P);
-	if (link_up() != 0 || start_enc() != 0) {
+	if (link_up() != 0 || (!g_clear && start_enc() != 0)) {
 		return 1;
 	}
 	if (stream(20u, 300u, 20u, 300u, 5000u, "frames both ways before voice")) {
@@ -2694,6 +2781,15 @@ static int run_voice(int central, int periph)
 	    voice_phase(2000u, false, "voice alone again")) {
 		print_sco("fail");
 		print_diag("fail");
+		return 1;
+	}
+#if SIM_VOICE_AUDIO
+	const bool tones = a_codec != 0; /* the tones are looked at whole */
+#else
+	const bool tones = false;
+#endif
+	if (!tones && !g_clear && voice_pause()) {
+		print_sco("fail");
 		return 1;
 	}
 	if (g_afh_change && afh_phase(6000u)) {
@@ -3220,6 +3316,8 @@ int main(int argc, char **argv)
 			g_sniff[0] = (uint32_t)atoi(argv[++i]);
 			g_sniff[1] = (uint32_t)atoi(argv[++i]);
 			g_sniff[2] = (uint32_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--clear")) {
+			g_clear = true;
 		} else if (!strcmp(argv[i], "--acl-second")) {
 			g_acl_second = true;
 		} else if (!strcmp(argv[i], "--afh-change")) {

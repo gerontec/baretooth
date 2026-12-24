@@ -1078,6 +1078,11 @@ static bool cb_send_l2cap_pdu(void *ctx, const uint8_t *l2cap_sdu, uint16_t sdu_
 #else
         const int64_t meetings_us = 0;
 #endif
+        if (rt->lmp.ep_state != BTC_EP_OFF) {
+            /* local change: encryption pauses and the engine keeps everything back; no credit is lost */
+            rt->last_credit_us.store(now_us, std::memory_order_release);
+            return false;
+        }
         if (now_us - prev_us > 600000 + meetings_us) {
             rt->acl_credits.store(2, std::memory_order_release);
             rt->last_credit_us.store(now_us, std::memory_order_release);
@@ -1948,7 +1953,7 @@ static void evt_worker_task(void *arg)
                  * stayed off: free the board's only link */
                 const uint8_t disc[3] = { (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu),
                                           (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), 0x13u };
-                ESP_LOGW(kTag, "Classic: the link is not encrypted: ending it");
+                ESP_LOGW(kTag, "Classic: the link is not encrypted, or its key is too old: ending it");
                 send_hci_cmd_fire_and_forget(BR_HCI_OP_DISCONNECT, disc, sizeof(disc));
             }
             btc_upper_on_tick(&rt->upper);

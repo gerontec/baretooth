@@ -8,6 +8,7 @@
  *  4. LMP Saved Link Key fast reconnect, stale-key 0x06 fallback, and Legacy PIN ("0000") pairing
  *  5. L2CAP + SDP + AVDTP 1.3 (DISCOVER..START + RTP SBC media framing) + AVRCP (PASSTHROUGH & Absolute Volume)
  */
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <array>
 #include <string>
 #include <deque>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -2127,6 +2129,7 @@ struct SwHarness {
     int      role_events = 0;
     std::vector<uint8_t> sent_ops[2];
     std::vector<uint8_t> sent_tid[2];
+    std::vector<uint8_t> sent_ext[2]; /* the second opcode of an escape 4 PDU */
 };
 struct SwSide {
     SwHarness *h;
@@ -2137,6 +2140,9 @@ static void sw_put(SwSide *s, const uint8_t *pdu, uint8_t len)
 {
     s->h->sent_ops[s->id].push_back((uint8_t)(pdu[0] >> 1));
     s->h->sent_tid[s->id].push_back((uint8_t)(pdu[0] & 1u));
+    if ((pdu[0] >> 1) == 127u && len >= 2u) {
+        s->h->sent_ext[s->id].push_back(pdu[1]);
+    }
     s->h->wire.push_back({s->id, std::vector<uint8_t>(pdu, pdu + len)});
 }
 static void sw_send(void *ctx, const uint8_t *pdu, uint8_t len) { sw_put(static_cast<SwSide *>(ctx), pdu, len); }
@@ -2250,7 +2256,12 @@ static void sw_pump(SwHarness &h)
     }
 }
 
-static void sw_setup(SwHarness &h, SwSide side[2], bool ok0, bool ok1, bool ask1)
+static bool sw_sent(const SwHarness &h, int k, uint8_t op)
+{
+    return std::find(h.sent_ops[k].begin(), h.sent_ops[k].end(), op) != h.sent_ops[k].end();
+}
+
+static void sw_setup(SwHarness &h, SwSide side[2], bool ok0, bool ok1, bool ask1, bool pause = true)
 {
     static const uint8_t bd[2][6] = { {0x36, 0x10, 0xAA, 0xBB, 0xCC, 0xDD}, {0x99, 0x88, 0x77, 0x66, 0x55, 0x44} };
     for (int k = 0; k < 2; k++) {
@@ -2275,16 +2286,28 @@ static void sw_setup(SwHarness &h, SwSide side[2], bool ok0, bool ok1, bool ask1
     btc_lmp_set_peripheral(&h.lmp[1], false);
     btc_lmp_start(&h.lmp[1], bd[0], BTC_LMP_GOAL_CONNECT);
     sw_pump(h);
+    if (!h.lmp[0].peer_pause || !h.lmp[1].peer_pause) {
+        h.done[0] = false; /* our own feature bit: both have it */
+    }
+    if (!pause) {
+        h.lmp[0].peer_pause = h.lmp[1].peer_pause = false; /* as with older devices */
+    }
+    for (int k = 0; k < 2; k++) {
+        h.sent_ops[k].clear();
+        h.sent_tid[k].clear();
+        h.sent_ext[k].clear();
+    }
 }
 
-static int test_lmp_role_switch(void)
+/* Local change: with peers that pause encryption for it, and with others, where it is stopped and started. */
+static int test_lmp_role_switch(bool pause)
 {
     /* A. The peripheral asks (encrypted link): encryption off, LMP_slot_offset, LMP_switch_req, the switch, and the
      * new central starts encryption again. */
     {
         SwHarness h;
         SwSide side[2];
-        sw_setup(h, side, true, true, false);
+        sw_setup(h, side, true, true, false, pause);
         btc_lmp_set_role_switch(&h.lmp[0], true, true); /* node 0, the peripheral, asks */
         CHECK(h.done[0] && h.ok[0] && h.done[1] && h.ok[1], "switch A: both setups done");
         CHECK(h.lmp[0].encrypted && h.lmp[1].encrypted, "switch A: encrypted before");
@@ -2302,11 +2325,12 @@ static int test_lmp_role_switch(void)
               "switch A: the central armed it with the peripheral's offset and instant");
         int i_mode0 = -1, i_off = -1, i_req = -1;
         for (size_t i = 0; i < h.sent_ops[0].size(); i++) {
-            if (h.sent_ops[0][i] == 15u && i_mode0 < 0) i_mode0 = (int)i;
+            if (h.sent_ops[0][i] == (pause ? 127u : 15u) && i_mode0 < 0) i_mode0 = (int)i;
             if (h.sent_ops[0][i] == 52u && i_off < 0) i_off = (int)i;
             if (h.sent_ops[0][i] == 19u && i_req < 0) i_req = (int)i;
         }
-        CHECK(i_mode0 >= 0 && i_mode0 < i_off && i_off < i_req, "switch A: encryption mode 0, slot offset, request");
+        CHECK(i_mode0 >= 0 && i_mode0 < i_off && i_off < i_req, "switch A: encryption off, slot offset, request");
+        CHECK(sw_sent(h, 0, 15u) == !pause && sw_sent(h, 0, 16u) == !pause, "switch A: its mode only without the pause");
         CHECK(h.sent_tid[0][(size_t)i_req] == 1u, "switch A: the request with the peripheral's TID");
         CHECK(h.enc_called[0] && h.enc_called[1], "switch A: both peripherals' controllers told about encryption");
         CHECK(h.lmp[0].encrypted && h.lmp[1].encrypted && h.enc_on[1], "switch A: encrypted again after the switch");
@@ -2323,7 +2347,7 @@ static int test_lmp_role_switch(void)
     {
         SwHarness h;
         SwSide side[2];
-        sw_setup(h, side, true, true, false);
+        sw_setup(h, side, true, true, false, pause);
         h.sent_ops[0].clear();
         h.sent_tid[0].clear();
         CHECK(btc_lmp_request_switch(&h.lmp[1]), "switch B: the central asks (encrypted: it stops encryption first)");
@@ -2342,7 +2366,7 @@ static int test_lmp_role_switch(void)
     {
         SwHarness h;
         SwSide side[2];
-        sw_setup(h, side, true, false, false);
+        sw_setup(h, side, true, false, false, pause);
         btc_lmp_set_role_switch(&h.lmp[0], true, true);
         CHECK(!h.lmp[0].peer_role_switch, "switch C: the central's features say no role switch");
         btc_lmp_on_tick(&h.lmp[0]);
@@ -2360,7 +2384,7 @@ static int test_lmp_role_switch(void)
     {
         SwHarness h;
         SwSide side[2];
-        sw_setup(h, side, true, true, false);
+        sw_setup(h, side, true, true, false, pause);
         btc_lmp_set_role_switch(&h.lmp[0], true, true);
         h.outcome = 0x35u;
         btc_lmp_on_tick(&h.lmp[0]);
@@ -2377,7 +2401,7 @@ static int test_lmp_role_switch(void)
     {
         SwHarness h;
         SwSide side[2];
-        sw_setup(h, side, true, true, false);
+        sw_setup(h, side, true, true, false, pause);
         h.lmp[0].encrypted = h.lmp[1].encrypted = false; /* as if stopped before */
         h.sent_ops[1].clear();
         h.sent_tid[1].clear();
@@ -2395,7 +2419,7 @@ static int test_lmp_role_switch(void)
     {
         SwHarness h;
         SwSide side[2];
-        sw_setup(h, side, true, true, false);
+        sw_setup(h, side, true, true, false, pause);
         btc_lmp_set_role_switch(&h.lmp[0], true, true);
         h.refuse[1] = 0x11u;
         btc_lmp_on_tick(&h.lmp[0]);
@@ -2419,8 +2443,285 @@ static int test_lmp_role_switch(void)
         sw_pump(h);
         CHECK(h.lmp[0].sw_state == BTC_SW_IDLE && h.role_events == 1, "switch F: not asked a third time");
     }
-    std::printf("PASS: LMP role switch (asked by either side, encryption stopped and started again, refused, failed, "
-                "collision, a controller that cannot)\n");
+    std::printf("PASS: LMP role switch (asked by either side, encryption %s, refused, failed, collision, a controller "
+                "that cannot)\n", pause ? "paused and resumed" : "stopped and started again");
+    return 0;
+}
+
+/* Local change: a new key before the cipher's clock comes round, by a pause or by stop and start (4.2.5.4 to 4.2.5.8). */
+static int test_lmp_key_refresh(void)
+{
+    const auto until = [](SwHarness &h, uint32_t age, bool t0, bool t1) {
+        for (uint32_t k = 0; k < 2u; k++) {
+            h.lmp[k].key_ticks = age - 1u;
+            h.sent_ops[k].clear();
+            h.sent_tid[k].clear();
+            h.sent_ext[k].clear();
+        }
+        if (t0) btc_lmp_on_tick(&h.lmp[0]);
+        if (t1) btc_lmp_on_tick(&h.lmp[1]);
+    };
+    const auto fine = [](const SwHarness &h, const uint8_t old_kc[16]) {
+        return h.lmp[0].encrypted && h.lmp[1].encrypted && h.lmp[0].ep_state == BTC_EP_OFF &&
+               h.lmp[1].ep_state == BTC_EP_OFF && !h.lmp[0].ep_ours && !h.lmp[1].ep_ours &&
+               h.lmp[0].key_ticks < 2u && h.lmp[1].key_ticks < 2u &&
+               std::memcmp(h.lmp[0].last_kc_prime, h.lmp[1].last_kc_prime, 16) == 0 &&
+               std::memcmp(h.lmp[0].last_kc_prime, old_kc, 16) != 0 && h.lmp[0].is_slave_sim && !h.lmp[1].is_slave_sim;
+    };
+    using V = std::vector<uint8_t>;
+    /* but for the peripheral's question about the name, which brings something through the new cipher, and its answer */
+    const auto ops_of = [](const SwHarness &h, int k) {
+        V v;
+        std::copy_if(h.sent_ops[k].begin(), h.sent_ops[k].end(), std::back_inserter(v), [](uint8_t op) { return op > 2u; });
+        return v;
+    };
+    uint8_t kc[16];
+    for (int pause = 1; pause >= 0; pause--) {
+        SwHarness h;
+        SwSide side[2];
+        sw_setup(h, side, true, true, false, pause != 0);
+        CHECK(h.lmp[0].encrypted && h.lmp[1].encrypted && h.lmp[0].key_ticks == 0u, "refresh: encrypted");
+        std::memcpy(kc, h.lmp[0].last_kc_prime, 16u);
+        until(h, BTC_LMP_KEY_TICKS - 1u, true, true);
+        CHECK(h.wire.empty(), "refresh: not before 20 h");
+        /* the central, node 1 */
+        until(h, BTC_LMP_KEY_TICKS, true, true);
+        CHECK(h.wire.size() == 1u && h.wire[0].first == 1, "refresh: the central asks at 20 h");
+        sw_pump(h);
+        CHECK(fine(h, kc), "refresh: a new key on both sides, the central's");
+        if (pause) {
+            CHECK((ops_of(h, 1) == V{ 127u, 18u, 17u }) && (h.sent_ext[1] == V{ 23u }), "Sequences 48 and 52, the central");
+            CHECK((ops_of(h, 0) == V{ 127u, 3u, 3u }) && (h.sent_ext[0] == V{ 23u }), "Sequences 48 and 52, the peripheral");
+        } else {
+            CHECK((ops_of(h, 1) == V{ 15u, 18u, 15u, 16u, 17u }) && h.sent_ext[1].empty(), "stop and start, the central");
+            CHECK((ops_of(h, 0) == V{ 3u, 3u, 3u, 3u, 3u }), "stop and start, the peripheral");
+        }
+        /* the peripheral, node 0, with a central that does not think of it */
+        std::memcpy(kc, h.lmp[0].last_kc_prime, 16u);
+        until(h, BTC_LMP_KEY_PERIPH - 1u, true, false);
+        CHECK(h.wire.empty(), "refresh: the peripheral waits an hour longer");
+        until(h, BTC_LMP_KEY_PERIPH, true, false);
+        CHECK(h.wire.size() == 1u && h.wire[0].first == 0, "refresh: then it asks");
+        sw_pump(h);
+        CHECK(fine(h, kc), "refresh: a new key on both sides, the peripheral's");
+        if (pause) {
+            CHECK((ops_of(h, 0) == V{ 127u, 3u, 127u, 3u }) && (h.sent_ext[0] == V{ 23u, 24u }), "Sequences 50 and 53, the peripheral");
+            CHECK((ops_of(h, 1) == V{ 18u, 17u }), "Sequences 50 and 53, the central");
+            for (size_t i = 0; i < h.sent_ops[0].size(); i++) {
+                CHECK(h.sent_ops[0][i] != 127u || h.sent_tid[0][i] == 1u, "with the peripheral's TID");
+            }
+        } else {
+            CHECK((ops_of(h, 0) == V{ 15u, 3u, 15u, 3u, 3u }) && (ops_of(h, 1) == V{ 3u, 18u, 3u, 16u, 17u }),
+                  "stop and start, asked for by the peripheral");
+        }
+        /* both at once */
+        std::memcpy(kc, h.lmp[0].last_kc_prime, 16u);
+        until(h, BTC_LMP_KEY_PERIPH, true, true);
+        CHECK(h.wire.size() == 2u, "refresh: both ask");
+        sw_pump(h);
+        CHECK(fine(h, kc), "refresh: both at once");
+        CHECK(std::count(h.sent_ops[1].begin(), h.sent_ops[1].end(), 17u) == 1 &&
+              std::count(h.sent_ops[1].begin(), h.sent_ops[1].end(), 18u) == 1 &&
+              std::count(h.sent_ops[1].begin(), h.sent_ops[1].end(), 16u) == (pause ? 0 : 1) &&
+              std::count(h.sent_ext[1].begin(), h.sent_ext[1].end(), 2u) == 0, "refresh: both at once: one stop, one start");
+        const uint8_t yes[2] = { (uint8_t)(3u << 1), 15u };
+        btc_lmp_on_pdu(&h.lmp[1], yes, 2u);
+        CHECK(h.wire.empty() && fine(h, kc), "an answer that nothing asked for");
+        if (!pause) { /* the same, and the answer to the central's own request is a refusal */
+            SwHarness g;
+            SwSide g_side[2];
+            sw_setup(g, g_side, true, true, false, false);
+            until(g, BTC_LMP_KEY_PERIPH, true, true);
+            g.wire.clear();
+            const uint8_t off[2] = { (uint8_t)((15u << 1) | 1u), 0u }, no[3] = { (uint8_t)(4u << 1), 15u, 0x23u };
+            btc_lmp_on_pdu(&g.lmp[1], off, 2u);
+            btc_lmp_on_pdu(&g.lmp[1], no, 3u);
+            CHECK(g.lmp[1].ep_ours && g.lmp[1].ep_state == BTC_EP_STOPPING && g.lmp[1].setup_ok, "a late refusal");
+            btc_lmp_on_encryption_state(&g.lmp[1], 0x00u, false);
+            g.wire.clear();
+            btc_lmp_on_pdu(&g.lmp[1], no, 3u);
+            CHECK(btc_lmp_link_useless(&g.lmp[1]), "encryption that is refused afterwards ends the link");
+        }
+        /* a call: a pause does not end it, but it can wait; without the pause encryption stays on for its length */
+        std::memcpy(kc, h.lmp[0].last_kc_prime, 16u);
+        h.lmp[0].sync_state = h.lmp[1].sync_state = BTC_SYNC_ON;
+        until(h, BTC_LMP_KEY_LATE - 1u, true, true);
+        CHECK(h.wire.empty(), "refresh: not during a call");
+        until(h, BTC_LMP_KEY_LATE, true, true);
+        CHECK(h.wire.empty() == (pause == 0), "refresh: but when it gets late, by a pause");
+        sw_pump(h);
+        CHECK(pause ? fine(h, kc) : (h.lmp[0].encrypted && h.lmp[0].key_ticks == BTC_LMP_KEY_LATE), "refresh: late");
+        h.lmp[0].sync_state = h.lmp[1].sync_state = BTC_SYNC_IDLE;
+        if (!pause) {
+            btc_lmp_on_tick(&h.lmp[1]);
+            sw_pump(h);
+            CHECK(fine(h, kc), "refresh: at the end of the call");
+        }
+        /* not on the way to something else */
+        std::memcpy(kc, h.lmp[0].last_kc_prime, 16u);
+        until(h, BTC_LMP_KEY_TICKS, false, true);
+        CHECK(!btc_lmp_request_switch(&h.lmp[1]), "no switch while a new key is made");
+        sw_pump(h);
+        CHECK(fine(h, kc), "refresh: undisturbed");
+        h.lmp[1].sw_state = BTC_SW_REQ_SENT;
+        until(h, BTC_LMP_KEY_TICKS, false, true);
+        CHECK(h.wire.empty(), "no new key during a switch");
+        h.lmp[1].sw_state = BTC_SW_IDLE;
+        h.lmp[1].ssp_active = true;
+        until(h, BTC_LMP_KEY_TICKS, false, true);
+        CHECK(h.wire.empty(), "nor during a pairing");
+        h.lmp[1].ssp_active = false;
+
+        /* refused: encryption stays on, asked again after 5 min, and the link ends before the clock comes round */
+        until(h, BTC_LMP_KEY_TICKS, false, true);
+        h.wire.clear();
+        const uint8_t no_ext[5] = { (uint8_t)(127u << 1), 2u, 127u, 23u, 0x23u }, no_mode[3] = { (uint8_t)(4u << 1), 15u, 0x25u };
+        const auto refuse = [&](int k) { btc_lmp_on_pdu(&h.lmp[k], pause ? no_ext : no_mode, pause ? 5u : 3u); };
+        refuse(1);
+        CHECK(h.lmp[1].encrypted && h.lmp[1].ep_state == BTC_EP_OFF && !h.lmp[1].ep_ours && h.wire.empty(), "refused");
+        for (uint32_t i = 1u; i < BTC_LMP_KEY_RETRY; i++) {
+            btc_lmp_on_tick(&h.lmp[1]);
+        }
+        CHECK(h.wire.empty(), "refused: not asked again at once");
+        btc_lmp_on_tick(&h.lmp[1]);
+        CHECK(h.wire.size() == 1u, "refused: asked again");
+        refuse(1);
+        CHECK(!btc_lmp_link_useless(&h.lmp[1]), "refused: the link is as good as before");
+        /* the same for a switch */
+        CHECK(btc_lmp_request_switch(&h.lmp[1]) && h.lmp[1].sw_state == BTC_SW_STOP_ENC, "a switch asks as well");
+        refuse(1);
+        CHECK(h.lmp[1].encrypted && h.lmp[1].sw_state == BTC_SW_IDLE && !h.lmp[1].enc_before_switch &&
+              h.lmp[1].sw_last_status == (pause ? 0x23u : 0x25u), "refused: no switch");
+        h.wire.clear();
+        h.lmp[1].key_ticks = BTC_LMP_KEY_END - 1u;
+        CHECK(!btc_lmp_link_useless(&h.lmp[1]), "the key is nearly too old");
+        btc_lmp_on_tick(&h.lmp[1]);
+        CHECK(btc_lmp_link_useless(&h.lmp[1]), "a key that is too old ends the link");
+    }
+    /* no answer at all, in either state */
+    for (int step = 0; step < 4; step++) {
+        SwHarness h;
+        SwSide side[2];
+        sw_setup(h, side, true, true, false, true);
+        const bool central = step < 2;
+        until(h, BTC_LMP_KEY_PERIPH, !central, central);
+        btc_lmp_t *l = &h.lmp[central ? 1 : 0];
+        for (uint32_t i = 0; i < 30u && (step & 1) != 0; i++) {
+            btc_lmp_on_tick(l);
+        }
+        if (step == 1) {
+            h.wire.clear();
+            const uint8_t p[2] = { (uint8_t)((127u << 1) | 1u), 23u };
+            btc_lmp_on_pdu(l, p, 2u);
+        } else if (step == 3) {
+            h.wire.clear();
+            const uint8_t p[1] = { (uint8_t)(18u << 1) };
+            btc_lmp_on_pdu(l, p, 1u);
+        }
+        CHECK(l->ep_state == (step == 1 ? BTC_EP_STOPPING : step == 3 ? BTC_EP_RESUMING : BTC_EP_ASKED), "waits");
+        for (uint32_t i = 0; i + 1u < BTC_LMP_EP_TICKS; i++) {
+            btc_lmp_on_tick(l);
+        }
+        CHECK(!btc_lmp_link_useless(l), "it has 30 s");
+        btc_lmp_on_tick(l);
+        CHECK(btc_lmp_link_useless(l), "a pause without an end ends the link");
+        if (step == 1) { /* and so does a new key that the other side does not take */
+            SwHarness g;
+            SwSide g_side[2];
+            sw_setup(g, g_side, true, true, false, true);
+            until(g, BTC_LMP_KEY_TICKS, false, true);
+            const uint8_t p[2] = { (uint8_t)((127u << 1) | 1u), 23u };
+            btc_lmp_on_pdu(&g.lmp[1], p, 2u);
+            g.wire.clear();
+            btc_lmp_on_pdu(&g.lmp[1], p, 2u);
+            CHECK(g.lmp[1].ep_ours && g.wire.empty(), "a second answer changes nothing");
+            btc_lmp_on_encryption_state(&g.lmp[1], 0x00u, false);
+            CHECK(g.lmp[1].ep_state == BTC_EP_RESUMING && !btc_lmp_link_useless(&g.lmp[1]), "resuming");
+            btc_lmp_on_encryption_state(&g.lmp[1], 0x06u, false);
+            CHECK(btc_lmp_link_useless(&g.lmp[1]), "no encryption, no link");
+        }
+    }
+    /* the peer pauses and does no more: the same. A peer that stops encryption: the same too. */
+    for (int pause = 0; pause < 2; pause++) {
+        for (int k = 0; k < 2; k++) {
+            SwHarness h;
+            SwSide side[2];
+            sw_setup(h, side, true, true, false, pause != 0);
+            const uint8_t tid = k == 0 ? 0u : 1u; /* the other one's */
+            const uint8_t ask[2] = { (uint8_t)(((pause ? 127u : 15u) << 1) | tid), (uint8_t)(pause ? 23u : 0u) };
+            btc_lmp_on_pdu(&h.lmp[k], ask, 2u);
+            CHECK(h.lmp[k].ep_state == BTC_EP_STOPPING && !h.lmp[k].ep_ours, "asked by the peer");
+            h.wire.clear();
+            h.lmp[k].key_ticks = BTC_LMP_KEY_PERIPH;
+            btc_lmp_on_tick(&h.lmp[k]);
+            CHECK(h.wire.empty() && h.lmp[k].key_ticks == BTC_LMP_KEY_PERIPH + 1u, "not asked for as well");
+            if (k == 0) {
+                const uint8_t stop[1] = { (uint8_t)(18u << 1) };
+                btc_lmp_on_pdu(&h.lmp[0], stop, 1u);
+            } else {
+                btc_lmp_on_encryption_state(&h.lmp[1], 0u, false);
+            }
+            h.wire.clear();
+            CHECK(!h.lmp[k].encrypted && h.lmp[k].ep_state == BTC_EP_PAUSED, "paused by the peer");
+            for (uint32_t i = 0; i < BTC_LMP_EP_TICKS; i++) {
+                CHECK(!btc_lmp_link_useless(&h.lmp[k]), "it is the peer's to resume");
+                btc_lmp_on_tick(&h.lmp[k]);
+            }
+            CHECK(h.wire.empty() && btc_lmp_link_useless(&h.lmp[k]), "it did not");
+            CHECK(h.lmp[k].key_ticks == BTC_LMP_KEY_PERIPH + 1u, "a key that is not in use does not get older");
+        }
+    }
+    /* A central that takes the rules of a collision to the letter: it refuses our request and goes on with its own. */
+    {
+        SwHarness h;
+        SwSide side[2];
+        sw_setup(h, side, true, true, false, true);
+        until(h, BTC_LMP_KEY_PERIPH, true, false);
+        const uint8_t its[2] = { (uint8_t)(127u << 1), 23u }, no[5] = { (uint8_t)((127u << 1) | 1u), 2u, 127u, 23u, 0x23u };
+        btc_lmp_on_pdu(&h.lmp[0], its, 2u);
+        CHECK(h.wire.size() == 1u, "ours is the answer to its request");
+        btc_lmp_on_pdu(&h.lmp[0], no, 5u);
+        CHECK(h.wire.size() == 2u && h.wire[1].second[0] == ((127u << 1) | 1u) && h.wire[1].second[1] == 23u,
+              "refused: then a second one is");
+        const uint8_t stop[1] = { (uint8_t)(18u << 1) };
+        btc_lmp_on_pdu(&h.lmp[0], stop, 1u);
+        CHECK(!h.lmp[0].encrypted && h.lmp[0].ep_state == BTC_EP_PAUSED && h.wire.size() == 3u, "and it resumes, not we");
+    }
+    /* What does not fit is refused: 0x24. */
+    {
+        SwHarness h;
+        SwSide side[2];
+        sw_setup(h, side, true, true, false, true);
+        const auto answer = [&](int k, uint8_t ext) {
+            const uint8_t p[2] = { (uint8_t)((127u << 1) | (k == 0 ? 0u : 1u)), ext };
+            h.wire.clear();
+            btc_lmp_on_pdu(&h.lmp[k], p, 2u);
+            return h.wire.size() == 1u && h.wire[0].second.size() == 5u && h.wire[0].second[1] == 2u &&
+                   h.wire[0].second[3] == ext ? h.wire[0].second[4] : 0u;
+        };
+        CHECK(answer(0, 24u) == 0x24u && answer(1, 24u) == 0x24u, "resume: not paused");
+        const uint8_t stop[1] = { (uint8_t)(18u << 1) };
+        h.lmp[0].sync_state = BTC_SYNC_ON;
+        h.wire.clear();
+        btc_lmp_on_pdu(&h.lmp[0], stop, 1u);
+        CHECK(h.lmp[0].encrypted && h.wire.size() == 1u && h.wire[0].second[0] >> 1 == 4u, "no stop in a call without a pause");
+        CHECK(answer(0, 23u) == 0u && h.wire.size() == 1u && h.wire[0].second[1] == 23u, "a pause in a call");
+        btc_lmp_on_pdu(&h.lmp[0], stop, 1u);
+        CHECK(!h.lmp[0].encrypted, "and the stop with it");
+        h.lmp[0].encrypted = h.lmp[1].encrypted = false;
+        h.lmp[1].ep_state = BTC_EP_OFF;
+        CHECK(answer(0, 23u) == 0x24u && answer(1, 23u) == 0x24u, "pause: not encrypted");
+        CHECK(answer(1, 24u) == 0x24u, "resume: off, but not paused");
+        CHECK(answer(0, 24u) == 0x24u, "resume: the peripheral's to ask");
+        /* and no switch while encryption is on its way back */
+        h.lmp[1].ep_state = BTC_EP_RESUMING;
+        const uint8_t sw[5] = { (uint8_t)((19u << 1) | 1u), 0x10u, 0x00u, 0x00u, 0x00u };
+        h.wire.clear();
+        btc_lmp_on_pdu(&h.lmp[1], sw, 5u);
+        CHECK(h.wire.size() == 1u && h.wire[0].second[0] >> 1 == 4u && h.wire[0].second[2] == 0x2Au, "no switch then");
+    }
+    std::printf("PASS: LMP pause and resume of encryption, new keys in time (either side, both, in a call, refused, "
+                "no answer)\n");
     return 0;
 }
 
@@ -3888,7 +4189,12 @@ static int test_lmp_supervision_and_qos(void)
     CHECK(answer(&l, { 56u }) == (V{ 4u, 56u, 0x24u }), "no test mode");
     CHECK(answer(&l, { 21u, 0u, 1u, 0u, 0u, 0u, 0u }) == (V{ 4u, 21u, 0x1Au }), "hold: a feature we do not have");
     CHECK(answer(&l, { 70u }) == (V{ 4u, 70u, 0x19u }), "an opcode that does not exist");
-    CHECK(answer(&l, { 127u, 23u }) == (V{ 127u, 2u, 127u, 23u, 0x1Au }), "encryption pause: not a feature of ours");
+    CHECK(answer(&l, { 127u, 23u }) == (V{ 127u, 2u, 127u, 23u, 0x24u }), "encryption pause: not encrypted");
+    for (const uint8_t f5 : { 0x18u, 0x04u }) {
+        (void)answer(&l, { 40u, 0xFFu, 0xFFu, 0x8Fu, 0xFEu, 0xDBu, (uint8_t)f5, 0x5Bu, 0x87u });
+        CHECK(l.peer_pause == (f5 == 0x04u), "a peer that can pause encryption");
+    }
+    CHECK(answer(&l, { 66u }) == (V{ 4u, 66u, 0x1Au }), "the one for AES-CCM: not a feature of ours");
     CHECK(answer(&l, { 127u, 99u }) == (V{ 127u, 2u, 127u, 99u, 0x19u }), "an extended opcode that does not exist");
 
     /* the role changes: ours to say, then the other side's again */
@@ -4974,7 +5280,8 @@ int main(void)
     if (test_lmp_as_peripheral() != 0) return 1;
     if (test_lmp_peripheral_refuses_three_slots() != 0) return 1;
     if (test_lmp_central_lets_the_peripheral_send_three_slots() != 0) return 1;
-    if (test_lmp_role_switch() != 0) return 1;
+    if (test_lmp_role_switch(true) != 0 || test_lmp_role_switch(false) != 0) return 1;
+    if (test_lmp_key_refresh() != 0) return 1;
     if (test_lmp_supervision_and_qos() != 0) return 1; /* local change */
     if (test_lmp_sniff_mode() != 0) return 1; /* local change */
     if (test_lmp_encryption_key_size() != 0) return 1; /* local change */

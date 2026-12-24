@@ -198,7 +198,8 @@ ours while its own is refused could still fail both, and then the retry runs.
   adaptive map has something to judge while the ACL is quiet. `docs/hardware-hacks.md` 91.
 
 Tests (`host/Makefile`, `make test`): `sim_duplex --voice sco | esco | esco-w [--pool N]`, both roles on both nodes,
-encrypted, voice alone, voice with L2CAP frames both ways, voice alone again, removed, frames at 3 slots after. The
+encrypted, voice alone, voice with L2CAP frames both ways, voice alone again, a pause of encryption (silent packets
+while it is off, and no frame), removed, frames at 3 slots after; one run on a link that never was encrypted. The
 simulator holds the engine to its radio pool in these runs (an RX with its answer counts two; the peripheral gets 8
 items, the C6's). Checks: one packet per instance (3 %), a good share that depends on the loss, nothing twice, the
 frames all arrive, and with the window at 8 items retransmissions both ways and packets recovered in the window.

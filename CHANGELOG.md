@@ -48,6 +48,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Sniff mode**: while nothing plays the two devices meet every half a second or so instead of all the time, when a phone
   or headphones ask for it, or after `softbr_a2dp_set_sniff`. Left by itself for music and calls. On by default,
   `SOFTBR_SNIFF` leaves it out.
+- **A new encryption key in time**: the cipher's clock comes round after 23.3 hours, and from then on it repeats what it
+  has used. A link that stays up for 20 hours gets a new key, for which encryption pauses for a moment (LMP pause and
+  resume): music goes on without a gap, a call loses up to 0.1 s of sound. The board also answers when a phone asks for
+  it. With a device that cannot pause, a call that is still on after 22.5 hours ends with the link.
 
 ### Changed
 - **`softbr_a2dp_write` with a timeout waits while no stream runs too**, and then takes nothing, so a loop that only writes
@@ -95,6 +99,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **A gap about 1.5 s after the music started** on a link slower than the bitrate it starts with, and again after every
   pause: the first seconds are now watched more closely, and after a pause the music goes on with the bitrate it had
   found.
+- **The encryption of a link that stayed up for more than 23 hours repeated itself**, see the new key above. In 0.2.0 as
+  well.
+- With the role switch (off by default), music that waited could be sent without encryption for the moment the switch
+  needs it off. In 0.2.0 as well.
 - A block of music that was being written while `softbr_a2dp_stop` was called was heard alone at the next start.
 
 ## [0.2.0] - 2026-12-23
