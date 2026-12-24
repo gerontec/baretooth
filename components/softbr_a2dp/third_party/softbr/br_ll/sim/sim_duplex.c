@@ -33,7 +33,8 @@
  *       refuses every eSCO request: 0x1A) or race (it asks at the same moment as we do). Node 0 is the central, then
  *       the peripheral (with --c3 the central only: the C3's limits are the central's). The voice mode is the outcome
  * --voice-end <rounds> (local change): with --voice, the peripheral lets go of the voice slots first and then has an
- *   answer to send, as at the end of a call; the central gets it within 400 ms.
+ *   answer to send, as at the end of a call; the central gets it within 400 ms (with --p-build, a peripheral that
+ *   cannot listen in every slot, within 250 ms on average and 1.2 s at most).
  * --voice-late <ms> (local change): with --voice, the peripheral reserves the voice slots that long before the central,
  * as it does until its LMP_accepted is heard, with the central idle; at each offset an instance has. The link has to hold.
  * --afh-change (local change): with --voice, a phase without loss and without map changes, then one with six hop map
@@ -2779,7 +2780,12 @@ static int voice_end(uint32_t rounds)
 	}
 	printf("  voice let go by the peripheral first: its answer comes after %.0f ms, %.0f ms at most (%u rounds)\n",
 			(double)sum / 1e6 / rounds, (double)most / 1e6, (unsigned)rounds);
-	CHECK(most < 400LL * 1000000LL, "%.0f ms until the central got the answer", (double)most / 1e6);
+	if (W.p_build_us != 0u) { /* it finds the central's slot by chance, one time in two or so */
+		CHECK(sum < 250LL * 1000000LL * rounds, "%.0f ms on average until the central got the answer",
+				(double)sum / 1e6 / rounds);
+	}
+	CHECK(most < (W.p_build_us != 0u ? 1200LL : 400LL) * 1000000LL, "%.0f ms until the central got the answer",
+			(double)most / 1e6);
 	return 0;
 }
 

@@ -97,6 +97,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   notice: music from an ESP32-C6 stays at bitpool 28 and more.
 - **After a role switch (off by default) the music fell to the lowest bitrate for half a minute**, with gaps. It now goes on
   as before.
+- **After a call the connection could stop working**: a headset of ours that let go of the call's audio first was at times
+  not heard any more by an ESP32-C3 or S3 gateway, whose side of the audio stayed up.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
   In 0.2.0 as well.
 - **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or

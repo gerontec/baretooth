@@ -855,6 +855,7 @@ static void sl_link_arm(br_engine_t *e)
 	const uint32_t full = now + sl_lead(e, false);
 	const bool     link = s->st == SL_LINK && !BR_SCO_ON(e); /* local change, as all that follows up to `want` */
 	uint32_t       clk  = sl_first_after(s, first, early, full);
+	const bool     skipped = s->skips;
 	if (link && !s->last_x_heard) {
 		s->skips = clk != first; /* the radio cannot listen in every slot, as things are now */
 	}
@@ -934,7 +935,11 @@ static void sl_link_arm(br_engine_t *e)
 	 * C and D, 2026-12-22: in their first seconds; sim_duplex --c3-periph). One central slot more at random after empty
 	 * windows moves the grid onto either half and onto any poll period: after three in a row on a link (a streaming
 	 * central's own rhythm leaves single gaps, and stepping on those lost a third of the packets heard), after one
-	 * while a new connection waits for the central's first POLL (newconnectionTO is 32 slots). */
+	 * while a new connection waits for the central's first POLL (newconnectionTO is 32 slots). Also in the window after
+	 * such a late one, when that can be in time: 8 clock ticks then 4 or, with the step, 12 then nothing are 12 either way,
+	 * the length of a voice instance. A central that has not heard yet that a call is over sends at one place of each:
+	 * in one case of three it was never heard, and neither was our answer that ends the call, for as long as the link
+	 * lasted (2026-12-25; sim_duplex --voice-end --p-build). */
 	bool fixed = false; /* local change: at an anchor point of Sniff mode, where the central is sure to be */
 #if SOFTBR_WITH_SNIFF
 	if (sniffing) {
@@ -950,8 +955,8 @@ static void sl_link_arm(br_engine_t *e)
 		}
 	}
 #endif
-	if (s->miss_run >= (s->st == SL_NEW_CONN ? 1u : SL_STEP_AFTER) && clk != first && !BR_SCO_ON(e) && !fixed &&
-	    sl_coin(e)) {
+	if (s->miss_run >= (s->st == SL_NEW_CONN ? 1u : SL_STEP_AFTER) && (clk != first || (link && skipped)) &&
+	    !BR_SCO_ON(e) && !fixed && sl_coin(e)) {
 		clk = (clk + 4u) & CLK_MASK;
 		s->diag.phase_steps++;
 	}

@@ -1118,6 +1118,12 @@ Evidence tags used throughout:
   it can make is not the central's next one and the window before was empty: after three empty windows in a row on a
   link, after one while a new connection waits for the central's first POLL. After every single empty window it moved the
   grid off a streaming central's own rhythm too (run ph1: 38 % of windows heard, bitpool 15).
+  Since 2026-12-25 also in the window after such a late one, when that can be at the next central slot: a radio that
+  is late for every second slot only (the C6 with an answer to build) went 8 clock ticks and 4, or with the random slot
+  12, which is 12 both ways, the length of a voice instance. It never looked in one place of three. A central that still
+  has the slots of a call sends at the same place of every instance, so a headset whose call had ended could neither hear
+  its gateway nor tell it (bench, C3 gateway and C6 headset, the fourth call audio of a run: the gateway's side stayed up
+  for the 68 s until the run ended, and no command got through).
 - **Evidence**: **hardware measured** and **simulator**: before, a link's windows stood on one half of the pairs (1 057 of
   1 154) while every central packet the S3 sniffer saw in those 5.3 s (18, an LMP PDU sent again and again) was on the
   other, 1 134 empty windows in a row; six new connections in a row without a POLL heard (run ns1). After, the first page
@@ -1125,7 +1131,8 @@ Evidence tags used throughout:
   later 600 s runs (i3, i4) were not as clean: one lost its first link (0x08 at 14 s), the other 41 packets in its first
   minute, both at bitpool 28; the start is better, not solved.
   `sim_duplex --c3-periph` (peripheral lead 1300 us, central 1000 us): before, no frame of a 1-slot stream in 5 s, or no
-  LMP PDU after the page; after, 75 kbit/s each way and an idle link of 8 s kept.
+  LMP PDU after the page; after, 75 kbit/s each way and an idle link of 8 s kept. `--voice-end --p-build 634`: the
+  headset's answer came after 3.2 s on average, at times not within 6 s; after, 0.2 s, 0.7 s at most.
 - **Where**: `br_ll/br_slave.c` (`sl_link_arm`, `sl_coin`, `SL_STEP_AFTER`)
 - **Status**: in use
 
