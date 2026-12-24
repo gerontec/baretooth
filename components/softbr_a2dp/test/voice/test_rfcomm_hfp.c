@@ -467,6 +467,7 @@ typedef struct {
     int   ev[32];
     int   last_value[32];
     char  last_text[64];
+    char  vr_text[HFP_LINE_MAX];
     int   audio_up, audio_down;
     uint8_t audio_codec;
     bool  mute; /* sends nothing (a dead peer) */
@@ -502,7 +503,9 @@ static void h_event(void *ctx, hfp_event_t e, int value, const char *text)
         const size_t n = strlen(x->states);
         snprintf(&x->states[n], sizeof(x->states) - n, "%c%d ", e == HFP_EV_CALL ? 'c' : 'o', value);
     }
-    if (text[0]) {
+    if (e == HFP_EV_VR_TEXT) {
+        snprintf(x->vr_text, sizeof(x->vr_text), "%s", text);
+    } else if (text[0]) {
         snprintf(x->last_text, sizeof(x->last_text), "%s", text);
     }
 }
@@ -601,7 +604,7 @@ static void test_hfp_pair(bool msbc_both)
     hp_t *ag = &H[0], *hf = &H[1];
     CHECK(ag->h.slc && hf->h.slc, "SLC up: AG %d HF %d", ag->h.slc, hf->h.slc);
     CHECK(ag->ev[HFP_EV_CONNECTED] == 1 && hf->ev[HFP_EV_CONNECTED] == 1, "connected events");
-    CHECK(strstr(hf->out, OPTIONS ? "AT+BRSF=510\r" : "AT+BRSF=180\r") &&
+    CHECK(strstr(hf->out, OPTIONS ? "AT+BRSF=3582\r" : "AT+BRSF=180\r") &&
           strstr(ag->out, OPTIONS ? "+BRSF: 2017\r\n" : "+BRSF: 864\r\n"), "BRSF exchange");
     CHECK(strstr(hf->out, msbc_both ? "AT+BAC=1,2\r" : "AT+BAC=1\r") != NULL, "BAC");
     CHECK(strstr(hf->out, "AT+CIND=?\r") && strstr(hf->out, "AT+CIND?\r") && strstr(hf->out, "AT+CMER=3,0,0,1\r"),
@@ -717,7 +720,7 @@ static void test_two_calls(void)
 {
     options_up(false, false);
     hfp_t *ag = &H[0].h, *hf = &H[1].h;
-    CHECK(ag->slc && hf->slc && ag->ccwa && strstr(H[1].out, "AT+BIND=2\r") && strstr(H[1].out, "AT+BIND?\r"),
+    CHECK(ag->slc && hf->slc && ag->ccwa && strstr(H[1].out, "AT+BIND=1,2\r") && strstr(H[1].out, "AT+BIND?\r"),
           "SLC with CHLD and BIND");
     CHECK(!hfp_chld(ag, HFP_CHLD_SWAP) && !hfp_chld(ag, HFP_CHLD_END_CURRENT) && !hfp_chld(ag, HFP_CHLD_END_OTHER) &&
           !hfp_chld(ag, HFP_CHLD_JOIN), "nothing to do without a call");
@@ -940,11 +943,12 @@ static void test_echo_and_network(void)
         const hfp_options_t o1 = { .echo_cancelling = (m & 2u) != 0u, .network = "not an AG's" };
         hfp_set_options(&H[0].h, &o0);
         hfp_set_options(&H[1].h, &o1);
-        const hfp_options_t all = { true, true, true, NULL };
+        const hfp_options_t all = { .voice_recognition = true, .vr_status = true, .in_band_ring = true, .echo_cancelling = true };
         const uint16_t f0 = H[0].h.local_features, f1 = H[1].h.local_features;
         hfp_set_options(&H[0].h, &all);
         hfp_set_options(&H[1].h, &all);
-        CHECK(H[0].h.local_features == (f0 | HFP_AGF_VR | HFP_AGF_INBAND_RING | HFP_AGF_ECNR) &&
+        CHECK(H[0].h.local_features == (f0 | HFP_AGF_VR | HFP_AGF_VR_STATE | HFP_AGF_VR_TEXT | HFP_AGF_INBAND_RING |
+                                        HFP_AGF_ECNR) &&
               H[1].h.local_features == (f1 | HFP_HFF_ECNR), "all of it");
         hfp_set_options(&H[0].h, &o0);
         hfp_set_options(&H[1].h, &o1);
@@ -1169,7 +1173,8 @@ static void test_call_options(void)
     CHECK(H[0].ev[HFP_EV_BATTERY] == 2 && ag->in_band && hf->in_band && ag->inds[HFP_IND_BATTERY] == 2u && ag->ind_off == 0u,
           "kept for the next connection");
     (void)since(0);
-    static const char *const bad[] = { "AT+CHLD=4", "AT+CHLD=0", "AT+VTS=1", "AT+BIEV=1,1", "AT+BIEV=2,101", "AT+BVRA=2" };
+    static const char *const bad[] = { "AT+CHLD=4", "AT+CHLD=0", "AT+VTS=1", "AT+BIEV=1,2", "AT+BIEV=1,", "AT+BIEV=3,1",
+                                      "AT+BIEV=2,101", "AT+BVRA=2", "AT+BVRA=3" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         CHECK(hfp_send_command(hf, bad[i]), "%s", bad[i]);
         hp_pump();
@@ -1368,6 +1373,223 @@ static void pair_up(uint8_t hf_codecs)
     H[0].out_n = 0u;
     H[0].out[0] = '\0';
 }
+
+#if SOFTBR_WITH_CALL_OPTIONS
+#define VR_TEXT(id, kind, op) (int)(((unsigned)(id) << 16) | ((kind) << 8) | (op))
+
+static void vr_up(bool status, uint16_t ag_without, uint16_t hf_without)
+{
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    const hfp_options_t o = { .voice_recognition = true, .vr_status = status };
+    hfp_set_options(&H[0].h, &o);
+    H[0].h.local_features &= (uint16_t)~ag_without;
+    H[1].h.local_features &= (uint16_t)~hf_without;
+    hfp_connected(&H[0].h);
+    hfp_connected(&H[1].h);
+    hp_pump();
+    CHECK(!strstr(H[1].out, "AT+BIEV"), "no battery level and no safety mode when nobody gave one");
+    H[0].out_n = H[1].out_n = 0u;
+    H[0].out[0] = H[1].out[0] = '\0';
+}
+
+static void audio_both(bool on)
+{
+    hfp_audio_state(&H[0].h, on);
+    hfp_audio_state(&H[1].h, on);
+    hp_pump();
+}
+
+/* What voice recognition does and what it heard and says (HFP 1.8 "enhanced voice recognition status", "voice
+ * recognition text"). */
+static void test_vr_status(void)
+{
+    vr_up(true, 0u, 0u);
+    hfp_t *ag = &H[0].h, *hf = &H[1].h;
+    CHECK(!hfp_ag_vr_state(ag, HFP_VR_LISTENS) && !hfp_ag_vr_text(ag, 1u, 0u, 1u, "a"), "nothing to tell before it runs");
+    CHECK(hfp_voice_recognition(hf, true), "on");
+    hp_pump();
+    CHECK(!strstr(H[1].out, "AT+BVRA=2") && H[0].last_value[HFP_EV_VR] == 1, "not ready without audio");
+    CHECK(!hfp_voice_recognition(hf, true), "nor when asked to say so");
+    audio_both(true);
+    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == 1 && H[0].last_value[HFP_EV_VR] == 2 && H[0].ev[HFP_EV_VR] == 2,
+          "ready with the audio: %d", H[0].last_value[HFP_EV_VR]);
+    CHECK(hf->vr && H[1].ev[HFP_EV_VR] == 1 && H[1].last_value[HFP_EV_VR] == 1, "the OK to that ends nothing");
+
+    CHECK(hfp_ag_vr_state(ag, HFP_VR_LISTENS), "listens");
+    hp_pump();
+    CHECK(H[1].last_value[HFP_EV_VR_STATE] == 1 && H[1].ev[HFP_EV_VR_STATE] == 1 && strstr(H[0].out, "\r\n+BVRA: 1,1\r\n"), "state");
+    CHECK(hfp_ag_vr_text(ag, 0xBEEFu, 0u, 1u, "what is") && hfp_ag_vr_text(ag, 0xBEEFu, 0u, 2u, "what is the \"time\"\r\x7F?"), "heard");
+    hp_pump();
+    CHECK(strstr(H[0].out, "+BVRA: 1,1,BEEF,0,2,\"what is the 'time'  ?\"\r\n") && H[1].ev[HFP_EV_VR_TEXT] == 2 &&
+          H[1].last_value[HFP_EV_VR_TEXT] == VR_TEXT(0xBEEFu, 0, 2) && strcmp(H[1].vr_text, "what is the 'time'  ?") == 0,
+          "\"%s\" %x", H[1].vr_text, (unsigned)H[1].last_value[HFP_EV_VR_TEXT]);
+    CHECK(H[1].ev[HFP_EV_VR_STATE] == 1, "the state in it is the same");
+    CHECK(hfp_ag_vr_state(ag, HFP_VR_THINKS) && hfp_ag_vr_state(ag, HFP_VR_LISTENS | HFP_VR_SPEAKS), "states");
+    CHECK(hfp_ag_vr_text(ag, 0x7u, 2u, 3u, ""), "an empty one");
+    hp_pump();
+    CHECK(H[1].ev[HFP_EV_VR_STATE] == 3 && H[1].last_value[HFP_EV_VR_STATE] == 3 && H[1].vr_text[0] == '\0' &&
+          H[1].last_value[HFP_EV_VR_TEXT] == VR_TEXT(7, 2, 3) && strstr(H[0].out, "+BVRA: 1,3,7,2,3,\"\"\r\n"), "both");
+    /* what it does not take */
+    char longest[HFP_VR_TEXT_MAX + 2u];
+    memset(longest, 'x', sizeof(longest));
+    longest[HFP_VR_TEXT_MAX + 1u] = '\0';
+    H[0].out_n = 0u;
+    CHECK(!hfp_ag_vr_state(ag, 8u) && !hfp_ag_vr_text(ag, 1u, 4u, 1u, "a") && !hfp_ag_vr_text(ag, 1u, 0u, 0u, "a") &&
+          !hfp_ag_vr_text(ag, 1u, 0u, 4u, "a") && !hfp_ag_vr_text(ag, 1u, 0u, 1u, NULL) && !hfp_ag_vr_text(ag, 1u, 0u, 1u, longest) &&
+          !hfp_ag_vr_state(hf, 1u) && !hfp_ag_vr_text(hf, 1u, 0u, 1u, "a") && H[0].out_n == 0u, "values");
+    longest[HFP_VR_TEXT_MAX] = '\0';
+    CHECK(hfp_ag_vr_text(ag, 0xFFFFu, 3u, 3u, longest), "the longest");
+    hp_pump();
+    CHECK(strcmp(H[1].vr_text, longest) == 0, "arrives whole: %u", (unsigned)strlen(H[1].vr_text));
+    /* the user talks into the answer; ended by the AG, the states go */
+    CHECK(hfp_voice_recognition(hf, true), "listen to me");
+    hp_pump();
+    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == 2 && H[0].ev[HFP_EV_VR] == 3 && H[0].last_value[HFP_EV_VR] == 2 && ag->vr, "again");
+    CHECK(!hfp_voice_recognition(ag, true) && hfp_voice_recognition(ag, false), "off");
+    hp_pump();
+    CHECK(!hf->vr && hf->vr_state == 0u && ag->vr_state == 0u && H[1].last_value[HFP_EV_VR] == 0 &&
+          !hfp_ag_vr_state(ag, HFP_VR_LISTENS), "off, and nothing to tell");
+    /* by the AG while the audio is up: ready at once; with the state of the last time not told again */
+    CHECK(hfp_voice_recognition(ag, true), "on by the AG");
+    hp_pump();
+    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == 3 && H[0].last_value[HFP_EV_VR] == 2, "ready");
+    CHECK(hfp_ag_vr_state(ag, 3u), "state");
+    hp_pump();
+    CHECK(H[1].ev[HFP_EV_VR_STATE] == 4, "a new one, the same bits");
+    audio_both(false);
+    CHECK(!ag->vr && !hf->vr && H[1].last_value[HFP_EV_VR] == 0, "ends with the audio");
+    /* it ends before "ready" got out: not sent */
+    CHECK(hfp_voice_recognition(ag, true), "on");
+    hp_pump();
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "a command under way");
+    hfp_audio_state(hf, true);
+    CHECK(hf->ask != 0u, "waits");
+    feed(1, "\r\n+BVRA: 0\r\n");
+    hp_pump();
+    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == 3 && hf->ask == 0u, "not said any more: %x", hf->ask);
+
+    /* one side without the features, or without the texts */
+    static const struct { bool status; uint16_t ag, hf; } without[] = {
+        { false, 0u, 0u }, { true, HFP_AGF_VR_STATE | HFP_AGF_VR_TEXT, 0u }, { true, 0u, HFP_HFF_VR_STATE | HFP_HFF_VR_TEXT },
+        { true, HFP_AGF_VR_TEXT, 0u }, { true, 0u, HFP_HFF_VR_TEXT },
+    };
+    for (unsigned i = 0; i < sizeof(without) / sizeof(without[0]); i++) {
+        const bool st = i >= 3u;
+        vr_up(without[i].status, without[i].ag, without[i].hf);
+        CHECK(hfp_voice_recognition(hf, true), "on");
+        audio_both(true);
+        CHECK(count_of(H[1].out, "AT+BVRA=2") == (st ? 1 : 0) && hfp_voice_recognition(hf, true) == st, "ready: %u", i);
+        CHECK(hfp_ag_vr_state(ag, 1u) == st && !hfp_ag_vr_text(ag, 1u, 0u, 1u, "a"), "told: %u", i);
+        hp_pump();
+        CHECK(H[1].ev[HFP_EV_VR_STATE] == (st ? 1 : 0), "states: %u", i);
+        feed(1, "\r\n+BVRA: 1,4,1,0,1,\"a\"\r\n");
+        CHECK(H[1].ev[HFP_EV_VR_STATE] == (st ? 2 : 0) && H[1].ev[HFP_EV_VR_TEXT] == 0 && hf->vr, "heard: %u", i);
+        if (!st) {
+            CHECK(hfp_send_command(hf, "AT+BVRA=2"), "all the same");
+            hp_pump();
+            CHECK(H[1].last_value[HFP_EV_RESULT] == 1 && H[0].last_value[HFP_EV_VR] == 1 && hf->vr, "refused: %u", i);
+        }
+    }
+
+    /* other gateways' lines */
+    vr_up(true, 0u, 0u);
+    H[1].other = -1;
+    feed(1, "\r\n+BVRA:1,0\r\n");
+    CHECK(hf->vr && H[1].ev[HFP_EV_VR] == 1 && H[1].ev[HFP_EV_VR_STATE] == 0, "on, state 0");
+    static const struct { const char *in; int value; const char *text; } line[] = {
+        { "+BVRA: 1,1,a1,1,1,\"one, two\"", VR_TEXT(0xA1, 1, 1), "one, two" },
+        { "+bvra: 1, 1, 0F00, 1, 3, \"three\"", VR_TEXT(0xF00, 1, 3), "three" },
+        { "+BVRA: 1,1,1,1,1,\"no end", VR_TEXT(1, 1, 1), "no end" },
+        { "+BVRA: 1,1,1,1,1,\"\xC3\xA9\"", VR_TEXT(1, 1, 1), "\xC3\xA9" },
+        { "+BVRA: 1,1,1,1,1,\"a\xC3", VR_TEXT(1, 1, 1), "a" },
+        { "+BVRA: 1,1,1,1,1,\"a\xE2\x82", VR_TEXT(1, 1, 1), "a" },
+        { "+BVRA: 1,1,1,1,1,\"a\xF0\x9F\x98", VR_TEXT(1, 1, 1), "a" },
+        { "+BVRA: 1,1,1,1,1,\"\xF0\x9F\x98\x80\"", VR_TEXT(1, 1, 1), "\xF0\x9F\x98\x80" },
+        { "+BVRA: 1,1,1,1,1,\"\xE2\x82\xAC\"", VR_TEXT(1, 1, 1), "\xE2\x82\xAC" },
+        { "+BVRA: 1,1,12345,1,1,\"a\"", -1, "" }, { "+BVRA: 1,1,,1,1,\"a\"", -1, "" }, { "+BVRA: 1,1,G,1,1,\"a\"", -1, "" },
+        { "+BVRA: 1,1,1G,1,1,\"a\"", -1, "" },
+        { "+BVRA: 1,1,1,4,1,\"a\"", -1, "" }, { "+BVRA: 1,1,1,,1,\"a\"", -1, "" }, { "+BVRA: 1,1,1,1,0,\"a\"", -1, "" },
+        { "+BVRA: 1,1,1,1,4,\"a\"", -1, "" }, { "+BVRA: 1,1,1,1,1,a", -1, "" }, { "+BVRA: 1,1,1,1,1", -1, "" }, { "+BVRA: 1,1,1", -1, "" },
+        { "+BVRA: 1,1,1,1,1,", -1, "" },
+    };
+    for (unsigned i = 0; i < sizeof(line) / sizeof(line[0]); i++) {
+        char b[96];
+        const int before = H[1].ev[HFP_EV_VR_TEXT];
+        H[1].vr_text[0] = '\0';
+        snprintf(b, sizeof(b), "\r\n%s\r\n", line[i].in);
+        feed(1, b);
+        const bool some = line[i].value >= 0;
+        CHECK(H[1].ev[HFP_EV_VR_TEXT] == before + (some ? 1 : 0) && strcmp(H[1].vr_text, line[i].text) == 0 &&
+              (!some || H[1].last_value[HFP_EV_VR_TEXT] == line[i].value), "%s: \"%s\" %x", line[i].in, H[1].vr_text,
+              (unsigned)H[1].last_value[HFP_EV_VR_TEXT]);
+        CHECK(H[1].ev[HFP_EV_VR_STATE] == 1 && H[1].last_value[HFP_EV_VR_STATE] == 1 && hf->vr, "%s: state", line[i].in);
+    }
+    feed(1, "\r\n+BVRA: 1,14\r\n");
+    CHECK(H[1].last_value[HFP_EV_VR_STATE] == 6, "bits that nobody has named: %d", H[1].last_value[HFP_EV_VR_STATE]);
+    /* a line longer than what is kept: the beginning of the text, whole characters; other lines are dropped */
+    char big[700] = "\r\n+BVRA: 1,4,2,1,1,\"";
+    const size_t head = strlen(big);
+    for (size_t i = head; i + 4u < sizeof(big); i += 2u) {
+        memcpy(&big[i], "\xC3\xA9", 3u);
+    }
+    strcat(big, "\"\r\n");
+    feed(1, big);
+    const size_t got = strlen(H[1].vr_text);
+    CHECK(H[1].last_value[HFP_EV_VR_STATE] == 4 && got >= HFP_LINE_MAX - 26u && got % 2u == 0u &&
+          memcmp(H[1].vr_text, &big[head], got) == 0, "%u bytes of it", (unsigned)got);
+    const int rings = H[1].ev[HFP_EV_CLIP];
+    memcpy(&big[2], "+CLIP:", 6u);
+    feed(1, big);
+    CHECK(H[1].ev[HFP_EV_CLIP] == rings, "a long line of another kind");
+    feed(1, "\r\n+BVRA: 0,2\r\n");
+    CHECK(!hf->vr && H[1].last_value[HFP_EV_VR_STATE] == 4 && H[1].last_value[HFP_EV_VR] == 0, "off");
+    feed(1, "\r\n+BVRA: 1\r\n");
+    hfp_audio_state(hf, true);
+    CHECK(hf->vr, "on");
+    hfp_audio_state(hf, false);
+    CHECK(!hf->vr && H[1].last_value[HFP_EV_VR] == 0, "ends with the audio, whether the AG says so or not");
+    feed(0, "AT+BVRA=2\r");
+    CHECK(strstr(H[0].out, "+CME ERROR: 3\r\n") && H[0].ev[HFP_EV_VR] == 0, "ready for what does not run");
+    hfp_set_options(ag, &(hfp_options_t){ .vr_status = true });
+    CHECK(!(ag->local_features & (HFP_AGF_VR | HFP_AGF_VR_STATE | HFP_AGF_VR_TEXT)), "no status without the thing itself");
+    printf("HFP voice recognition: ready with the audio and again, its states and texts, one side without them, odd and "
+           "long lines\n");
+}
+
+/* The headset's safety mode, next to its battery */
+static void test_safety(void)
+{
+    hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+    hfp_t *ag = &H[0].h, *hf = &H[1].h;
+    CHECK(hfp_hf_safety(hf, true) && !hfp_hf_safety(ag, true), "before the connection, by the HF");
+    for (int again = 1; again <= 2; again++) {
+        hfp_connected(ag);
+        hfp_connected(hf);
+        hp_pump();
+        CHECK(H[0].ev[HFP_EV_SAFETY] == again && H[0].last_value[HFP_EV_SAFETY] == 1 && H[0].ev[HFP_EV_BATTERY] == 0, "told: %d",
+              H[0].ev[HFP_EV_SAFETY]);
+        CHECK(strstr(H[0].out, "+BIND: (1,2)\r\n") && strstr(H[0].out, "+BIND: 1,1\r\n") && strstr(H[0].out, "+BIND: 2,1\r\n"), "both");
+    }
+    CHECK(hfp_hf_safety(hf, true) && hfp_hf_battery(hf, 1), "the battery at 1 %%");
+    hp_pump();
+    CHECK(H[0].ev[HFP_EV_SAFETY] == 2 && H[0].last_value[HFP_EV_BATTERY] == 1, "one is not the other");
+    CHECK(hfp_hf_safety(hf, false), "off");
+    hp_pump();
+    CHECK(H[0].ev[HFP_EV_SAFETY] == 3 && H[0].last_value[HFP_EV_SAFETY] == 0 && H[0].ev[HFP_EV_BATTERY] == 1, "off");
+    /* an AG that takes the battery only, then the other one only */
+    H[1].other = -1;
+    feed(1, "\r\n+BIND: 1,0\r\n");
+    H[1].out_n = 0u;
+    CHECK(hfp_hf_safety(hf, true) && hfp_hf_battery(hf, 50) && strcmp(H[1].out, "AT+BIEV=2,50\r") == 0, "%s", H[1].out);
+    feed(1, "\r\nOK\r\n\r\n+BIND: 2,0\r\n");
+    H[1].out_n = 0u;
+    H[1].out[0] = '\0';
+    CHECK(hfp_hf_battery(hf, 51) && hfp_hf_safety(hf, false) && H[1].out_n == 0u, "neither: %s", H[1].out);
+    feed(1, "\r\n+BIND: 3,1\r\n\r\n+BIND: 1,1\r\n\r\nOK\r\n\r\n+BIND: 1,1\r\n");
+    CHECK(strcmp(H[1].out, "AT+BIEV=1,0\r") == 0, "taken again, told once: %s", H[1].out);
+    printf("HFP HF indicators: safety mode and battery, each when the AG takes it\n");
+}
+#endif
 
 /* The audio connection follows the call also while it is set up or released, whose ends come later. */
 static void test_audio_wanted(void)
@@ -1579,8 +1801,8 @@ static void test_set_up_order(void)
 
 #if SOFTBR_WITH_CALL_OPTIONS
     /* the AG: up after both of the HF's last questions, in either order, or some time after the last sign of it */
-    static const char *const last[2][2] = { { "AT+CHLD=?\r", "AT+BIND=2\rAT+BIND=?\rAT+BIND?\r" },
-                                            { "AT+BIND=2\rAT+BIND=?\rAT+BIND?\r", "AT+CHLD=?\r" } };
+    static const char *const last[2][2] = { { "AT+CHLD=?\r", "AT+BIND=1,2\rAT+BIND=?\rAT+BIND?\r" },
+                                            { "AT+BIND=1,2\rAT+BIND=?\rAT+BIND?\r", "AT+CHLD=?\r" } };
     for (int k = 0; k < 4; k++) {
         hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
         H[0].other = -1;
@@ -1796,6 +2018,8 @@ int main(void)
     test_two_calls();
     test_call_options();
     test_options_scripted();
+    test_vr_status();
+    test_safety();
     test_call_list();
     test_echo_and_network();
     test_list_scripted();

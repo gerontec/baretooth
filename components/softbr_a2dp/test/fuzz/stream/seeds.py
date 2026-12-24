@@ -78,6 +78,11 @@ def seeds_hfp():
     write_seed("hfp", "08_hf_two_calls.seed", bytes([0x80 | (4 << 3) | 1]) + chunk_at(b'\r\n+CCWA: "2",129,1\r\n') +
                chunk_at(b"\r\n+CIEV: 3,1\r\n") + chunk_at(b"\r\n+CIEV: 4,1\r\n\r\n+CIEV: 3,0\r\n") +
                chunk_at(b"\r\n+CIEV: 4,1\r\n") + chunk_at(b"\r\n+CIEV: 2,0\r\n\r\n+CIEV: 4,0\r\n"))
+    # test_vr_status: voice recognition with its status and texts, both sides (0x80 without 0x20), the audio up (4, 1)
+    write_seed("hfp", "09_ag_vr_status.seed", bytes([0xC0 | (2 << 3) | 0]) + chunk_at(b"AT+BVRA=1\r") + bytes([4, 1]) +
+               chunk_at(b"AT+BVRA=2\r") + chunk_at(b"AT+BIEV=1,1\r"))
+    write_seed("hfp", "10_hf_vr_text.seed", bytes([0xC0 | (2 << 3) | 1]) + chunk_at(b"\r\n+BVRA: 1,1\r\n") + bytes([4, 1]) +
+               chunk_at(b'\r\n+BVRA: 1,4,1A,0,1,"what is the time"\r\n') + chunk_at(b'\r\n+BVRA: 1,2,1B,1,3,"\xe2\x82\r\n'))
 
 
 # ==== voice_link (fuzz_voice_link.c: mode, then opcode steps) ====

@@ -309,7 +309,19 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
         ESP_LOGI(TAG, "tone %c", value);
         break;
     case SOFTBR_VOICE_EVT_ASSISTANT:
-        ESP_LOGI(TAG, "voice recognition %s", value ? "on" : "off");
+        ESP_LOGI(TAG, "voice recognition %s", value == 2 ? "on, the headset is ready" : value ? "on" : "off");
+        break;
+    case SOFTBR_VOICE_EVT_ASSISTANT_STATE:
+        ESP_LOGI(TAG, "the assistant:%s%s%s", (value & SOFTBR_VOICE_ASSISTANT_LISTENS) ? " listens" : "",
+                 (value & SOFTBR_VOICE_ASSISTANT_SPEAKS) ? " speaks" : "",
+                 (value & SOFTBR_VOICE_ASSISTANT_THINKS) ? " thinks" : "");
+        break;
+    case SOFTBR_VOICE_EVT_ASSISTANT_TEXT:
+        ESP_LOGI(TAG, "text %u, kind %u, op %u: \"%s\"", (unsigned)SOFTBR_VOICE_TEXT_ID(value),
+                 (unsigned)SOFTBR_VOICE_TEXT_KIND(value), (unsigned)SOFTBR_VOICE_TEXT_OP(value), text ? text : "");
+        break;
+    case SOFTBR_VOICE_EVT_SAFETY:
+        ESP_LOGI(TAG, "the headset's safety mode %s", value ? "on" : "off");
         break;
     case SOFTBR_VOICE_EVT_BATTERY:
         ESP_LOGI(TAG, "the headset's battery %d %%", value);
@@ -364,7 +376,9 @@ static void help(void)
     printf("  R NUMBER ring from a number (AG), k TONES (HF),\n"
            "  x 0..7 two calls: end the other, end this one and take the other, swap, join, connect them with each\n"
            "  other, and of joined ones: end this one, hold the other, hold this one\n"
-           "  v 0|1 voice recognition, b PERCENT our battery (HF), i WHICH LEVEL the phone's indicator (AG)\n");
+           "  v 0|1 voice recognition, b PERCENT our battery (HF), i WHICH LEVEL the phone's indicator (AG)\n"
+           "  V BITS what the assistant does (1 listens, 2 speaks, 4 thinks), T ID KIND OP TEXT what it heard or says\n"
+           "  (AG), f 0|1 our safety mode (HF)\n");
 #endif
 }
 
@@ -508,6 +522,20 @@ static void command(char *line)
     case 'v':
         err = softbr_voice_assistant(atoi(arg) != 0);
         break;
+    case 'V':
+        err = softbr_voice_assistant_state((unsigned)atoi(arg));
+        break;
+    case 'T': {
+        unsigned id;
+        int at = 0;
+        err = sscanf(arg, "%u %u %u %n", &id, &g1, &g2, &at) == 3 && at > 0 ?
+              softbr_voice_assistant_text((uint16_t)id, (softbr_voice_text_t)g1, (softbr_voice_text_op_t)g2, &arg[at]) :
+              ESP_ERR_INVALID_ARG;
+        break;
+    }
+    case 'f':
+        err = softbr_voice_set_safety(atoi(arg) != 0);
+        break;
     case 'b':
         err = softbr_voice_set_battery((uint8_t)atoi(arg));
         break;
@@ -552,7 +580,7 @@ static void command(char *line)
 static void console_task(void *arg)
 {
     (void)arg;
-    char line[64];
+    char line[240];
     size_t n = 0;
     for (;;) {
         uint8_t ch;
@@ -595,6 +623,7 @@ void app_main(void)
 #endif
 #if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
     cfg.assistant = AG;
+    cfg.assistant_status = AG;
     cfg.network = AG ? "softbr" : NULL;
 #ifdef VOICE_BENCH_ECHO_CANCELLING
     cfg.echo_cancelling = true; /* says so only: the bench has none */

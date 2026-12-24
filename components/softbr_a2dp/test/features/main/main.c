@@ -147,7 +147,10 @@ static const fn_t s_used[] = {
     F(softbr_voice_calls),
     F(softbr_voice_tones),
     F(softbr_voice_assistant),
+    F(softbr_voice_assistant_state),
+    F(softbr_voice_assistant_text),
     F(softbr_voice_set_battery),
+    F(softbr_voice_set_safety),
     F(softbr_voice_set_indicator),
 #endif
 #if CONFIG_SOFTBR_DIAG

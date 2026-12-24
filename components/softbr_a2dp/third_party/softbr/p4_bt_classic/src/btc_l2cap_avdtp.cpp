@@ -135,7 +135,7 @@ SELF_INLINE bool local_is_sink(const btc_upper_t *u)
 }
 constexpr bool kA2dp  = SOFTBR_WITH_SOURCE != 0 || SOFTBR_WITH_SINK != 0; /* else voice only: no AVDTP */
 constexpr bool kAvrcp = SOFTBR_WITH_AVRCP != 0 && kA2dp;
-SELF_INLINE uint8_t voice_recs(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->voice_recs : (uint8_t)0u; }
+SELF_INLINE uint16_t voice_recs(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->voice_recs : (uint16_t)0u; }
 /* The service the voice client asks for; 0: none, or no voice */
 SELF_INLINE uint16_t voice_asks(const btc_upper_t *u) { return SOFTBR_WITH_VOICE != 0 ? u->sdp_uuid : (uint16_t)0u; }
 #if SOFTBR_WITH_BROWSING
@@ -1543,9 +1543,10 @@ static constexpr SdpRecord kSdpSinkRecords[] = {
 /* Local change, voice: HFP 1.8 and HSP 1.2 records, each on its RFCOMM server channel (btc_l2cap_avdtp.h), with
  * Generic Audio as the second class. The AG side (HFP Audio Gateway, HSP Audio Gateway) or the HF side (HFP
  * Hands-Free, HSP Headset). SupportedFeatures as SDP has them (HFP 1.8 5.3), not as AT+BRSF: AG three-way calling
- * (bit 0); HF three-way calling, CLI, voice recognition and remote volume (bits 1 to 4); and what the caller has
- * (sdp_put_record): echo cancelling (AG bit 1, HF bit 0), the AG's voice recognition and ring tone (bits 2 and 3), wide
- * band speech (bit 5). The AG's Network 1: it can reject a call. */
+ * (bit 0); HF three-way calling, CLI, voice recognition and remote volume (bits 1 to 4), voice recognition's status and
+ * text (bits 6 and 7); and what the caller has (sdp_put_record): echo cancelling (AG bit 1, HF bit 0), the AG's voice
+ * recognition, ring tone, status and text (bits 2, 3, 6 and 7), wide band speech (bit 5). The AG's Network 1: it can
+ * reject a call. */
 #define VOICE_PROTO(ch) { 0x35, 0x0C, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, (ch) }
 static const uint8_t kHfpAgHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x11 };
 static const uint8_t kHfpAgClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1F, 0x19, 0x12, 0x03 };
@@ -1580,7 +1581,7 @@ static const uint16_t kHspAgUuids[] = { 0x1112u, 0x1203u, 0x0100u, 0x0003u, 0x10
 static const uint8_t kHfpHfHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x13 };
 static const uint8_t kHfpHfClasses[]  = { 0x35, 0x06, 0x19, 0x11, 0x1E, 0x19, 0x12, 0x03 };
 static const uint8_t kHfpHfProtocol[] = VOICE_PROTO(BTC_RFCOMM_CH_HFP_HF);
-static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00, SOFTBR_WITH_CALL_OPTIONS != 0 ? 0x1E : 0x14 };
+static const uint8_t kHfpHfFeatures[] = { 0x09, 0x00, SOFTBR_WITH_CALL_OPTIONS != 0 ? 0xDE : 0x14 };
 static constexpr SdpAttr kHfpHfAttrs[] = {
     { 0x0000u, kHfpHfHandle, sizeof(kHfpHfHandle) },
     { 0x0001u, kHfpHfClasses, sizeof(kHfpHfClasses) },
@@ -1804,7 +1805,7 @@ static bool sdp_id_wanted(const uint8_t *ids, uint16_t len, uint16_t id)
 
 /* The attribute list of one record, with the attributes the request names: a sequence of IDs and values. Returns
  * its length; SDP_ANSWER_MAX is room for all of it. voice_flags: BTC_VOICE_*. */
-static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t ids_len, uint8_t voice_flags,
+static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t ids_len, uint16_t voice_flags,
                                uint8_t *out)
 {
     uint16_t at = 2u;
@@ -1820,6 +1821,7 @@ static uint16_t sdp_put_record(const SdpRecord &r, const uint8_t *ids, uint16_t 
         if (SOFTBR_WITH_VOICE != 0 && (ag || a.value == kHfpHfFeatures)) {
             out[at + 5u] |= (uint8_t)((ag && (voice_flags & BTC_VOICE_AG_RECOGNITION) ? 0x04u : 0u) |
                                       (ag && (voice_flags & BTC_VOICE_AG_RING_TONE) ? 0x08u : 0u) |
+                                      (ag && (voice_flags & BTC_VOICE_AG_STATUS) ? 0xC0u : 0u) |
                                       ((voice_flags & BTC_VOICE_ECHO_CANCELLING) ? (ag ? 0x02u : 0x01u) : 0u) |
                                       ((voice_flags & BTC_VOICE_WIDE_BAND) ? 0x20u : 0u));
         }
@@ -3369,7 +3371,8 @@ extern "C" void btc_upper_reset(btc_upper_t *u)
     const uint8_t  role = u->role, sink_bp = u->sink_bitpool_max;
     const bool     scms = u->offer_scms_t, delay = u->delay_reporting;
     const uint16_t sink_delay = u->sink_delay;
-    const uint8_t  voice = voice_recs(u), battery = u->ct_battery;
+    const uint16_t voice = voice_recs(u);
+    const uint8_t  battery = u->ct_battery;
 #if SOFTBR_WITH_BROWSING
     btc_browse_closed(u); /* a request without an answer yet gets one */
 #endif
@@ -3956,7 +3959,7 @@ extern "C" bool btc_upper_send_delay_report(btc_upper_t *u, uint16_t delay_100us
 
 /* ==== Local change: voice (HFP and HSP over RFCOMM) ==== */
 
-extern "C" void btc_upper_set_voice(btc_upper_t *u, uint8_t records)
+extern "C" void btc_upper_set_voice(btc_upper_t *u, uint16_t records)
 {
     if (u) {
         u->voice_recs = records;

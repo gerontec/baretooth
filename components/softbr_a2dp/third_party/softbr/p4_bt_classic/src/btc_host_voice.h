@@ -42,7 +42,7 @@ typedef struct {
 } btc_voice_ops_t;
 
 /* Before bt_classic_init: records is BTC_VOICE_REC_* (btc_l2cap_avdtp.h). ESP_ERR_INVALID_STATE once the host runs. */
-esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint8_t records);
+esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint16_t records);
 bool      btc_host_is_voice(void);
 /* Have ops.work called by the event task soon. Any task. */
 void      btc_host_voice_wake(void);

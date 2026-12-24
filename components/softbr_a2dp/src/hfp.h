@@ -5,9 +5,9 @@
  * the AT commands and result codes over one RFCOMM channel. Service level connection, codec negotiation (CVSD and
  * mSBC), a small call model (one call: incoming, outgoing, active), volume, and the audio connection's start and
  * end, which the caller sets up (ops.audio). With SOFTBR_WITH_CALL_OPTIONS also a second call (waiting, held, joined:
- * AT+CHLD, with AT+CLCC for the numbers), DTMF, voice recognition, the in-band ring tone, the headset's battery (HF
- * indicators), echo cancelling (AT+NREC), the phone's indicators and network. No heap, no locks: every call from one
- * task.
+ * AT+CHLD, with AT+CLCC for the numbers), DTMF, voice recognition with its status and texts, the in-band ring tone, the
+ * headset's battery and safety mode (HF indicators), echo cancelling (AT+NREC), the phone's indicators and network. No
+ * heap, no locks: every call from one task.
  *
  * Unknown AT commands are answered with ERROR; an HF whose command is not answered gives it up after
  * HFP_CMD_TICKS and goes on, so neither side waits for ever.
@@ -47,6 +47,8 @@ typedef enum {
 #define HFP_AGF_CODEC_NEG   (1u << 9)
 #define HFP_AGF_HF_IND      (1u << 10)
 #define HFP_AGF_ESCO_S4     (1u << 11)
+#define HFP_AGF_VR_STATE    (1u << 12) /* "enhanced voice recognition status" */
+#define HFP_AGF_VR_TEXT     (1u << 13)
 #define HFP_HFF_ECNR        (1u << 0)
 #define HFP_HFF_3WAY        (1u << 1)
 #define HFP_HFF_CLI         (1u << 2)
@@ -57,12 +59,14 @@ typedef enum {
 #define HFP_HFF_CODEC_NEG   (1u << 7)
 #define HFP_HFF_HF_IND      (1u << 8)
 #define HFP_HFF_ESCO_S4     (1u << 9)
+#define HFP_HFF_VR_STATE    (1u << 10)
+#define HFP_HFF_VR_TEXT     (1u << 11)
 
 /* What this implementation does: no S4/T2 settings (they need EDR eSCO packets, which these radios cannot send). Voice
  * recognition, in-band ring tone and echo cancelling are said when the caller has them (hfp_set_options). */
 #if SOFTBR_WITH_CALL_OPTIONS
 #define HFP_AG_OPTIONS (HFP_AGF_3WAY | HFP_AGF_ECC | HFP_AGF_HF_IND)
-#define HFP_HF_OPTIONS (HFP_HFF_3WAY | HFP_HFF_VR | HFP_HFF_ECC | HFP_HFF_HF_IND)
+#define HFP_HF_OPTIONS (HFP_HFF_3WAY | HFP_HFF_VR | HFP_HFF_ECC | HFP_HFF_HF_IND | HFP_HFF_VR_STATE | HFP_HFF_VR_TEXT)
 #else
 #define HFP_AG_OPTIONS 0u
 #define HFP_HF_OPTIONS 0u
@@ -120,8 +124,12 @@ typedef enum {
     HFP_EV_OTHER,         /* value: hfp_other_t, the other call's new state; text: its number when known */
     HFP_EV_CHLD,          /* AG: the HF asked for this (hfp_chld_t); the call states follow by themselves */
     HFP_EV_DTMF,          /* AG: the HF sends this tone (value: '0'..'9', '*', '#', 'A'..'D') */
-    HFP_EV_VR,            /* voice recognition on or off (value), by the peer */
+    HFP_EV_VR,            /* voice recognition on or off (value), by either side; AG: value 2: it runs, and the HF is
+                           * ready to hear and to be heard (AT+BVRA=2), which also ends what is being said */
+    HFP_EV_VR_STATE,      /* HF: what the AG's voice recognition does: HFP_VR_* */
+    HFP_EV_VR_TEXT,       /* HF: text: what was heard or said; value: id << 16 | kind (0..3) << 8 | operation (1..3) */
     HFP_EV_BATTERY,       /* AG: the HF's battery (value 0..100) */
+    HFP_EV_SAFETY,        /* AG: the HF's safety mode ("enhanced safety") is on (value 1) or off */
     HFP_EV_IND,           /* HF: value hfp_ind_t << 8 | the indicator's value */
     HFP_EV_ECHO,          /* AG: the HF wants our echo cancelling (value 1; so it is at the start) or not (0) */
     HFP_EV_NETWORK,       /* HF: the network's name (text) */
@@ -149,6 +157,13 @@ typedef struct {
 #define HFP_CHLD_TICKS 4u
 /* Ticks between an HF's looks at joined calls: no indicator says that one of them ended */
 #define HFP_LIST_TICKS 10u
+
+/* What voice recognition does (<vrecstate>), several at a time */
+#define HFP_VR_LISTENS 1u
+#define HFP_VR_SPEAKS  2u
+#define HFP_VR_THINKS  4u
+/* The longest text of ours; with all around it, it fits a line */
+#define HFP_VR_TEXT_MAX 200u
 
 /* The HF's view of the AG's indicators: their positions in +CIND (0: the AG has none of that name). */
 typedef struct {
@@ -189,7 +204,7 @@ typedef struct {
     char      q[HFP_QUEUE][40];
     uint8_t   q_head, q_n;
     uint8_t   q_kind[HFP_QUEUE]; /* Q_*: the caller's (its answer is an HFP_EV_RESULT), a step of the set-up, ours */
-    uint8_t   ask;           /* HF: bit n, command n of hf_ask goes when no other waits */
+    uint16_t  ask;           /* HF: bit n, command n of hf_ask goes when no other waits */
     bool      waiting;
     uint8_t   wait_ticks;
     hfp_ind_map_t ind;
@@ -207,6 +222,7 @@ typedef struct {
     bool      ccwa;          /* AG: call waiting notices on (AT+CCWA) */
     bool      in_band;       /* the AG plays its ring tone over the audio connection (+BSIR) */
     bool      vr;            /* voice recognition runs */
+    uint8_t   vr_state;      /* HFP_VR_*, as told last */
     uint8_t   slc_ticks;     /* AG: until the connection counts as up without the HF's last questions */
     uint8_t   slc_asked;     /* AG: bit 0: AT+CHLD=? came, bit 1: AT+BIND? */
     bool      ring_audio;    /* AG: the audio is up for the ring tone only */
@@ -215,8 +231,8 @@ typedef struct {
     bool      waiting_call;  /* HF: the call that comes in does so next to an active one */
     uint8_t   chld;          /* HF: what we asked for last (hfp_chld_t), 0xFF nothing: says which call is left */
     uint8_t   settle;        /* HF: ticks until a state that is probably passing counts */
-    bool      batt_on;       /* HF: the AG takes the battery level (+BIND: 2,1) */
-    uint8_t   batt;          /* HF: our battery 0..100, 0xFF not told */
+    uint8_t   hfi_on;        /* HF: bit n: the AG takes HF indicator n (+BIND: n,1) */
+    uint8_t   batt, safety;  /* HF: our battery 0..100, our safety mode; 0xFF not told */
     uint8_t   idx, other_idx; /* HF: the calls' numbers in +CLCC, 0 not known */
     uint8_t   list_ticks;    /* HF: since the last look at joined calls */
     hfp_listed_t list[2];    /* HF: what +CLCC has said so far: the current call and the other one */
@@ -225,11 +241,11 @@ typedef struct {
 } hfp_t;
 
 #if SOFTBR_WITH_CALL_OPTIONS
-/* What the caller has: AG: voice recognition, a ring tone of its own over the audio connection, a network's name (up
+/* What the caller has: AG: voice recognition, and whether it tells its state (hfp_ag_vr_state), a ring tone of its own over the audio connection, a network's name (up
  * to 16 characters are sent; it must stay valid). Either: echo cancelling and noise reduction (an HF then asks the AG to
  * leave its own off). */
 typedef struct {
-    bool voice_recognition, in_band_ring, echo_cancelling;
+    bool voice_recognition, vr_status, in_band_ring, echo_cancelling;
     const char *network;
 } hfp_options_t;
 #endif
@@ -278,10 +294,17 @@ void hfp_set_options(hfp_t *h, const hfp_options_t *o);
 bool hfp_chld(hfp_t *h, hfp_chld_t what);
 /* HF: a tone for the active call. */
 bool hfp_hf_dtmf(hfp_t *h, char tone);
-/* Voice recognition on or off, either role. */
+/* Voice recognition on or off, either role. HF: on while it runs: we are ready to be heard, the AG stops talking (with
+ * HFP_AGF_VR_STATE only; told by itself when the audio comes up). */
 bool hfp_voice_recognition(hfp_t *h, bool on);
-/* HF: our battery, 0..100; told now and with every connection. */
+/* AG, while voice recognition runs, to an HF that has the feature: what it does (HFP_VR_*), and a text of
+ * HFP_VR_TEXT_MAX bytes at most: id: changes with every new text; kind: 0 heard, 1 said, 2 a question, 3 a problem;
+ * op: 1 a new text, 2 in place of the one with this id and kind, 3 after it. */
+bool hfp_ag_vr_state(hfp_t *h, uint8_t state);
+bool hfp_ag_vr_text(hfp_t *h, uint16_t id, uint8_t kind, uint8_t op, const char *text);
+/* HF: our battery, 0..100, and our safety mode; told now and with every connection. */
 bool hfp_hf_battery(hfp_t *h, uint8_t percent);
+bool hfp_hf_safety(hfp_t *h, bool on);
 /* AG: service 0..1, signal 0..5, roaming 0..1, battery 0..5. */
 bool hfp_ag_indicator(hfp_t *h, hfp_ind_t which, uint8_t value);
 #endif

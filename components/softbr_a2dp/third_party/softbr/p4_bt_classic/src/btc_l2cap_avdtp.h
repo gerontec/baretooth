@@ -326,6 +326,7 @@ typedef struct {
 #define BTC_VOICE_AG_RING_TONE    0x20u
 #define BTC_VOICE_ECHO_CANCELLING 0x40u
 #define BTC_VOICE_WIDE_BAND       0x80u /* mSBC */
+#define BTC_VOICE_AG_STATUS       0x100u /* the gateway tells what its voice recognition does and hears */
 #define BTC_RFCOMM_CH_HFP_AG 1u
 #define BTC_RFCOMM_CH_HSP_AG 2u
 #define BTC_RFCOMM_CH_HFP_HF 3u
@@ -458,7 +459,7 @@ typedef struct btc_upper {
      * btc_upper_reset; with it the AVDTP and AVCTP channels are refused and PSM 0x0003 is taken. The SDP question
      * of btc_upper_sdp_query (a UUID, 0 none) and its answer so far. rfcomm_extra: our RFCOMM request crossed the
      * peer's, ours goes when it connects. */
-    uint8_t          voice_recs;
+    uint16_t         voice_recs;
     uint16_t         sdp_uuid;
     uint16_t         sdp_ans_len;
     bool             rfcomm_extra;
@@ -634,7 +635,7 @@ bool btc_upper_browse(btc_upper_t *u, const btc_browse_request_t *r);
 
 /* Serve these SDP records (BTC_VOICE_REC_*) instead of the A2DP ones, take RFCOMM channels and refuse AVDTP and
  * AVCTP; 0: back to A2DP. Kept by btc_upper_reset; before the link comes up. */
-void btc_upper_set_voice(btc_upper_t *u, uint8_t records);
+void btc_upper_set_voice(btc_upper_t *u, uint16_t records);
 /* Asks the peer's SDP server for the records with this UUID (attributes 0x0001, 0x0004, 0x0009, 0x0311); the
  * answer comes through ops.on_sdp_result. False: a question is under way. */
 bool btc_upper_sdp_query(btc_upper_t *u, uint16_t uuid);

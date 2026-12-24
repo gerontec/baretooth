@@ -21,7 +21,9 @@ enum { SLC_BRSF = 1, SLC_BAC, SLC_CIND_TEST, SLC_CIND_READ, SLC_CMER, SLC_CHLD, 
 /* +CME ERROR codes (3GPP 27.007 9.2) */
 #define CME_NOT_ALLOWED   3
 #define CME_NOT_SUPPORTED 4
-#define HF_IND_BATTERY    2 /* the Bluetooth SIG's number of the HF indicator */
+/* The Bluetooth SIG's numbers of the HF indicators */
+#define HF_IND_SAFETY     1
+#define HF_IND_BATTERY    2
 
 static bool is_hsp(const hfp_t *h)
 {
@@ -71,16 +73,22 @@ static int num(const char *s)
     return any ? v : -1;
 }
 
+/* What comes after the n-th comma of s, NULL when it has fewer */
+static const char *after(const char *s, int n)
+{
+    while (n > 0 && s) {
+        s = strchr(s, ',');
+        s = s ? s + 1 : NULL;
+        n--;
+    }
+    return s;
+}
+
 /* The n-th (0-based) comma-separated number of s, -1 when there is none. */
 static int nth_num(const char *s, int n)
 {
-    while (n > 0 && *s) {
-        if (*s == ',') {
-            n--;
-        }
-        s++;
-    }
-    return n == 0 ? num(s) : -1;
+    s = after(s, n);
+    return s ? num(s) : -1;
 }
 
 static void put(hfp_t *h, const char *s)
@@ -516,9 +524,15 @@ static void ag_chld(hfp_t *h, int what)
     (void)ag_need_audio(h);
 }
 
+static bool ag_both(const hfp_t *h, unsigned agf, unsigned hff)
+{
+    return h->role == HFP_ROLE_AG && (h->local_features & agf) != 0u && (h->peer_features & hff) != 0u;
+}
+
 static void ag_vr(hfp_t *h, bool on)
 {
-    h->vr = on;
+    h->vr       = on;
+    h->vr_state = 0u;
     if (on) {
         (void)ag_need_audio(h);
     } else if (ind_call(h) == 0 && ind_setup(h) == 0) {
@@ -561,10 +575,14 @@ static bool ag_option(hfp_t *h, const char *c)
         }
     } else if (starts(c, "+BVRA=")) {
         const int on = num(c + 6);
-        if (!(h->local_features & HFP_AGF_VR) || on < 0 || on > 1) {
+        if (!(h->local_features & HFP_AGF_VR) || on < 0 || on > 2 ||
+            (on == 2 && !ag_both(h, HFP_AGF_VR_STATE, HFP_HFF_VR_STATE))) {
             ag_error(h, CME_NOT_SUPPORTED);
-        } else if (on == 1 && (!h->slc || ind_call(h) != 0 || ind_setup(h) != 0)) {
+        } else if ((on == 1 && (!h->slc || ind_call(h) != 0 || ind_setup(h) != 0)) || (on == 2 && !h->vr)) {
             ag_error(h, CME_NOT_ALLOWED);
+        } else if (on == 2) {
+            ag_ok(h);
+            event(h, HFP_EV_VR, 2, NULL);
         } else {
             ag_ok(h);
             if (h->vr != (on == 1)) {
@@ -581,24 +599,26 @@ static bool ag_option(hfp_t *h, const char *c)
             event(h, HFP_EV_ECHO, on, NULL);
         }
     } else if (starts(c, "+BIND=?")) {
-        snprintf(b, sizeof(b), "+BIND: (%d)", HF_IND_BATTERY);
+        snprintf(b, sizeof(b), "+BIND: (%d,%d)", HF_IND_SAFETY, HF_IND_BATTERY);
         ag_result(h, b);
         ag_ok(h);
     } else if (starts(c, "+BIND?")) {
-        snprintf(b, sizeof(b), "+BIND: %d,1", HF_IND_BATTERY);
-        ag_result(h, b);
+        for (int i = HF_IND_SAFETY; i <= HF_IND_BATTERY; i++) {
+            snprintf(b, sizeof(b), "+BIND: %d,1", i);
+            ag_result(h, b);
+        }
         ag_ok(h);
         h->slc_asked |= 2u;
         ag_slc_step(h);
     } else if (starts(c, "+BIND=")) {
         ag_ok(h); /* what the HF has; it tells the values of those we take */
     } else if (starts(c, "+BIEV=")) {
-        const int v = nth_num(c + 6, 1);
-        if (num(c + 6) != HF_IND_BATTERY || v < 0 || v > 100) {
+        const int i = num(c + 6), v = nth_num(c + 6, 1);
+        if ((i != HF_IND_BATTERY && i != HF_IND_SAFETY) || v < 0 || v > (i == HF_IND_BATTERY ? 100 : 1)) {
             ag_error(h, CME_NOT_SUPPORTED);
         } else {
             ag_ok(h);
-            event(h, HFP_EV_BATTERY, v, NULL);
+            event(h, i == HF_IND_BATTERY ? HFP_EV_BATTERY : HFP_EV_SAFETY, v, NULL);
         }
     } else if (starts(c, "+BIA=")) {
         /* one value per indicator, an empty one leaves it; the call's three cannot be switched off (4.35) */
@@ -903,7 +923,7 @@ static bool hf_queue_urgent(hfp_t *h, const char *cmd)
 
 /* Commands of ours that go when nothing else waits: they take no place from the caller's, none is lost, and a value
  * that changed meanwhile is told once, as it is then. */
-enum { ASK_SPEAKER = 0, ASK_MIC, ASK_BATTERY, ASK_NREC, ASK_NAMES, ASK_NETWORK, ASK_CALLS, ASKS };
+enum { ASK_READY = 0, ASK_SPEAKER, ASK_MIC, ASK_BATTERY, ASK_SAFETY, ASK_NREC, ASK_NAMES, ASK_NETWORK, ASK_CALLS, ASKS };
 #if SOFTBR_WITH_CALL_OPTIONS
 static const char kListCalls[] = "AT+CLCC";
 #endif
@@ -917,7 +937,7 @@ static void hf_ask(hfp_t *h)
     if (i == ASKS) {
         return;
     }
-    h->ask = (uint8_t)(h->ask & ~(1u << i));
+    h->ask = (uint16_t)(h->ask & ~(1u << i));
     char b[24] = "";
     switch (i) {
     case ASK_SPEAKER:
@@ -927,8 +947,14 @@ static void hf_ask(hfp_t *h)
         snprintf(b, sizeof(b), "AT+VGM=%u", (unsigned)h->mic_gain);
         break;
 #if SOFTBR_WITH_CALL_OPTIONS
+    case ASK_READY:
+        snprintf(b, sizeof(b), "AT+BVRA=2");
+        break;
     case ASK_BATTERY:
         snprintf(b, sizeof(b), "AT+BIEV=%d,%u", HF_IND_BATTERY, (unsigned)h->batt);
+        break;
+    case ASK_SAFETY:
+        snprintf(b, sizeof(b), "AT+BIEV=%d,%u", HF_IND_SAFETY, (unsigned)h->safety);
         break;
     case ASK_NREC:
         snprintf(b, sizeof(b), "AT+NREC=0");
@@ -978,12 +1004,37 @@ static bool hf_both(const hfp_t *h, unsigned agf, unsigned hff)
 }
 
 #if SOFTBR_WITH_CALL_OPTIONS
-static void hf_tell_battery(hfp_t *h)
+/* One of our indicators, when there is something to tell and the AG takes it */
+static void hf_tell(hfp_t *h, int ind)
 {
-    if (h->slc && h->batt_on && h->batt <= 100u) {
-        h->ask = (uint8_t)(h->ask | (1u << ASK_BATTERY));
+    const bool batt = ind == HF_IND_BATTERY;
+    if (h->slc && (h->hfi_on & (1u << ind)) != 0u && (batt ? h->batt : h->safety) != 0xFFu) {
+        h->ask = (uint16_t)(h->ask | (1u << (batt ? ASK_BATTERY : ASK_SAFETY)));
         hf_next(h);
     }
+}
+
+/* An AG that tells its status speaks and listens only after we said that we are there, which wants the audio up. */
+static bool hf_vr_ready(hfp_t *h)
+{
+    if (!h->vr || !h->audio_on || !hf_both(h, HFP_AGF_VR_STATE, HFP_HFF_VR_STATE)) {
+        return false;
+    }
+    h->ask = (uint16_t)(h->ask | (1u << ASK_READY));
+    hf_next(h);
+    return true;
+}
+
+static void hf_vr(hfp_t *h, bool on)
+{
+    if (on == h->vr) {
+        return;
+    }
+    h->vr       = on;
+    h->vr_state = 0u;
+    h->ask      = (uint16_t)(h->ask & ~(1u << ASK_READY));
+    event(h, HFP_EV_VR, on ? 1 : 0, NULL);
+    (void)hf_vr_ready(h);
 }
 #endif
 
@@ -1026,7 +1077,7 @@ static void hf_slc_step(hfp_t *h)
         /* fall through */
     case SLC_BIND:
         if (hf_both(h, HFP_AGF_HF_IND, HFP_HFF_HF_IND)) {
-            snprintf(b, sizeof(b), "AT+BIND=%d", HF_IND_BATTERY);
+            snprintf(b, sizeof(b), "AT+BIND=%d,%d", HF_IND_SAFETY, HF_IND_BATTERY);
             hf_queue(h, b, Q_SETUP);
             break;
         }
@@ -1042,10 +1093,11 @@ static void hf_slc_step(hfp_t *h)
         if (hf_both(h, HFP_AGF_3WAY, HFP_HFF_3WAY)) {
             hf_queue(h, "AT+CCWA=1", Q_OURS);
         }
-        h->ask = (uint8_t)(h->ask | (1u << ASK_SPEAKER) | (1u << ASK_MIC));
+        h->ask = (uint16_t)(h->ask | (1u << ASK_SPEAKER) | (1u << ASK_MIC));
 #if SOFTBR_WITH_CALL_OPTIONS
-        hf_tell_battery(h);
-        h->ask = (uint8_t)(h->ask | (1u << ASK_NAMES) | (1u << ASK_NETWORK) |
+        hf_tell(h, HF_IND_BATTERY);
+        hf_tell(h, HF_IND_SAFETY);
+        h->ask = (uint16_t)(h->ask | (1u << ASK_NAMES) | (1u << ASK_NETWORK) |
                            (hf_both(h, HFP_AGF_ECNR, HFP_HFF_ECNR) ? 1u << ASK_NREC : 0u));
 #endif
         break;
@@ -1107,7 +1159,7 @@ static void hf_numbers(hfp_t *h, uint8_t c, uint8_t o)
 static void hf_look(hfp_t *h)
 {
     if (hf_both(h, HFP_AGF_ECS, HFP_HFF_ECS)) {
-        h->ask = (uint8_t)(h->ask | (1u << ASK_CALLS));
+        h->ask = (uint16_t)(h->ask | (1u << ASK_CALLS));
         h->list_ticks = 0u;
         hf_next(h);
     }
@@ -1229,7 +1281,7 @@ static void hf_calls(hfp_t *h, bool settled)
         tell_other(h);
     }
     if (h->call == HFP_CALL_IDLE && h->other == HFP_OTHER_NONE) {
-        h->ask = (uint8_t)(h->ask & ~(1u << ASK_CALLS));
+        h->ask = (uint16_t)(h->ask & ~(1u << ASK_CALLS));
     } else if (look) {
         hf_look(h);
     }
@@ -1249,11 +1301,71 @@ static void hf_indicator(hfp_t *h, uint8_t pos, int value)
         if (at[i] == pos && value <= kIndMost[i]) {
             event(h, HFP_EV_IND, (i << 8) | value, NULL);
             if (h->slc && ((i == HFP_IND_SERVICE && value == 1) || i == HFP_IND_ROAM)) {
-                h->ask = (uint8_t)(h->ask | (1u << ASK_NETWORK)); /* perhaps another one */
+                h->ask = (uint16_t)(h->ask | (1u << ASK_NETWORK)); /* perhaps another one */
                 hf_next(h);
             }
         }
     }
+}
+
+/* <textID>: up to 4 hexadecimal digits */
+static int text_id(const char *s)
+{
+    int v = 0, n = 0;
+    s += strspn(s, " ");
+    for (; n <= 4; s++, n++) {
+        const char c = up(*s);
+        if (c >= '0' && c <= '9') {
+            v = v * 16 + (c - '0');
+        } else if (c >= 'A' && c <= 'F') {
+            v = v * 16 + (c - 'A' + 10);
+        } else {
+            break;
+        }
+    }
+    return n >= 1 && n <= 4 && *s == ',' ? v : -1;
+}
+
+/* Cuts a character off that the end of s cut in two (UTF-8) */
+static void utf8_whole(char *s)
+{
+    const size_t n = strlen(s);
+    size_t i = n;
+    while (i > 0u && n - i < 3u && ((unsigned char)s[i - 1u] & 0xC0u) == 0x80u) {
+        i--;
+    }
+    if (i > 0u) {
+        const unsigned char c = (unsigned char)s[i - 1u];
+        if (n - i < (c >= 0xF0u ? 3u : c >= 0xE0u ? 2u : c >= 0xC0u ? 1u : 0u)) {
+            s[i - 1u] = '\0';
+        }
+    }
+}
+
+/* <on>[,<state>[,<textID>,<textType>,<textOperation>,<string>]] of +BVRA (4.34.2) */
+static void hf_vr_result(hfp_t *h, const char *s)
+{
+    const int state = nth_num(s, 1);
+    hf_vr(h, num(s) == 1);
+    if (!h->vr || state < 0 || !hf_both(h, HFP_AGF_VR_STATE, HFP_HFF_VR_STATE)) {
+        return;
+    }
+    if (h->vr_state != (state & 7)) {
+        h->vr_state = (uint8_t)(state & 7);
+        event(h, HFP_EV_VR_STATE, h->vr_state, NULL);
+    }
+    const char *t = after(s, 5);
+    if (!t || !hf_both(h, HFP_AGF_VR_TEXT, HFP_HFF_VR_TEXT)) {
+        return;
+    }
+    const int id = text_id(after(s, 2)), kind = nth_num(s, 3), op = nth_num(s, 4);
+    if (id < 0 || kind < 0 || kind > 3 || op < 1 || op > 3 || t[strspn(t, " ")] != '"') {
+        return;
+    }
+    char text[HFP_LINE_MAX];
+    quoted(t, text, sizeof(text));
+    utf8_whole(text); /* the line may have been longer than what we keep */
+    event(h, HFP_EV_VR_TEXT, (int)(((unsigned)id << 16) | ((unsigned)kind << 8) | (unsigned)op), text);
 }
 
 /* The unsolicited results of SOFTBR_WITH_CALL_OPTIONS */
@@ -1280,16 +1392,15 @@ static void hf_option(hfp_t *h, const char *s)
     } else if (starts(s, "+BSIR:")) {
         h->in_band = num(s + 6) == 1;
     } else if (starts(s, "+BVRA:")) {
-        const bool on = num(s + 6) == 1;
-        if (on != h->vr) {
-            h->vr = on;
-            event(h, HFP_EV_VR, on ? 1 : 0, NULL);
-        }
-    } else if (starts(s, "+BIND:") && !strchr(s, '(') && num(s + 6) == HF_IND_BATTERY) {
-        const bool was = h->batt_on;
-        h->batt_on = nth_num(s + 6, 1) == 1;
-        if (h->batt_on && !was) {
-            hf_tell_battery(h);
+        hf_vr_result(h, s + 6);
+    } else if (starts(s, "+BIND:") && !strchr(s, '(')) {
+        const int i = num(s + 6);
+        if (i == HF_IND_BATTERY || i == HF_IND_SAFETY) {
+            const uint8_t bit = (uint8_t)(1u << i), was = h->hfi_on;
+            h->hfi_on = (uint8_t)(nth_num(s + 6, 1) == 1 ? was | bit : was & ~bit);
+            if (h->hfi_on & ~was) {
+                hf_tell(h, i);
+            }
         }
     }
 }
@@ -1337,12 +1448,8 @@ static void hf_done(hfp_t *h, bool ok)
         event(h, HFP_EV_CODEC, h->codec, NULL);
     }
 #if SOFTBR_WITH_CALL_OPTIONS
-    if (ok && starts(cmd, "AT+BVRA=")) {
-        const bool on = num(cmd + 8) == 1;
-        if (on != h->vr) {
-            h->vr = on;
-            event(h, HFP_EV_VR, on ? 1 : 0, NULL);
-        }
+    if (ok && starts(cmd, "AT+BVRA=") && num(cmd + 8) != 2) {
+        hf_vr(h, num(cmd + 8) == 1);
     }
     const bool listed = ok && strcmp(cmd, kListCalls) == 0;
     const bool look   = ok && starts(cmd, "AT+CHLD=") && h->other == HFP_OTHER_JOINED;
@@ -1498,8 +1605,9 @@ void hfp_init(hfp_t *h, hfp_role_t role, const hfp_ops_t *ops)
     h->inds[HFP_IND_SERVICE] = 1u;
     h->inds[HFP_IND_SIGNAL]  = 5u;
     h->inds[HFP_IND_BATTERY] = 5u;
-    h->batt = 0xFFu;
-    h->chld = 0xFFu;
+    h->batt   = 0xFFu;
+    h->safety = 0xFFu;
+    h->chld   = 0xFFu;
 #endif
 }
 
@@ -1516,7 +1624,7 @@ void hfp_connected(hfp_t *h)
 #if SOFTBR_WITH_CALL_OPTIONS
     uint8_t inds[HFP_INDS];
     memcpy(inds, h->inds, sizeof(inds));
-    const uint8_t batt = h->batt;
+    const uint8_t batt = h->batt, safety = h->safety;
     const bool in_band = hfp_is_ag(h) && h->in_band;
     const char *const network = h->network;
 #endif
@@ -1524,6 +1632,7 @@ void hfp_connected(hfp_t *h)
 #if SOFTBR_WITH_CALL_OPTIONS
     memcpy(h->inds, inds, sizeof(inds));
     h->batt    = batt;
+    h->safety  = safety;
     h->in_band = in_band;
     h->network = network;
 #endif
@@ -1571,12 +1680,12 @@ void hfp_input(hfp_t *h, const uint8_t *p, size_t len)
     for (size_t i = 0; i < len; i++) {
         const char c = (char)p[i];
         if (c == '\r' || c == '\n') {
-            if (h->line_over) {
+            h->line[h->line_len] = '\0';
+            if (h->line_over && (hfp_is_ag(h) || !starts(h->line, "+BVRA:"))) { /* of a long text, the beginning is good */
                 if (hfp_is_ag(h)) {
                     ag_error(h, CME_NOT_SUPPORTED);
                 }
             } else if (h->line_len > 0u) {
-                h->line[h->line_len] = '\0';
                 if (hfp_is_ag(h)) {
                     ag_command(h, h->line);
                 } else {
@@ -1660,12 +1769,15 @@ void hfp_audio_state(hfp_t *h, bool on)
         h->call = HFP_CALL_IDLE;
     }
 #if SOFTBR_WITH_CALL_OPTIONS
-    if (!on && h->vr) {
-        /* without audio there is nothing to recognize (4.25) */
-        h->vr = false;
-        if (hfp_is_ag(h)) {
-            ag_result(h, "+BVRA: 0");
+    if (!hfp_is_ag(h)) {
+        if (on) {
+            (void)hf_vr_ready(h);
+        } else {
+            hf_vr(h, false); /* without audio there is nothing to recognize (4.25) */
         }
+    } else if (!on && h->vr) {
+        h->vr = false;
+        ag_result(h, "+BVRA: 0");
         event(h, HFP_EV_VR, 0, NULL);
     }
 #endif
@@ -1760,7 +1872,7 @@ static bool hf_gain(hfp_t *h, const char *what, uint8_t gain, bool spk)
         ag_result(h, b);
         return true;
     }
-    h->ask = (uint8_t)(h->ask | (spk ? 1u << ASK_SPEAKER : 1u << ASK_MIC)); /* after the set-up, if it goes on */
+    h->ask = (uint16_t)(h->ask | (spk ? 1u << ASK_SPEAKER : 1u << ASK_MIC)); /* after the set-up, if it goes on */
     hf_next(h);
     return true;
 }
@@ -1959,9 +2071,10 @@ void hfp_set_options(hfp_t *h, const hfp_options_t *o)
 {
     unsigned f = h->local_features;
     if (h->role == HFP_ROLE_AG) {
-        f &= ~(HFP_AGF_VR | HFP_AGF_INBAND_RING | HFP_AGF_ECNR);
+        f &= ~(HFP_AGF_VR | HFP_AGF_VR_STATE | HFP_AGF_VR_TEXT | HFP_AGF_INBAND_RING | HFP_AGF_ECNR);
         f |= (o->voice_recognition ? HFP_AGF_VR : 0u) | (o->in_band_ring ? HFP_AGF_INBAND_RING : 0u) |
-             (o->echo_cancelling ? HFP_AGF_ECNR : 0u);
+             (o->echo_cancelling ? HFP_AGF_ECNR : 0u) |
+             (o->voice_recognition && o->vr_status ? HFP_AGF_VR_STATE | HFP_AGF_VR_TEXT : 0u);
         h->in_band = o->in_band_ring;
         h->network = o->network;
     } else if (h->role == HFP_ROLE_HF) {
@@ -2001,7 +2114,13 @@ bool hfp_hf_dtmf(hfp_t *h, char tone)
 
 bool hfp_voice_recognition(hfp_t *h, bool on)
 {
-    if (!h->slc || is_hsp(h) || on == h->vr) {
+    if (!h->slc || is_hsp(h)) {
+        return false;
+    }
+    if (on && h->vr && !hfp_is_ag(h)) {
+        return hf_vr_ready(h);
+    }
+    if (on == h->vr) {
         return false;
     }
     if (!hfp_is_ag(h)) {
@@ -2017,6 +2136,49 @@ bool hfp_voice_recognition(hfp_t *h, bool on)
     return true;
 }
 
+bool hfp_ag_vr_state(hfp_t *h, uint8_t state)
+{
+    if (!hfp_is_ag(h) || !h->vr || state > 7u || !ag_both(h, HFP_AGF_VR_STATE, HFP_HFF_VR_STATE)) {
+        return false;
+    }
+    char b[24];
+    snprintf(b, sizeof(b), "+BVRA: 1,%u", (unsigned)state);
+    ag_result(h, b);
+    h->vr_state = state;
+    return true;
+}
+
+bool hfp_ag_vr_text(hfp_t *h, uint16_t id, uint8_t kind, uint8_t op, const char *text)
+{
+    if (!hfp_is_ag(h) || !h->vr || kind > 3u || op < 1u || op > 3u || !text || strlen(text) > HFP_VR_TEXT_MAX ||
+        !ag_both(h, HFP_AGF_VR_STATE, HFP_HFF_VR_STATE) || !ag_both(h, HFP_AGF_VR_TEXT, HFP_HFF_VR_TEXT)) {
+        return false;
+    }
+    char b[HFP_LINE_MAX];
+    size_t n = (size_t)snprintf(b, sizeof(b), "+BVRA: 1,%u,%X,%u,%u,\"", (unsigned)h->vr_state, (unsigned)id,
+                                (unsigned)kind, (unsigned)op);
+    for (; *text; text++) { /* what would end the text or the line early */
+        const unsigned char c = (unsigned char)*text;
+        b[n++] = c == '"' ? '\'' : c < 0x20u || c == 0x7Fu ? ' ' : (char)c;
+    }
+    b[n++] = '"';
+    b[n]   = '\0';
+    ag_result(h, b);
+    return true;
+}
+
+bool hfp_hf_safety(hfp_t *h, bool on)
+{
+    if (hfp_is_ag(h)) {
+        return false;
+    }
+    if (h->safety != (on ? 1u : 0u)) {
+        h->safety = on ? 1u : 0u;
+        hf_tell(h, HF_IND_SAFETY);
+    }
+    return true;
+}
+
 bool hfp_hf_battery(hfp_t *h, uint8_t percent)
 {
     if (hfp_is_ag(h) || percent > 100u) {
@@ -2026,7 +2188,7 @@ bool hfp_hf_battery(hfp_t *h, uint8_t percent)
         return true;
     }
     h->batt = percent;
-    hf_tell_battery(h);
+    hf_tell(h, HF_IND_BATTERY);
     return true;
 }
 

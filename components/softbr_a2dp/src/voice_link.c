@@ -259,6 +259,11 @@ static bool rf_accept(void *ctx, uint8_t ch)
     return true;
 }
 
+size_t voice_link_room(voice_link_t *v)
+{
+    return v->dlci != 0u ? rfcomm_room(&v->rf, v->dlci) : 0u;
+}
+
 static void hfp_send_cb(void *ctx, const uint8_t *p, size_t len)
 {
     voice_link_t *v = (voice_link_t *)ctx;

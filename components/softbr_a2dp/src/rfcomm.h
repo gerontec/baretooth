@@ -109,6 +109,8 @@ void rfcomm_tick(rfcomm_t *r);
 bool rfcomm_connect(rfcomm_t *r, uint8_t server_channel);
 /* Queues bytes for an open DLC: returns how many were taken (all of them unless the queue is full). */
 size_t rfcomm_write(rfcomm_t *r, uint8_t dlci, const uint8_t *p, size_t len);
+/* How many it takes now */
+size_t rfcomm_room(rfcomm_t *r, uint8_t dlci);
 /* Closes a DLC (DISC). The multiplexer stays up: rfcomm_close_session closes it. */
 void rfcomm_disconnect(rfcomm_t *r, uint8_t dlci);
 /* Closes everything (DISC on DLCI 0). */

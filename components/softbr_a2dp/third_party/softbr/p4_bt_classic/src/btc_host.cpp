@@ -270,7 +270,7 @@ static inline __attribute__((always_inline)) bool is_sink(void)
 /* Local change: the voice role (btc_host_voice.h), set before the host starts. Like the sink it has no stream. */
 static btc_voice_ops_t s_voice = {};
 static bool            s_voice_role = false;
-static uint8_t         s_voice_recs = 0u;
+static uint16_t        s_voice_recs = 0u;
 static std::atomic<bool> s_voice_end{false}; /* the link was ended by another task: the event task tells the role */
 static br_sco_diag_t   s_sco_diag = {};      /* the controller's counters of the synchronous link (rx_spin) */
 /* Local change, voice2: BR_VS_SCO_ADD refused by the controller after LMP agreed (receive thread to event task) */
@@ -4408,7 +4408,7 @@ extern "C" esp_err_t btc_host_sink_set_delay(uint16_t delay_100us)
 
 #if SOFTBR_WITH_VOICE
 /* ---- Local change: the voice role (btc_host_voice.h) ---- */
-extern "C" esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint8_t records)
+extern "C" esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint16_t records)
 {
     if (!ops) {
         return ESP_ERR_INVALID_ARG;

@@ -42,8 +42,9 @@ one-letter commands too (`?` lists them): `c [address]` connect, `d` disconnect,
 `z after interval` Sniff mode while no call is on (ms; `z 1500 500`). With
 `SOFTBR_VOICE_CALL_OPTIONS`: `R number` ring from a number, `x 0` to `x 7` for two calls (end the other, end this one
 and take the other, swap, join, connect them with each other; of joined ones end this one, hold the other, hold this
-one), `k tones`, `v 0|1` voice recognition, `b percent` the headset's battery, `i which level` the phone's
-indicators.
+one), `k tones`, `v 0|1` voice recognition, `V bits` what the gateway's assistant does (1 listens, 2 speaks, 4 thinks),
+`T id kind operation text` what it heard or says, `b percent` the headset's battery, `f 0|1` its safety mode,
+`i which level` the phone's indicators.
 
 The tones, at -12 dBFS: the AG sends 1000 Hz, the HF 440 Hz with CVSD (8 kHz) and 5000 Hz with mSBC (16 kHz).
 

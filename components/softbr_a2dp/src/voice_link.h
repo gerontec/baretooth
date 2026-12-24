@@ -99,6 +99,8 @@ void voice_link_set_hsp_only(voice_link_t *v, bool hsp_only);
 bool voice_link_connect(voice_link_t *v);
 /* End it (RFCOMM, then L2CAP). */
 void voice_link_disconnect(voice_link_t *v);
+/* Bytes of AT commands and results that can be sent now (more is cut) */
+size_t voice_link_room(voice_link_t *v);
 /* What the caller's L2CAP and SDP parts report (btc_upper_ops_t: on_sdp_result, on_rfcomm_chan, on_rfcomm_pdu). */
 void voice_link_on_sdp(voice_link_t *v, uint16_t uuid, const uint8_t *lists, uint16_t len);
 void voice_link_on_l2cap(voice_link_t *v, bool open, bool ours, uint16_t mtu);

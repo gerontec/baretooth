@@ -686,13 +686,19 @@ bool rfcomm_connect(rfcomm_t *r, uint8_t server_channel)
     return true;
 }
 
+size_t rfcomm_room(rfcomm_t *r, uint8_t dlci)
+{
+    const rfcomm_dlc_t *d = find_dlc(r, dlci);
+    return d && d->state == RFCOMM_DLC_OPEN ? RFCOMM_TXQ - d->q_len : 0u;
+}
+
 size_t rfcomm_write(rfcomm_t *r, uint8_t dlci, const uint8_t *p, size_t len)
 {
     rfcomm_dlc_t *d = find_dlc(r, dlci);
-    if (!d || d->state != RFCOMM_DLC_OPEN || !p) {
+    size_t n = rfcomm_room(r, dlci);
+    if (!d || !p) {
         return 0u;
     }
-    size_t n = RFCOMM_TXQ - d->q_len;
     if (n > len) {
         n = len;
     }

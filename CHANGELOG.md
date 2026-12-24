@@ -28,6 +28,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   it connected, sees when the phone joins two of them, and can end or hold one of the two.
 - The name of the phone's network (`network`, `SOFTBR_VOICE_EVT_NETWORK`), and for applications that cancel echo
   themselves a word to the other side to leave its own off (`echo_cancelling`, `SOFTBR_VOICE_EVT_ECHO`).
+- **What the phone's assistant does**, for headsets with lights or a display, both ways: whether it listens, thinks or
+  speaks, and what it heard and says as text (`assistant_status`, `SOFTBR_VOICE_EVT_ASSISTANT_STATE`, `_TEXT`). A helmet
+  or a car can tell the phone that its safety mode is on (`softbr_voice_set_safety`).
 - **Names and services while searching** (extended inquiry response), both ways: `softbr_a2dp_scan` knows most devices'
   names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
   search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.
