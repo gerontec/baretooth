@@ -154,7 +154,8 @@ of that note showed what the hardware does instead:
 
 So the answer is queued from the central's header, not from its whole packet:
 
-1. The window is an RX item through the arbiter, at the offset `br_pick_offsets` gives for the central's sync word
+1. The window is an RX item through the arbiter, or straight into the ROM ring when it starts in less than the 872 us the
+   arbiter wants and nothing else of ours is queued (`docs/hardware-hacks.md` 114), at the offset `br_pick_offsets` gives for the central's sync word
    (1-slot windows: a length byte of 40 or more; 3-slot windows: 196 or more), as for the C6.
 2. A timer looks into the buffer the packet lands in (marked with a fill byte when the item starts; 8 us a byte). Once
    the header is in, the packet's start is read off the next byte to land (within 0 to 3 us of the RX descriptor's time
@@ -234,7 +235,7 @@ and t1) and one 10-minute attempt ran at bitpool 10 with 403 packets lost (rc2).
 
 ### The listening grid and the review (2026-12-22, later)
 
-**Why links ended in their first seconds.** The C3 queues one exchange at a time, 872 us ahead, with its answers built
+**Why links ended in their first seconds.** The C3 queues one exchange at a time, 872 us ahead (300 since 2026-12-25), with its answers built
 first (about 700 us); after an empty window its next window is the central slot but one (`docs/re/c3-slave-timing.md`
 13). So it listens to every second central slot at best, on the same half of the pairs for as long as it hears nothing.
 Our C6 central, with work to do, also sends every second slot (and an idle central polls every 24 slots, a multiple of
@@ -324,19 +325,26 @@ to repeat.
 
 ### What this does not cover
 
-- The C3 arms one exchange at a time through the arbiter (872 us ahead) and builds its answers first, so it hears at most
-  every fourth slot of the central: with 1-slot packets from the C3 (row D: a C6 central takes nothing longer) that is a
+- The C3 arms one exchange at a time and builds its answers first, so it hears at most
+  every fourth slot of the central: with 1-slot packets from the C3 (row D: a C6 central took nothing longer then) that is a
   DH1 every 2.5 ms, about 86 kbit/s of payload. Measured in row D (`examples/a2dp_sink -DA2DP_SINK_PEER=<C3>` on the
   C6, sink and central, to `examples/a2dp_tone -DA2DP_TONE_SCAN=1` on the C3, 600 s, run rd4): the C3 heard 212 330
   packets of the central (92 % of its windows, one every 2.6 ms) and answered every one, 212 223 of them with data (82
   kbit/s of DH1 payload); the source's rate control went from bitpool 28 to 10, and the sink got 11 822 media packets
   and lost 1 865 (4 buffer underruns, 60 s of breaks in the recording). Four links dropped by supervision timeout in the
   first minute before one held for the rest (the listening grid of "The listening grid and the review", before its fix;
-  row D was not run again). **So the C3 as a peripheral source is not supported for audio with a
-  central that takes 1-slot packets only**: the workaround is the C3 as the central (row A, or a role switch), where it
-  sends 3-slot packets.
-- 3-slot answers (the C3 sending DH3 as the peripheral) go with the sync word in the payload, 60 us earlier; they need a
-  central that takes 3-slot packets, which none on this bench does: not run.
+  row D was not run again). Two runs of half a minute with entries 113 and 114 (2026-12-25, a C6 central of before, which
+  takes 1-slot packets only) brought 617 and 628 media packets to the sink with 8 and 0 lost, where the code before brought
+  205 and 207 with 460 lost; still at bitpool 10, and with 22 buffer underruns. **So the C3 as a peripheral source is not
+  supported for audio with a central that takes 1-slot packets only**: the workaround is the C3 as the central (row A, or a
+  role switch), where it sends 3-slot packets.
+- To a central that takes 3-slot packets the C3 is a good source as the peripheral (2026-12-25, the C6 takes them now): row
+  D again, 50 s, ran at bitpool 42 for the first 7 s and 34 from then on, 2,655 packets sent, none dropped. It
+  hears a packet in 96 % of its windows, one in 3.75 ms, and two thirds of its answers carry data. Before it got
+  there, such a central crashed it (`docs/hardware-hacks.md` 112), and then nothing it sent was acknowledged (113).
+- As the sink of a C6 the C3 fell from bitpool 35 to between 10 and 20 within seconds in most runs of 2026-12-25, with nothing
+  lost: it heard every second packet only. Three reasons in the slot rule (113) and windows that came too late for the
+  arbiter (114). Since then bitpool 28 to 42 for as long as the runs lasted (25 to 32 s, 8 runs, none lost, no underrun).
 - The two sync word bits the modem sets in every answer (sync word bits 34 and 35, the PDU header's SN and NESN) cost
   two of the three bit errors the engine allows in bits 32..63; a phone's correlator may count them too. Which CS field
   the modem takes them from was not found.
@@ -433,18 +441,14 @@ How much current this saves was not measured, and no phone or headphones have as
 
 ## Open
 
-- The C3 as peripheral hears at most every fourth slot of the central (one exchange armed at a time, through the
-  arbiter): 1-slot packets from it top out near 86 kbit/s of DH1 payload ("The ESP32-C3 as peripheral").
+- The C3 as peripheral hears at most every fourth slot of the central (one exchange armed at a time): 1-slot packets from it top out near 86 kbit/s of DH1 payload ("The ESP32-C3 as peripheral").
 - The S3 as peripheral: built, not run.
 - The C6 with a central whose sync word has no long enough byte at any offset (4.6 % of LAPs): held to 1-slot packets.
 - The central's RX after it allowed 3-slot packets is long for every answer, short ones included, so it misses a
   central slot after each NULL. With the next packet prebuilt a streaming peripheral sends no NULLs, so this costs
   little while streaming; an idle link loses about 1.2 ms per POLL.
 - Sniff mode with a device of another make, and what it saves (see "Sniff mode"); sniff subrating.
-- Role switch with a radio of another make (see "Role switch": done between our own engines only); with the C3 it
-  went through once on hardware and the C3 then stalled its ROM ring as the new peripheral (run rs1).
-- A 3-slot receive window for the C6 as the central (the peripheral's shifted window and early look, after the
-  central's own packet), so that a C6 sink gains from becoming the central and can ask by default.
+- Role switch with a radio of another make (see "Role switch": done between our own engines only).
 
 ## The end of a link (2026-12-23)
 
@@ -788,15 +792,11 @@ opened, the board asks to become the central when its radio receives better so: 
 all. `-DSOFTBR_ROLE_SWITCH_ASK=0` never asks, `=2` always does. It asks once the LMP setup is through, only if the
 peer's features say it can switch, and at most twice per link. As the central it does not ask.
 
-The ESP32-C6 does not ask by default: as the central it takes 1-slot packets only. Its receiver reads to the end of
-the length byte that follows the access address in the sync word; as the peripheral it moves the access address to an
-offset of the central's sync word for a long one (the early look ends the reception for a 1-slot answer, so the next
-slot is free), but the central's receive item after its own packet has no such window (`br_c6_schedule_tx_rx`,
-offset 0: a 46-byte capture). A sink that became the central would leave its source 1-slot packets, about 170 kbit/s
-on the air, less than SBC at bitpool 53 needs. It is off by default until that window exists and a switch has
-completed against a radio of another make: a headset that asks to become the central would move a link the C6 runs
-well as the central to its peripheral side, where it hears about 80 % of the central's POLLs (above). Built with
-`-DSOFTBR_ROLE_SWITCH=1` it accepts a peer's request, and with `ASK=2` as well it asks, for tests.
+Both ports take 3-slot packets as the central (the C6 since 2026-12-25, `docs/hardware-hacks.md` 111), so with `ASK=1`
+they ask where the central's address keeps them to 1-slot packets as the peripheral, about one address in twenty. The
+switch stays off by default because it has not completed against a radio of another make yet: a headset that asks to become
+the central would move a link that runs well to the board's peripheral side, where it hears about 80 % of the central's
+POLLs (above). Built with `-DSOFTBR_ROLE_SWITCH=1` the board accepts a peer's request as well.
 
 The ESP32-C3 and S3 (rwbt port) keep the old refusal by default (0x21, feature bit 0). Until 2026-12-22 the port had no
 peripheral role, and its controller refused `BR_VS_ROLE_SWITCH` at once (HCI_Role_Change 0x11, after which that link
@@ -809,9 +809,8 @@ First switch on hardware (2026-12-22, run rs1): the C3 (`a2dp_tone`, central, `-
 C6 (`a2dp_sink`, `-DSOFTBR_ROLE_SWITCH=1 -DSOFTBR_ROLE_SWITCH_ASK=2`). The C6 asked 0.4 s into the stream; the first
 switch failed (0x35 on both sides, the old link went on), the second, 0.5 s later, went through: HCI_Role_Change 0x00 on
 both, the C6 the central and the C3 the peripheral. Within a second of that the C3's ROM ring stalled (`sch_prog.c`
-563, 560, interrupt watchdog) and the C3 restarted: not working yet. A likely cause, not checked: the answers are pushed
-straight into the ring, which has to stay in time order, and items the central role had queued through the arbiter for
-later were still in it.
+563, 560, interrupt watchdog) and the C3 restarted. The same stop came up on every link whose central allows the C3 3-slot
+answers and was found there: the window after such an answer started 5 us too soon (`docs/hardware-hacks.md` 112).
 
 ### Simulator
 
@@ -823,7 +822,7 @@ arrive encrypted afterwards, (e) AFH on 40 channels, the switch on them, then th
 central's map of 26 channels. Streams both ways in 1-slot and 3-slot packets after each step. `--switch-no-reply`:
 (f) the central has no peripheral role (as the C3); the peripheral asks, the central's controller refuses (0x11), the
 peripheral's FHS go unanswered and it falls back (0x35). The simulator's `--c6` receiver is the peripheral's; as the
-central either node takes 3-slot packets, which the C6 hardware does not yet.
+central either node takes 3-slot packets, as both chips do.
 
 | | Result |
 |---|---|
@@ -874,9 +873,25 @@ the version before, which stops and starts it.
 | R6 | C3 | C6 | done (0x00), encryption stopped and started | bitpool 10, 671 sent and 547 dropped in 50 s |
 | R7 | C6 | C3 | the same | bitpool 10 for 35 s, then slowly up to 15; 0 dropped |
 
-So the switch itself works between the two chips, but the link carries much less after it than before one (C3 to C6
-bitpool 28, C6 to C3 17 to 20). As the central the C6 takes 1-slot packets only, which bounds R4 and R6; the rest has not
-been looked into. One more reason for the switch to stay off by default.
+So the switch itself worked between the two chips, but the link carried much less after it than before one (C3 to C6
+bitpool 28, C6 to C3 17 to 20). Four things together did that, all changed on the same day:
+
+- As the central the C6 took 1-slot packets only (R4, R6). It takes 3-slot packets now (`docs/hardware-hacks.md` 111).
+- The new peripheral went on listening for its old central's packets: the slot it had come to expect them in, and how far
+  ahead it made its key streams. Nothing it sent was acknowledged for the first 1.3 s. A switch starts afresh now (113).
+- The link stands still for 0.25 to 0.3 s around a switch, and the rate control took what piled up for a slow link. The host
+  tells it now (`btc_rate_stood_still`), and it starts to measure again (`docs/optimisations.md` 65).
+- Two rules of the rate control went down for the same backlog, one after the other; the second of them held the bitpool
+  there for 20 s.
+
+The same pairs after that, 50 s each, encryption paused for the switch:
+
+| Run | Source, central before | Sink, central after | Link stood still | Audio after it |
+|---|---|---|---|---|
+| R8 to R11 | C3 | C6 | 276 to 300 ms | bitpool 28 throughout, 1,972 to 1,974 packets each, 0 dropped, 0 lost, 0 underruns |
+| R12, R13 | C6 | C3 | 249 and 242 ms | bitpool 28, then 23, and 23, then 20; 1,809 and 1,717 packets, 0 dropped, 0 lost, 0 underruns |
+
+That is what the same links carry without a switch.
 
 ### A new key on hardware
 

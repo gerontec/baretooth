@@ -42,6 +42,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [27. Vendored integer OI SBC decoder with zero-heap state and configurable filter history](#27-vendored-integer-oi-sbc-decoder-with-zero-heap-state-and-configurable-filter-history)
   - [62. Browsing in the gaps of the music](#62-browsing-in-the-gaps-of-the-music)
   - [63. The bitrate of a stream's first seconds](#63-the-bitrate-of-a-streams-first-seconds)
+  - [65. A link that stands still is not a slow link](#65-a-link-that-stands-still-is-not-a-slow-link)
 - [Sink buffering and output](#sink-buffering-and-output)
   - [28. Sink jitter buffer with linear-interpolation drift correction](#28-sink-jitter-buffer-with-linear-interpolation-drift-correction)
   - [29. Split decode/output locking and I2S DMA buffering in the sink runtime](#29-split-decodeoutput-locking-and-i2s-dma-buffering-in-the-sink-runtime)
@@ -83,6 +84,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [57. C3/S3 answer queued from the central's header, its bytes written while it goes](#57-c3s3-answer-queued-from-the-centrals-header-its-bytes-written-while-it-goes)
   - [58. C3/S3 answers padded to the length byte: one length for every 1-slot answer](#58-c3s3-answers-padded-to-the-length-byte-one-length-for-every-1-slot-answer)
   - [59. Peripheral: a listening grid that cannot settle on the central's unused slots](#59-peripheral-a-listening-grid-that-cannot-settle-on-the-centrals-unused-slots)
+  - [64. Peripheral: the key streams of the next exchange, made while this one is on the air](#64-peripheral-the-key-streams-of-the-next-exchange-made-while-this-one-is-on-the-air)
+  - [66. C3 peripheral: windows planned 300 us ahead instead of 872](#66-c3-peripheral-windows-planned-300-us-ahead-instead-of-872)
 - [Ideas not yet done](#ideas-not-yet-done)
 
 ---
@@ -390,6 +393,24 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   each make it fail).
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_start_watch`,
   `btc_rate_resume`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (the stream task)
+- **Status**: in use
+
+### 65. A link that stands still is not a slow link
+- **Chips**: all, as a source
+- **Cost before**: For a role switch or a new key encryption pauses, and with it all music, for 0.05 to 0.4 s. The rate control
+  saw the sound pile up and went down to bitpool 10, where it stayed for 35 s.
+- **What was done**: The host notes when a pause for one of the two begins and ends. With the first packet after it all
+  measurements start again as at the start of a stream (entry 63), except that what waits by then is taken as given: it
+  only has to get less. A loss in that window does not count either. For the same reason a queue that fills up in the first
+  seconds is handled by one of the two rules only (`btc_rate_queue` or `btc_rate_start_watch`), not by both in turn, and
+  the way up after it is the quick one of a start.
+- **Effect**: in the model a link that carries 240 packets a second keeps bitpool 42 through a standstill of up to 0.7 s,
+  where it went down to between 10 and 28. On the boards, 0.25 to 0.3 s around a role switch: bitpool 28 throughout from
+  the C3 to the C6 and 20 to 28 back, nothing lost (`docs/peripheral-role.md`, R8 to R13).
+- **Evidence**: **hardware measured** (2026-12-25), **simulator** (`test_rate_at_the_start`; 50 faults planted in this rule
+  and entry 63's each make it fail).
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_stood_still`), `btc_host.cpp`
+  (`note_standstill`)
 - **Status**: in use
 
 ---
@@ -821,6 +842,32 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_arm`)
 - **Status**: in use
 
+### 64. Peripheral: the key streams of the next exchange, made while this one is on the air
+- **Chips**: all (engine), measured on the C3
+- **Cost before**: The peripheral built its answers right before the window they belong to. For a 3-slot answer on an
+  encrypted link that took the C3 1.5 ms, two thirds of it the E0 key streams of the window and of the answer: on top of the
+  arbiter's lead that is past the central's next slot, and the C3 heard every second packet.
+- **What was done**: Once a window is queued, the engine makes the key streams of the one that will most likely follow: as
+  far away as the last one was, with separate distances after a packet and after an empty window (`sl_ks_ahead`). A
+  key stream depends on the slot, not on the data, so a wrong guess costs the time and nothing else. The central has done
+  the same since its first version; the buffers are the same.
+- **Effect**: 0.9 to 1.0 ms to build instead of 1.5; with entries 111 to 113 of `docs/hardware-hacks.md` the C3 as a
+  peripheral source went from bitpool 10 to 34 (C6 as the central and sink).
+- **Evidence**: **hardware measured** (2026-12-25)
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_ks_ahead`)
+- **Status**: in use
+
+### 66. C3 peripheral: windows planned 300 us ahead instead of 872
+- **Chips**: C3, S3 (measured on the C3)
+- **Cost before**: The ROM's scheduler wants 872 us of notice for a window, on top of the 0.5 to 1.1 ms in which the answers
+  are built. The C3 missed the central's next packet whenever the sum was too long, and the central sent it again.
+- **What was done**: Such a window goes straight into the ring that the scheduler feeds, which needs 230 us
+  (`docs/hardware-hacks.md` 114), and the engine learns in which slot the central sends (113).
+- **Effect**: C6 source to C3 sink: bitpool 28 to 42 for whole runs instead of falling to 10 to 20 within seconds.
+- **Evidence**: **hardware measured** (2026-12-25), **simulator** (`sim_duplex --paced --p-window`)
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_sched_rx_reply`)
+- **Status**: in use
+
 ## Ideas not yet done
 
 Items explicitly recorded in the sources as open, untested, or future work:
@@ -831,7 +878,6 @@ Items explicitly recorded in the sources as open, untested, or future work:
 - **Re-testing 3 and 4 radio pool pairs on C3/S3 hardware**: Simulation shows `--pipe 3` substantially improves default-policy R1 paging (`20/38 -> 37/38` at 1,587 us lead), but 3 and 4 pairs have not been re-tested on hardware since the re-abort and prefetch-gap fixes (`components/softbr_a2dp/Kconfig`; `docs/stage3-paging.md`).
 - **Hardware testing of host-tested features and optional flags**: `fast_pick` (M3), `spec_adaptive` (not enabled in `softbr_port_rw.c`), adaptive AFH (`btc_afh.h`), 32 kHz streaming with `btc_lowpass.h`, stored-SBC transcoding (`sbc_transcode_frame`), `SBC_ENC_IN_IRAM=1`, and fewer than 6 `CONFIG_BT_LE_MAX_CONNECTIONS` on C6 (`components/softbr_a2dp/README.md`; `docs/hardware-hacks.md` #56).
 - **ESP32-S3 hardware run of 3-slot central RX and of the peripheral role**: S3 shares `port/rwbt` and builds cleanly, but 3-slot central RX and the peripheral role (entries 57, 58) have only been run on C3.
-- **A C3 peripheral that hears more than every fourth slot**: one exchange is armed at a time through the arbiter (872 us ahead) after the answers are built, so a 1-slot source tops out near 86 kbit/s of DH1 payload. Windows pushed straight into the ROM ring at priority 31 (230 us ahead), or the next window queued before the last one reports, would reach the slot after the answer.
 - **Real phone/computer centrals into the C6 peripheral and remaining 4.56% of LAPs**: Offset selection and the receive cut have been tested on hardware with a synthetic foreign LAP on a C3 central, not yet with a commercial phone or computer; 4.56% of LAPs lack a 3-slot offset and remain at 1-slot, and the 18% of long offsets that break BLE access-address rules have not been individually probed on air (`docs/peripheral-role.md`).
 - **Restarting the C6 timeline after central overrun `r_ble_phy_disable()`**: Implemented for the peripheral role (`reply_service`) after probe P12, still open in central `collect_rx_slot()` (`docs/hardware-hacks.md` #28).
 - **Direct nRF52-style fixed-length RX on C6**: Blocked on reproducing the PHY test library's synthesizer/clock setup (`xtal_freq_rx_cal`, `phy_set_clk_conf(2)`, `rfpll_cal_track_set`) without disturbing the controller; not pursued further (`docs/peripheral-role.md`; `docs/re/c6-slave-timing.md`).

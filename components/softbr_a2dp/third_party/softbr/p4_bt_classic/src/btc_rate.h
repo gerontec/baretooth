@@ -37,6 +37,11 @@
  * is little to go by, so the first way up again goes at once to what the measured load leaves room for. A stream that goes on
  * after a pause keeps what it had found (btc_rate_resume).
  *
+ * Local change: while the link stands still for a role switch or a new key nothing gets through, 0.1 to 0.7 s long, and that
+ * says nothing about how fast it is (2026-12-22, a switch 0.2 s after the start of a stream: bitpool 35 to 10, and 35 s
+ * at that). The caller says so (btc_rate_stood_still): the measurements start again after it, and what has piled up only
+ * has to get less.
+ *
  * Plain data and functions: the stream task owns one btc_rate_t.
  */
 #pragma once
@@ -248,6 +253,14 @@ static inline void btc_rate_meter_restart(btc_rate_t *r, int64_t now_us)
     r->meter_dh3 = 0u;
 }
 
+/* What waits is looked at from now on (btc_rate_start_watch). */
+static inline void btc_rate_look_again(btc_rate_t *r, int64_t now_us, uint32_t waiting_us)
+{
+    r->look_us     = now_us;
+    r->looks       = 0u;
+    r->least_us[0] = waiting_us;
+}
+
 /* Local change: `queued` of the queue's `depth` media packets wait, of `frames` SBC frames of `frame_us` each. Called
  * for every packet the stream makes; returns the bitpool for the next one. */
 static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t queued, uint16_t depth, uint8_t frames,
@@ -285,11 +298,15 @@ static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t que
     const uint32_t limit   = carried * BTC_RATE_CARRY_PCT / 100u;
     r->bitpool      = btc_rate_step_down_to(r, limit);
     r->up_windows   = 0u;
-    r->hold_windows = BTC_RATE_HOLD_WINDOWS;
-    r->glimpse      = false;
+    r->hold_windows = r->starting ? 0u : BTC_RATE_HOLD_WINDOWS;
+    r->glimpse      = r->starting; /* at a start as little to go by as btc_rate_start_watch has */
     r->drain_mark   = queued;
     r->drain_window = false;
     btc_rate_meter_restart(r, now_us);
+    if (r->starting) {
+        r->rest0_us = UINT32_MAX; /* btc_rate_start_watch not twice for the same: from what waits at its next look */
+        btc_rate_look_again(r, now_us, UINT32_MAX);
+    }
     return r->bitpool;
 }
 
@@ -304,10 +321,8 @@ static inline uint8_t btc_rate_start_watch(btc_rate_t *r, int64_t now_us, uint16
     const uint32_t waiting_us = (uint32_t)waiting * frames * frame_us;
     if (r->start_us == 0) {
         r->start_us = now_us;
-        r->look_us  = now_us;
-        r->looks    = 0u;
         r->rest0_us = 0u;
-        r->least_us[0] = waiting_us;
+        btc_rate_look_again(r, now_us, waiting_us);
     }
     const uint32_t n = BTC_RATE_LOOKS;
     while (now_us - r->look_us >= (int64_t)(r->looks + 1u) * BTC_RATE_LOOK_US) {
@@ -338,15 +353,36 @@ static inline uint8_t btc_rate_start_watch(btc_rate_t *r, int64_t now_us, uint16
                                                               BTC_RATE_START_CARRY / 100000u));
         r->up_windows   = 0u;
         r->glimpse      = true;
-        r->look_us      = now_us;
-        r->looks        = 0u;
         r->rest0_us     = rest_us;
-        r->least_us[0]  = waiting_us;
+        btc_rate_look_again(r, now_us, waiting_us);
+        btc_rate_meter_restart(r, now_us); /* nor btc_rate_queue twice for the same */
+    } else if (r->rest0_us == UINT32_MAX) { /* btc_rate_queue has taken it down */
+        r->rest0_us = rest_us > 0u ? rest_us : 1u;
+        btc_rate_look_again(r, now_us, waiting_us);
     }
     if (now_us - r->start_us >= (int64_t)BTC_RATE_START_US) {
         r->starting = false;
     }
     return r->bitpool;
+}
+
+/* Local change: the link carries nothing for now, or did not since the last packet, for a reason that has nothing to do with
+ * its speed. In place of btc_rate_start_watch and btc_rate_queue, with what they are given; the window
+ * (btc_rate_end_window) starts again as well. */
+static inline void btc_rate_stood_still(btc_rate_t *r, int64_t now_us, uint16_t waiting, uint16_t queued, uint8_t frames,
+                                        uint32_t frame_us)
+{
+    const uint32_t waiting_us = (uint32_t)waiting * frames * frame_us;
+    btc_rate_meter_restart(r, now_us);
+    r->up_windows   = 0u;
+    r->drain_mark   = queued;
+    r->drain_window = false;
+    if (r->start_us != 0) { /* as at the start */
+        r->starting = true;
+        r->start_us = now_us;
+        r->rest0_us = waiting_us > 0u ? waiting_us : 1u;
+        btc_rate_look_again(r, now_us, waiting_us);
+    }
 }
 
 /* End of a window: decides the bitpool for the next one and returns it. `busy_pct`: share of the window in which

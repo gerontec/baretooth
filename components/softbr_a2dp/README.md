@@ -67,9 +67,8 @@ Built and host-tested, but not yet run on hardware in this version:
 - The A2DP sink with a phone or computer as the source. Its I2S output has run on the C6, but the sound has only been
   checked from the PCM sent over USB.
 - The ESP32-S3: its run above used an earlier version.
-- Role switch (`-DSOFTBR_ROLE_SWITCH=1`, off by default): runs both ways in the simulator; on hardware, one switch
-  between a C3 and a C6 went through, after which the C3's ROM ring stalled and it restarted
-  ([docs/peripheral-role.md](../../docs/peripheral-role.md), "Role switch").
+- Role switch (`-DSOFTBR_ROLE_SWITCH=1`, off by default) with a device of another make: so far in the simulator and between
+  a C3 and a C6, both ways ([docs/peripheral-role.md](../../docs/peripheral-role.md), "Role switch").
 
 ## Requirements
 

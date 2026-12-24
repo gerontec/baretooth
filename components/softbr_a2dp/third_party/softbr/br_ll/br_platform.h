@@ -75,6 +75,7 @@ typedef struct {
 
 typedef struct {
 	uint32_t sched_lead_us;         /* Minimum lead time ahead of now_us() required to insert a slot */
+	uint32_t reply_lead_us;         /* Local change: the same for schedule_rx_reply, when it is another one (else 0) */
 	uint8_t  max_pipelined_slots;   /* Number of concurrent TX/RX slots radio can queue (C6: 4) */
 	bool     supports_gauss_scale;  /* True if 1M GFSK h=0.32 filter scaling knob is available */
 	/* Local change, schedule_rx_reply: a 1-slot packet in a window for long ones (max_len) is answered in its own

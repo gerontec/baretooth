@@ -42,6 +42,14 @@
 #define SL_LIGHT_US      300u           /* local change: time to build a window without data, until it is known */
 #define SL_BUILD_MAX_US  1600u          /* longest time to build a slot's answers that the lead allows for */
 #define SL_INQ_BACKOFF   1024u          /* inquiry response backoff: up to 1023 slots */
+#define SL_AFTER_SLOTS   4u     /* so many central slots are tried for it, from the first that can be reached */
+#define SL_AFTER_SCORE   2u     /* slot_after.score of a slot just taken up */
+#define SL_AFTER_HIT     2u     /* what a hit adds, where a miss takes 1: kept if it works in more than one window of three */
+#define SL_AFTER_BEST    12u    /* and at most */
+#define SL_AFTER_RETRY   4u     /* slot_after.every at first; doubled up to: */
+#define SL_AFTER_RETRIES 128u
+#define SL_AFTER_USUAL   0xFFu  /* no slot, but the usual rule */
+#define SL_AGAIN         2u     /* so many repetitions of a packet that did not come are waited for, in their slots */
 #define SL_STEP_AFTER    3u             /* local change: empty exchanges in a row before the phase step (sl_link_arm) */
 
 static const br_pkt_hdr_t k_null_hdr = { .lt_addr = 0u, .type = BR_PKT_NULL, .flow = 1u, .arqn = 0u, .seqn = 0u };
@@ -152,7 +160,7 @@ static uint32_t sl_lead(br_engine_t *e, bool light)
 {
 	br_radio_caps_t caps;
 	sl_caps(e, &caps);
-	return caps.sched_lead_us + SL_MARGIN_US + (light ? e->sl.light_us : e->sl.build_us);
+	return (caps.reply_lead_us != 0u ? caps.reply_lead_us : caps.sched_lead_us) + SL_MARGIN_US + (light ? e->sl.light_us : e->sl.build_us);
 }
 
 /* Called when the answers are built: how long that took goes into the next lead. The longest recent one counts; it
@@ -165,6 +173,11 @@ static void sl_built(br_engine_t *e, uint32_t since, bool light)
 		t = SL_BUILD_MAX_US;
 	}
 	*b = (uint16_t)((t >= *b) ? t : *b - (*b - t + 15u) / 16u);
+	if (!light && e->sl.light_us > SL_LIGHT_US) {
+		/* local change: an exchange without data is built only where one with data takes too long, so one slow build would
+		 * have ruled it out for good (2026-12-25: 700 us in the books, 300 to 400 needed) */
+		e->sl.light_us = (uint16_t)(e->sl.light_us - (e->sl.light_us - SL_LIGHT_US + 15u) / 16u);
+	}
 }
 
 static void sl_timer(br_engine_t *e, uint32_t delay_us)
@@ -219,6 +232,7 @@ static void sl_clear_x(br_xchg_t *x)
 	x->try_plain    = false;
 	x->rx_enc       = false;
 	x->has_data     = false;
+	x->after        = false;
 	x->light        = false;
 	x->has_next     = false;
 	x->reply_ok[0]  = false;
@@ -683,18 +697,37 @@ static void sl_fhs_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 
 /* ==== Connected ==== */
 
+/* Local change: what the peripheral knows about its central begins here, for a link that came up and for one on which the
+ * roles were switched. */
+void br_slave_fresh(br_engine_t *e)
+{
+	br_slave_t *s = &e->sl;
+	s->data_sent   = false;
+	s->arqn        = 0u;
+	s->last_x_valid = false;
+	s->last_x_heard = false;
+	s->last_x_data = false;
+	s->last_x_long = false;
+	s->skips       = false;
+	s->again_n     = 0u;
+	s->ks_d[0]     = 0u;
+	s->ks_d[1]     = 0u;
+	for (uint8_t i = 0u; i < 2u; i++) {
+		s->slot_after[i].step  = SL_AFTER_USUAL;
+		s->slot_after[i].score = SL_AFTER_SCORE;
+	}
+	if (s->light_us == 0u) {
+		s->light_us = SL_LIGHT_US;
+	}
+}
+
 static void sl_link_up(br_engine_t *e)
 {
 	br_slave_t *s = &e->sl;
 	br_i_link_fields_init(e);
 	e->is_slave  = true;
 	s->st        = SL_LINK;
-	s->data_sent = false;
-	s->last_x_data = false; /* local change, with light_us: sl_link_arm */
-	if (s->light_us == 0u) {
-		s->light_us = SL_LIGHT_US;
-	}
-	s->arqn      = 0u;
+	br_slave_fresh(e);
 	s->diag.links++;
 	/* HCI_Connection_Request first, so the host knows the link is one the peer opened (we are the peripheral);
 	 * accepted at once */
@@ -747,6 +780,51 @@ static uint8_t sl_slots(uint8_t type)
 	return br_pkt_slot_count(type);
 }
 
+/* Local change: the key streams of the next exchange, made while this one is on the air. They depend on the slot only,
+ * and the next exchange most often comes as long after this one as the last time. On the ESP32-C3 they are two thirds of
+ * the time an answer of 3 slots takes to build, and with 1.5 ms for that it heard every second packet of its central
+ * (2026-12-25). As for the central (br_engine.c, M1), whose buffers these are. */
+static void sl_ks_ahead(br_engine_t *e, uint32_t clk, uint16_t pay, bool after_long_rx)
+{
+	br_slave_t *s = &e->sl;
+	const uint8_t d = s->ks_d[s->last_x_heard ? 1 : 0]; /* this one goes as the last one did */
+	e->ks_valid  = false;
+	e->ks_rx_len = 0u;
+	if (!e->knobs.ks_ahead || BR_SCO_ON(e) || d == 0u) {
+		return;
+	}
+	const uint32_t next = (clk + d) & CLK_MASK;
+	if (e->enc_rx_on) {
+		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, next, e->ks_rx_buf, pay);
+		e->ks_rx_clk = next;
+		e->ks_rx_len = pay;
+	}
+	if (e->enc_tx_on) {
+		e->ks_clk = (next + (after_long_rx ? 6u : 2u)) & CLK_MASK;
+		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, e->ks_clk, e->ks_buf, BR_KS_BYTES);
+		e->ks_valid = true;
+	}
+}
+
+/* Local change: clocks compared, slots reached */
+static bool sl_before(uint32_t a, uint32_t b)
+{
+	return (int32_t)(((a - b) & CLK_MASK) << 4) < 0;
+}
+
+static bool sl_reach(const br_slave_t *s, uint32_t clk, uint32_t early, uint32_t earliest)
+{
+	return (int32_t)(sl_us_of(s, clk) - early - earliest) >= 0;
+}
+
+static uint32_t sl_first_after(const br_slave_t *s, uint32_t clk, uint32_t early, uint32_t earliest)
+{
+	while (!sl_reach(s, clk, early, earliest)) {
+		clk = (clk + 4u) & CLK_MASK;
+	}
+	return clk;
+}
+
 static void sl_link_arm(br_engine_t *e)
 {
 	br_slave_t *s = &e->sl;
@@ -774,27 +852,83 @@ static void sl_link_arm(br_engine_t *e)
 	uint32_t m = 0, early = 0;
 	sl_win(e, now, &early, &m);
 	const uint32_t first = (s->next_clk + 3u) & 0x0FFFFFFCu; /* central slots are at multiples of 4 */
-	/* local change: the acknowledgement of our packet comes once, in the central's next packet, which a central that
-	 * sends every second slot has in the slot after `first`. A radio that builds its answers before it listens (the C3)
-	 * can miss that slot while the packet waits: building it once more takes too long, the acknowledgement is not
-	 * heard, so it is built again, for ever (2026-12-24: no L2CAP channel came up, or audio stopped; sim_duplex
-	 * --p-build). Where that is so the window after our packet has a NULL alone for its answer, built in a third of the
-	 * time; the packet goes again in the window after it if it has to. */
-	const int32_t ack_at = (int32_t)(sl_us_of(s, (first + 4u) & CLK_MASK) - early - now);
-	bool light = s->st == SL_LINK && s->last_x_data && s->data_sent && e->arq_waiting_ack && !BR_SCO_ON(e) &&
-	                   ack_at < (int32_t)sl_lead(e, false) && ack_at >= (int32_t)sl_lead(e, true);
-	const uint32_t earliest = now + sl_lead(e, light);
-	uint32_t clk = first;
-	while ((int32_t)(sl_us_of(s, clk) - early - earliest) < 0) {
-		clk = (clk + 4u) & CLK_MASK;
+	const uint32_t full = now + sl_lead(e, false);
+	const bool     link = s->st == SL_LINK && !BR_SCO_ON(e); /* local change, as all that follows up to `want` */
+	uint32_t       clk  = sl_first_after(s, first, early, full);
+	if (link && !s->last_x_heard) {
+		s->skips = clk != first; /* the radio cannot listen in every slot, as things are now */
 	}
+	/* which slot after an exchange the central uses depends on its radio: the one after it, or one, two or more later when
+	 * it has to queue its next packet first or keeps its window open for a 3-slot packet that does not come (the C6 as the
+	 * central: 3.75 ms after its last packet, whatever we answered). The acknowledgement of our packet comes there and
+	 * nowhere else, since a packet after an answer slot without a packet says NAK. A radio that listens in one of these
+	 * slots only (the C3), and always in the wrong one, sends the same packet for ever (2026-12-25: a C6 central heard 3131
+	 * good DH3 packets, and no stream started). So the slot is learned, for our answers of 1 and of 3 slots by itself: the
+	 * usual rule until it has missed twice at the start, or in more than two windows of three later on (nothing comes after
+	 * the last packet of a burst), then the next one, over four slots. The earliest that works is the right one: a central
+	 * that gets no answer sends again, so a window that comes just so much later hears nearly every packet too, at half the
+	 * speed. So all earlier slots and the usual rule are tried again, one at a time, soon at first and then ever less
+	 * often. */
+	const uint32_t   base = s->last_x_heard ? s->after_clk : first; /* the first central slot after that exchange */
+	br_slot_after_t *p    = &s->slot_after[s->last_x_long];
+	const bool learned    = link && s->last_x_heard && s->skips;
+	uint8_t    step       = learned ? p->step : SL_AFTER_USUAL;
+	bool       retry      = false;
+	if (step != SL_AFTER_USUAL && p->hits >= p->every &&
+	    (p->retry == SL_AFTER_USUAL || !sl_before((base + 4u * p->retry) & CLK_MASK, clk))) {
+		retry = true;
+		step  = p->retry;
+	}
+	/* the acknowledgement of our packet comes once, there. A radio that builds its answers before it listens (the C3) can
+	 * miss that slot while the packet waits: building it once more takes too long, the acknowledgement is not heard, so it
+	 * is built again, for ever (2026-12-24: no L2CAP channel came up, or audio stopped; sim_duplex --p-build). Where that
+	 * is so the window after our packet has a NULL alone for its answer, built in a third of the time; the packet goes
+	 * again in the window after it if it has to. */
+	const uint32_t ack = step != SL_AFTER_USUAL ? (base + 4u * step) & CLK_MASK : (first + 4u) & CLK_MASK;
+	const uint32_t quick = now + sl_lead(e, true);
+	bool light = link && s->last_x_data && s->data_sent && e->arq_waiting_ack && !sl_before(ack, first) &&
+	             !sl_reach(s, ack, early, full) && sl_reach(s, ack, early, quick);
+	if (light) {
+		clk = step != SL_AFTER_USUAL ? ack : sl_first_after(s, first, early, quick);
+	}
+	const uint32_t soonest = clk;
 	if (s->st == SL_LINK && s->last_x_heard && first == ((s->last_x_clk + 4u) & CLK_MASK) &&
 	    clk == ((first + 8u) & CLK_MASK) && !BR_SCO_ON(e)) {
-		clk = (clk + 4u) & CLK_MASK; /* local change: after a 1-slot packet, too late for the slot after `first`: on to the
-		                              * next one of that central's rhythm (3-slot packets have another) */
+		clk = (clk + 4u) & CLK_MASK; /* after a 1-slot packet, too late for the slot after `first`: on to the next one of
+		                              * that central's rhythm (3-slot packets have another) */
 	}
+	/* A slot that is too close (or was: the radio refused its window, since the answers took longer to build than the last
+	 * ones) tells nothing about where the central sends: it is not judged. The next one it can be heard in is as long after
+	 * that one as that one is after its last packet: it has no answer, so it sends again. The same after a window at the
+	 * right place that heard nothing. Before, the C3 went on two slots later, between the two, and took that miss for one
+	 * of the learned slot: enough of those and it moved to the slot of the repetition for good, at half the speed (both
+	 * sides recorded, 2026-12-25; sim_duplex --p-slow). */
+	bool after = learned && first == base;
+	if (s->last_x_heard) {
+		s->again_n = 0u;
+	}
+	if (step != SL_AFTER_USUAL) {
+		clk         = (base + 4u * step) & CLK_MASK;
+		s->again_d  = (uint8_t)((clk - s->last_x_clk) & CLK_MASK);
+		s->again_n  = s->last_x_long ? 0u : SL_AGAIN; /* (when ours did not arrive, it does not wait for 3 slots) */
+		while (sl_before(clk, soonest)) {
+			clk   = (clk + s->again_d) & CLK_MASK;
+			after = false;
+		}
+		s->again_clk = (clk + s->again_d) & CLK_MASK;
+	} else if (link && s->again_n != 0u) {
+		while (sl_before(s->again_clk, soonest)) {
+			s->again_clk = (s->again_clk + s->again_d) & CLK_MASK;
+		}
+		if (sl_before(s->again_clk, (soonest + (s->skips ? 8u : 4u)) & CLK_MASK)) { /* no time for a window before it */
+			s->again_n--;
+			clk          = s->again_clk;
+			s->again_clk = (clk + s->again_d) & CLK_MASK;
+		}
+	}
+	const uint32_t want = clk;
 	/* local change: a radio that cannot listen in the central slot after an empty window (the C3: one exchange at a
-	 * time, queued 872 us ahead with its answers built first) listens every second central slot at best, on a grid that
+	 * time, queued 300 us ahead or more with its answers built first) listens every second central slot at best, on a grid that
 	 * stays put while nothing is heard. A central that sends every second slot itself (the C6 with work to do) or polls
 	 * every 24 slots on the other half of the pairs is then never heard, and the link ends by supervision timeout (rows
 	 * C and D, 2026-12-22: in their first seconds; sim_duplex --c3-periph). One central slot more at random after empty
@@ -872,13 +1006,21 @@ static void sl_link_arm(br_engine_t *e)
 	const uint8_t ch = br_hop_connection(e->peer_ulap, clk, afh);
 
 	sl_clear_x(x);
+	x->after         = after && clk == want; /* local change */
+	x->after_step    = (uint8_t)(((clk - base) & CLK_MASK) >> 2);
+	x->after_soonest = (uint8_t)(((soonest - base) & CLK_MASK) >> 2);
+	x->after_retry   = retry;
 	const uint16_t pay = expect_long ? BR_FAST_BODY_MAX : 32u;
 	uint8_t ks[BR_FAST_BODY_MAX];
+	const uint8_t *rks = NULL;
 	x->rx_enc = e->enc_rx_on;
-	if (e->enc_rx_on) {
+	if (e->enc_rx_on && e->ks_rx_len >= pay && e->ks_rx_clk == clk) {
+		rks = e->ks_rx_buf; /* local change: sl_ks_ahead */
+	} else if (e->enc_rx_on) {
 		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, clk, ks, pay);
+		rks = ks;
 	}
-	br_fast_rx_prepare(&x->fast, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), e->enc_rx_on ? ks : NULL, pay);
+	br_fast_rx_prepare(&x->fast, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), rks, pay);
 	if (e->enc_rx_on && s->enc_tentative) {
 		/* The central sends LMP_start_encryption_req in clear and sends it again in clear if our acknowledgement is
 		 * lost; with only the encrypted mask that copy fails its CRC for ever (sim_duplex, 1% loss: a link stuck on
@@ -937,10 +1079,15 @@ static void sl_link_arm(br_engine_t *e)
 		const uint16_t n1 = (x->has_data && !light && enc && e->enc_tx_on) ? (uint16_t)(len + 2u) : 0u;
 		const uint16_t n2 = (want_next && x->next.encrypt && e->enc_tx_on) ? (uint16_t)(x->next.body_len + 2u) : 0u;
 		const uint16_t kn = (n1 > n2) ? n1 : n2;
-		if (kn != 0u && kn <= sizeof(ks)) {
+		if (kn != 0u && kn <= BR_KS_BYTES && e->ks_valid && e->ks_clk == rclk) {
+			e0.ks     = e->ks_buf; /* local change: sl_ks_ahead */
+			e0.ks_len = kn;
+			e->build_times.ks_hits++;
+		} else if (kn != 0u && kn <= sizeof(ks)) {
 			br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, rclk, ks, kn);
 			e0.ks     = ks;
 			e0.ks_len = kn;
+			e->build_times.ks_misses++;
 		}
 		if (x->has_data && !light) {
 			(void)br_air_build_packet_tx(e->peer_dac_sw, e->peer_uap, seed, &hdr, body, len,
@@ -1002,8 +1149,10 @@ static void sl_link_arm(br_engine_t *e)
 		} else {
 			s->diag.gap_miss[b]++;
 		}
+		s->ks_d[s->last_x_heard ? 1 : 0] = g < 32u ? (uint8_t)(4u * g) : 0u; /* local change: sl_ks_ahead */
 	}
 	sl_timer(e, x->deadline_us - now);
+	sl_ks_ahead(e, clk, pay, expect_long);
 }
 
 /* Local change: an ACL payload with something in it, not an FHS and not a header that cannot be: the CRC alone lets one
@@ -1016,6 +1165,55 @@ static bool sl_has_data(const br_fast_res_t *r, const uint8_t *body)
 	return r->hdr.type != BR_PKT_FHS &&
 	       br_acl_hdr_unpack(br_pkt_is_multislot(r->hdr.type), body, r->body_len, &llid, &flow, &plen, &hb) &&
 	       llid != 0u && plen > 0u;
+}
+
+/* Local change: another slot to look in. */
+static void sl_slot_take(br_slave_t *s, br_slot_after_t *p, uint8_t step, uint8_t soonest)
+{
+	p->step  = step;
+	p->score = SL_AFTER_SCORE;
+	p->hits  = 0u;
+	p->every = SL_AFTER_RETRY;
+	p->retry = step != SL_AFTER_USUAL && step > soonest ? (uint8_t)(step - 1u) : (uint8_t)SL_AFTER_USUAL;
+	s->diag.slot_steps[p == &s->slot_after[1] ? 1 : 0]++;
+}
+
+/* Local change: a window that sl_link_arm placed by slot_after (`n`: our last answer had 3 slots) is over. `right`: with
+ * the packet it was for. */
+static void sl_slot_judge(br_engine_t *e, bool n, bool right)
+{
+	br_slave_t      *s = &e->sl;
+	const br_xchg_t *x = &s->x;
+	br_slot_after_t *p = &s->slot_after[n];
+	if (x->after_retry) {
+		p->hits = 0u;
+		if (right) {
+			sl_slot_take(s, p, p->retry, x->after_soonest);
+		} else if (p->retry != SL_AFTER_USUAL) {
+			p->retry = p->retry > x->after_soonest ? (uint8_t)(p->retry - 1u) : (uint8_t)SL_AFTER_USUAL;
+		} else { /* all of them: from the one before this again, but later */
+			p->retry = p->step > x->after_soonest ? (uint8_t)(p->step - 1u) : (uint8_t)SL_AFTER_USUAL;
+			p->every = p->every < SL_AFTER_RETRIES ? (uint8_t)(2u * p->every) : p->every;
+		}
+		return;
+	}
+	if (right) {
+		p->score = p->score + SL_AFTER_HIT < SL_AFTER_BEST ? (uint8_t)(p->score + SL_AFTER_HIT) : (uint8_t)SL_AFTER_BEST;
+		p->hits  = p->hits < SL_AFTER_RETRIES ? (uint8_t)(p->hits + 1u) : p->hits;
+		return;
+	}
+	if (--p->score != 0u) {
+		return;
+	}
+	if (p->step == SL_AFTER_USUAL) {
+		p->usual_step = x->after_step;
+		sl_slot_take(s, p, x->after_soonest == x->after_step ? (uint8_t)(x->after_step + 1u) : x->after_soonest, x->after_soonest);
+	} else if (x->after_step + 1u < x->after_soonest + SL_AFTER_SLOTS) {
+		const uint8_t next = (uint8_t)(x->after_step + 1u);
+		sl_slot_take(s, p, next == p->usual_step ? (uint8_t)(next + 1u) : next, x->after_soonest);
+	} else {
+		sl_slot_take(s, p, SL_AFTER_USUAL, x->after_soonest);
+	}
 }
 
 static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
@@ -1129,6 +1327,7 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 			used += 2u; /* the answer slot of a 1-slot packet is not a central slot */
 		}
 		next = (x->clk + used + 3u) & 0x0FFFFFFCu; /* the next central slot */
+		s->after_clk = next;
 #if SOFTBR_WITH_SNIFF
 		/* local change: data one way or the other: listen on. Also when Sniff mode only begins with this packet. */
 		if (e->sniff.t != 0u && (br_pkt_has_crc(r->hdr.type) || (x->replied && x->replied_data))) {
@@ -1146,10 +1345,16 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 			s->diag.miss_run_max = s->miss_run;
 		}
 	}
+	if (x->after) {
+		/* local change: sl_link_arm. A packet that does not acknowledge ours counts as none: a central that sends in every
+		 * slot is heard in the wrong one too, which came after an answer slot it heard nothing in. */
+		sl_slot_judge(e, s->last_x_long, heard && !(s->last_x_data && x->nak));
+	}
 	s->last_x_clk   = x->clk;
 	s->last_x_heard = heard;
 	s->last_x_data  = heard && x->replied && x->replied_data;
 	s->last_x_valid = true;
+	s->last_x_long = s->last_x_data && sl_slots(x->replied_type) == 3u;
 	if (e->state == BR_STATE_CONNECTED || s->st == SL_NEW_CONN) {
 		s->next_clk = next;
 		br_slave_step(e);

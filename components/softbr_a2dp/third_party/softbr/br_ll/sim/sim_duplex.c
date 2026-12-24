@@ -208,7 +208,12 @@ static struct {
 	uint32_t p_lead_us;    /* local change: the peripheral's lead, when not lead_us (--p-lead; the C3 peripheral) */
 	uint32_t c_lead_us;    /* local change: the central's (--c-lead; the C6 central has work every second slot) */
 	uint32_t p_build_us;   /* local change: the peripheral takes this long to build a data packet's answers, a third of
-	                        * it for a NULL alone (--p-build; the C3) */
+	                        * it for a NULL alone (--p-build; the C3), */
+	uint32_t p_win_us;     /* local change: its lead for windows with an answer, when that is another one (--p-window) */
+	uint32_t p_null_us;    /* ... or so long (--p-null; the C3: 760 and 420, measured 2026-12-25) */
+	uint32_t p_slow_us;    /* local change: and every fourth time up to so much longer (--p-slow): what else runs there
+	                        * takes the flash cache (a C3 that decodes SBC: 290 to 810 us for the same build) */
+	uint32_t slow_prng;
 	uint32_t idle_ms;      /* local change: an idle link (POLLs only) this long after the LMP exchange (--idle) */
 	bool     c3p;          /* local change: --c3-periph, the C3 as the peripheral of a C6 (leads, idle link, 1-slot
 	                        * packets from the peripheral; node 0 the central only) */
@@ -343,7 +348,8 @@ static int put_rx(node_t *n, const br_radio_rx_req_t *rx, uint8_t kind)
 	const int64_t ta = true_of(n, rx->anchor_us);
 	const int64_t t0 = ta - (int64_t)W.early_us * NS;
 	const int64_t built = (kind == IT_RXR && n->built_tag == rx->slot_tag) ? (int64_t)n->built_us * NS : 0;
-	if (t0 < W.now + built + (int64_t)lead_of(n) * NS || pool_full(n, kind == IT_RXR ? 2 : 1)) {
+	const uint32_t lead = (kind == IT_RXR && W.p_win_us != 0u) ? W.p_win_us : lead_of(n);
+	if (t0 < W.now + built + (int64_t)lead * NS || pool_full(n, kind == IT_RXR ? 2 : 1)) {
 		n->refused++;
 		return -1;
 	}
@@ -409,6 +415,7 @@ static void op_cancel(void *ctx)
 static void op_caps(void *ctx, br_radio_caps_t *out)
 {
 	out->sched_lead_us        = lead_of((const node_t *)ctx);
+	out->reply_lead_us        = W.p_win_us;
 	out->max_pipelined_slots  = pool_of((const node_t *)ctx);
 	out->supports_gauss_scale = false;
 	out->answers_early        = W.c6;
@@ -425,7 +432,12 @@ static uint32_t op_now(void *ctx)
 		const br_xchg_t *x = &n->eng->sl.x;
 		if (x->armed && x->kind == XK_LINK && x->rx_tag != n->built_tag) {
 			n->built_tag = x->rx_tag;
-			n->built_us  = (x->has_data && !x->light) ? W.p_build_us : W.p_build_us / 3u;
+			n->built_us  = (x->has_data && !x->light) ? W.p_build_us : W.p_null_us ? W.p_null_us : W.p_build_us / 3u;
+			if (W.p_slow_us != 0u) {
+				W.slow_prng = W.slow_prng * 1103515245u + 12345u;
+				const uint32_t v = W.slow_prng >> 8;
+				n->built_us += (v & 3u) == 0u ? (v >> 2) % W.p_slow_us : 0u;
+			}
 			t += n->built_us;
 		}
 	}
@@ -1342,6 +1354,43 @@ static int stream(uint32_t c2p, uint16_t lc, uint32_t p2c, uint16_t lp, uint32_t
 	return 0;
 }
 
+/* Local change, --paced RATE[xBYTES]: `rate` frames a second (of 668 B), one way, as music comes: most of the time the
+ * sender has nothing to send. Twice a second the other side has something small. How long each takes from when it was
+ * due. */
+static uint32_t g_paced, g_paced_len = 668u;
+static int paced(int from, uint32_t s, const char *what)
+{
+	node_t *n = &W.n[from], *to = &W.n[1 - from];
+	const int64_t  t0    = W.now, every = 1000000000LL / g_paced;
+	const uint32_t first = to->h.sdu_rx, count = s * g_paced;
+	uint32_t sent = 0u, came = 0u, late = 0u, back = 0u;
+	int64_t  sum = 0, most = 0;
+	while (came < count && W.now < t0 + (int64_t)s * 3000000000LL && step()) {
+		while (sent < count && W.now >= t0 + every * sent && send_sdu(n, (uint16_t)g_paced_len)) {
+			sent++;
+		}
+		if (W.now >= t0 + 500000000LL * back + 200000000LL) {
+			back++;
+			(void)send_sdu(to, 20u);
+		}
+		for (; came < to->h.sdu_rx - first; came++) {
+			const int64_t d = W.now - t0 - every * came;
+			sum += d;
+			most = d > most ? d : most;
+			late += d > 100000000LL;
+		}
+	}
+	br_slave_diag_t d;
+	br_engine_get_slave_diag(W.n[P].eng, &d);
+	printf("  %-24s mean delay %.1f ms, most %.1f ms, over 100 ms %.1f %%; slot moved %u and %u times\n", what,
+			came ? (double)sum / 1e6 / came : 0.0, (double)most / 1e6, came ? 100.0 * late / came : 0.0,
+			(unsigned)d.slot_steps[0], (unsigned)d.slot_steps[1]);
+	CHECK(came == count, "%s: %u of %u frames came", what, (unsigned)came, (unsigned)count);
+	CHECK(to->h.sdu_bad == 0u, "%s: a frame came wrong or out of order", what);
+	CHECK(late * 20u <= count, "%s: %u of %u frames came late", what, (unsigned)late, (unsigned)count);
+	return 0;
+}
+
 static void print_diag(const char *label)
 {
 	br_slave_diag_t d;
@@ -1527,6 +1576,23 @@ static int link_up(void)
 	return 0;
 }
 
+static int start_enc(void);
+
+/* Local change (--paced): an encrypted link with 3-slot packets both ways that music goes over, from either side. */
+static int run_paced(int central, int periph)
+{
+	C = central;
+	P = periph;
+	const uint8_t three = 3u;
+	if (link_up() != 0) {
+		return 1;
+	}
+	send_vendor(&W.n[C], BR_VS_SET_TX_SLOTS, &three, 1u);
+	send_vendor(&W.n[C], BR_VS_SET_RX_SLOTS, &three, 1u);
+	send_vendor(&W.n[P], BR_VS_SET_TX_SLOTS, &three, 1u);
+	return start_enc() || paced(C, 60u, "central -> peripheral") || paced(P, 60u, "peripheral -> central");
+}
+
 static int run_roles(int central, int periph, uint32_t stream_n)
 {
 	C = central;
@@ -1581,14 +1647,12 @@ static int run_roles(int central, int periph, uint32_t stream_n)
 		print_diag("3-slot");
 		return 1;
 	}
-	if (!W.c3p) { /* local change: the C3 peripheral sends 1-slot packets (docs/peripheral-role.md) */
-		send_vendor(c, BR_VS_SET_RX_SLOTS, &three, 1u);
-		send_vendor(p, BR_VS_SET_TX_SLOTS, &three, 1u);
-		if (stream(0u, 0u, 60u, 600u, 8000u, "3-slot, peripheral -> central") ||
-		    stream(40u, 600u, 40u, 600u, 12000u, "3-slot, both ways")) {
-			print_diag("3-slot");
-			return 1;
-		}
+	send_vendor(c, BR_VS_SET_RX_SLOTS, &three, 1u);
+	send_vendor(p, BR_VS_SET_TX_SLOTS, &three, 1u);
+	if (stream(0u, 0u, 60u, 600u, 8000u, "3-slot, peripheral -> central") ||
+	    stream(40u, 600u, 40u, 600u, 12000u, "3-slot, both ways")) {
+		print_diag("3-slot");
+		return 1;
 	}
 	if (W.c3) {
 		/* local change: the C3 central took the peripheral's 3-slot packets through windows one byte on */
@@ -3274,6 +3338,10 @@ int main(int argc, char **argv)
 			W.turn_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--drift") && i + 1 < argc) {
 			drift = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--paced") && i + 1 < argc) {
+			g_paced = (uint32_t)atoi(argv[++i]);
+			const char *x = strchr(argv[i], 'x');
+			g_paced_len = x ? (uint32_t)atoi(x + 1) : g_paced_len;
 		} else if (!strcmp(argv[i], "--stream") && i + 1 < argc) {
 			stream_n = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--seed") && i + 1 < argc) {
@@ -3304,6 +3372,12 @@ int main(int argc, char **argv)
 			W.p_lead_us = 1300u;
 			W.c_lead_us = 1000u;
 			W.idle_ms   = 8000u;
+		} else if (!strcmp(argv[i], "--p-window") && i + 1 < argc) {
+			W.p_win_us = (uint32_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--p-null") && i + 1 < argc) {
+			W.p_null_us = (uint32_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--p-slow") && i + 1 < argc) {
+			W.p_slow_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--p-build") && i + 1 < argc) {
 			W.p_build_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--idle") && i + 1 < argc) {
@@ -3446,6 +3520,13 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		printf("SIM PASS: search, %.1f s simulated\n", (double)W.now / 1e9);
+		return g_fail;
+	}
+	if (g_paced != 0u) {
+		if (run_paced(0, 1) != 0) {
+			return 1;
+		}
+		printf("SIM PASS: a paced stream, %.1f s simulated\n", (double)W.now / 1e9);
 		return g_fail;
 	}
 	if (do_switch) {

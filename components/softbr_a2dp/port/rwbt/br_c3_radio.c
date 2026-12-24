@@ -130,6 +130,8 @@ _Static_assert(C3_POOL_DEFAULT_PAIRS >= 1u && C3_POOL_DEFAULT_PAIRS <= C3_POOL_M
                "C3_POOL_DEFAULT_PAIRS must be in 1..C3_POOL_MAX_PAIRS");
 
 #define C3_SCHED_LEAD_US       250u /* default; br_c3_radio_set_lead() */
+#define C3_WIN_LEAD_US         300u /* the same for a peripheral's window (reply_lead_us): C3_PUSH_LEAD_US and the time to set
+                                    * it up */
 #define C3_RX_EARLY_US         80u
 #define C3_ARB_MARGIN_US       60u  /* between the engine's last look at the clock and the arbiter's check */
 /* A packet that starts at its slot matches the access address about this much later: 36 us of preamble and access
@@ -1481,21 +1483,27 @@ uint32_t br_c3_radio_end_reaborts(void)
     return s_end_reaborts;
 }
 
-IRAM_ATTR static void arb_start_cb(void *e)
+/* the item goes into the ROM ring for its own time. Caller holds s_mux. */
+IRAM_ATTR static void arb_start(c3_arb_elt_t *elt)
 {
-    c3_arb_elt_t *elt = (c3_arb_elt_t *)e;
     /* as r_lld_test_evt_start_cbk: prio_1 from the element, 0, 0, pti 15 */
     const uint8_t prio[4] = {elt->current_prio, 0u, 0u, 15u};
     /* s_mux as for the answer's push (look_cb, the RX interrupt): one ROM ring and s_last_push_hs. On one core the
      * look timer's interrupt (level 1 to 3) cannot come in here (the controller's is level 3), but the lock does not
      * rest on that (review, 2026-12-22) */
-    portENTER_CRITICAL_ISR(&s_mux);
     push_et(elt->cs_idx, elt->dummy, elt->time_hs, elt->hus, elt->duration_hus, prio);
     end_tmr_arm(elt->slot_id, elt->dummy, elt->time_hs, elt->hus,
                 elt->end_off_us ? elt->end_off_us : elt->duration_hus / 2u + C3_END_MARGIN_US);
     if (!elt->is_tx) {
         rep_start(elt->slot_id);
     }
+}
+
+IRAM_ATTR static void arb_start_cb(void *e)
+{
+    c3_arb_elt_t *elt = (c3_arb_elt_t *)e;
+    portENTER_CRITICAL_ISR(&s_mux);
+    arb_start(elt);
     portEXIT_CRITICAL_ISR(&s_mux);
 #ifdef SOFTBR_C3_PROBE
     if (!elt->is_tx) {
@@ -1524,8 +1532,9 @@ IRAM_ATTR static void arb_done(c3_arb_elt_t *elt)
     }
 }
 
-static bool arb_insert(c3_arb_elt_t *elt, uint8_t cs_idx, uint8_t slot_id, bool is_tx, uint32_t dummy,
-                       uint32_t hs, uint32_t hus, uint32_t bw_hus, uint32_t end_off_us)
+/* An element out of the arbiter's list and filled in anew */
+static void arb_fill(c3_arb_elt_t *elt, uint8_t cs_idx, uint8_t slot_id, bool is_tx, uint32_t dummy,
+                     uint32_t hs, uint32_t hus, uint32_t bw_hus, uint32_t end_off_us)
 {
     /* An element still in the arbiter's list asserts when inserted again (sch_arb.c 602; C3 crash loops, 2026-12-05).
      * Our flag can't tell: a cancelled element stays listed. r_sch_arb_remove has no asserts and walks the list, so
@@ -1551,7 +1560,13 @@ static bool arb_insert(c3_arb_elt_t *elt, uint8_t cs_idx, uint8_t slot_id, bool 
     elt->cs_idx        = cs_idx;
     elt->slot_id       = slot_id;
     elt->is_tx         = is_tx;
-    elt->inserted      = true;
+}
+
+static bool arb_insert(c3_arb_elt_t *elt, uint8_t cs_idx, uint8_t slot_id, bool is_tx, uint32_t dummy,
+                       uint32_t hs, uint32_t hus, uint32_t bw_hus, uint32_t end_off_us)
+{
+    arb_fill(elt, cs_idx, slot_id, is_tx, dummy, hs, hus, bw_hus, end_off_us);
+    elt->inserted = true;
     TR('I', dummy, hs);
     if (((sch_arb_insert_fn)r_ip_funcs_p[IP_SLOT_SCH_ARB_INSERT])(elt) != 0u) {
         TR('X', dummy, hs);
@@ -2725,7 +2740,9 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
 #if SOFTBR_WITH_INCOMING
 /* ---- Peripheral role: schedule_rx_reply (docs/peripheral-role.md "The ESP32-C3 as peripheral",
  * docs/re/c3-slave-timing.md 11) ----
- * The window is an RX item through the arbiter, as for the central. Its answer cannot wait for the window's end: a
+ * The window is an RX item through the arbiter, as for the central, or straight into the ROM ring when the arbiter wants
+ * it further ahead than it is (872 us): it is then what the arbiter's start callback would have pushed, only sooner. The
+ * controller has nothing else to do that it could fall on: an application cannot use BLE at the same time. Its answer cannot wait for the window's end: a
  * reception runs to the length byte's end (P + 125 + k + 8 L), an answer queued straight into the ROM ring needs about
  * 220 us before its start, and its length and control structure are read at the pre-fetch, 150 us before it. So a timer
  * looks into the receive buffer while the packet lands (8 us a byte): once the header is in, the engine says whether and
@@ -2736,6 +2753,7 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
  * (RXMAXBUF 0, LEN_ERR, 117 us after the ID): their answer is pushed from the RX interrupt. */
 #define C3_REPLY_PRIO    31u   /* above the arbiter's 5: starts on time while a lower item is still on air (probe stage 1) */
 #define C3_PUSH_LEAD_US  230u  /* a direct push at least this long before the item (probe stage 2: 218 ok, 198 not) */
+#define C3_WIN_SETUP_US  150u  /* c3_sched_rx_reply takes less than that until the window is queued */
 #define C3_FETCH_US      150u  /* TIMGENCNTL pre-fetch: the item's control structure and TXDESC are read then */
 #define C3_TIMGENCNTL    0x600310E0u
 #define C3_ABORT_ANSWER  165u  /* TIMGENCNTL [25:16] (us) while an answer is queued: the instant the item before it is
@@ -2755,6 +2773,12 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
 #define C3_LOOK_STEP_US  30u
 #define C3_FILL          0xA5u
 #define C3_LAND_MAX      240u
+#define C3_ANSWER_OVER_US 14u  /* an answer item is over at most this long after its packet, or after one slot (its
+                                * maximum event time) if that is later: 3-slot answers 1 717 us after their start with
+                                * 1 712 us on the air, 1-slot ones 655 */
+#define C3_FETCH_GAP_US  165u  /* a window starts at least this long after an answer item is over: its entry is read
+                                * C3_FETCH_US before it, and one that is read while the answer is still on the air never
+                                * starts and stops the ring (2026-12-25: 145 us after a 3-slot answer) */
 
 enum { REP_IDLE = 0, REP_WAIT, REP_NONE, REP_PUSHED, REP_PICKED };
 
@@ -2793,6 +2817,8 @@ typedef struct {
 
 static c3_reply_t       s_rep;
 static c3_reply_tx_t    s_rtx;
+static uint32_t         s_rtx_over;       /* when the answer item last pushed is over at the latest */
+static bool             s_rtx_over_valid;
 static gptimer_handle_t s_look_tmr;
 /* work space of the interrupts below (they run on the interrupted task's small stack; s_mux keeps them apart) */
 static uint8_t           s_rep_q[2u + BR_RAW_BUF_MAX];
@@ -2810,6 +2836,9 @@ typedef struct {
     uint32_t unsent;         /* answers picked that were not queued (the push came too late): reported skipped */
     uint32_t remarked;       /* windows whose buffer moved on after the answer item's receive phase */
     uint32_t tx_reaped;      /* answer items that never reported */
+    uint32_t shifted;        /* windows opened later because of the answer before them */
+    uint32_t win_pushed;     /* windows straight into the ROM ring */
+    uint32_t too_close;      /* windows not queued because of it */
 } c3_rep_stats_t;
 static c3_rep_stats_t s_rst;
 
@@ -2996,6 +3025,8 @@ IRAM_ATTR static bool rep_push(const br_radio_tx_req_t *in)
     s_rtx.pending = true;
     s_rtx.unsent  = false;
     s_rep.pushed  = true;
+    s_rtx_over    = et + (uint32_t)C3_ANSWER_OVER_US + (tx->duration_us > 660u ? tx->duration_us : 660u);
+    s_rtx_over_valid = true;
     static DRAM_ATTR const uint8_t prio[4] = {C3_REPLY_PRIO, 0u, 0u, 15u}; /* read while the flash is written */
     REG32(C3_TIMGENCNTL) = (REG32(C3_TIMGENCNTL) & ~0x03FF0000u) | ((C3_ABORT_ANSWER * 2u) << 16);
     push_et(sl->cs_idx, c3_make_dummy(true, sl->slot_id, sl->gen), hs, hus, 2u * (uint32_t)tx->duration_us, prio);
@@ -3431,7 +3462,8 @@ size_t br_c3_radio_reply_text(char *out, size_t size)
         "periph: windows %lu (ID %lu), heard %lu (in before a look %lu), answers guessed %lu pushed %lu (late %lu), picked %lu "
         "(late %lu, moved %lu, cancelled %lu), sent %lu skipped %lu, cut %lu, reaped %lu stuck %lu, look unsure %lu, outside the "
         "window %lu | landing - stamp %ld..%ld avg %ld (%lu) | look max %lu us, final %lu us | answer item over after %lu us "
-        "(max %lu), its receive phase took %lu | broken late %lu, unqueued %lu, buffer moved %lu, answers reaped %lu\n",
+        "(max %lu), its receive phase took %lu | broken late %lu, unqueued %lu, buffer moved %lu, answers reaped %lu, windows "
+        "opened later %lu, too close %lu, past the scheduler %lu\n",
         (unsigned long)r.windows, (unsigned long)r.id_windows, (unsigned long)r.heard, (unsigned long)r.irq_first,
         (unsigned long)r.guessed, (unsigned long)r.pushed, (unsigned long)r.push_late, (unsigned long)r.finals,
         (unsigned long)r.final_late, (unsigned long)r.moved, (unsigned long)r.cancelled, (unsigned long)r.tx_done,
@@ -3442,8 +3474,35 @@ size_t br_c3_radio_reply_text(char *out, size_t size)
         (unsigned long)r.look_max_us, (unsigned long)r.final_max_us,
         (unsigned long)(r.tx_over_n ? r.tx_over_sum / r.tx_over_n : 0u), (unsigned long)r.tx_over_max,
         (unsigned long)s_stats.tx_rx_discarded, (unsigned long)r.broken, (unsigned long)r.unsent,
-        (unsigned long)r.remarked, (unsigned long)r.tx_reaped);
+        (unsigned long)r.remarked, (unsigned long)r.tx_reaped, (unsigned long)r.shifted, (unsigned long)r.too_close,
+        (unsigned long)r.win_pushed);
     return n > 0 ? ((size_t)n < size ? (size_t)n : size - 1u) : 0u;
+}
+
+/* how much later than start a window has to open so that the answer item before it is over in time for its fetch */
+static uint32_t rep_window_shift(uint32_t start)
+{
+    if (!s_rtx_over_valid) {
+        return 0u;
+    }
+    const int32_t gap = (int32_t)(start - s_rtx_over);
+    if (gap >= (int32_t)C3_FETCH_GAP_US) {
+        s_rtx_over_valid = s_rtx.pending; /* long over: not looked at again once the clock has wrapped */
+        return 0u;
+    }
+    return (uint32_t)((int32_t)C3_FETCH_GAP_US - gap);
+}
+
+/* Something other than an answer waits in the arbiter or is in the ROM ring (our own inquiry response, a cancelled item
+ * that still has to end): a window then takes the arbiter's way, which refuses what would overlap. Caller holds s_mux. */
+static bool rep_others_locked(void)
+{
+    for (uint8_t i = 0u; i < C3_POOL_MAX_SLOTS; i++) {
+        if (i != C3_REPLY_SLOT && (s_pool[i].active || s_item_running[i] != 0u)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_radio_tx_req_t *hint)
@@ -3456,14 +3515,22 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     uint32_t now_hs;
     uint16_t now_hus;
     bb_time_get(&now_hs, &now_hus);
-    const uint32_t rx_air_us = rx->anchor_us - C3_RX_EARLY_US;
+    /* after an answer of ours: up to 50 us later than usual, and not at all when that is not enough. An answer of 3
+     * slots is over some 225 us before the central's next slot. */
+    const uint32_t shift = rep_window_shift(rx->anchor_us - C3_RX_EARLY_US);
+    if (shift > C3_RX_EARLY_US - C3_RX_EARLY_MIN_US) {
+        s_rst.too_close++;
+        return -1;
+    }
+    const uint32_t rx_air_us = rx->anchor_us - C3_RX_EARLY_US + shift;
     uint32_t rx_hs, rx_hus;
     int32_t  rx_delta = 0;
     if (!us_to_bb_time_from(now_hs, now_hus, rx_air_us, &rx_hs, &rx_hus, &rx_delta) ||
-        rx_delta < (int32_t)s_min_delta_us) {
+        rx_delta < (int32_t)C3_PUSH_LEAD_US) {
         s_stats.push_late++;
         return -1;
     }
+    s_rst.shifted += shift != 0u ? 1u : 0u;
     /* the offset of the access address in the central's sync word: a length byte of 40 or more for a window for 1-slot
      * packets (the answer's priority cuts a longer one), one of a 3-slot packet for long windows (br_pick_offsets); an ID
      * window takes bits 0..31 and stops at the length byte */
@@ -3479,7 +3546,7 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     }
     const uint32_t aa = rx->sync_word != 0u ? (uint32_t)(rx->sync_word >> k) : rx->access_addr;
     const uint8_t  len0 = (uint8_t)(rx->sync_word >> 40);
-    uint16_t win_us = clamp_rx_win_us(rx->max_duration_us);
+    uint16_t win_us = (uint16_t)(clamp_rx_win_us(rx->max_duration_us) - shift);
 
     portENTER_CRITICAL(&s_mux);
     reap_expired_slots_locked(now_hs, now_hus);
@@ -3491,6 +3558,9 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
         s_rst.stuck++; /* its window is gone without a report: never wait for it */
         s_rep.st = REP_IDLE;
     }
+    /* too late for the arbiter, or too late by the time the window is set up (2026-12-25: refused with up to 950 us left
+     * at this point) */
+    const bool now_push = rx_delta < (int32_t)(s_arb_min_lead_us + C3_WIN_SETUP_US) && !rep_others_locked();
     uint8_t p = 0u;
     c3_slot_t *sl = find_free_slot_locked(false, &p);
     if (!sl) {
@@ -3504,7 +3574,7 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     volatile uint16_t *csr = cs_ptr(sl->cs_idx);
     /* a packet window searches only as long as the packet may start late; an ID window over its whole length */
     csr[CS_W_RXWINSZDEF] = rx->id_only ? win_us
-                                       : (uint16_t)((C3_RX_EARLY_US + rx->rx_sync_win_us + C3_RX_SYNC_TAIL_US + k + 1u) / 2u);
+                                       : (uint16_t)((C3_RX_EARLY_US - shift + rx->rx_sync_win_us + C3_RX_SYNC_TAIL_US + k + 1u) / 2u);
     csr[CS_W_RXMAXBUF]   = rx->id_only ? 0u : 255u;
     csr[CS_W_RXMAXTIME]  = 0u;
     csr[74 / 2] = 0u;
@@ -3549,8 +3619,22 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     const uint32_t dummy = c3_make_dummy(false, sl->slot_id, sl->gen);
     /* a packet window is aborted by the look once the packet is in; else after it may have started */
     const uint32_t end_off = (uint32_t)(rx->anchor_us + rx->rx_sync_win_us - rx_air_us) + 120u + k;
-    if (!arb_insert(&sl->elt, sl->cs_idx, sl->slot_id, false, dummy, rx_hs, rx_hus, 2u * (uint32_t)win_us,
-                    rx->id_only ? 0u : end_off)) {
+    bool queued;
+    if (now_push) {
+        queued = (int32_t)(rx_air_us - bb_now_us()) >= (int32_t)C3_PUSH_LEAD_US;
+        if (queued) {
+            arb_fill(&sl->elt, sl->cs_idx, sl->slot_id, false, dummy, rx_hs, rx_hus, 2u * (uint32_t)win_us,
+                     rx->id_only ? 0u : end_off);
+            arb_start(&sl->elt);
+            s_rst.win_pushed++;
+        } else {
+            s_stats.push_late++;
+        }
+    } else {
+        queued = arb_insert(&sl->elt, sl->cs_idx, sl->slot_id, false, dummy, rx_hs, rx_hus, 2u * (uint32_t)win_us,
+                            rx->id_only ? 0u : end_off);
+    }
+    if (!queued) {
         sl->active = false;
         s_rep.st   = REP_IDLE;
         portEXIT_CRITICAL(&s_mux);
@@ -3641,6 +3725,7 @@ static void c3_radio_caps(void *ctx, br_radio_caps_t *out)
     (void)ctx;
     const uint8_t pairs = s_radio_inited && s_alloc_pairs < s_pool_pairs ? s_alloc_pairs : s_pool_pairs;
     out->sched_lead_us        = s_lead_us;
+    out->reply_lead_us        = rep_answers() ? C3_WIN_LEAD_US : 0u;
     out->max_pipelined_slots  = (uint8_t)(pairs * 2u);
     out->supports_gauss_scale = false;
     /* A reception that took a packet runs to the length byte's end and some 80 us more (docs/re/c3-slave-timing.md

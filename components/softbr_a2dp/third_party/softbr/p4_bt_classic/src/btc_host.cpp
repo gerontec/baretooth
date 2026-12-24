@@ -510,6 +510,9 @@ static std::atomic<uint8_t>  s_busy_pct{0};   /* the link's load in the last rat
 static std::atomic<uint8_t>  s_hop_channels{0}; /* channels in the hop map; 0 until the link's first map */
 static std::atomic<uint16_t> s_hop_changes{0};  /* maps sent after the first one, this boot */
 static std::atomic<uint32_t> s_rate_windows{0};
+/* Local change: up by one when the link stops to carry anything (a role switch, encryption that pauses) and when it goes
+ * on: odd while it stands still. Written by the event task. */
+static std::atomic<uint32_t> s_standstills{0};
 static std::atomic<uint32_t> s_bitpool_up{0};
 static std::atomic<uint32_t> s_bitpool_down{0};
 static std::atomic<uint32_t> s_l2cap_rx{0};
@@ -1842,6 +1845,24 @@ static bool on_event_task(const BtcRuntime *rt)
     return true;
 }
 
+/* Local change: s_standstills, after everything that may have changed the link's state (proto_mtx held). */
+static void note_standstill(BtcRuntime *rt)
+{
+    static int64_t since_us;
+    const bool     still = rt->acl_up && (rt->lmp.sw_state != BTC_SW_IDLE || rt->lmp.ep_state != BTC_EP_OFF);
+    const uint32_t n     = s_standstills.load(std::memory_order_relaxed);
+    if (still == ((n & 1u) != 0u)) {
+        return;
+    }
+    s_standstills.store(n + 1u, std::memory_order_release);
+    if (still) {
+        since_us = esp_timer_get_time();
+    } else {
+        ESP_LOGI(kTag, "Classic: the link stood still for %d ms (role switch or new key)",
+                 (int)((esp_timer_get_time() - since_us) / 1000));
+    }
+}
+
 /* ---- Protocol Event Worker Task (12 KB PSRAM stack) ---- */
 static void evt_worker_task(void *arg)
 {
@@ -1962,6 +1983,7 @@ static void evt_worker_task(void *arg)
             }
             call_tick(rt); /* local change */
         }
+        note_standstill(rt);
         xSemaphoreGiveRecursive(rt->proto_mtx);
 
         for (;;) {
@@ -2195,6 +2217,7 @@ static void evt_worker_task(void *arg)
 #endif
                 }
                 btc_lmp_on_role_change(&rt->lmp, st, central);
+                note_standstill(rt);
                 if (st == 0u && central && rt->lmp.peer_afh_slave) {
                     /* AFH is off on the new piconet: our map, over every channel at first (btc_afh.h) */
                     btc_afh_reset(&rt->afh);
@@ -2209,12 +2232,14 @@ static void evt_worker_task(void *arg)
                 }
                 if (sub == BR_VSEVT_LMP_RX && plen >= 8u + p[7]) {
                     btc_lmp_on_pdu(&rt->lmp, &p[8], p[7]);
+                    note_standstill(rt);
                 } else if (sub == BR_VSEVT_ENC_STATE && plen >= 9u) {
                     btc_lmp_on_encryption_state(&rt->lmp, p[7], p[8] != 0u);
                     if (rt->setup_ok) { /* local change: off or on again later */
                         std::lock_guard<std::mutex> sl(rt->state_mtx);
                         rt->status.encrypted = cb_link_encrypted(rt) || cb_link_paused(rt);
                     }
+                    note_standstill(rt);
                 }
             }
         }
@@ -2541,6 +2566,7 @@ static void stream_worker_task(void *arg)
     bool       rate_running   = false;
     int64_t    rate_window_us = 0;
     uint32_t   rate_lost_seen = 0;
+    uint32_t   rate_stills    = 0; /* local change: s_standstills at the last packet */
 
 #if SOFTBR_WITH_AAC
     AacClock aac_clk     = {};
@@ -2643,6 +2669,9 @@ static void stream_worker_task(void *arg)
         if (mtu == 0u || mtu > BTC_L2CAP_LOCAL_MTU) {
             mtu = BTC_L2CAP_LOCAL_MTU;
         }
+        const uint32_t stills = s_standstills.load(std::memory_order_acquire); /* local change */
+        const bool     stood  = stills != rate_stills || (stills & 1u) != 0u;
+        rate_stills           = stills;
         if (!rate_running) {
             /* A new stream starts where the configuration says, and may go as low and as high as the speaker
              * allows. Local change: one that goes on after a pause or a call, where it was. */
@@ -2661,6 +2690,10 @@ static void stream_worker_task(void *arg)
             rate_known     = true;
             rate_kind      = kind;
             rate_running   = true;
+            rate_window_us = esp_timer_get_time();
+            rate_lost_seen = s_media_lost.load(std::memory_order_relaxed);
+            (void)take_link_busy_pct(rate_window_us, rate_window_us);
+        } else if (stood) {
             rate_window_us = esp_timer_get_time();
             rate_lost_seen = s_media_lost.load(std::memory_order_relaxed);
             (void)take_link_busy_pct(rate_window_us, rate_window_us);
@@ -2844,10 +2877,15 @@ static void stream_worker_task(void *arg)
              * before the speaker has played what it holds. */
             const int held = kMaxFlightCreds - std::clamp(rt->acl_credits.load(std::memory_order_relaxed), 0, kMaxFlightCreds);
             const int made = rt->media_q->count + held;
-            (void)btc_rate_start_watch(&rate, esp_timer_get_time(), (uint16_t)(made > 0 ? made - 1 : 0), frames_per_pkt,
-                                       (uint32_t)spf * 1000000u / srate);
-            (void)btc_rate_queue(&rate, esp_timer_get_time(), rt->media_q->count, BTC_MEDIA_QUEUE_DEPTH,
-                                 frames_per_pkt, (uint32_t)spf * 1000000u / srate);
+            const uint16_t waiting  = (uint16_t)(made > 0 ? made - 1 : 0);
+            const uint32_t frame_us = (uint32_t)spf * 1000000u / srate;
+            if (stood) {
+                btc_rate_stood_still(&rate, esp_timer_get_time(), waiting, rt->media_q->count, frames_per_pkt, frame_us);
+            } else {
+                (void)btc_rate_start_watch(&rate, esp_timer_get_time(), waiting, frames_per_pkt, frame_us);
+                (void)btc_rate_queue(&rate, esp_timer_get_time(), rt->media_q->count, BTC_MEDIA_QUEUE_DEPTH,
+                                     frames_per_pkt, frame_us);
+            }
         }
     }
 }

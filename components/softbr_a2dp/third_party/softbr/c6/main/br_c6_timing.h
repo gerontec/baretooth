@@ -20,3 +20,10 @@ static inline uint32_t br_c6_search_us(uint32_t item_us, uint32_t tx_end, uint32
 	const uint32_t until = anchor + BR_RX_ANSWER_US - tx_end;
 	return ((int32_t)until > 0 && until > item_us) ? until : item_us;
 }
+
+/* The same for a window that takes a 3-slot answer. The item is as long as that packet, the search must not be: what
+ * it takes for a sync word late in the window is noise, and would be received for as long as a real answer. */
+static inline uint32_t br_c6_search_long_us(uint32_t tx_end, uint32_t anchor)
+{
+	return br_c6_search_us(BR_RX_ANSWER_US, tx_end, anchor);
+}

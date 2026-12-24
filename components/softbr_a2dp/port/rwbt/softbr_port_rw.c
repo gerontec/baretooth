@@ -257,7 +257,7 @@ size_t br_c3_peripheral_text(char *out, size_t size)
     }
     const int n = snprintf(out, size,
         "inquiry heard %lu answered %lu (names %lu, refused %lu) | page heard %lu answered %lu late %lu fhs %lu links %lu | exchanges %lu heard %lu "
-        "(3-slot %lu) replies %lu (3-slot %lu, data %lu, late %lu, skipped %lu) lost %lu dt %ld..%ld switches %lu build "
+        "(3-slot %lu) replies %lu (3-slot %lu, data %lu, late %lu, skipped %lu) lost %lu dt %ld..%ld switches %lu (slot after long ones %lu, short %lu) build "
         "%lu us | halves: windows %lu/%lu heard %lu/%lu, longest miss %lu, phase steps %lu | ",
         (unsigned long)d.inq_heard, (unsigned long)d.inq_answered, (unsigned long)d.eir_sent,
         (unsigned long)d.eir_refused, (unsigned long)d.ids_heard,
@@ -265,7 +265,7 @@ size_t br_c3_peripheral_text(char *out, size_t size)
         (unsigned long)d.exchanges, (unsigned long)d.heard, (unsigned long)d.heard_3slot, (unsigned long)d.replies,
         (unsigned long)d.replies_3slot, (unsigned long)d.replies_data, (unsigned long)d.replies_late,
         (unsigned long)d.replies_skipped, (unsigned long)d.reports_lost, (long)d.t_min_us, (long)d.t_max_us,
-        (unsigned long)d.mode_switches, (unsigned long)d.build_us, (unsigned long)d.win_half[0],
+        (unsigned long)d.mode_switches, (unsigned long)d.slot_steps[1], (unsigned long)d.slot_steps[0], (unsigned long)d.build_us, (unsigned long)d.win_half[0],
         (unsigned long)d.win_half[1], (unsigned long)d.heard_half[0], (unsigned long)d.heard_half[1],
         (unsigned long)d.miss_run_max, (unsigned long)d.phase_steps);
     if (n < 0 || (size_t)n >= size) {

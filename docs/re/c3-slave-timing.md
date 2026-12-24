@@ -491,7 +491,9 @@ timings above and the bench (`docs/peripheral-role.md` "The listening grid and t
   it, 34 us of abort latency); its report reaches the engine, which then needs the arbiter's 872 us plus 110 us plus the
   time to build the answers (about 700 us) before the next window: 1.8 to 2.3 ms after the empty window, so the next
   window is the central slot but one (2.5 ms). After a 3-slot packet and its answer the next is 3.75 ms on. So the C3
-  listens to every second central slot at best, and on the same half of the pairs while it hears nothing. The S3 sniffer
+  listens to every second central slot at best, and on the same half of the pairs while it hears nothing. (Since 2026-12-25
+  the window goes straight into the ROM ring where the arbiter's 872 us are too much, 300 us ahead: `docs/hardware-hacks.md`
+  114. One exchange at a time it still is.) The S3 sniffer
   showed the consequence (run ns1, 70 s of 1 ms captures on 2434 to 2448 MHz): for 5.3 s every central packet it caught
   (18, the same LMP PDU sent again with SEQN 0 and no acknowledgement) had CLK2 = 0, while the C3 had 1 057 of its 1 154
   windows at CLK2 = 1 and heard nothing there. The engine now moves the grid at random after empty windows

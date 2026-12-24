@@ -92,6 +92,7 @@ typedef struct {
 	uint32_t replies_skipped; /* the radio did not send an answer it was given */
 	uint32_t reports_lost;
 	uint32_t mode_switches;   /* between RX slots for 1-slot and for 3-slot packets */
+	uint32_t slot_steps[2];   /* local change: the slot listened in after a 1-slot [0] or 3-slot [1] answer of ours, moved */
 	uint32_t heard_3slot;     /* of heard: 3-slot packets, with a good CRC */
 	uint32_t replies_3slot;   /* answers after them */
 	uint32_t build_us;        /* time it takes to build a slot's answers, now */

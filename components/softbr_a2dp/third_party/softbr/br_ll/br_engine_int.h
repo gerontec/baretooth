@@ -130,6 +130,10 @@ typedef struct {
 	uint32_t sw_hi;           /* upper half of the access code listened for */
 	bool     has_data;        /* reply[n][0] holds a data packet */
 	bool     light;           /* local change: ... that was not built this time: the answer is a NULL (sl_link_arm) */
+	bool     after;           /* local change: a window placed by slot_after: */
+	uint8_t  after_step;      /* the central slots it is after the first one ... */
+	uint8_t  after_soonest;   /* ... and the least it could have been */
+	bool     after_retry;     /* ... an earlier slot, or the usual rule, tried again */
 	bool     data_is_l2cap;
 	bool     reply_ok[2];     /* the answers after a 1-slot and after a 3-slot packet are built */
 	uint32_t reply_white[2];  /* whitening of their headers */
@@ -183,6 +187,16 @@ typedef struct {
 #define BR_DETACH_CENTRAL_US  150000u
 #define BR_DETACH_PERIPH_US   75000u
 
+/* Local change: where the central's packet after one that we answered is looked for (sl_link_arm). */
+typedef struct {
+	uint8_t step;             /* central slots after the first one it could use; SL_AFTER_USUAL: the usual rule */
+	uint8_t usual_step;       /* what that rule had when it was left */
+	uint8_t score;            /* up with every packet heard there, down with every miss: at 0 the next slot is tried */
+	uint8_t hits;             /* packets heard there since an earlier one was last tried again, */
+	uint8_t every;            /* ... which is done after so many */
+	uint8_t retry;            /* and that one, or SL_AFTER_USUAL */
+} br_slot_after_t;
+
 typedef struct {
 	uint8_t  st;
 	uint8_t  scan_enable;     /* HCI_Write_Scan_Enable: bit 0 inquiry scan, bit 1 page scan */
@@ -232,6 +246,15 @@ typedef struct {
 	uint32_t last_x_clk;      /* local change: the last exchange's clock, and whether it heard a packet */
 	bool     last_x_heard;
 	bool     last_x_valid;
+	bool     last_x_long;     /* local change: the last exchange sent a packet of ours of 3 slots */
+	bool     skips;           /* local change: after an empty window it was too late for the next central slot */
+	uint32_t after_clk;       /* local change: the first central slot after the last exchange that heard a packet */
+	uint32_t again_clk;       /* local change: where the central's packet comes again if it did not (sl_link_arm), */
+	uint8_t  again_d;         /* ... clock ticks from one to the next, */
+	uint8_t  again_n;         /* ... and so many still to wait for */
+	br_slot_after_t slot_after[2]; /* local change: after a 1-slot [0] or 3-slot [1] answer of ours */
+	uint8_t  ks_d[2];         /* local change: clock ticks from an exchange that heard nothing [0], or a packet [1], to
+	                           * the one after it, as last time (sl_ks_ahead; 0: not known) */
 	uint8_t  coin;            /* local change: random bits for the phase step (sl_coin) */
 	uint8_t  coin_n;
 
@@ -482,7 +505,8 @@ struct br_engine {
 	bool       blind_unconfirmed; /* Local change: the blind round comes from a speculative hit without an ID answer */
 	bool       spec_suspended;    /* Local change: this page attempt goes on without the speculative FHS */
 	uint8_t    spec_alias_rounds; /* Local change: unanswered blind rounds after unconfirmed hits, this attempt */
-	bool       ks_valid;          /* Local change (M1): ks_buf holds the E0 keystream for master slot ks_clk */
+	bool       ks_valid;          /* Local change (M1): ks_buf holds the E0 keystream for master slot ks_clk (as the
+	                               * peripheral: for our answer slot ks_clk, and ks_rx_buf for the slot listened in) */
 	uint32_t   ks_clk;
 	uint32_t   ks_prev_rx_clk;    /* RX slot of the last ACL pair, and how far after it the next packet went */
 	uint8_t    ks_delta;
@@ -800,6 +824,8 @@ static inline uint8_t br_sco_peek(br_engine_t *e, uint32_t rx_tag, const br_radi
 uint32_t br_i_clk_to_us(const br_engine_t *e, uint32_t clk);
 uint32_t br_i_pick_clk(br_engine_t *e, uint32_t min_clk, uint32_t extra_us); /* earliest central slot to queue */
 bool     br_i_acl_work(const br_engine_t *e); /* local change, voice: the ACL has something to send or to fetch */
+
+void     br_slave_fresh(br_engine_t *e); /* br_slave.c, local change: a peripheral of a new central */
 
 #if SOFTBR_WITH_ROLE_SWITCH
 /* br_engine.c, role switch (local change) */

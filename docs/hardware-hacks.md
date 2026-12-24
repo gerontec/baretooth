@@ -71,7 +71,7 @@ Evidence tags used throughout:
 - [Encryption](#encryption)
   - [48. Unencrypted fallback decode during E0 encryption start](#48-unencrypted-fallback-decode-during-e0-encryption-start)
 - [Peripheral role](#peripheral-role)
-  - [49. C3/S3 arbiter cannot meet 625 us peripheral turnaround; direct ET push and modem sync IRQ needed (open)](#49-c3s3-arbiter-cannot-meet-625-us-peripheral-turnaround-direct-et-push-and-modem-sync-irq-needed-open)
+  - [49. C3/S3 arbiter cannot meet 625 us peripheral turnaround; direct ET push and modem sync IRQ needed](#49-c3s3-arbiter-cannot-meet-625-us-peripheral-turnaround-direct-et-push-and-modem-sync-irq-needed)
   - [50. C3/S3 CS+0x1a bit 15 is 625 us slots, and the earlier 2.5 ms RX assert was a software abort overwrite (open)](#50-c3s3-cs0x1a-bit-15-is-625-us-slots-and-the-earlier-25-ms-rx-assert-was-a-software-abort-overwrite-open)
   - [51. C3/S3 format 3 T_IFS is fixed at 150 us and unsuitable for Classic peripheral replies (open)](#51-c3s3-format-3-t_ifs-is-fixed-at-150-us-and-unsuitable-for-classic-peripheral-replies-open)
   - [52. Hardware RX length cap behaviour for 1-slot vs 3-slot peripheral windows](#52-hardware-rx-length-cap-behaviour-for-1-slot-vs-3-slot-peripheral-windows)
@@ -107,6 +107,10 @@ Evidence tags used throughout:
   - [104. C3/S3 no constant of an interrupt in flash, checked in the image](#104-c3s3-no-constant-of-an-interrupt-in-flash-checked-in-the-image)
   - [105. C3/S3 peripheral: a NULL alone in the window after our data](#105-c3s3-peripheral-a-null-alone-in-the-window-after-our-data)
   - [110. Peripheral in Sniff mode: the central's clock is learned between meetings](#110-peripheral-in-sniff-mode-the-centrals-clock-is-learned-between-meetings)
+  - [111. C6 central: 3-slot answers through a window one byte on, looked at early when it stays empty](#111-c6-central-3-slot-answers-through-a-window-one-byte-on-looked-at-early-when-it-stays-empty)
+  - [112. C3/S3 peripheral: no window while an answer of ours can still be on the air at its fetch](#112-c3s3-peripheral-no-window-while-an-answer-of-ours-can-still-be-on-the-air-at-its-fetch)
+  - [113. Peripheral: the slot in which the central answers is learned (radios that skip central slots)](#113-peripheral-the-slot-in-which-the-central-answers-is-learned-radios-that-skip-central-slots)
+  - [114. C3/S3 peripheral: windows pushed straight into the ROM ring when the scheduler wants more notice](#114-c3s3-peripheral-windows-pushed-straight-into-the-rom-ring-when-the-scheduler-wants-more-notice)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -438,7 +442,7 @@ Evidence tags used throughout:
   4. Inserting an already-listed element trips `sch_arb.c:602` (C3 crash-looped, 2026-12-05).
   5. Two consecutive pushes with identical `time_hs` trip `sch_prog.c:555`.
 - **What was done**: `br_c3_radio.c` schedules every Soft-BR TX and RX through `r_sch_arb_insert()` with minimum lead `1437 + 150 = 1587 us`, clamps `duration_hus >= 625` and `time_hus <= 624`, unconditionally calls `r_sch_arb_remove(elt, false)` before every insert, and bumps `time_hs` by 1 if it matches the previous push.
-- **Evidence**: **hardware measured**; C3 (2026-12-05) hit and resolved each assert on hardware, reaching 20/20 TX and 20/20 RX with 0 errors. The skipped direct pushes ran at priority 0, which the baseband always skips; at priority 31 a direct push 220 us or more ahead runs (2026-12-22, `docs/re/c3-slave-timing.md` 11), which the peripheral's answers use (entry 94).
+- **Evidence**: **hardware measured**; C3 (2026-12-05) hit and resolved each assert on hardware, reaching 20/20 TX and 20/20 RX with 0 errors. The skipped direct pushes ran at priority 0, which the baseband always skips; at priority 31 a direct push 220 us or more ahead runs (2026-12-22, `docs/re/c3-slave-timing.md` 11), which the peripheral's answers use (entry 94), and its windows when they are short of time (entry 114).
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `c3_arb_elt_t`, `push_et()`, `arb_start_cb()`, `arb_cancel_cb()`, `arb_done()`, `arb_insert()`, `docs/c3-baseband-re.md`
 - **Status**: in use
 
@@ -602,6 +606,7 @@ Evidence tags used throughout:
 - **2026-12-18**: on the C3 and S3 (`BTC_CENTRAL_RX_BY_LAP`) a central whose own LAP has the second length byte sends
   `LMP_max_slot(3)` after the setup instead and accepts the peer's request for 3 (entry 79); a request for 5 is still
   refused this way.
+- **2026-12-25**: the C6 as well (entry 111).
 - **Status**: in use
 
 ### 41. Deferred LMP_max_slot_req 3 and proactive LMP_setup_complete
@@ -684,14 +689,14 @@ Evidence tags used throughout:
 
 ## Peripheral role
 
-### 49. C3/S3 arbiter cannot meet 625 us peripheral turnaround; direct ET push and modem sync IRQ needed (open)
+### 49. C3/S3 arbiter cannot meet 625 us peripheral turnaround; direct ET push and modem sync IRQ needed
 - **Chips**: C3, S3
 - **Origin**: static analysis (`docs/re/c3-slave-timing.md`)
 - **Problem**: A Classic peripheral must reply in the next 625 us slot (as little as ~253 us after an FHS ends, or ~259 us after a 1-slot packet). Disassembly of ESP-IDF v5.5.5 ROM shows the C3/S3 arbiter enforces a minimum lead of `812.5..1437.5 us` (`rwip_prog_delay hs + 500 us`), which is slower than one 625 us slot. Hardware prefetch (`TIMGENCNTL 0x600310E0 = 0x0190012C`) is 150 us (abort 200 us), and software push lead (`r_sch_prog_ble_push_hack`) is 175 us.
-- **What was done**: Designed an interrupt-time peripheral engine (`br_slave.c` + `br_fast.c`, verified in `sim_duplex`) and documented the required hardware path in `docs/re/c3-slave-timing.md`: bypass the arbiter with direct `r_sch_prog_push` and use the BT modem sync IRQ (`0x60011084` bit 1) to anchor the reply. Not yet implemented in `br_c3_radio.c`.
-- **Evidence**: **static analysis only** (`docs/re/c3-slave-timing.md`, probes P0 to P15); protocol logic is **simulator only** (`sim_duplex.c`).
+- **What was done**: An interrupt-time peripheral engine (`br_slave.c` + `br_fast.c`). On the C3 and S3 its answers go straight into the ROM ring from the receive interrupt, for a time counted from the packet's own arrival (entries 94 to 97), and since 2026-12-25 so do its windows when they start in less than the arbiter's lead (114).
+- **Evidence**: **hardware measured** with an SDR sniffer: 189 of 189 answers within 10 us of their time, 1.2 us early on average (`docs/peripheral-role.md`, "Results, ESP32-C6 central to ESP32-C3 peripheral").
 - **Where**: `docs/re/c3-slave-timing.md`, `docs/peripheral-role.md`
-- **Status**: open / needs a probe
+- **Status**: solved
 
 ### 50. C3/S3 CS+0x1a bit 15 is 625 us slots, and the earlier 2.5 ms RX assert was a software abort overwrite (open)
 - **Chips**: C3, S3
@@ -971,7 +976,8 @@ Evidence tags used throughout:
   default of 3 and 150 us of margin the next packet had to be queued 1587 us ahead, and an exchange with a 3-slot answer
   took 12 to 14 slots.
 - **What was done**: The port sets `rwip_prog_delay` to 1 (its other users are LE events, which do not run) and the
-  margin to 60 us. The start callback still has 312 us to push the item, which needs 175.
+  margin to 60 us. The start callback still has 312 us to push the item, which needs 175. The peripheral's windows go
+  past the arbiter where even that is too much (entry 114).
 - **Evidence**: **hardware measured**: exchanges with 3-slot answers every 8 slots; no refused or skipped item and no
   baseband error in 59 420 pairs over 5 minutes (2026-12-18).
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`br_c3_radio_init`, `C3_ARB_MARGIN_US`)
@@ -1102,8 +1108,8 @@ Evidence tags used throughout:
 ### 99. Peripheral: the listening grid moved at random after empty windows (radios that skip central slots)
 - **Chips**: all (engine); needed on the C3/S3, whose exchanges go one at a time
 - **Origin**: local change (2026-12-22)
-- **Problem**: The C3 peripheral queues one exchange at a time, 872 us ahead through the arbiter, with its answers built
-  first (about 700 us): after an empty window the next one is at the central slot but one, so it listens every second
+- **Problem**: The C3 peripheral queues one exchange at a time, 872 us ahead through the arbiter (then; 300 us since entry
+  114), with its answers built first (about 700 us): after an empty window the next one is at the central slot but one, so it listens every second
   central slot, on a grid that stays put while nothing is heard. A central that sends every second slot itself (our C6
   with work to do: LMP, the new connection's POLLs) or polls every 24 slots on the other half of the pairs is never heard:
   links heard 1 to 32 packets and then nothing until the supervision timeout (rows C and D, runs m2, rc4, rd4), and page
@@ -1180,8 +1186,8 @@ Evidence tags used throughout:
 - **Chips**: C3, S3 (measured on the C3)
 - **Origin**: local change (2026-12-24)
 - **Problem**: With the CRC, whitening and cipher tables in flash (`BR_CONST_TABLES=1`, 5.9 KB of RAM saved) the C3 takes
-  970 to 1,330 us to build an answer instead of 720 to 810. Together with the 872 us an item needs ahead of time (entry
-  99) that is too long for the next central slot but one, so it hears less of what the central sends.
+  970 to 1,330 us to build an answer instead of 720 to 810. Together with the 872 us an item needed ahead of time then (entry
+  99; less since entry 114) that is too long for the next central slot but one, so it hears less of what the central sends.
 - **What was done**: The low memory setting takes the tables from flash only on a C6, or on a C3 or S3 that nobody can
   connect to (`SOFTBR_INCOMING` off). As the central a C3 with the tables in flash streams as it does without.
 - **Evidence**: **hardware measured**, C6 source to C3 sink with entry 105 in both: tables in flash, 377 packets sent and
@@ -1240,6 +1246,95 @@ Evidence tags used throughout:
   to 10 % loss, 12 to 1344 slots between meetings); without the learned difference 71 never meet again. **Hardware measured** between the C3
   and the C6 (`docs/peripheral-role.md` "Sniff mode"), whose crystals are a few ppm apart.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_rate`, `sl_us_of`, `sl_win`, `sl_link_arm`)
+- **Status**: in use
+
+### 111. C6 central: 3-slot answers through a window one byte on, looked at early when it stays empty
+- **Chips**: C6
+- **Origin**: local change (2026-12-25), the address trick of entries 12, 74 and 79
+- **Problem**: The baseband receives as many bytes as the length byte after the access address says, 46 with our addresses:
+  the C6 as the central held every peripheral to 1-slot packets, too few for music from it.
+- **What was done**: For an answer that may be 3 slots long the receive item correlates sync word bits 8..39, whose
+  length byte is 196 to 203 for our addresses (`br_pick_offsets`); the bytes go back into the framing of bits 0..31 and
+  the time stamp is 8 us earlier. The item lasts as long as a 3-slot packet, the search for the sync word only as long as
+  the answer may be late (`br_c6_search_long_us`): a sync word found in noise later on would be received for as long as a
+  real packet. Most windows of a stream the other way stay empty or bring a short packet. The baseband reports an empty
+  one at the end of the item, 1.1 ms after it stopped searching; so the slot is looked at 60 us after the search, and if
+  the baseband does not hold it any more the next packet goes 2 slots sooner. If it holds it, a packet is coming in and
+  it is looked at again at the end.
+- **Any peripheral**: as in entry 79, both directions use the central's access code, our own address.
+- **Evidence**: **hardware measured**, C3 as the peripheral source to the C6: bitpool 42 for 7 s, then 34, 2,655 packets in 50 s, none dropped. With 1-slot packets the same pair ran at
+  bitpool 10 and dropped 935 packets in a minute; without the early look at bitpool 10 to 15.
+- **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` (`insert_rx_item`, `br_c6_radio_service`),
+  `br_c6_timing.h`, `port/esp32c6/port.cmake` (`BTC_CENTRAL_RX_BY_LAP`)
+- **Status**: in use
+
+### 112. C3/S3 peripheral: no window while an answer of ours can still be on the air at its fetch
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-25)
+- **Problem**: The baseband reads an entry of its ring 150 us before the entry starts. If the item before it is still on the
+  air at that moment, the new one never starts, the ROM's ring waits for it, and the controller asserts (`sch_prog.c` 563
+  and 560, then the interrupt watchdog). An answer of 3 slots is over 1,717 us after its start; the window for the
+  central's next packet, opened 80 us early, was read 5 us too soon. Every central that allows 3-slot packets to a C3 that
+  is its peripheral ran into it with the first long answer. It was not seen before, because no central on this bench
+  allowed them; a phone would.
+- **What was done**: The port keeps the time at which its last answer is over. A window that follows it by less than 165 us
+  opens up to 50 us later than usual (`rep_window_shift`), with its search shorter by as much; one that would need more is
+  refused, and the engine takes the next slot.
+- **Evidence**: **hardware measured**: four runs in a row asserted within a second of the first 3-slot answer, with the
+  entry's state in the trace of `CONFIG_SOFTBR_RW_PROG_TRACE`; none has in 18 runs of 50 to 60 s since, 9 of them with a role switch.
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`rep_window_shift`, `C3_FETCH_GAP_US`)
+- **Status**: in use
+
+### 113. Peripheral: the slot in which the central answers is learned (radios that skip central slots)
+- **Chips**: all (engine); needed on the C3/S3, whose exchanges go one at a time
+- **Origin**: local change (2026-12-25)
+- **Problem**: The acknowledgement of a packet comes in the central's next packet and in no other: whatever it sends after an
+  answer slot that stayed empty says NAK. Which slot that is depends on the central's radio: the one after our answer, or
+  one to three central slots later when it queues its next packet first. A peripheral that cannot listen in all of them
+  takes one, and if that is always the wrong one it sends the same packet for ever while the link looks healthy: the C6
+  as the central took 3,131 good 3-slot packets of the C3 and no stream started.
+- **What was done**: After each packet heard the engine listens in the slot of its usual rule (entries 99 and 105) until that
+  has missed twice, then in the next of four central slots, starting with the first it can reach, and so on. A slot that
+  works builds up credit, two for a hit and one off for a miss: it is kept if it works in more than one window of three. A
+  packet that does not acknowledge our data counts as a miss. Answers of 1 and of 3 slots are learned separately. A
+  central that sends in every slot is heard in a late one too, only less often, so the earlier slots and the usual rule
+  are tried again, one at a time, after 4 hits and then ever less often, up to 128. The rule applies only where the radio
+  skips slots, which the engine sees from the windows it can place after an empty one. A new link and a role switch start
+  afresh: kept over a switch, the slot of the old central cost the first second and a half of the link to the new one.
+- **What a miss does not tell**: three things looked like a wrong slot and were not, and each took the C3 as the sink of a
+  C6 to a late slot for good, at half the speed (bitpool 10 to 20 instead of 28 to 34):
+  1. *We were late ourselves.* When an answer took longer to build than the last ones, the radio refused the window, and
+     the one after it lay between two packets of the central. Neither is judged now.
+  2. *The central sends again.* When nothing came in the learned slot (a lost packet, a refused window), the packet comes
+     again as long after that slot as the slot is after the last packet. The next two windows go there, unless another
+     one fits in before.
+  3. *One slow NULL.* The estimate of the time a NULL alone takes to build (entry 105) kept its largest value, so one
+     interrupt in the middle of one switched that window off until the link ended. The estimate comes back down now.
+- **Evidence**: **simulator** (`sim_duplex --c3-periph --c-lead`, centrals that need 0.1 to 2.6 ms, a peripheral that needs
+  0.3 to 1.4 ms): 182 of 183 links carried all their streams, the one other failed to connect; with the rule before it 45
+  of 111. With a stream in real time and the build times measured on the C3 (`--paced`, `--p-slow`) 54 of 54, with the first
+  form of the rule 48. **Hardware measured**, with both radios' records laid side by side: C6 source to C3 sink at bitpool
+  28 to 42 in eight runs of 25 s, no packet lost, where most runs fell to 10 to 20 before (with entry 114).
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_arm`, `sl_slot_judge`, `br_slave_fresh`)
+- **Status**: in use
+
+### 114. C3/S3 peripheral: windows pushed straight into the ROM ring when the scheduler wants more notice
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-25)
+- **Problem**: The ROM's scheduler (arbiter) refuses an item that starts in less than 872 us (entry 81). With 0.5 to 1.1 ms to
+  build the answers that is more than there is before the central's next slot in many exchanges: the window was
+  refused, or never asked for, and the central's packet came to nobody.
+- **What was done**: A window with less time than that skips the scheduler: its entry is filled and pushed into the ring
+  that the scheduler itself feeds, at priority 31, as the answers are (entry 94). That needs 230 us, so the engine now
+  plans windows 300 us ahead (`reply_lead_us` in `br_radio_caps_t`) instead of 872. The scheduler does not know about such
+  an entry, so it is done only when nothing else of ours is queued or on the air (`rep_others_locked`); otherwise the
+  window goes the usual way. No LE event runs next to Soft-BR, so there is nobody else to ask. A window within 150 us of
+  the scheduler's limit is pushed too, since the time runs on while it is being set up: 175 of 8,072 windows were refused
+  there before.
+- **Evidence**: **hardware measured**: with entry 113 the C3 sink of a C6 holds bitpool 28 to 42; no assert, no packet lost.
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_sched_rx_reply`, `arb_fill`, `arb_start`,
+  `C3_PUSH_LEAD_US`, `C3_WIN_LEAD_US`, `C3_WIN_SETUP_US`); the count of such windows is "past the scheduler" in the
+  diagnostics
 - **Status**: in use
 
 ## Voice

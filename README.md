@@ -89,12 +89,12 @@ Sources (read on 2026-12-23):
     258 packets at the start of a stream; with the fix, the start is better but not yet reliable: of two later
     10-minute runs, one lost its first link after 14 s (starting at bitpool 34 and ending at 28) and the other lost 41
     packets in its first minute (bitpool 28 throughout), and neither lost a packet after that.
-  - **ESP32-C3 peripheral limit**: the C3 listens to every second central slot (every fourth 625 us slot, 2.5 ms) at
-    best; as a peripheral source to a C6 central, which takes 1-slot packets only, that caps it near 86 kbit/s (bitpool
-    10 with packets lost, not supported).
-- **Role switch**: built in, off by default; it runs both ways in the simulator and between a C3 and a C6. Music goes on
-  after it, but with much less room than before ([`docs/peripheral-role.md`](docs/peripheral-role.md), "Role switch",
-  R4 to R7).
+  - **ESP32-C3 as a source that a device connects to**: bitpool 34 with no packet lost to a central that takes 3-slot
+    packets, as the C6 does. The C3 listens to every second central slot (every fourth 625 us slot, 2.5 ms) at best, so
+    with a central that takes 1-slot packets only it stays near 86 kbit/s (bitpool 10 with gaps, not supported).
+- **Role switch**: built in, off by default; it runs both ways in the simulator and between a C3 and a C6, and music goes
+  on after it as before, without a lost packet ([`docs/peripheral-role.md`](docs/peripheral-role.md), "Role switch", R8 to
+  R13). Not yet run with a device of another make.
 
 ### Tested devices
 

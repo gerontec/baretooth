@@ -1287,8 +1287,7 @@ void br_rs_peripheral_up(br_engine_t *e)
 	rs_link_fields(e);
 	e->is_slave        = true;
 	e->sl.st           = SL_LINK;
-	e->sl.data_sent    = false; /* the new central's ARQN is about nothing of ours yet */
-	e->sl.arqn         = 0u;
+	br_slave_fresh(e); /* among others: the new central's ARQN is about nothing of ours yet */
 	e->sl.expect_long  = false;
 	rs_role_event(e, 0x00u, 1u);
 }
@@ -3034,6 +3033,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		e->enc_rx_on            = true;
 		e->enc_tx_on            = false;
 		e->ks_valid             = false; /* a new key */
+		e->ks_rx_len            = 0u;
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		br_i_schedule_next_step(e);
 		break;
@@ -3185,6 +3185,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		e->enc_rx_on = (param[7] != 0u);
 		e->enc_tx_on = (param[7] != 0u);
 		e->ks_valid  = false;
+		e->ks_rx_len = 0u;
 		e->sl.enc_tentative = (param[7] != 0u);
 		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, NULL, 0u);
 		if (param[7] == 0u) {

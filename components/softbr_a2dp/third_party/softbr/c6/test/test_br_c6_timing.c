@@ -18,6 +18,9 @@ int main(void)
 				const int32_t  shut   = (int32_t)(end + s - anchor);
 				bad += (shut < (int32_t)BR_RX_ANSWER_US || s < item);
 				longer += (s > item);
+				/* a window for a 3-slot answer: as long for its sync word, and no longer than it takes */
+				const int32_t shut3 = (int32_t)(end + br_c6_search_long_us(end, anchor) - anchor);
+				bad += (shut3 < (int32_t)BR_RX_ANSWER_US || shut3 > 2 * (int32_t)BR_RX_ANSWER_US);
 			}
 		}
 	}

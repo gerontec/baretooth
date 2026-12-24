@@ -20,11 +20,14 @@ list(APPEND PORT_INC
 # The receiver runs to the end of a length byte of the central's sync word: 3-slot packets from a central that has a long
 # enough one at some offset (br_pick_offsets: 95 % of LAPs, our own addresses always; docs/peripheral-role.md)
 list(APPEND PORT_DEFS "BTC_PERIPHERAL_RX_BY_LAP=1")
+# The same as the central, with our own sync word, whose length byte is always long enough: the peripheral may send
+# 3-slot packets, whatever it is (br_c6_radio.c, insert_rx_item)
+list(APPEND PORT_DEFS "BTC_CENTRAL_RX_BY_LAP=1")
 # Role switch (docs/peripheral-role.md "Role switch"): built in, off by default (feature bit clear, LMP_switch_req
 # refused with 0x21 as before). No switch has completed against a radio of another make yet, and a headset that asks to
 # become the central would move a link the C6 runs well as the central to its peripheral side. -DSOFTBR_ROLE_SWITCH=1
-# turns it on; as the central the C6 takes 1-slot packets only (no BTC_CENTRAL_RX_BY_LAP yet), so even then it does
-# not ask by default (-DSOFTBR_ROLE_SWITCH_ASK=2 always asks, 0 never)
+# turns it on; the C6 then asks for it only where a central's address keeps it to 1-slot packets
+# (-DSOFTBR_ROLE_SWITCH_ASK=2 always asks, 0 never)
 
 list(APPEND PORT_REQ
     bt

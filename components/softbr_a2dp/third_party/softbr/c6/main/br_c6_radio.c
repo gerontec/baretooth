@@ -107,6 +107,7 @@ extern void r_priv_sdk_config_insert_proc_time_set(uint16_t us);
 #define BR_RX_ID_MAX_LEN  4u
 #define BR_RX_REPLY_ID_LEN 1u /* Local change: peripheral's scan windows (br_c6_schedule_rx_reply) */
 #define BR_RX_SETTLE_US   40u  /* after the scheduled end, before the RX buffer is read */
+#define BR_RX_EMPTY_US    60u  /* after the search of a window for a 3-slot answer: does the baseband still hold it? */
 /* An item goes to the controller's scheduler only while its start is at least this far ahead. The engine hands
  * pairs over earlier than that (br_engine.c, pair_built_in_time); this is the last check before a closed-source
  * scheduler that hangs in its queue walk when it is given an item whose start has passed (second sound trial,
@@ -224,7 +225,6 @@ static void cut_arm(br_hw_slot_t *s);
 #endif
 
 static br_c6_radio_stats_t s_rstats;
-#if SOFTBR_WITH_INCOMING
 /* Local change 2026-12-19: the offsets for the central of the link (br_pick_offsets), worked out once per sync word */
 static const br_offsets_t *offsets_of(uint64_t sw)
 {
@@ -240,7 +240,6 @@ static const br_offsets_t *offsets_of(uint64_t sw)
 	}
 	return &last;
 }
-#endif
 static uint8_t s_rx_recipe = BR_RX_RECIPE_STOCK; /* what the engine's RX slots are built with */
 /* ID-only slots take packets of BR_RX_ID_MAX_LEN bytes at most. Off: with the limit the modem delivers one byte
  * of the answer, which the engine does not accept as a match yet (run 15), without it the whole sync word tail. */
@@ -696,19 +695,16 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 	s->recipe   = recipe;
 	s->slot_tag = req->slot_tag;
 	s->chan     = req->chan_1mhz;
-#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
 	if (!SLOT_REPLY(s) && !req->id_only && req->sync_word != 0u && req->max_len > BR_EV3_RAW) {
-		/* Local change: a window of the inquiry for a packet of up to 3 slots with an access code that is not ours: the
-		 * access address at the offset whose length byte is long enough (br_pick_offsets). Nothing follows at a set
-		 * time, so the reception may last as long as that byte says. */
-		br_offsets_t of;
-		br_pick_offsets(req->sync_word, &of);
-		if (of.has_long) {
-			s->shift     = of.k_long;
+		/* Local change: a window for a packet of up to 3 slots, of the inquiry or for the peripheral's answer: the access
+		 * address at the offset whose length byte is long enough (br_pick_offsets). Nothing follows at a set time (the
+		 * engine queues the next pair when this one is reported), so the reception may last as long as that byte says. */
+		const br_offsets_t *of = offsets_of(req->sync_word);
+		if (of->has_long) {
+			s->shift     = of->k_long;
 			s->sync_word = req->sync_word;
 		}
 	}
-#endif
 
 	prep_common_ls(s, s->shift ? (uint32_t)(req->sync_word >> s->shift) : req->access_addr, false, cap);
 	set_end_irq(s, end_irq);
@@ -744,7 +740,9 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 		search = end_tick - r_ble_lll_timer_current_tick_get();
 	}
 	if (min_start_tick != 0u && !end_irq && !req->id_only) {
-		search = br_c6_search_us(search, min_start_tick, req->anchor_us); /* local change: a short 3-slot packet before it */
+		/* local change: a short 3-slot packet before it, or a window for a 3-slot answer */
+		search = s->shift != 0u ? br_c6_search_long_us(min_start_tick, req->anchor_us)
+		                        : br_c6_search_us(search, min_start_tick, req->anchor_us);
 	}
 	if (SLOT_REPLY(s)) {
 		/* Local change (peripheral role): the search and the item end with the last packet start the engine waits
@@ -756,6 +754,11 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 	s->end_tick       = end_tick;
 	s->anchor_tick    = req->anchor_us;
 	s->due_tick       = end_tick + (SLOT_REPLY(s) ? BR_REPLY_LOST_US : BR_RX_SETTLE_US);
+	if (s->shift != 0u && min_start_tick != 0u && !end_irq) {
+		/* local change: a window for a 3-slot answer that heard no sync word is over with its search, 1.1 ms before the
+		 * end of the packet that did not come: looked at then, and the next poll goes 2 slots sooner */
+		s->due_tick = start_tick + search + BR_RX_EMPTY_US;
+	}
 
 	uint32_t *sch = s->sch;
 	uint8_t *schb = (uint8_t *)sch;
@@ -849,6 +852,9 @@ static void IRAM_ATTR br_c6_recycle_cb(void *sch_ptr, void *ls_ptr, uint8_t sm_n
 			/* Local change: the stamp the adapter already compares with anchor_tick (cap_late_us), for the engine's
 			 * page timing (br_page_progress_t t_*). */
 			rx_ind.rx_timestamp_us = *(const uint32_t *)(s->rx_buf + RXD_STAMP);
+			if (rx_ind.rx_timestamp_us != 0u) {
+				rx_ind.rx_timestamp_us -= s->shift; /* the access address of a shifted window ends that much later */
+			}
 			uint16_t cap_len    = rx_ind.rx_len;
 			if (cap_len > sizeof(rx_copy)) {
 				cap_len = sizeof(rx_copy);
@@ -858,7 +864,6 @@ static void IRAM_ATTR br_c6_recycle_cb(void *sch_ptr, void *ls_ptr, uint8_t sm_n
 			}
 			rx_ind.raw_payload = rx_copy;
 			rx_ind.raw_len     = cap_len;
-#if SOFTBR_WITH_EIR && SOFTBR_WITH_SCAN
 			if (s->shift != 0u) { /* local change: back into the framing of bits 0..31 */
 				const uint16_t q = (uint16_t)(2u + (cap_len < RXD_PAYLOAD_MAX ? cap_len : RXD_PAYLOAD_MAX));
 				const uint16_t n = br_frame_from_offset(s->sync_word, s->shift, &s->rx_buf[RXD_HDR], q, s->frame,
@@ -868,7 +873,6 @@ static void IRAM_ATTR br_c6_recycle_cb(void *sch_ptr, void *ls_ptr, uint8_t sm_n
 				rx_ind.raw_payload = &s->frame[2];
 				rx_ind.raw_len     = (uint16_t)(n > 2u ? n - 2u : 0u);
 			}
-#endif
 			s_rstats.rx_captured++;
 			s_rstats.cap_seq++;
 			s_rstats.cap_rssi = rx_ind.rssi_dbm;
@@ -1074,6 +1078,11 @@ void br_c6_radio_service(void)
 			continue;
 		}
 		const bool held = baseband_holds(s);
+		if (held && (int32_t)(s->end_tick - now) > 0) {
+			s->due_tick = s->end_tick + BR_RX_SETTLE_US; /* local change: a packet is coming in */
+			s_rstats.rx_not_due++;
+			continue;
+		}
 		if (held && (int32_t)(now - s->end_tick) < (int32_t)(s->id_only ? BR_RX_ID_OVERRUN_US : BR_RX_OVERRUN_US)) {
 			s->due_tick = now + BR_RX_RECHECK_US;
 			s_rstats.rx_not_due++;

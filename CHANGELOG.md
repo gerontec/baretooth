@@ -54,6 +54,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   it. With a device that cannot pause, a call that is still on after 22.5 hours ends with the link.
 
 ### Changed
+- **ESP32-C6 as the side that connects: it takes 3-slot packets now**, three times as much as before in that direction. An
+  ESP32-C3 that a C6 connected to plays to it at bitpool 34 with nothing lost, where it was 10 with most of it lost.
 - **`softbr_a2dp_write` with a timeout waits while no stream runs too**, and then takes nothing, so a loop that only writes
   is paced also while the music is stopped or a call is on. Before it filled the buffer and returned at once, which kept
   the CPU busy and threw the oldest part away at the next start. With `timeout_ms <= 0` nothing has changed.
@@ -88,6 +90,13 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   being saved.** In 0.2.0 as well. CI now checks every image for flash accesses from interrupts (`tools/check_iram.py`).
 - **ESP32-C3 and S3 as the peripheral: it could miss the acknowledgement of its own packet for ever** when a C6 that
   sends every second slot was the central: no channel opened, or the sound stopped. In 0.2.0 as well.
+- **ESP32-C3 and S3: a crash when a device that connected to the board takes 3-slot packets**, with the first long packet
+  the board sent it, so with music to most devices that connect by themselves. In 0.2.0 as well.
+- **ESP32-C3 and S3 as the peripheral: with a central that takes its time between packets nothing was ever acknowledged**
+  and no stream started. The board now learns in which slot that central answers, and can listen in it at shorter
+  notice: music from an ESP32-C6 stays at bitpool 28 and more.
+- **After a role switch (off by default) the music fell to the lowest bitrate for half a minute**, with gaps. It now goes on
+  as before.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
   In 0.2.0 as well.
 - **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or
