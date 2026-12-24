@@ -515,6 +515,7 @@ static std::atomic<uint32_t> s_bitpool_down{0};
 static std::atomic<uint32_t> s_l2cap_rx{0};
 static std::atomic<uint32_t> s_pcm_underruns{0};
 static std::atomic<uint32_t> s_pcm_dropped{0};
+static std::atomic<uint32_t> s_stops{0}; /* bt_classic_stop: a write that waited meanwhile is not taken */
 static std::atomic<uint16_t> s_soft_gain_q15{32767}; /* for a speaker that does not set the level itself */
 static std::atomic<uint8_t>  s_rate_up_pct{BTC_RATE_UP_PCT};   /* bt_classic_set_link_limits */
 static std::atomic<uint8_t>  s_rate_down_pct{BTC_RATE_DOWN_PCT};
@@ -2527,6 +2528,11 @@ static void stream_worker_task(void *arg)
     /* The bitpool follows the link (btc_rate.h): judged every kRateWindowUs while the stream runs. */
     static constexpr int64_t kRateWindowUs = 2000000;
     btc_rate_t rate           = {};
+    /* Local change: what it found holds for a while, on the same link and for a stream of the same kind. */
+    static constexpr int64_t kRateHoldsUs = 60000000;
+    bool       rate_known     = false;
+    int64_t    rate_seen_us   = 0;
+    uint32_t   rate_kind      = 0u;
     bool       rate_running   = false;
     int64_t    rate_window_us = 0;
     uint32_t   rate_lost_seen = 0;
@@ -2572,6 +2578,7 @@ static void stream_worker_task(void *arg)
             afh_update(rt);
         }
         bool can_send = false, call = false;
+        rate_known = rate_known && rt->acl_up;
         if (rt->acl_up) {
             const ProtoLock pl(rt, kStreamProtoWait); /* local change */
             if (!pl.held()) {
@@ -2633,11 +2640,21 @@ static void stream_worker_task(void *arg)
         }
         if (!rate_running) {
             /* A new stream starts where the configuration says, and may go as low and as high as the speaker
-             * allows. */
+             * allows. Local change: one that goes on after a pause or a call, where it was. */
             uint8_t bp_min = 0, bp_max = 0;
             btc_upper_bitpool_range(&rt->upper, &bp_min, &bp_max);
-            btc_rate_init(&rate, rt->cfg.sbc_bitpool, bp_min < 10u ? 10u : bp_min, bp_max, BR_DEFAULT_DH3_CAP, mtu,
-                          rate_frame_bytes, &rt->sbc_cfg);
+            bp_min = bp_min < 10u ? 10u : bp_min;
+            const sbc_params_t &c = rt->sbc_cfg;
+            const uint32_t kind = srate << 12 | (uint32_t)c.blocks << 7 | (uint32_t)c.subbands << 3 | (uint32_t)c.mode;
+            if (rate_known && esp_timer_get_time() - rate_seen_us < kRateHoldsUs && kind == rate_kind &&
+                rate.min_bitpool == bp_min && rate.max_bitpool == bp_max && rate.mtu == mtu) {
+                btc_rate_resume(&rate);
+            } else {
+                btc_rate_init(&rate, rt->cfg.sbc_bitpool, bp_min, bp_max, BR_DEFAULT_DH3_CAP, mtu, rate_frame_bytes,
+                              &rt->sbc_cfg);
+            }
+            rate_known     = true;
+            rate_kind      = kind;
             rate_running   = true;
             rate_window_us = esp_timer_get_time();
             rate_lost_seen = s_media_lost.load(std::memory_order_relaxed);
@@ -2683,6 +2700,7 @@ static void stream_worker_task(void *arg)
         send_waiting_media(rt, spf, &rate);
 
         int64_t now_us = esp_timer_get_time();
+        rate_seen_us = now_us;
         if (next_deadline_us == 0 || now_us - next_deadline_us > 60000) {
             next_deadline_us = now_us;
             frac_rem_ns = 0u;
@@ -2817,7 +2835,12 @@ static void stream_worker_task(void *arg)
                 s_media_most.store(rt->media_q->count, std::memory_order_relaxed);
             }
             send_waiting_media(rt, spf, &rate);
-            /* Local change: a link that falls behind takes the bitpool down before the queue overflows. */
+            /* Local change: a link that falls behind takes the bitpool down before the queue overflows, and at the start
+             * before the speaker has played what it holds. */
+            const int held = kMaxFlightCreds - std::clamp(rt->acl_credits.load(std::memory_order_relaxed), 0, kMaxFlightCreds);
+            const int made = rt->media_q->count + held;
+            (void)btc_rate_start_watch(&rate, esp_timer_get_time(), (uint16_t)(made > 0 ? made - 1 : 0), frames_per_pkt,
+                                       (uint32_t)spf * 1000000u / srate);
             (void)btc_rate_queue(&rate, esp_timer_get_time(), rt->media_q->count, BTC_MEDIA_QUEUE_DEPTH,
                                  frames_per_pkt, (uint32_t)spf * 1000000u / srate);
         }
@@ -3707,6 +3730,7 @@ extern "C" esp_err_t bt_classic_stop(void)
         if (!rt->src_aac) /* local change: seconds of AAC, kept for the resume (bt_classic_aac_flush drops them) */
 #endif
         ring_clear(rt);
+        s_stops.fetch_add(1u, std::memory_order_relaxed);
     }
     s_call_resume.store(false, std::memory_order_release); /* local change */
     if (rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING) {
@@ -3813,9 +3837,11 @@ static inline __attribute__((always_inline)) bool aac_leave_ring(BtcRuntime *rt)
 /* A producer that can run ahead waits here until the stream task has read the ring down to its working level: the
  * ring then stays where the reader wants it and nothing is dropped. Local change: also while no stream reads it (not
  * started, suspended, a call), so that a loop that only writes is paced then too; what found no room in that time is
- * not taken (false), and the music goes on where it stopped. */
-static bool wait_for_room(BtcRuntime *rt, int timeout_ms)
+ * not taken (false), and the music goes on where it stopped. `stops`: s_stops before it, compared again with the ring
+ * locked: a block of another task's that came into the ring after a stop had emptied it was heard at the next start. */
+static bool wait_for_room(BtcRuntime *rt, int timeout_ms, uint32_t *stops)
 {
+    *stops = s_stops.load(std::memory_order_relaxed);
     if (timeout_ms <= 0) {
         return true;
     }
@@ -3849,12 +3875,13 @@ extern "C" size_t bt_classic_write_sbc(const uint8_t *sbc, size_t len, int timeo
     if (!rt || !rt->initialized || !sbc || len == 0u || !rt->pcm_ring) { /* local change: a sink has no ring */
         return 0u;
     }
-    if (!wait_for_room(rt, timeout_ms)) {
+    uint32_t stops = 0u;
+    if (!wait_for_room(rt, timeout_ms, &stops)) {
         return 0u;
     }
 
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-    if (!aac_leave_ring(rt)) {
+    if (stops != s_stops.load(std::memory_order_relaxed) || !aac_leave_ring(rt)) {
         return 0u;
     }
     rt->pcm_last_write_us = esp_timer_get_time();
@@ -3952,12 +3979,13 @@ extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32
         input_sample_rate = out_rate;
     }
 
-    if (!wait_for_room(rt, timeout_ms)) {
+    uint32_t stops = 0u;
+    if (!wait_for_room(rt, timeout_ms, &stops)) {
         return 0u;
     }
 
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-    if (!aac_leave_ring(rt)) {
+    if (stops != s_stops.load(std::memory_order_relaxed) || !aac_leave_ring(rt)) {
         return 0u;
     }
     rt->pcm_last_write_us = esp_timer_get_time();

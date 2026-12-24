@@ -27,6 +27,16 @@
  * speaker explains, the bitpool goes at once to what the link has just been carrying, less a margin that empties the
  * queue, and stays there until the queue has emptied.
  *
+ * Local change: that is still too late for the first seconds. The bitpool a stream starts with is a guess, and what waits
+ * inside the controller (up to 8 media packets, 160 ms of sound) is not in that queue: a receiver that buffers 150 ms had
+ * run dry once before anything was seen (2026-12-24, an ESP32-C6 to an ESP32-C3). So in the first BTC_RATE_START_US the
+ * caller also reports all that waits (btc_rate_start_watch). Absences of the speaker come and go; a link that is too slow
+ * shows in what is left at the best moment of the last 0.3 to 0.4 s. When that does not go back to nothing, the bitpool goes
+ * down by the share of the sound that stayed behind. A link that has only just come up may carry nothing for the first
+ * 0.1 to 0.2 s, so that share is never taken for more than the whole time since the start shows; and what 0.4 s have shown
+ * is little to go by, so the first way up again goes at once to what the measured load leaves room for. A stream that goes on
+ * after a pause keeps what it had found (btc_rate_resume).
+ *
  * Plain data and functions: the stream task owns one btc_rate_t.
  */
 #pragma once
@@ -51,6 +61,12 @@ extern "C" {
 #define BTC_RATE_MEASURE_US     400000u  /* the shortest time the link is measured over */
 #define BTC_RATE_METER_US       2000000u /* and the longest: older packets say little about the link now */
 #define BTC_RATE_CARRY_PCT      90u      /* of what the link carried, what the stream may take: the rest empties the queue */
+/* Local change (btc_rate_start_watch) */
+#define BTC_RATE_START_US       5000000u /* how long a stream is starting */
+#define BTC_RATE_LOOK_US        100000u  /* what waits is looked at in pieces of this length: */
+#define BTC_RATE_LOOKS          4u       /* so many, the last one not over: from one absence of the speaker to the next (300 to 410 ms) */
+#define BTC_RATE_REST_US        30000u   /* what may be left waiting at the best moment of that time */
+#define BTC_RATE_START_CARRY    95u      /* BTC_RATE_CARRY_PCT for a start: little waits yet */
 
 /* Frames per media packet for SBC frames of `frame_bytes`, and the 3-slot packets of `dh3_cap` bytes such a
  * media packet takes; the L2CAP payload (RTP header and all) stays within `mtu`. False: not even one frame fits. */
@@ -104,6 +120,15 @@ typedef struct {
     uint32_t meter_dh3;    /* 3-slot packets handed over since */
     uint16_t drain_mark;   /* packets that waited when the bitpool went down; 0: not emptying the queue */
     bool     drain_window; /* a whole window has gone by since */
+    /* Local change (btc_rate_start_watch) */
+    int64_t  start_us;     /* when the stream started; 0: no packet yet */
+    int64_t  look_us;      /* the first look's start: the stream's, or the last step down */
+    uint32_t least_us[BTC_RATE_LOOKS]; /* the least that waited in each of the last looks */
+    uint32_t looks;        /* since look_us */
+    uint32_t rest0_us;     /* what was left at the last step down; 0: none yet */
+    bool     starting;
+    bool     glimpse;      /* the bitpool is from such a step: the way up is one step however far it is */
+    uint8_t  up_busy;      /* the highest load of the windows in up_windows */
 } btc_rate_t;
 
 /* 3-slot packets per 1000 SBC frames at a bitpool: what the link has to carry, up to a constant factor. */
@@ -148,6 +173,20 @@ static inline uint8_t btc_rate_step_down(const btc_rate_t *r, uint8_t from)
     return from;
 }
 
+/* Local change: at least a step down, and on until the load is within `limit` or nothing is cheaper. */
+static inline uint8_t btc_rate_step_down_to(const btc_rate_t *r, uint32_t limit)
+{
+    uint8_t bp = btc_rate_step_down(r, r->bitpool);
+    while (btc_rate_load(r, bp) > limit) {
+        const uint8_t next = btc_rate_step_down(r, bp);
+        if (next == bp) {
+            break;
+        }
+        bp = next;
+    }
+    return bp;
+}
+
 /* The loads that move the bitpool, in place of BTC_RATE_UP_PCT and BTC_RATE_DOWN_PCT: lower ones leave the
  * radio time for what shares it. After btc_rate_init, which starts with the defaults. */
 static inline void btc_rate_set_limits(btc_rate_t *r, uint8_t up_pct, uint8_t down_pct)
@@ -177,6 +216,22 @@ static inline void btc_rate_init(btc_rate_t *r, uint8_t start_bitpool, uint8_t m
     r->bitpool      = (start_bitpool < r->min_bitpool) ? r->min_bitpool
                     : (start_bitpool > r->max_bitpool) ? r->max_bitpool : start_bitpool;
     r->bitpool      = btc_rate_top_of_step(r, r->bitpool);
+    r->start_us     = 0;
+    r->starting     = true;
+    r->glimpse      = false;
+    r->up_busy      = 0u;
+}
+
+/* Local change: the stream goes on after a pause, on the same link and as it was configured. */
+static inline void btc_rate_resume(btc_rate_t *r)
+{
+    r->up_windows   = 0u;
+    r->meter_us     = 0;
+    r->meter_dh3    = 0u;
+    r->drain_mark   = 0u;
+    r->drain_window = false;
+    r->start_us     = 0; /* and what it had found may be too much by now */
+    r->starting     = true;
 }
 
 /* Local change: a media packet of `len` bytes of SBC frames was handed to the controller. */
@@ -228,20 +283,69 @@ static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t que
     /* What the link carried, in btc_rate_load's unit: 3-slot packets per 1000 frames of the stream's time. */
     const uint32_t carried = (uint32_t)((uint64_t)r->meter_dh3 * 1000u * frame_us / span_us);
     const uint32_t limit   = carried * BTC_RATE_CARRY_PCT / 100u;
-    uint8_t bp = btc_rate_step_down(r, r->bitpool);
-    while (btc_rate_load(r, bp) > limit) {
-        const uint8_t next = btc_rate_step_down(r, bp);
-        if (next == bp) {
-            break;
-        }
-        bp = next;
-    }
-    r->bitpool      = bp;
+    r->bitpool      = btc_rate_step_down_to(r, limit);
     r->up_windows   = 0u;
     r->hold_windows = BTC_RATE_HOLD_WINDOWS;
+    r->glimpse      = false;
     r->drain_mark   = queued;
     r->drain_window = false;
     btc_rate_meter_restart(r, now_us);
+    return r->bitpool;
+}
+
+/* Local change: `waiting` media packets, in the queue and in the controller, are not through yet, the one just made not
+ * counted; of `frames` SBC frames of `frame_us` each. Called for every packet the stream makes; returns the bitpool for
+ * the next one. */
+static inline uint8_t btc_rate_start_watch(btc_rate_t *r, int64_t now_us, uint16_t waiting, uint8_t frames, uint32_t frame_us)
+{
+    if (!r->starting) {
+        return r->bitpool;
+    }
+    const uint32_t waiting_us = (uint32_t)waiting * frames * frame_us;
+    if (r->start_us == 0) {
+        r->start_us = now_us;
+        r->look_us  = now_us;
+        r->looks    = 0u;
+        r->rest0_us = 0u;
+        r->least_us[0] = waiting_us;
+    }
+    const uint32_t n = BTC_RATE_LOOKS;
+    while (now_us - r->look_us >= (int64_t)(r->looks + 1u) * BTC_RATE_LOOK_US) {
+        r->looks++;
+        r->least_us[r->looks % n] = waiting_us;
+    }
+    if (waiting_us < r->least_us[r->looks % n]) {
+        r->least_us[r->looks % n] = waiting_us;
+    }
+    if (r->looks + 1u < n) {
+        return r->bitpool;
+    }
+    uint32_t rest_us = r->least_us[0];
+    for (uint32_t i = 1u; i < n; i++) {
+        rest_us = r->least_us[i] < rest_us ? r->least_us[i] : rest_us;
+    }
+    const uint32_t looked_us = (uint32_t)(now_us - r->look_us);
+    if (rest_us > BTC_RATE_REST_US && (r->rest0_us == 0u || (r->looks >= 2u * n && rest_us >= r->rest0_us))) {
+        /* What waits grows by the same share of the time throughout; its least in the last `n` looks is that of their
+         * start. The link carries the rest. After a step down it has as long again to get less. */
+        const uint32_t since_us = looked_us - (n - 1u) * BTC_RATE_LOOK_US + BTC_RATE_LOOK_US / 2u;
+        const uint32_t grown_us = rest_us - r->rest0_us;
+        const uint32_t all_us   = waiting_us - r->rest0_us; /* up to now, over the whole time: not less than grown_us */
+        const uint32_t early    = grown_us < since_us ? 1000u * grown_us / since_us : 1000u;
+        const uint32_t all      = all_us < looked_us ? 1000u * all_us / looked_us : 1000u;
+        const uint32_t behind   = early < all ? early : all;
+        r->bitpool      = btc_rate_step_down_to(r, (uint32_t)((uint64_t)btc_rate_load(r, r->bitpool) * (1000u - behind) *
+                                                              BTC_RATE_START_CARRY / 100000u));
+        r->up_windows   = 0u;
+        r->glimpse      = true;
+        r->look_us      = now_us;
+        r->looks        = 0u;
+        r->rest0_us     = rest_us;
+        r->least_us[0]  = waiting_us;
+    }
+    if (now_us - r->start_us >= (int64_t)BTC_RATE_START_US) {
+        r->starting = false;
+    }
     return r->bitpool;
 }
 
@@ -259,10 +363,14 @@ static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint
             return r->bitpool;
         }
     }
+    if (lost == 0u && r->starting && r->start_us != 0) {
+        return r->bitpool; /* local change: btc_rate_start_watch does that, and what had stayed behind keeps the link busy */
+    }
     if (lost > 0u || busy_pct > r->down_pct) {
         r->bitpool      = btc_rate_step_down(r, r->bitpool);
         r->up_windows   = 0u;
         r->hold_windows = BTC_RATE_HOLD_WINDOWS;
+        r->glimpse      = false;
         return r->bitpool;
     }
     if (r->hold_windows > 0u) {
@@ -276,9 +384,16 @@ static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint
     const uint32_t now_load  = btc_rate_load(r, r->bitpool);
     const uint32_t next_load = btc_rate_load(r, next);
     if (busy_pct * next_load < (uint32_t)r->up_pct * now_load) {
+        r->up_busy = (r->up_windows == 0u || busy_pct > r->up_busy) ? (uint8_t)busy_pct : r->up_busy;
         if (++r->up_windows >= BTC_RATE_UP_WINDOWS) {
             r->bitpool    = next;
             r->up_windows = 0u;
+            while (r->glimpse) { /* local change: as far as all these windows leave room */
+                const uint8_t far = btc_rate_step_up(r, r->bitpool);
+                r->glimpse = far != r->bitpool &&
+                             (uint32_t)r->up_busy * btc_rate_load(r, far) < (uint32_t)r->up_pct * now_load;
+                r->bitpool = r->glimpse ? far : r->bitpool;
+            }
         }
     } else {
         r->up_windows = 0u;

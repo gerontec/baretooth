@@ -522,15 +522,18 @@ headset a sink that looks for breaks in it. 40 steps, each seen on the board it 
 once with the C3; the C3 pages in both. All 40 in both runs.
 
 - Music plays; a call comes in, is answered, the stream is suspended and the audio comes up; hung up, the audio goes and
-  the music is back 1.2 to 1.6 s later without a command. The same with a call that the headset dials.
+  the music is back 0.8 to 1.4 s later without a command. The same with a call that the headset dials.
 - Music stopped and started during a call: nothing until the call is over, then what was asked for last.
 - The link ended during the music and during a call: both are back within 4 s of its return, the music by itself.
 - Two calls in a row: the music waits for the end of the second.
 
-No packet of music was lost and no buffer of the source ran empty. The sound of the calls is as without music:
-mSBC tones at 47 to 74 dB once it runs, 1 to 3 blocks of 20 ms broken or silent where it begins.
+No packet of music was lost and no buffer of the source ran empty. The bitpool stays about where it was over a call, 23 to
+28 from the C6 to the C3 and 25 to 28 from the C3 to the C6 (`docs/optimisations.md` 63). The mSBC tones of the calls came
+at 50 to 74 dB in most stretches of 5 s. With the C6 as the gateway about 2 % of its voice packets did not reach the C3, as
+without music; they are concealed, but one block of 20 ms in 250 was heard to be broken in the middle of a call. 1 to 3
+blocks are broken or silent where a call begins.
 
-The service level connection is up 2.6 to 3 s after the link, as the music goes first. Free heap after the start of both:
+The service level connection is up 2 s after the link, as the music goes first. Free heap after the start of both:
 26 KB for a C3 as the gateway and source, 34 KB as the headset and sink, 160 and 170 KB for a C6.
 
 ## State and what is next

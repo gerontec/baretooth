@@ -717,6 +717,10 @@ struct RateRun {
     uint32_t most_waiting = 0u;
     uint8_t  settled = 0u;   /* bitpool at the end */
     uint32_t moves = 0u;     /* changes of the bitpool */
+    /* a receiver that starts to play when it has `buffer_ms` (RateLink), and again after it ran dry */
+    uint32_t gaps = 0u;
+    uint32_t late_ms = 0u;   /* the longest a packet took to get through */
+    uint8_t  lowest = 0xFFu;
 };
 
 struct RateLink {
@@ -724,6 +728,10 @@ struct RateLink {
     uint16_t mtu     = 668u;
     sbc_freq_t freq  = SBC_FREQ_44100;
     bool     packets = false; /* the controller takes 8 media packets, as btc_host.cpp gives it, not 8 3-slot packets */
+    bool     start   = false; /* btc_rate_start_watch as well */
+    uint32_t buffer_ms = 150u;
+    uint32_t phase_ms  = 0u; /* where in the absences' rhythm the stream starts */
+    uint32_t dead_ms   = 0u; /* nothing gets through before: a link that has just come up */
 };
 
 static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t depth, uint32_t seconds,
@@ -739,6 +747,9 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
 
     RateRun out;
     std::deque<uint32_t> held;     /* link.packets: the 3-slot packets of each media packet in the controller */
+    std::deque<std::pair<uint32_t, uint32_t>> made; /* when each packet not through yet was made, and its length in us */
+    double   buffered_ms = 0.0;    /* at the receiver */
+    bool     plays = false;
     int64_t  next_pkt_us = 0, window_us = 0;
     uint32_t in_flight = 0u;       /* 3-slot packets the controller holds, at most 8 */
     double   served = 0.0;
@@ -746,7 +757,7 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
     for (uint32_t ms = 1u; ms <= seconds * 1000u; ms++) {
         const int64_t now_us = (int64_t)ms * 1000;
         const uint32_t rate = (later_dh3_per_s != 0u && ms > seconds * 500u) ? later_dh3_per_s : dh3_per_s;
-        const bool here = ms % link.every_ms >= link.away_ms;
+        const bool here = ms > link.dead_ms && (ms + link.phase_ms) % link.every_ms >= link.away_ms;
         busy_ms += in_flight ? 1u : 0u;
         if (here && in_flight) {
             served += (double)rate * link.every_ms / (link.every_ms - link.away_ms) / 1000.0;
@@ -755,8 +766,21 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
                 in_flight--;
                 if (!held.empty() && --held.front() == 0u) {
                     held.pop_front();
+                    out.late_ms = std::max(out.late_ms, ms - made.front().first);
+                    buffered_ms += made.front().second / 1000.0;
+                    made.pop_front();
                 }
             }
+        }
+        if (plays) {
+            buffered_ms -= 1.0;
+            if (buffered_ms < 0.0) {
+                buffered_ms = 0.0;
+                plays = false;
+                out.gaps++;
+            }
+        } else if (buffered_ms >= link.buffer_ms) {
+            plays = true;
         }
         const auto hand_over = [&] {
             for (const btc_media_pkt_t *p = btc_media_queue_front(&q); p; p = btc_media_queue_front(&q)) {
@@ -790,20 +814,189 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
         next_pkt_us += (int64_t)k * frame_us;
         if (q.count == depth) { /* a queue shorter than the array: what btc_media_queue_push does when it is full */
             btc_media_queue_pop(&q);
+            if (link.packets) {
+                made.erase(made.begin() + (long)held.size());
+            }
             out.lost++;
             out.lost_after_10s += ms > 10000u;
         }
         btc_media_queue_push(&q, pkt, (uint16_t)(k * fb), k);
+        if (link.packets) {
+            made.emplace_back(ms, k * frame_us);
+        }
         hand_over();
         out.most_waiting = q.count > out.most_waiting ? q.count : out.most_waiting;
         if (react) {
             const uint8_t before = r.bitpool;
+            if (link.start) {
+                btc_rate_start_watch(&r, now_us, (uint16_t)(made.size() - 1u), k, frame_us);
+            }
             btc_rate_queue(&r, now_us, q.count, depth, k, frame_us);
             out.moves += r.bitpool != before;
         }
+        out.lowest = std::min(out.lowest, r.bitpool);
     }
     out.settled = r.bitpool;
     return out;
+}
+
+/* The first seconds: gaps at a receiver that buffers 150 ms, with and without btc_rate_start_watch. At bitpool 35 the
+ * stream asks for 207 3-slot packets a second. */
+static int test_rate_at_the_start(void)
+{
+    sbc_params_t sbc = { SBC_FREQ_44100, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
+    btc_rate_t r;
+    btc_rate_init(&r, 10u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    printf("  3-slot packets/s   away      without: gaps, longest, settled    with: gaps, longest, lowest, settled\n");
+    for (const uint16_t depth : { 32u, 12u }) {
+        for (const uint32_t away : { 0u, 60u, 90u }) {
+            for (uint32_t c = 90u; c <= 240u; c += 10u) {
+                RateLink l = { away, 300u, 668u, SBC_FREQ_44100, true };
+                const RateRun was = run_rate(c, 35u, true, depth, 60u, 0u, l);
+                l.start = true;
+                const RateRun now = run_rate(c, 35u, true, depth, 60u, 0u, l);
+                if (depth == 32u) {
+                    printf("  %16u %6u   %14u, %4u ms, %7u   %11u, %4u ms, %6u, %7u\n", (unsigned)c, (unsigned)away,
+                           (unsigned)was.gaps, (unsigned)was.late_ms, was.settled, (unsigned)now.gaps,
+                           (unsigned)now.late_ms, now.lowest, now.settled);
+                }
+                CHECK(now.gaps <= was.gaps && now.lost <= was.lost, "never more gaps, never more lost");
+                CHECK(now.gaps <= (c < 160u ? 1u : 0u), "no gap when the link carries three quarters of it");
+                CHECK(now.settled >= btc_rate_step_down(&r, btc_rate_step_down(&r, was.settled)), "not much below before");
+                CHECK(c < 210u || now.lowest >= 34u, "a link that carries it keeps it, absences or not");
+                /* and after a pause: where it was, without a gap */
+                const RateRun again = run_rate(c, now.settled, true, depth, 60u, 0u, l);
+                CHECK(again.gaps == 0u && again.lost == 0u, "no gap after a pause");
+            }
+        }
+    }
+    /* Longer absences, further apart: the queue empties before each. */
+    for (uint32_t c = 220u; c <= 400u; c += 20u) {
+        for (uint32_t phase = 0u; phase < 410u; phase += 10u) {
+            RateLink l = { 120u, 410u, 668u, SBC_FREQ_44100, true };
+            l.start    = true;
+            l.phase_ms = phase;
+            CHECK(run_rate(c, 35u, true, 32u, 6u, 0u, l).lowest >= 34u, "absences alone take nothing down");
+        }
+    }
+    /* A link that has only just come up: nothing in the first 0.15 s, 3-slot packets from then on. On the boards
+     * (2026-12-25, an ESP32-C6 that paged an ESP32-C3) that was taken for a link that carries next to nothing. */
+    printf("  3-slot packets/s   away      nothing for 0.15 s first: gaps, lowest, settled after 20 s\n");
+    for (const uint32_t away : { 0u, 60u, 90u }) {
+        for (uint32_t c = 120u; c <= 240u; c += 20u) {
+            RateLink l = { away, 300u, 668u, SBC_FREQ_44100, true };
+            l.start   = true;
+            const RateRun live = run_rate(c, 35u, true, 32u, 60u, 0u, l);
+            l.dead_ms = 150u;
+            const RateRun now = run_rate(c, 35u, true, 32u, 20u, 0u, l);
+            l.start = false;
+            const RateRun was = run_rate(c, 35u, true, 32u, 20u, 0u, l);
+            printf("  %16u %6u   %33u, %6u, %7u\n", (unsigned)c, (unsigned)away, (unsigned)now.gaps, now.lowest, now.settled);
+            CHECK(now.gaps <= (c < 180u ? 1u : 0u) && now.gaps <= was.gaps && now.lost == 0u, "no more gaps for that");
+            CHECK(btc_rate_load(&r, now.lowest) * 100u >= std::min(c * 1000u / 345u, 600u) * 45u, "not less than half of it");
+            CHECK(now.settled >= btc_rate_step_down(&r, btc_rate_step_down(&r, live.settled)), "back up within 20 s");
+        }
+    }
+    /* A packet of 5 frames, 14.5 ms, every 14.5 ms; `waiting` of them by the time since the start. */
+    std::vector<int64_t> steps; /* when, in ms */
+    const auto play = [&](int64_t from_ms, int64_t to_ms, auto waiting) {
+        for (int64_t us = from_ms * 1000; us < to_ms * 1000; us += 14512) {
+            const uint8_t before = r.bitpool;
+            if (btc_rate_start_watch(&r, us + 1, (uint16_t)waiting(us / 1000), 5u, 2902u) != before) {
+                steps.push_back(us / 1000);
+            }
+        }
+        return r.bitpool;
+    };
+    const auto fresh = [&] { btc_rate_init(&r, 35u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc); };
+    fresh();
+    const uint8_t top = r.bitpool;
+    CHECK(play(0, 1000, [](int64_t ms) { return ms % 290 < 270 ? 9 : 0; }) == top, "empty for a moment in every 0.3 s");
+    fresh();
+    CHECK(play(0, 290, [](int64_t) { return 9; }) == top && play(290, 400, [](int64_t) { return 9; }) < top,
+          "0.3 to 0.4 s without such a moment");
+    fresh();
+    const uint8_t down = play(0, 600, [](int64_t ms) { return ms / 50; }); /* 29 % stay behind */
+    CHECK(down < top && btc_rate_load(&r, down) * 100u <= btc_rate_load(&r, top) * 73u && down >= 20u,
+          "down by about that");
+    CHECK(btc_rate_end_window(&r, 100u, 0u) == down && btc_rate_end_window(&r, 100u, 0u) == down,
+          "busy with what has stayed behind: no further down for that");
+    CHECK(btc_rate_end_window(&r, 100u, 1u) < down, "but a packet lost counts");
+    /* The way up from there: one step to where the load leaves no more room, by the busiest of three windows; the next ones
+     * as ever. */
+    const auto up_from = [&](uint32_t busy1, uint32_t busy2, uint32_t busy3) {
+        fresh();
+        play(0, 600, [](int64_t ms) { return ms / 20; }); /* 73 % stay behind */
+        play(600, 5100, [](int64_t) { return 0; });
+        const uint8_t low = r.bitpool;
+        const bool waits = btc_rate_end_window(&r, busy1, 0u) == low && btc_rate_end_window(&r, busy2, 0u) == low;
+        btc_rate_end_window(&r, busy3, 0u);
+        return waits ? low : 0xFFu;
+    };
+    const uint8_t low = up_from(40u, 40u, 40u);
+    CHECK(low != 0xFFu && low < 20u && r.bitpool > btc_rate_step_up(&r, btc_rate_step_up(&r, low)), "several steps at once");
+    CHECK(40u * btc_rate_load(&r, r.bitpool) < 85u * btc_rate_load(&r, low) &&
+          40u * btc_rate_load(&r, btc_rate_step_up(&r, r.bitpool)) >= 85u * btc_rate_load(&r, low), "as far as there is room");
+    const uint8_t far = r.bitpool;
+    for (int i = 0; i < 3; i++) {
+        btc_rate_end_window(&r, 10u, 0u);
+    }
+    CHECK(r.bitpool == btc_rate_step_up(&r, far), "one step at a time after that");
+    for (int k = 0; k < 3; k++) {
+        CHECK(up_from(k == 0 ? 65u : 40u, k == 1 ? 65u : 40u, k == 2 ? 65u : 40u) == low &&
+              65u * btc_rate_load(&r, r.bitpool) < 85u * btc_rate_load(&r, low) && r.bitpool > low, "the busiest one says how far");
+    }
+    CHECK(up_from(40u, 40u, 90u) == low && r.bitpool == low, "no room, no step");
+    CHECK(up_from(1u, 1u, 1u) == low && r.bitpool == 53u, "to the highest there is, and no further");
+    /* The queue fills up after all: from there step by step as well. */
+    CHECK(up_from(90u, 90u, 90u) == low, "still from the start");
+    btc_rate_queue(&r, 10000000, 20u, 32u, 5u, 2902u);
+    btc_rate_sent(&r, 5000u);
+    const uint8_t full = btc_rate_queue(&r, 10500000, 31u, 32u, 5u, 2902u);
+    btc_rate_queue(&r, 10600000, 0u, 32u, 5u, 2902u);
+    for (uint32_t i = 0; i < BTC_RATE_HOLD_WINDOWS + BTC_RATE_UP_WINDOWS; i++) {
+        CHECK(r.bitpool == full, "down and held");
+        btc_rate_end_window(&r, 5u, 0u);
+    }
+    CHECK(full < low && r.bitpool == btc_rate_step_up(&r, full), "after a full queue step by step");
+    /* A loss before: the link is not what it looked like, so step by step. */
+    fresh();
+    play(0, 600, [](int64_t ms) { return ms / 20; });
+    play(600, 5100, [](int64_t) { return 0; });
+    const uint8_t less = btc_rate_end_window(&r, 40u, 1u);
+    for (uint32_t i = 0; i < BTC_RATE_HOLD_WINDOWS + BTC_RATE_UP_WINDOWS; i++) {
+        btc_rate_end_window(&r, 20u, 0u);
+    }
+    CHECK(less < low && r.bitpool == btc_rate_step_up(&r, less), "after a loss step by step");
+    /* Nothing in the first 0.15 s, then nearly everything: down by what stayed behind since the start, not in the 0.15 s. */
+    fresh();
+    const uint8_t late = play(0, 420, [](int64_t ms) { return ms < 150 ? ms * 10 / 145 : 10 + (ms - 150) / 80; });
+    CHECK(late < top && btc_rate_load(&r, late) * 100u >= btc_rate_load(&r, top) * 40u, "a slow beginning is not all");
+    /* And the same after a step down: what waited by then is not counted a second time. */
+    fresh();
+    const uint8_t once = play(0, 400, [](int64_t) { return 4; });
+    const uint8_t twice = play(400, 1300, [](int64_t ms) { return std::min<int64_t>(18, 4 + (ms - 400) / 10); });
+    CHECK(once < top && twice < once && btc_rate_load(&r, twice) * 100u >= btc_rate_load(&r, once) * 65u,
+          "by what has come since");
+    fresh();
+    steps.clear();
+    play(0, 2000, [](int64_t ms) { return ms < 520 ? ms / 50 : std::max<int64_t>(0, 10 - (ms - 520) / 70); });
+    CHECK(steps.size() == 1u, "what waits gets less: once is enough");
+    fresh();
+    steps.clear();
+    play(0, 1500, [](int64_t ms) { return ms < 520 ? ms / 50 : ms < 700 ? 0 : 9; });
+    CHECK(steps.size() == 2u && steps[1] - steps[0] >= 790 && steps[1] - steps[0] <= 850,
+          "as much again: once more, 0.8 s after the first");
+    fresh();
+    CHECK(play(0, 5100, [](int64_t) { return 1; }) == top && play(5100, 9000, [](int64_t) { return 9; }) == top,
+          "the start is over: btc_rate_queue watches now");
+    CHECK(btc_rate_end_window(&r, 100u, 0u) < top, "and the windows");
+    btc_rate_init(&r, 35u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    btc_rate_set_limits(&r, 60u, 70u);
+    const uint8_t found = btc_rate_end_window(&r, 100u, 1u);
+    btc_rate_resume(&r);
+    CHECK(found < 35u && r.bitpool == found && r.down_pct == 70u && r.max_bitpool == 53u, "a pause changes nothing");
+    return 0;
 }
 
 static int test_rate_on_a_link_that_falls_behind(void)
@@ -4798,6 +4991,7 @@ int main(void)
     if (test_media_queue_bridges_a_gap() != 0) return 1;
     if (test_rate_follows_the_link() != 0) return 1;
     if (test_rate_on_a_link_that_falls_behind() != 0) return 1;
+    if (test_rate_at_the_start() != 0) return 1;
     if (test_l2cap_avdtp_avrcp() != 0) return 1;
     if (test_upper_keeps_a_trace_of_the_l2cap_frames() != 0) return 1;
     if (test_upper_refused_audio_channel_is_asked_for_again() != 0) return 1;

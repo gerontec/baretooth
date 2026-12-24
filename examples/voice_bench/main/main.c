@@ -271,9 +271,10 @@ static void music_task(void *arg)
     }
 }
 
-/* The sink: a sine's next sample follows from the two before it; where it does not, the sound has a break. */
+/* The sink: a sine's next sample follows from the two before it; where it does not, the sound has a break. Sound that
+ * begins after silence is none: a gap counts once, where it begins, and so does the end of the sound. */
 static volatile uint32_t s_heard, s_breaks, s_music_rate, s_music_peak;
-static uint32_t s_break_at[4]; /* ms of sound before each of the last ones */
+static uint32_t s_break_at[4], s_break_ms[4]; /* each of the last ones: ms of sound before it, ms since the start */
 
 static void music_in(const int16_t *pcm, size_t frames, uint32_t rate, void *ctx)
 {
@@ -289,8 +290,9 @@ static void music_in(const int16_t *pcm, size_t frames, uint32_t rate, void *ctx
         const float x = pcm[2u * i];
         if (skip != 0u) {
             skip--;
-        } else if (fabsf(x - (k * x1 - x2)) > 1500.0f) {
+        } else if ((x1 != 0.0f || x2 != 0.0f) && fabsf(x - (k * x1 - x2)) > 1500.0f) {
             s_break_at[s_breaks % 4u] = (uint32_t)((uint64_t)(s_heard + i) * 1000u / rate);
+            s_break_ms[s_breaks % 4u] = (uint32_t)(esp_timer_get_time() / 1000);
             s_breaks++;
             skip = 2u;
         }
@@ -322,7 +324,8 @@ static void music_status(void)
              (unsigned long)(s_breaks - breaks), (unsigned long)s_breaks, (unsigned long)st.packets,
              (unsigned long)st.packets_lost, (unsigned long)st.underruns);
     for (uint32_t i = s_breaks - breaks < 4u ? breaks : s_breaks - 4u; i != s_breaks; i++) {
-        ESP_LOGI(TAG, "music in: a break after %lu ms of sound", (unsigned long)s_break_at[i % 4u]);
+        ESP_LOGI(TAG, "music in: a break after %lu ms of sound, at %lu", (unsigned long)s_break_at[i % 4u],
+                 (unsigned long)s_break_ms[i % 4u]);
     }
     heard = s_heard;
     breaks = s_breaks;

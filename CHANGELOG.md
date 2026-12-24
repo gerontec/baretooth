@@ -92,6 +92,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   transmit slots. In 0.2.0 as well.
 - The bitrate answers a link that falls behind at once, from the packets that wait and the measured rate, and comes down
   when a short queue keeps losing packets.
+- **A gap about 1.5 s after the music started** on a link slower than the bitrate it starts with, and again after every
+  pause: the first seconds are now watched more closely, and after a pause the music goes on with the bitrate it had
+  found.
+- A block of music that was being written while `softbr_a2dp_stop` was called was heard alone at the next start.
 
 ## [0.2.0] - 2026-12-23
 

@@ -41,6 +41,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [26. Integer sine lookup table in a2dp_tone](#26-integer-sine-lookup-table-in-a2dp_tone)
   - [27. Vendored integer OI SBC decoder with zero-heap state and configurable filter history](#27-vendored-integer-oi-sbc-decoder-with-zero-heap-state-and-configurable-filter-history)
   - [62. Browsing in the gaps of the music](#62-browsing-in-the-gaps-of-the-music)
+  - [63. The bitrate of a stream's first seconds](#63-the-bitrate-of-a-streams-first-seconds)
 - [Sink buffering and output](#sink-buffering-and-output)
   - [28. Sink jitter buffer with linear-interpolation drift correction](#28-sink-jitter-buffer-with-linear-interpolation-drift-correction)
   - [29. Split decode/output locking and I2S DMA buffering in the sink runtime](#29-split-decodeoutput-locking-and-i2s-dma-buffering-in-the-sink-runtime)
@@ -360,6 +361,35 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Evidence**: **hardware measured** (2026-12-24, both ways), host tests for the rule.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_browse.h` (`btc_browse_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp`
   (`cb_browse_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_end_shared_window`)
+- **Status**: in use
+
+### 63. The bitrate of a stream's first seconds
+- **Chips**: all, as a source
+- **Cost before**: A stream starts at the configured bitpool (35), a guess. On a link that carries less, the control came
+  down when 200 ms of sound waited in the media queue. The controller holds up to 8 media packets more, 100 to 160 ms,
+  which nobody counted, so a sink that buffers 150 ms had run dry by then: one gap about 1.5 s after the start, and a jump
+  at 4 to 5 s when it dropped what had come late. The same again after every pause and call, as each start guessed anew.
+- **What was done**: In the first 5 s all that waits is counted, in the queue and in the controller, for every packet. The
+  speaker's absences (60 to 120 ms, every 300 to 410 ms) come and go, so what counts is the least that waited in the last
+  0.3 to 0.4 s. If more than 30 ms stay at the best moment, the bitpool goes down by the share of the sound that stayed
+  behind and 5 % more. The windows of 2 s do not take it down as well meanwhile, except for packets lost. What 0.4 s have
+  shown is little to go by, for two reasons. A link that has only just come up may carry nothing for the first 0.15 s, so
+  the share is never taken for more than the whole time since the start shows; without that a link that carries bitpool 23
+  went down to 10 and took a minute to come back. And the first way up goes at once as far as the load of three windows
+  leaves room, where every later one is a single step. After a pause of up to a minute on the same link the
+  stream goes on with the bitpool it had found; later the distance may be another one, and starting anew finds the right
+  one sooner than climbing back step by step.
+- **Effect**: boards, 12 runs with a sink that looks for breaks in a tone: none in the first 5 s. No packet lost in them or in
+  six plain streams. From the
+  C6 to the C3 the bitpool is 25 or 17 after 0.4 s and 23 or 20 from 10 s on, from the C3 to the C6 28 in most runs and 23
+  or 25 for the first 10 s in two; it is kept over pauses. In the model of a link with a sink that buffers 150
+  ms, a link that carries three quarters of what the stream starts with plays without a gap, where there were one or
+  two; below that one gap is left instead of two. Absences of 120 ms every 410 ms take nothing down, whenever in their
+  rhythm the stream starts.
+- **Evidence**: **hardware measured** (2026-12-25), **simulator** (`test_rate_at_the_start`; 33 faults planted in the rule
+  each make it fail).
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_start_watch`,
+  `btc_rate_resume`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (the stream task)
 - **Status**: in use
 
 ---
