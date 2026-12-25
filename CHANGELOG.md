@@ -99,6 +99,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   as before.
 - **After a call the connection could stop working**: a headset of ours that let go of the call's audio first was at times
   not heard any more by an ESP32-C3 or S3 gateway, whose side of the audio stayed up.
+- **A board that was connected to could lose packets, or send some that the other side dropped as repeated**, when a report
+  of its radio came late or a call's audio was set up just then: it had confirmed the packet already, but then forgot it.
+  Music hardly shows it; calls lost messages for good, up to a call's audio that did not end and commands that no longer
+  came through. In 0.2.0 as well.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
   In 0.2.0 as well.
 - **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or
@@ -120,6 +124,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - `softbr_a2dp_start` in one of the library's callbacks waited for itself for 3 s; it now returns `ESP_ERR_INVALID_STATE`.
 - `softbr_voice_init` can be called again after it failed.
 - The audio of a call was not released when that was asked for before the calls' connection was up again. In 0.2.0 as well.
+- **Messages about encryption that come at the wrong time are refused.** Between a stop and a start they come in clear, so
+  they could be anyone's: another key size, a second start, a stop nobody asked for. None of them sent anything in clear
+  that was not already so, but they could leave a link that carried nothing any more, or one with a shorter key than
+  agreed on. In 0.2.0 as well, without the pause.
 
 ## [0.2.0] - 2026-12-23
 

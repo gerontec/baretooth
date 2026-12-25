@@ -207,6 +207,7 @@ struct BtcRuntime {
     int16_t              lp_r             = 0;
     bool                 pcm_primed       = false; /* the ring reached its target and is being read */
     int64_t              pcm_last_write_us = 0;
+    bool                 pcm_paced        = false; /* local change: the last writer waits for room (wait_for_room) */
     /* The ring holds stored SBC frames instead of PCM: then sbc_r, sbc_w and sbc_bytes count its bytes and pcm_avail
      * the samples those frames carry, so that the target fill, the writer's wait and the underruns work as for PCM.
      * A write of the other kind empties the ring. */
@@ -1992,8 +1993,12 @@ static void evt_worker_task(void *arg)
             }
             voice_work(rt, &last_voice_chan_us, &voice_window_ok, &last_flip_us); /* local change, voice2 */
         }
-        if (rt->acl_up && esp_timer_get_time() - last_lmp_tick_us >= 500000) {
+        if (!rt->acl_up) {
             last_lmp_tick_us = esp_timer_get_time();
+        } else if (esp_timer_get_time() - last_lmp_tick_us >= 500000) {
+            /* Local change: 500 ms after when the last one was due, not after when this task came to it: it looks every
+             * 100 ms at times, and the key's age is counted in these (BTC_LMP_KEY_END: 0.8 h before the clock comes round) */
+            last_lmp_tick_us += 500000;
             lmp_confirm_setting(rt);
             lmp_sniff_setting(rt);
             btc_lmp_on_tick(&rt->lmp);
@@ -2683,10 +2688,13 @@ static void stream_worker_task(void *arg)
 
         if (!was_streaming) {
             /* What was written while the stream was being started is old by now: the newest target's worth
-             * stays, so that the sound is not later than it has to be. */
+             * stays, so that the sound is not later than it has to be. Local change: not of a writer that waits for room: it
+             * was told that they are taken, and stopped at one write above the target. */
             was_streaming = true;
             std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-            ring_drop_to(rt, kPcmTargetFrames, reinterpret_cast<uint8_t *>(frame_pcm));
+            if (!rt->pcm_paced) {
+                ring_drop_to(rt, kPcmTargetFrames, reinterpret_cast<uint8_t *>(frame_pcm));
+            }
             rt->pcm_primed = false;
         }
 
@@ -3929,14 +3937,22 @@ static bool wait_for_room(BtcRuntime *rt, int timeout_ms, uint32_t *stops)
 {
     *stops = s_stops.load(std::memory_order_relaxed);
     if (timeout_ms <= 0) {
+        std::lock_guard<std::mutex> wl(rt->pcm_mtx);
+        rt->pcm_paced = false;
         return true;
     }
     const int64_t wait_until = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     for (;;) {
-        const int64_t now_us    = esp_timer_get_time();
-        const bool    streaming = rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING;
+        const int64_t now_us = esp_timer_get_time();
+        bool          streaming;
+        {
+            std::lock_guard<std::mutex> sl(rt->state_mtx);
+            streaming = rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING &&
+                        !s_call.load(std::memory_order_acquire); /* a call: the ring is not read any more */
+        }
         {
             std::lock_guard<std::mutex> wl(rt->pcm_mtx);
+            rt->pcm_paced         = true;
             rt->pcm_last_write_us = now_us; /* the writer is there */
             if (rt->pcm_avail <= kPcmTargetFrames) {
                 return true;

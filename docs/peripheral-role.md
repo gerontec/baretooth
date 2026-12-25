@@ -54,6 +54,13 @@ const br_radio_tx_req_t *br_engine_pick_reply(br_engine_t *eng, uint32_t rx_tag,
 - `rx_timestamp_us` must be the start of the received packet (its slot boundary as the sender had it): the
   peripheral follows the central's clock with it.
 - `max_len` caps the bytes taken after the modem's length byte.
+- Once `br_engine_pick_reply` has been called for a packet, the exchange counts, whatever happens to its report: the
+  packet may be acknowledged then, and our next one on its way. When the report comes as skipped, or not at all and the
+  engine gives up waiting, or when a call's slots are set up anew and everything queued is cancelled, the engine works
+  the exchange off from what the interrupt decoded (`br_slave_give_up`). Until 2026-12-25 it forgot such an exchange:
+  the central's packet was lost although it had been acknowledged, and our next PDU went out with a SEQN the central had
+  already seen, so it was acknowledged and dropped. A central has no such gap: it acknowledges a packet only when the
+  packet has been taken.
 - The reply hint is for the scheduler's reservation only.
 
 Scanning uses the same call. An ID is answered at its arrival plus 625 us; if the port reports that answer as
@@ -83,6 +90,12 @@ The same script passes with 5% loss and 40 ppm, with turnarounds from 107 us to 
 turnarounds from 107 to 232 us (`host/Makefile` runs five of these). At 260 us the
 acknowledgement of the central's FHS can no longer be sent (its capture ends 253 us before the answer is due), so no
 connection is made: that is the hard limit, and the C3 is within about 25 us of it.
+
+`sim_duplex --no-report 1` loses the reports of 1 % of the peripheral's exchanges, or gives them as skipped, while numbered
+frames and LMP PDUs go both ways: each has to come once and in order. In a second part the slots of a call are taken off
+and set up again at the moments an answer has just been picked. Before the rule above every one of 12 runs lost some of
+the central's frames and some of the peripheral's came twice or not at all; since then 15 of 15 are complete.
+`test/test_late_report.c` checks the same rule one exchange at a time.
 
 ## On the ESP32-C6
 

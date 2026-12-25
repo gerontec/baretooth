@@ -8,7 +8,7 @@ mkdir -p "$B"
 CFLAGS="-DSOFTBR_WITH_ROLE_SWITCH=1 -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I$D"
 SRC="$D/br_proto.c $D/br_hop.c $D/br_air.c $D/br_fast.c $D/br_crypto.c $D/br_engine.c $D/br_slave.c $D/br_sco.c"
 rc=0
-for t in test_air_hop test_crypto test_engine test_fast_paths test_sniff; do
+for t in test_air_hop test_crypto test_engine test_fast_paths test_sniff test_enc_hold test_late_report; do
 	[ -f "$D/test/$t.c" ] || continue
 	gcc $CFLAGS -o "$B/$t" "$D/test/$t.c" $SRC || { echo "BUILD FAIL $t"; exit 2; }
 	if ! "$B/$t"; then rc=1; fi

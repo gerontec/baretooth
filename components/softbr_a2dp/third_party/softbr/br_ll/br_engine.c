@@ -367,7 +367,8 @@ static void deliver_acl_sdu_to_host(br_engine_t *e, const uint8_t *sdu, uint16_t
 
 /* Local change, enc_hold: "a device shall finalize the transmission of the current ACL-U data packet" and then ask for
  * encryption to pause or stop, or answer that (Core Spec Vol 2 Part C 4.2.5.1, 4.2.5.5): the PDU waits for the packet's
- * acknowledgement as it is. A refusal, of either side, leaves encryption on. */
+ * acknowledgement as it is. A refusal, of either side, leaves encryption on, unless our LMP_stop_encryption_req is out:
+ * whatever comes then, it goes off with the acknowledgement. */
 static void enc_hold_by(br_engine_t *e, const uint8_t *pdu, uint16_t len)
 {
 	if (!e->enc_tx_on || len < 2u) {
@@ -376,7 +377,9 @@ static void enc_hold_by(br_engine_t *e, const uint8_t *pdu, uint16_t len)
 	const uint8_t op = (uint8_t)(pdu[0] >> 1);
 	if ((op == 15u && pdu[1] == 0u) || (op == 127u && pdu[1] == 23u)) {
 		e->enc_hold = true; /* LMP_encryption_mode_req for none, LMP_pause_encryption_req */
-	} else if ((op == 4u && pdu[1] == 15u) || (op == 127u && pdu[1] == 2u && len >= 4u && pdu[2] == 127u && pdu[3] == 23u)) {
+	} else if (!e->enc_stop_pending &&
+	           ((op == 4u && pdu[1] == 15u) ||
+	            (op == 127u && pdu[1] == 2u && len >= 4u && pdu[2] == 127u && pdu[3] == 23u))) {
 		e->enc_hold = false; /* LMP_not_accepted(_ext) */
 	}
 }
@@ -387,6 +390,9 @@ static bool enqueue_lmp_tx(br_engine_t *e, const uint8_t *pdu, uint8_t len)
 		return false;
 	}
 	enc_hold_by(e, pdu, len);
+	if (BR_PERIPH(e) && e->enc_tx_on && len >= 2u && (pdu[0] >> 1) == 3u && pdu[1] == 17u) {
+		e->enc_hold = false; /* local change: our answer to LMP_start_encryption_req; the user's frames go after it */
+	}
 	e->lmp_q[e->lmp_tail].len = len;
 	memcpy(e->lmp_q[e->lmp_tail].data, pdu, len);
 	e->lmp_tail = (uint8_t)((e->lmp_tail + 1u) % BR_LMP_TX_QUEUE);
@@ -636,12 +642,14 @@ static void size_evidence(br_engine_t *e, uint8_t kind, uint8_t cls, bool heard)
  * continuation packet with the same sequence number as the current packet and length zero", and nothing else goes
  * out until that one is acknowledged. The frame then starts again from its first byte, as a new L2CAP message
  * ("the packet following the flush shall have a start packet indication", 7.6.3); the receiver drops the part it
- * had. */
+ * had. When it had the last part, and only its acknowledgement was missing, the frame comes twice: we cannot know. */
 static void flush_if_too_long(br_engine_t *e)
 {
 	/* local change, voice: a multi-slot packet that no longer fits between the voice slots goes the same way */
 	const uint8_t level = (BR_ACL_SLOT_CAP(e) < 3u && e->tx_size_level == 0u) ? 1u : e->tx_size_level;
-	if (!e->arq_is_l2cap_frag || e->acl_count == 0u || arq_size_class(e) >= level) {
+	/* Local change: and one the central did not wait for before it stopped encryption: it does not go again in clear */
+	const bool clear = e->enc_hold && !e->enc_tx_on;
+	if (!e->arq_is_l2cap_frag || e->acl_count == 0u || (arq_size_class(e) >= level && !clear)) {
 		return;
 	}
 	if (e->tx_flushes < 0xFFu) {
@@ -2334,7 +2342,7 @@ void br_i_process_acl_ack(br_engine_t *e)
 	e->size_suspect         = false;
 	e->stats.tx_acks++;
 	if (enc_stop) {
-		e->enc_stop_pending     = false;
+		e->enc_stop_pending     = false; /* enc_hold stays */
 		e->enc_rx_on            = false;
 		e->enc_tx_on            = false;
 		e->ks_valid             = false;
@@ -2454,9 +2462,13 @@ void br_i_accept_payload(br_engine_t *e, bool multislot, const uint8_t *body, ui
 
 	if (llid == BR_LLID_LMP) {
 		e->stats.lmp_rx_cnt++;
-		enc_hold_by(e, pay, plen); /* local change */
+		/* Local change. What still comes in clear when encryption has started here holds nothing back, as nothing would
+		 * let it go again */
+		if (!BR_ENC_TENTATIVE(e)) {
+			enc_hold_by(e, pay, plen);
+		}
 		/* Check atomic E0 startup completion: LMP_accepted(17) or LMP_not_accepted(17, err) */
-		if (e->l2cap_paused_for_enc && plen >= 2u) {
+		if (e->l2cap_paused_for_enc && !e->enc_stop_pending && plen >= 2u) {
 			uint8_t op = (uint8_t)(pay[0] >> 1);
 			if (op == 3u && pay[1] == 17u) {
 				e->enc_tx_on            = true;
@@ -3014,7 +3026,8 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 	}
 	case BR_VS_START_ENC: {
 		/* [magic4][0x05][handle_lo][handle_hi][en_rand16][kc_prime16] (total 39 B) */
-		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || plen < 39u) {
+		if (e->state != BR_STATE_CONNECTED || BR_PERIPH(e) || plen < 39u || e->l2cap_paused_for_enc) {
+			/* local change: nor while it starts or stops: the packets on their way have the key there is */
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x0Cu, NULL, 0u);
 			break;
 		}
@@ -3181,7 +3194,7 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 			memcpy(e->kc_prime, &param[8], 16);
 		}
 		e->sl.enc_stop_tentative = e->enc_rx_on && param[7] == 0u; /* local change: see br_slave.c */
-		e->enc_hold = param[7] == 0u && (e->enc_hold || e->enc_tx_on); /* local change */
+		e->enc_hold = e->enc_hold || (param[7] == 0u && e->enc_tx_on); /* local change; until LMP_accepted: enqueue_lmp_tx */
 		e->enc_rx_on = (param[7] != 0u);
 		e->enc_tx_on = (param[7] != 0u);
 		e->ks_valid  = false;

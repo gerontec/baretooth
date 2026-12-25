@@ -1221,15 +1221,21 @@ static void sl_slot_judge(br_engine_t *e, bool n, bool right)
 	}
 }
 
-static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
+/* What an exchange of the link brought. Local change: `came` also without a report of it (`ind` skipped), once the radio
+ * interrupt has picked the answer: that has acknowledged the central's packet, which comes no more, and may have sent our
+ * next one, whose SEQN is used then. Forgotten, the one was missing, and the next PDU took the SEQN of the other: the
+ * central took it for a repetition (a call's end lost its LMP_accepted_ext and RFCOMM its credits, 2026-12-25). */
+static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 {
 	br_slave_t *s = &e->sl;
 	br_xchg_t  *x = &s->x;
 	x->armed = false;
+	const bool came = x->picked || !ind->skipped;
 	if (!x->picked && !ind->skipped) {
 		br_fast_rx_decode(&x->fast, ind, &x->res, x->body); /* a radio that did not ask: no answer went out */
 	}
 	const br_fast_res_t *r = &x->res;
+	const bool heard = came && r->hec_ok && r->hdr.lt_addr == e->lt_addr;
 	uint32_t next = (x->clk + 4u) & CLK_MASK;
 	if (x->late) {
 		s->diag.replies_late++;
@@ -1241,9 +1247,9 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 		}
 	}
 	if (BR_SCO_ON(e)) {
-		br_sco_acl_count(e, x->clk, !ind->skipped && r->hec_ok && r->hdr.lt_addr == e->lt_addr); /* local change */
+		br_sco_acl_count(e, x->clk, heard); /* local change */
 	}
-	if (!ind->skipped && r->hec_ok && r->hdr.lt_addr == e->lt_addr) {
+	if (heard) {
 		const uint32_t now = br_i_now(e);
 		s->diag.heard++;
 		s->diag.heard_half[(x->clk >> 2) & 1u]++;
@@ -1343,7 +1349,6 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	} else if (!ind->skipped && ind->sync_matched) {
 		e->stats.rx_hec_err++;
 	}
-	const bool heard = !ind->skipped && r->hec_ok && r->hdr.lt_addr == e->lt_addr;
 	if (!heard) {
 		s->miss_run++;
 		if (s->miss_run > s->diag.miss_run_max) {
@@ -1362,7 +1367,36 @@ static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	s->last_x_long = s->last_x_data && sl_slots(x->replied_type) == 3u;
 	if (e->state == BR_STATE_CONNECTED || s->st == SL_NEW_CONN) {
 		s->next_clk = next;
+	}
+}
+
+static void sl_link_done(br_engine_t *e, const br_radio_rx_ind_t *ind)
+{
+	sl_link_take(e, ind);
+	if (e->state == BR_STATE_CONNECTED || e->sl.st == SL_NEW_CONN) {
 		br_slave_step(e);
+	}
+}
+
+/* Local change: the exchange that is queued is given up: no report of it will come, or none that is waited for (after
+ * cancel_all). The next one is not queued yet. */
+void br_slave_give_up(br_engine_t *e)
+{
+	br_xchg_t *x = &e->sl.x;
+	if (!x->armed) {
+		return;
+	}
+	x->armed = false; /* first: the interrupt leaves it alone from here on */
+	if (x->kind != XK_LINK) {
+		return;
+	}
+	if (x->picked) {
+		br_radio_rx_ind_t none;
+		memset(&none, 0, sizeof(none));
+		none.skipped = true;
+		sl_link_take(e, &none);
+	} else {
+		e->sl.next_clk = (x->clk + 4u) & CLK_MASK;
 	}
 }
 
@@ -1698,10 +1732,7 @@ bool br_slave_on_timer(br_engine_t *e)
 			e->ops.cancel_all(e->ops.ctx);
 		}
 		br_sco_forget(e);
-		if (x->armed && x->kind == XK_LINK) {
-			s->next_clk = (x->clk + 4u) & CLK_MASK;
-		}
-		x->armed = false;
+		br_slave_give_up(e);
 	}
 	if (x->armed) {
 		const uint32_t now = br_i_now(e);
@@ -1714,12 +1745,11 @@ bool br_slave_on_timer(br_engine_t *e)
 			e->ops.cancel_all(e->ops.ctx);
 		}
 		br_sco_forget(e);
-		x->armed = false;
-		if (x->kind == XK_LINK) {
-			s->next_clk = (x->clk + 4u) & CLK_MASK;
-		} else if (x->kind == XK_FHS && BR_RS_PHASE(e) == RS_TDD) {
+		const bool fhs = x->kind == XK_FHS; /* now: what comes of the exchange may queue another one */
+		br_slave_give_up(e);
+		if (fhs && BR_RS_PHASE(e) == RS_TDD) {
 			e->rs.k = (uint8_t)(e->rs.k + 1u);
-		} else if (x->kind == XK_FHS) {
+		} else if (fhs) {
 			s->resp_n = (uint8_t)(s->resp_n + 1u);
 		}
 	}

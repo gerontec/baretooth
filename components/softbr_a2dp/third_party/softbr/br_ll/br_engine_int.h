@@ -645,9 +645,11 @@ struct br_engine {
 #if SOFTBR_WITH_INCOMING
 #define BR_SL_ST(e)  ((e)->sl.st)
 #define BR_PERIPH(e) ((e)->is_slave)
+#define BR_ENC_TENTATIVE(e) ((e)->is_slave && (e)->sl.enc_tentative) /* started, and the central has not shown the key */
 #else
 #define BR_SL_ST(e)  SL_OFF
 #define BR_PERIPH(e) false
+#define BR_ENC_TENTATIVE(e) false
 #endif
 #if SOFTBR_WITH_ROLE_SWITCH
 #define BR_RS_PHASE(e) ((e)->rs.phase)
@@ -711,6 +713,7 @@ void br_slave_stop(br_engine_t *e);                 /* forget everything in flig
 bool br_slave_on_rx(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_ind_t *ind); /* true: it was ours */
 bool br_slave_on_tx(br_engine_t *e, uint32_t slot_tag, bool skipped);
 bool br_slave_on_timer(br_engine_t *e);
+void br_slave_give_up(br_engine_t *e);
 uint8_t br_slave_set_scan(br_engine_t *e, uint8_t scan_enable); /* HCI status */
 #if SOFTBR_WITH_EIR
 uint8_t br_slave_set_eir(br_engine_t *e, const uint8_t *param, uint8_t plen); /* HCI status */
@@ -728,6 +731,7 @@ static inline void br_slave_step(br_engine_t *e) { (void)e; }
 static inline void br_slave_stop(br_engine_t *e) { (void)e; }
 static inline void br_slave_resume(br_engine_t *e) { (void)e; }
 static inline bool br_slave_on_timer(br_engine_t *e) { (void)e; return false; }
+static inline void br_slave_give_up(br_engine_t *e) { (void)e; }
 static inline bool br_slave_on_rx(br_engine_t *e, uint32_t slot_tag, const br_radio_rx_ind_t *ind)
 {
 	(void)e; (void)slot_tag; (void)ind;

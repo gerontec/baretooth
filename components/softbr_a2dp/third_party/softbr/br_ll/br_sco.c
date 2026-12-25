@@ -197,9 +197,7 @@ uint8_t br_sco_add(br_engine_t *e, const uint8_t *p, uint8_t len)
 	if (e->ops.cancel_all && br_sco_busy(e)) {
 		e->ops.cancel_all(e->ops.ctx); /* parameters changed under items already queued */
 		e->pair_in_flight = false;
-#if SOFTBR_WITH_INCOMING
-		e->sl.x.armed     = false;
-#endif
+		br_slave_give_up(e);
 	}
 	br_sco_reset(e);
 	br_sco_t *s = &e->sco;
@@ -305,8 +303,9 @@ static void deliver(br_engine_t *e)
 		return;
 	}
 	s->rx_open = false;
-	if (e->enc_hold && !s->esco) {
-		s->rx_got = false; /* no CRC: one side in cipher and the other not is loud noise */
+	if (e->enc_hold && (!s->esco || !e->enc_rx_on)) {
+		/* HV3 has no CRC: one side in cipher and the other not is loud noise. EV3 has one, but in clear anyone can send. */
+		s->rx_got = false;
 		s->rx_bad = false;
 	}
 	uint8_t h4[4 + BR_SCO_PKT_BYTES];

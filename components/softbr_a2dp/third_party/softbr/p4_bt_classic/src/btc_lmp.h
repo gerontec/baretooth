@@ -244,7 +244,10 @@ typedef struct btc_lmp {
     uint8_t  ep_state;            /* BTC_EP_* */
     bool     ep_ours;             /* we asked for it, so we also end it */
     bool     ep_off_asked;        /* our LMP_encryption_mode_req for no encryption has no answer yet */
+    bool     ep_paused;           /* by LMP_pause_encryption_req: the key keeps its size (4.2.5.6) */
     uint8_t  ep_ticks;            /* btc_lmp_on_tick calls in this state */
+    bool     enc_settled;         /* LMP_start_encryption_req is out, or in: one at a time, with the size agreed on */
+    bool     kc_again;            /* ... and it made the key there was before: that one's age goes on */
     uint32_t key_ticks;           /* ... since encryption was started: the age of its key */
     uint32_t key_next;            /* the age at which we ask for a new one again after a refusal; 0: not refused */
     uint16_t peer_slot_offset;

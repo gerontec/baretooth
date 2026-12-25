@@ -35,6 +35,8 @@
  * --voice-end <rounds> (local change): with --voice, the peripheral lets go of the voice slots first and then has an
  *   answer to send, as at the end of a call; the central gets it within 400 ms (with --p-build, a peripheral that
  *   cannot listen in every slot, within 250 ms on average and 1.2 s at most).
+ * --no-report PCT (local change): instead of the usual script, frames and LMP PDUs both ways while that share of the
+ *   peripheral's reports is lost (run_reports).
  * --voice-late <ms> (local change): with --voice, the peripheral reserves the voice slots that long before the central,
  * as it does until its LMP_accepted is heard, with the central idle; at each offset an instance has. The link has to hold.
  * --afh-change (local change): with --voice, a phase without loss and without map changes, then one with six hop map
@@ -102,6 +104,7 @@ typedef struct {
 	int64_t t;
 	uint32_t tag;
 	bool    skipped;
+	bool    unread; /* local change: --no-report */
 	br_radio_rx_ind_t ind;
 	uint8_t raw[260];
 } defer_t;
@@ -123,6 +126,7 @@ typedef struct {
 	uint8_t  disc_reason;
 	uint32_t credits_back;
 	uint32_t lmp_rx;
+	uint32_t lmp_cnt, lmp_bad; /* local change: run_reports: LMP_name_req with a running number, those out of order */
 	uint8_t  last_lmp[17];
 	uint8_t  last_lmp_len;
 	uint32_t sdu_rx;
@@ -151,6 +155,8 @@ typedef struct {
 	bool     v_any;
 	uint16_t v_seq;       /* the next one we send */
 	uint8_t  last_status;
+	bool     clear_mode;   /* local change: hold_in_clear */
+	uint32_t modes, modes_in_clear; /* ... LMP_encryption_mode_req for none heard, and in clear although it is on here */
 	/* local change, role switch (--switch) */
 	bool     periph;      /* this node is the peripheral of the link */
 	bool     auto_switch; /* answer LMP_slot_offset, LMP_switch_req and LMP_accepted for it as the host would */
@@ -208,6 +214,7 @@ static struct {
 	uint32_t c3_long_3slot; /* of them, with a 3-slot packet */
 	uint32_t p_lead_us;    /* local change: the peripheral's lead, when not lead_us (--p-lead; the C3 peripheral) */
 	uint32_t c_lead_us;    /* local change: the central's (--c-lead; the C6 central has work every second slot) */
+	uint32_t no_report, no_reports; /* local change: --no-report: per cent; how many */
 	uint32_t p_build_us;   /* local change: the peripheral takes this long to build a data packet's answers, a third of
 	                        * it for a NULL alone (--p-build; the C3), */
 	uint32_t p_win_us;     /* local change: its lead for windows with an answer, when that is another one (--p-window) */
@@ -771,6 +778,14 @@ static void host_event(void *ctx, const uint8_t *h4, uint16_t len)
 			h->last_lmp_len = p[7];
 			memcpy(h->last_lmp, &p[8], p[7] <= 17u ? p[7] : 17u);
 			const uint8_t op = (uint8_t)(p[8] >> 1), tid = (uint8_t)(p[8] & 1u);
+			if (op == 1u && p[7] == 2u) {
+				h->lmp_bad += p[9] != (uint8_t)h->lmp_cnt ? 1u : 0u;
+				h->lmp_cnt++;
+			}
+			if (op == 15u && p[7] >= 2u && p[9] == 0u) {
+				h->modes++;
+				h->modes_in_clear += n->eng->enc_rx_on && n->eng->sl.enc_tentative ? 1u : 0u;
+			}
 			if (h->answer_enc && p[7] == 17u && op == 17u) {
 				/* LMP_start_encryption_req: our side first, then LMP_accepted (it goes out encrypted); answered
 				 * in step(), as below for LMP_stop_encryption_req */
@@ -1074,6 +1089,13 @@ static void rx_settle(node_t *n, item_t *it)
 	}
 	const uint8_t kind = it->kind;
 	it->kind = IT_FREE; /* the RX has ended: its answer does not overlap it */
+	bool lost = false;
+	if (kind == IT_RXR && !it->rx.id_only && W.no_report != 0u && rnd() % 100u < W.no_report) {
+		/* local change: the interrupt has picked the answer, and then no report comes, or one that says nothing came in */
+		W.no_reports++;
+		lost      = (rnd() & 1u) != 0u;
+		d->unread = !lost;
+	}
 	if (kind == IT_RXR) {
 		/* the C3 port queues the answer from the header with br_engine_reply_guess: its slot and channel must be the
 		 * picked answer's (ACL and FHS windows; the scan answers and voice go another way) */
@@ -1114,6 +1136,9 @@ static void rx_settle(node_t *n, item_t *it)
 				e->t       = W.now + (int64_t)(W.latency_us + 1u) * NS;
 			}
 		}
+	}
+	if (lost) {
+		d->kind = 0u;
 	}
 }
 
@@ -1284,6 +1309,10 @@ static bool step(void)
 		} else {
 			if (d.ind.raw_payload) {
 				d.ind.raw_payload = d.raw;
+			}
+			if (d.unread) {
+				memset(&d.ind, 0, sizeof(d.ind));
+				d.ind.skipped = true;
 			}
 			br_engine_on_rx_done(n->eng, d.tag, &d.ind);
 		}
@@ -1962,6 +1991,11 @@ static int start_enc(void)
 	memcpy(&se[18], W.n[C].h.kc, 16);
 	send_vendor(&W.n[C], BR_VS_START_ENC, se, 34u);
 	CHECK(W.n[C].h.last_status == 0u, "BR_VS_START_ENC refused");
+	if (W.n[C].h.clear_mode) {
+		const uint8_t none[2] = { (uint8_t)(15u << 1), 0u };
+		W.n[C].h.clear_mode = false;
+		send_lmp(&W.n[C], none, 2u);
+	}
 	CHECK(run_until(enc_both, 3000u), "encryption did not start (central %d, peripheral %d)", (int)W.n[C].h.enc_on,
 			(int)W.n[P].h.enc_on);
 	return 0;
@@ -1985,15 +2019,54 @@ static int hold_begin(const char *what)
 	return 0;
 }
 
+static bool sniff_quiet(void);
 static bool held_arrived(void) { return W.n[1].h.sdu_rx == g_held[0] && W.n[0].h.sdu_rx == g_held[1]; }
 
 static int stop_enc(void)
 {
 	const uint8_t h2[2] = { 0x00u, 0x0Bu };
+	/* the hosts have agreed on it, and an answer comes after the packet in flight (4.2.5.1, 4.2.5.5) */
+	CHECK(run_until(sniff_quiet, 1000u), "a packet without an end");
 	send_vendor(&W.n[C], BR_VS_STOP_ENC_LMP, h2, 2u);
 	CHECK(W.n[C].h.last_status == 0u, "BR_VS_STOP_ENC_LMP refused (0x%02X)", W.n[C].h.last_status);
 	CHECK(run_until(enc_off_both, 3000u), "encryption did not stop (central %d, peripheral %d)", (int)W.n[C].h.enc_on,
 			(int)W.n[P].h.enc_on);
+	return 0;
+}
+
+/* Encryption is off and starts again, and the central sends LMP_encryption_mode_req for none behind its
+ * LMP_start_encryption_req, in clear as it is not on there yet (or it is someone else's): it holds nothing back once the
+ * link is encrypted. In cipher, when it has to be sent again or our answer was faster, it does until it is refused. */
+static int hold_in_clear(void)
+{
+	host_t *h = &W.n[P].h;
+	uint32_t hits = 0u;
+	for (uint32_t w = 0; w < 24u && hits < 3u; w++) {
+		if (hold_begin("(d) before a start")) {
+			return 1;
+		}
+		const uint32_t all = h->modes, clear = h->modes_in_clear;
+		h->enc_wait_us      = (w % 6u) * 625u;
+		W.n[C].h.clear_mode = true;
+		if (start_enc()) {
+			return 1;
+		}
+		run_until(NULL, 100u);
+		CHECK(h->modes == all + 1u, "(d) the request did not arrive");
+		if (h->modes_in_clear == clear) {
+			const uint8_t no[3] = { (uint8_t)(4u << 1), 15u, 0x25u };
+			send_lmp(&W.n[P], no, 3u);
+		} else {
+			hits++;
+		}
+		CHECK(run_until(held_arrived, 3000u), "(d) a request in %s, the host %u us late: the frames do not go on",
+				h->modes_in_clear == clear ? "cipher" : "clear", (unsigned)h->enc_wait_us);
+		if (stop_enc()) {
+			return 1;
+		}
+	}
+	CHECK(hits != 0u, "(d) no request came in clear");
+	h->enc_wait_us = 0u;
 	return 0;
 }
 
@@ -2105,7 +2178,7 @@ static int run_switch(int b, int a)
 	if (stream(30u, 600u, 30u, 600u, 10000u, "(d) encrypted before")) {
 		return 1;
 	}
-	if (hold_refused(C) || hold_refused(P) || stop_enc() || hold_begin("(d) after the stop") ||
+	if (hold_refused(C) || hold_refused(P) || stop_enc() || hold_in_clear() || hold_begin("(d) after the stop") ||
 	    switch_roles(P, "(d) the switch") || start_enc()) {
 		print_diag("switch d");
 		return 1;
@@ -2241,26 +2314,26 @@ static int voice_phase(uint32_t ms, bool acl, const char *what)
 }
 
 /* Local change: encryption off and on during a call (a new key): the voice goes on, but silent as long as it is in clear.
- * An HV3 has no CRC: what comes meanwhile counts as lost, as one side may still use the cipher and the other not. */
+ * What comes meanwhile counts as lost: an HV3 has no CRC, and one side may still use the cipher and the other not; an EV3
+ * in clear may be anyone's. */
 static int voice_pause(void)
 {
 	if (stop_enc()) {
 		return 1;
 	}
 	run_until(NULL, 20u);
-	uint32_t rx0[NODES], good0[NODES], wrong0[NODES], lost0[NODES];
+	uint32_t rx0[NODES], good0[NODES], lost0[NODES];
 	for (int k = 0; k < NODES; k++) {
 		voice_counts(&W.n[k].h, &rx0[k], &good0[k]);
-		wrong0[k] = W.n[k].h.v_corrupt;
-		lost0[k]  = W.n[k].h.v_lost;
+		lost0[k] = W.n[k].h.v_lost;
 	}
 	run_until(NULL, 300u);
 	for (int k = 0; k < NODES; k++) {
 		const host_t *h = &W.n[k].h;
-		const uint32_t rx = h->v_rx - rx0[k], silent = v_mode == 1 ? h->v_lost - lost0[k] : h->v_corrupt - wrong0[k];
+		const uint32_t rx = h->v_rx - rx0[k], silent = h->v_lost - lost0[k];
 		CHECK(rx > 70u && h->v_good == good0[k], "a pause in a call: node %d heard %u packets of voice in clear", k,
 				(unsigned)(h->v_good - good0[k]));
-		CHECK((double)silent > (0.9 - 2.5 * W.loss_pct / 100.0) * (double)rx - (W.c3 ? 0.03 * rx : 0.0),
+		CHECK(silent == rx,
 				"a pause in a call: node %d: %u of %u packets silent", k, (unsigned)silent, (unsigned)rx);
 	}
 	if (start_enc()) {
@@ -3024,6 +3097,88 @@ static int run_detach(int central, int periph)
 	return 0;
 }
 
+/* --no-report PCT (local change): frames and LMP PDUs both ways while the peripheral's radio loses reports of exchanges that
+ * its interrupt has answered: what it acknowledged has to be taken, and what it sent keeps its SEQN, so that nothing is
+ * missing and nothing comes twice. `calls`: a call's slots are taken off and added again in that moment, which gives up
+ * what is queued (br_sco_add); with 1-slot packets, as a longer one that a call leaves no room for may come twice
+ * (flush_if_too_long). */
+static int run_reports(int central, int periph, uint32_t percent, uint32_t s, bool calls)
+{
+	C = central;
+	P = periph;
+	const uint8_t three = 3u, slots = calls ? 1u : 3u;
+	W.no_report = 0u;
+	reset_hosts();
+	run_until(NULL, 100u);
+	if (link_up() != 0) {
+		return 1;
+	}
+	send_vendor(&W.n[C], BR_VS_SET_TX_SLOTS, &three, 1u);
+	send_vendor(&W.n[C], BR_VS_SET_RX_SLOTS, &three, 1u);
+	send_vendor(&W.n[P], BR_VS_SET_TX_SLOTS, &three, 1u);
+	if (start_enc()) {
+		return 1;
+	}
+	send_vendor(&W.n[C], BR_VS_SET_TX_SLOTS, &slots, 1u);
+	send_vendor(&W.n[P], BR_VS_SET_TX_SLOTS, &slots, 1u);
+	W.no_report  = percent;
+	W.no_reports = 0u;
+	uint32_t sent[NODES] = { 0u, 0u }, lmps[NODES] = { 0u, 0u }, first[NODES], got[NODES];
+	for (int k = 0; k < NODES; k++) {
+		first[k] = W.n[k].h.sdu_rx;
+		W.n[k].h.lmp_cnt = W.n[k].h.lmp_bad = 0u;
+	}
+	const int64_t end = W.now + (int64_t)s * 1000000000LL;
+	int64_t next = W.now, voice = W.now;
+	uint32_t again = 0u;
+	const uint8_t rem[2] = { 0x00u, 0x0Bu }, add[10] = { 0x00u, 0x0Bu, 1u, 3u, 6u, 2u, 0u, 0u, 30u, 0x55u };
+	while (W.now < end && step()) {
+		const br_xchg_t *x = &W.n[P].eng->sl.x;
+		if (calls && W.now >= voice && x->armed && x->picked && x->res.crc_ok) {
+			voice = W.now + (int64_t)(rnd() % 400000u) * NS;
+			for (int k = 0; k < NODES; k++) {
+				send_vendor(&W.n[k], BR_VS_SCO_REMOVE, rem, 2u);
+				again += k == P && br_sco_busy(W.n[k].eng) ? 1u : 0u;
+				send_vendor(&W.n[k], BR_VS_SCO_ADD, add, 10u);
+				CHECK(W.n[k].h.last_status == 0u, "BR_VS_SCO_ADD refused (0x%02X)", W.n[k].h.last_status);
+			}
+		}
+		if (W.now < next) {
+			continue;
+		}
+		next = W.now + (int64_t)(rnd() % 30000u) * NS;
+		const int k = (int)(rnd() & 1u);
+		if (rnd() % 3u == 0u) {
+			const uint8_t q[2] = { 1u << 1, (uint8_t)lmps[k] };
+			send_lmp(&W.n[k], q, 2u);
+			lmps[k]++;
+		} else if (send_sdu(&W.n[k], (uint16_t)(20u + rnd() % 300u))) {
+			sent[k]++;
+		}
+	}
+	W.no_report = 0u;
+	for (int k = 0; k < NODES && calls; k++) {
+		send_vendor(&W.n[k], BR_VS_SCO_REMOVE, rem, 2u);
+	}
+	run_until(sniff_quiet, 5000u);
+	printf("  reports lost: %u, voice added again %u times; ", (unsigned)W.no_reports, (unsigned)again);
+	for (int k = 0; k < NODES; k++) {
+		got[k] = W.n[1 - k].h.sdu_rx - first[1 - k];
+		printf("%s sent %u frames, %u came, and %u PDUs, %u came\n", k == C ? "central" : "  peripheral", (unsigned)sent[k],
+				(unsigned)got[k], (unsigned)lmps[k], (unsigned)W.n[1 - k].h.lmp_cnt);
+	}
+	CHECK(W.no_reports > 20u && (!calls || again > 20u), "too few lost reports");
+	for (int k = 0; k < NODES; k++) {
+		CHECK(got[k] == sent[k] && W.n[1 - k].h.sdu_bad == 0u, "lost reports: node %d: frames missing, twice or wrong", k);
+		CHECK(W.n[1 - k].h.lmp_cnt == lmps[k] && W.n[1 - k].h.lmp_bad == 0u, "lost reports: node %d: LMP missing or twice", k);
+	}
+	print_diag("lost reports");
+	static const uint8_t off[] = { 0x01u, 0x06u, 0x04u, 0x03u, 0x00u, 0x0Bu, 0x13u };
+	send_h4(&W.n[C], off, sizeof(off));
+	CHECK(run_until(x_gone, 1000u), "the link did not end");
+	return 0;
+}
+
 /* Local change: a device that knows no key. As the central it sends LMP_start_encryption_req, as the peripheral the
  * LMP_accepted for ours, and goes on in clear: the engine never reports the link encrypted. */
 static int run_impostor(int central, int periph)
@@ -3325,6 +3480,7 @@ int main(int argc, char **argv)
 	int32_t drift = 20;
 	uint32_t foreign_seed = 0u;
 	bool do_switch = false;
+	uint32_t no_report = 0u;
 	W.loss_pct   = 1u;
 	W.turn_us    = 200u;
 	W.lead_us    = 192u;
@@ -3344,6 +3500,8 @@ int main(int argc, char **argv)
 			W.turn_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--drift") && i + 1 < argc) {
 			drift = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--no-report") && i + 1 < argc) {
+			no_report = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--paced") && i + 1 < argc) {
 			g_paced = (uint32_t)atoi(argv[++i]);
 			const char *x = strchr(argv[i], 'x');
@@ -3526,6 +3684,16 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		printf("SIM PASS: search, %.1f s simulated\n", (double)W.now / 1e9);
+		return g_fail;
+	}
+	if (no_report != 0u) {
+		if (run_reports(0, 1, no_report, 60u, false) != 0 ||
+		    (!W.c3p && (run_reports(1, 0, no_report, 60u, false) != 0 || run_reports(0, 1, no_report, 60u, true) != 0 ||
+		                run_reports(1, 0, no_report, 60u, true) != 0))) {
+			print_diag("fail");
+			return 1;
+		}
+		printf("SIM PASS: lost reports, both roles on both nodes, %.1f s simulated\n", (double)W.now / 1e9);
 		return g_fail;
 	}
 	if (g_paced != 0u) {
