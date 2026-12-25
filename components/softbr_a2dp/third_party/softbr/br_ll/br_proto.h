@@ -141,6 +141,9 @@ typedef enum {
 	                                 * Vol 2 Part B 8.7), what: BR_SNIFF_*. The parameters as in LMP_sniff_req; T 0: the
 	                                 * ones given last. The host negotiates with LMP; BR_SNIFF_ASK queues our
 	                                 * LMP_sniff_req, whose timing control flag needs the central's clock */
+	BR_VS_GET_LOAD          = 0x19, /* Returns and clears, as the peripheral: [answers2][spare2], the central's packets we
+	                                 * answered since the last call, and those of them for which we had nothing to send
+	                                 * (local change; 0 and 0 as the central) */
 	BR_VS_CRASH_TEST        = 0x7F, /* Intentional panic in test builds only (guarded) */
 } br_vendor_subcmd_t;
 

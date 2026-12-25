@@ -2,7 +2,8 @@
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
  * The peripheral's exchange that is given up before the radio has reported it (br_slave_give_up): what the interrupt has
- * picked, and with that acknowledged, counts all the same; what it has not picked was no exchange.
+ * picked, and with that acknowledged, counts all the same; what it has not picked was no exchange. And what an answer
+ * counts as for the load.
  */
 #include "br_engine_int.h"
 
@@ -125,9 +126,48 @@ static int voice_begins(void)
 	return 0;
 }
 
+#if SOFTBR_WITH_SOURCE
+/* Which answers count as used, and which had nothing to carry (BR_VS_GET_LOAD) */
+static int load(void)
+{
+	static const struct { uint8_t replied, flow, hold, light, data, acked, next, n, spare; const char *what; } k[] = {
+		{ 1, 1, 0, 0, 0, 0, 0, 1, 1, "nothing to send" },
+		{ 1, 1, 0, 0, 1, 1, 0, 1, 1, "acknowledged, and nothing after it" },
+		{ 1, 1, 0, 0, 1, 0, 0, 1, 0, "a packet" },
+		{ 1, 1, 0, 0, 1, 1, 1, 1, 0, "the next packet" },
+		{ 1, 1, 0, 1, 1, 0, 0, 1, 0, "too little time for the packet" },
+		{ 1, 1, 0, 1, 1, 1, 0, 1, 0, "too little time to look for the next one" },
+		{ 0, 1, 0, 0, 0, 0, 0, 0, 0, "no answer" },
+		{ 1, 0, 0, 0, 0, 0, 0, 0, 0, "the central takes nothing" },
+		{ 1, 1, 1, 0, 0, 0, 0, 0, 0, "held back for encryption" },
+	};
+	for (size_t i = 0u; i < 2u * sizeof(k) / sizeof(k[0]); i++) {
+		const size_t j = i / 2u;
+		br_engine_t *e = linked(XK_LINK, true, LMP_NAME_REQ);
+		br_slave_t  *s = &e->sl;
+		br_xchg_t   *x = &s->x;
+		const uint16_t full = (i & 1u) ? 0xFFFFu : 0u; /* a count that nobody asks for stays where it is */
+		s->load_n = s->load_spare = full;
+		e->enc_hold      = k[j].hold != 0u;
+		x->replied       = k[j].replied != 0u;
+		x->res.hdr.flow  = k[j].flow;
+		x->light         = k[j].light != 0u;
+		x->has_data      = k[j].data != 0u;
+		x->acked         = k[j].acked != 0u;
+		x->has_next      = k[j].next != 0u;
+		x->replied_data  = x->has_data && !x->light && (!x->acked || x->has_next);
+		br_slave_give_up(e);
+		CHECK(s->load_n == (full ? full : k[j].n) && s->load_spare == (full ? full : k[j].spare), k[j].what);
+	}
+	return 0;
+}
+#else
+static int load(void) { return 0; }
+#endif
+
 int main(void)
 {
-	if (given_up() != 0 || voice_begins() != 0) {
+	if (given_up() != 0 || voice_begins() != 0 || load() != 0) {
 		return 1;
 	}
 	printf("test_late_report: OK\n");

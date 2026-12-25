@@ -904,7 +904,15 @@ The same pairs after that, 50 s each, encryption paused for the switch:
 | R8 to R11 | C3 | C6 | 276 to 300 ms | bitpool 28 throughout, 1,972 to 1,974 packets each, 0 dropped, 0 lost, 0 underruns |
 | R12, R13 | C6 | C3 | 249 and 242 ms | bitpool 28, then 23, and 23, then 20; 1,809 and 1,717 packets, 0 dropped, 0 lost, 0 underruns |
 
-That is what the same links carry without a switch.
+R12 and R13 went down although the link had room: as the new peripheral, the source took the time a packet waits for the
+central for load. It counts its empty answers now (`docs/optimisations.md` 67), and the same pair, 110 s each, gave:
+
+| Run | Source, central before | Sink, central after | Audio after it |
+|---|---|---|---|
+| R14, R15 | C6 | C3 | bitpool 28, 75 to 77 % load; 2,715 and 2,631 packets, 0 dropped, 0 lost, 0 underruns. R15 began at 13 and was at 28 within 20 s |
+| R16, R17 | C6, the version before | C3 | bitpool 28, 23, then 17 from 20 s on, and 28, 23, then 17 from 80 s on; 0 lost |
+
+So a switch costs the music nothing but the 0.25 to 0.3 s in which the link stands still.
 
 ### A new key on hardware
 

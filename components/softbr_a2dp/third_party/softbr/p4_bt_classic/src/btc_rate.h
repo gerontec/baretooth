@@ -385,6 +385,22 @@ static inline void btc_rate_stood_still(btc_rate_t *r, int64_t now_us, uint16_t 
     }
 }
 
+/* Local change: how busy the link was, as the peripheral: `held_pct` as btc_rate_end_window has it, or less. Nothing goes
+ * out before the central's next packet, nor is it acknowledged before the one after, so a media packet stays in the
+ * controller for up to two exchanges more than it takes of them: 99 % at bitpool 28 where three exchanges in four had
+ * something to carry (2026-12-25), and the bitpool went down for it. `spare` of the `answers` we gave carried nothing
+ * since nothing waited: that is what the link had left. The central may ask less often because of it; so both numbers are
+ * limits, and the lower one counts. */
+#define BTC_RATE_ANSWERS_MIN 50u /* fewer say nothing */
+static inline uint32_t btc_rate_busy(uint32_t held_pct, uint16_t answers, uint16_t spare)
+{
+    if (answers < BTC_RATE_ANSWERS_MIN || spare > answers) {
+        return held_pct;
+    }
+    const uint32_t used_pct = (100u * (uint32_t)(answers - spare) + answers - 1u) / answers;
+    return used_pct < held_pct ? used_pct : held_pct;
+}
+
 /* End of a window: decides the bitpool for the next one and returns it. `busy_pct`: share of the window in which
  * data was waiting in the controller; `lost`: media packets given up in it. */
 static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint32_t lost)

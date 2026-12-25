@@ -157,6 +157,7 @@ typedef struct {
 	uint8_t  last_status;
 	bool     clear_mode;   /* local change: hold_in_clear */
 	uint32_t modes, modes_in_clear; /* ... LMP_encryption_mode_req for none heard, and in clear although it is on here */
+	uint32_t load_n, load_spare; /* local change: BR_VS_GET_LOAD */
 	/* local change, role switch (--switch) */
 	bool     periph;      /* this node is the peripheral of the link */
 	bool     auto_switch; /* answer LMP_slot_offset, LMP_switch_req and LMP_accepted for it as the host would */
@@ -770,6 +771,10 @@ static void host_event(void *ctx, const uint8_t *h4, uint16_t len)
 		break;
 	case BR_HCI_EVT_CMD_COMPLETE:
 		h->last_status = p[3];
+		if (h4[2] >= 13u && p[8] == BR_VS_GET_LOAD) {
+			h->load_n     = (uint32_t)p[9] | ((uint32_t)p[10] << 8);
+			h->load_spare = (uint32_t)p[11] | ((uint32_t)p[12] << 8);
+		}
 		break;
 	case BR_HCI_EVT_VENDOR:
 		if (h4[2] >= 8u && p[0] == 'B' && p[4] == BR_VSEVT_LMP_RX) {
@@ -1395,6 +1400,12 @@ static int paced(int from, uint32_t s, const char *what)
 	const uint32_t first = to->h.sdu_rx, count = s * g_paced;
 	uint32_t sent = 0u, came = 0u, late = 0u, back = 0u;
 	int64_t  sum = 0, most = 0;
+	br_slave_diag_t d;
+	br_engine_get_slave_diag(W.n[P].eng, &d);
+	const uint32_t answers = d.replies, with_data = d.replies_data;
+	for (int k = 0; k < NODES; k++) {
+		send_vendor(&W.n[k], BR_VS_GET_LOAD, (const uint8_t *)"", 0u); /* the counts start here */
+	}
 	while (came < count && W.now < t0 + (int64_t)s * 3000000000LL && step()) {
 		while (sent < count && W.now >= t0 + every * sent && send_sdu(n, (uint16_t)g_paced_len)) {
 			sent++;
@@ -1404,14 +1415,26 @@ static int paced(int from, uint32_t s, const char *what)
 			(void)send_sdu(to, 20u);
 		}
 		for (; came < to->h.sdu_rx - first; came++) {
-			const int64_t d = W.now - t0 - every * came;
-			sum += d;
-			most = d > most ? d : most;
-			late += d > 100000000LL;
+			const int64_t took = W.now - t0 - every * came;
+			sum += took;
+			most = took > most ? took : most;
+			late += took > 100000000LL;
 		}
 	}
-	br_slave_diag_t d;
 	br_engine_get_slave_diag(W.n[P].eng, &d);
+	for (int k = 0; k < NODES; k++) {
+		send_vendor(&W.n[k], BR_VS_GET_LOAD, (const uint8_t *)"", 0u);
+	}
+	const uint32_t ln = W.n[P].h.load_n, ls = W.n[P].h.load_spare;
+	printf("  %-24s the peripheral answered %u times, %u of them with data; load: %u, %u with nothing to send\n", what,
+			(unsigned)(d.replies - answers), (unsigned)(d.replies_data - with_data), (unsigned)ln, (unsigned)ls);
+	CHECK(W.n[C].h.load_n == 0u && W.n[C].h.load_spare == 0u, "the central counts nothing");
+	CHECK(ln <= d.replies - answers && ln * 100u >= (d.replies - answers) * 95u, "%s: %u answers counted of %u", what,
+			(unsigned)ln, (unsigned)(d.replies - answers));
+	/* an answer without data although something waited: the light ones only, after which the packet goes again */
+	const uint32_t used = ln - ls, data = d.replies_data - with_data;
+	CHECK(used + 5u >= data * 95u / 100u && used <= data + (from == P ? data / 2u : 40u + s), "%s: %u answers used, %u with data",
+			what, (unsigned)used, (unsigned)data);
 	printf("  %-24s mean delay %.1f ms, most %.1f ms, over 100 ms %.1f %%; slot moved %u and %u times\n", what,
 			came ? (double)sum / 1e6 / came : 0.0, (double)most / 1e6, came ? 100.0 * late / came : 0.0,
 			(unsigned)d.slot_steps[0], (unsigned)d.slot_steps[1]);

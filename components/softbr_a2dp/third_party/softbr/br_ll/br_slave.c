@@ -1245,6 +1245,16 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 		if (x->replied_data) {
 			s->diag.replies_data++;
 		}
+#if SOFTBR_WITH_SOURCE
+		/* local change, BR_VS_GET_LOAD: a NULL because there was nothing to send, and not because the central took
+		 * nothing, or the time was short */
+		if (x->res.hdr.flow != 0u && br_i_acl_open(e) && s->load_n != 0xFFFFu) {
+			s->load_n++;
+			if (!x->light && (!x->has_data || (x->acked && !x->has_next))) {
+				s->load_spare++;
+			}
+		}
+#endif
 	}
 	if (BR_SCO_ON(e)) {
 		br_sco_acl_count(e, x->clk, heard); /* local change */

@@ -413,6 +413,27 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   (`note_standstill`)
 - **Status**: in use
 
+### 67. A source that is the peripheral asks how many of its answers were empty
+- **Chips**: all, as a source and the peripheral of the link (a speaker connected to us, or a role switch)
+- **Cost before**: The rate control took a link for busy while the controller held any media packet. As the peripheral it
+  holds each one for up to two exchanges longer than sending takes: nothing goes out before the central's next packet, and
+  the acknowledgement comes with the one after. At bitpool 28 it read 99 % where three exchanges in four carried something,
+  and the bitpool went down to 23 and 17 on a link with room to spare.
+- **What was done**: The engine counts its answers, and those that were empty because nothing waited
+  (`BR_VS_GET_LOAD`). The host asks at the start of a window of 2 s, which clears the counts, and again 150 ms before its
+  end. The share of answers that carried something is the load, unless the old measure is lower: a central that has little
+  to do asks less often, and then the count says too much. Fewer than 50 answers in a window count as no answer. As the
+  central the counts are 0 and the old measure stays.
+- **Effect**: C6 source to C3 sink after a role switch, 110 s each: bitpool 28 with 75 to 77 % load, where the version
+  before went down to 17 within 20 s in one run and to 23, then 17, in the other. No packet lost in any of them. A C3 source
+  that the C6 paged keeps 25 to 42. In the model of a link with exchanges of 3.75 ms it settles at bitpool 42 instead of
+  34 or 20, with 5 ms at 34 instead of 28, with 7.5 ms at 17 to 20 instead of 13 to 15.
+- **Evidence**: **hardware measured** (2026-12-25), **simulator** (`test_rate_when_asked`; `sim_duplex --paced` compares the
+  counts with the packets on the air)
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_done`),
+  `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_busy`), `btc_host.cpp` (`ask_load`)
+- **Status**: in use
+
 ---
 
 ## Sink buffering and output

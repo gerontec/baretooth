@@ -17,6 +17,7 @@
 #include <string>
 #include <deque>
 #include <iterator>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -852,6 +853,121 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
     }
     out.settled = r.bitpool;
     return out;
+}
+
+/* Local change: a source that is the peripheral. The central asks every `asks_us`; an answer carries one 3-slot packet, built
+ * right after the exchange before it, and the central's next packet acknowledges it. One in a hundred of either side is
+ * lost. `counted` false: the load is the time the controller held something, as before. */
+struct AskedRun {
+    uint32_t lost = 0u;
+    uint8_t  settled = 0u, lowest = 0xFFu;
+    double   used = 0.0, held = 0.0; /* in the last window */
+};
+
+static AskedRun run_asked(uint32_t asks_us, uint8_t start, bool counted, uint32_t seconds, uint32_t seed)
+{
+    static btc_media_queue_t q;
+    static uint8_t pkt[BTC_MEDIA_PKT_MAX];
+    sbc_params_t sbc = { SBC_FREQ_44100, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
+    btc_media_queue_reset(&q);
+    btc_rate_t r;
+    btc_rate_init(&r, start, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    std::minstd_rand rng(seed);
+    const auto lossy = [&] { return rng() % 100u == 0u; };
+    AskedRun out;
+    std::deque<uint32_t> held; /* the 3-slot packets left of each media packet in the controller, at most 8 of them */
+    bool     built = false, sent = false; /* the next answer has a packet; the last one had, and it arrived */
+    uint64_t next_ask = asks_us;
+    int64_t  next_pkt = 0, window = 0;
+    uint32_t held_us = 0u, lost_seen = 0u;
+    uint16_t answers = 0u, spare = 0u;
+    for (uint32_t us = 100u; us <= seconds * 1000000u; us += 100u) {
+        held_us += held.empty() ? 0u : 100u;
+        if (us >= next_ask) {
+            next_ask += asks_us;
+            if (!lossy()) { /* heard: the acknowledgement of our last answer, then this one */
+                uint32_t left = 0u;
+                if (sent) {
+                    if (--held.front() == 0u) {
+                        held.pop_front();
+                    }
+                    sent = false;
+                }
+                for (const uint32_t n : held) {
+                    left += n;
+                }
+                const bool data = built && left != 0u;
+                answers++;
+                spare += data ? 0u : 1u;
+                sent  = data && !lossy();
+                built = left != 0u; /* for the one after this: what waits now */
+            }
+        }
+        const auto hand_over = [&] {
+            for (const btc_media_pkt_t *p = btc_media_queue_front(&q); p && held.size() < 8u; p = btc_media_queue_front(&q)) {
+                held.push_back((p->len + BTC_RATE_MEDIA_OVERHEAD + 167u) / 168u);
+                btc_rate_sent(&r, p->len);
+                btc_media_queue_pop(&q);
+            }
+        };
+        hand_over();
+        if ((int64_t)us - window >= 2000000) {
+            const uint32_t held_pct = held_us / 20000u;
+            btc_rate_end_window(&r, counted ? btc_rate_busy(held_pct, answers, spare) : held_pct, out.lost - lost_seen);
+            out.used   = answers ? 100.0 * (answers - spare) / answers : 0.0;
+            out.held   = held_pct;
+            out.lowest = std::min(out.lowest, r.bitpool);
+            window = us, held_us = 0u, answers = spare = 0u, lost_seen = out.lost;
+        }
+        if ((int64_t)us < next_pkt) {
+            continue;
+        }
+        uint8_t k = 1u, m = 1u;
+        const uint16_t fb = joint_stereo_frame_bytes(&sbc, r.bitpool);
+        btc_rate_packing(fb, 168u, 668u, &k, &m);
+        next_pkt += (int64_t)k * 2902;
+        if (q.count == 32u) {
+            out.lost++;
+        }
+        btc_media_queue_push(&q, pkt, (uint16_t)(k * fb), k);
+        hand_over();
+        btc_rate_start_watch(&r, us, (uint16_t)(q.count + held.size() - 1u), k, 2902u);
+        btc_rate_queue(&r, us, q.count, 32u, k, 2902u);
+    }
+    out.settled = r.bitpool;
+    return out;
+}
+
+static int test_rate_when_asked(void)
+{
+    CHECK(btc_rate_busy(99u, 400u, 100u) == 75u, "a quarter of the answers had nothing to carry: 75 %");
+    CHECK(btc_rate_busy(60u, 400u, 100u) == 60u, "never more than the time something was held");
+    CHECK(btc_rate_busy(99u, 0u, 0u) == 99u && btc_rate_busy(99u, 49u, 40u) == 99u && btc_rate_busy(99u, 100u, 101u) == 99u,
+          "no counts, too few, or wrong ones: the time counts");
+    CHECK(btc_rate_busy(100u, 65535u, 0u) == 100u && btc_rate_busy(100u, 1000u, 1000u) == 0u &&
+          btc_rate_busy(100u, 1000u, 1u) == 100u, "all or none of them");
+    sbc_params_t sbc = { SBC_FREQ_44100, 16u, SBC_MODE_JOINT_STEREO, SBC_ALLOC_LOUDNESS, 8u, 35u };
+    btc_rate_t r;
+    btc_rate_init(&r, 10u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    printf("  asked every   bitpool by the time held: settled, lowest, lost   by the answers: settled, lowest, lost (used, held)\n");
+    for (uint32_t asks_us = 2500u; asks_us <= 10000u; asks_us += 625u) {
+        for (const uint8_t start : { (uint8_t)35u, (uint8_t)20u }) {
+            for (uint32_t seed = 1u; seed <= 3u; seed++) {
+                const AskedRun was = run_asked(asks_us, start, false, 90u, seed);
+                const AskedRun now = run_asked(asks_us, start, true, 90u, seed);
+                if (seed == 1u) {
+                    printf("  %8u us   %36u, %6u, %4u   %23u, %6u, %4u (%.0f %%, %.0f %%)\n", (unsigned)asks_us, was.settled,
+                           was.lowest, (unsigned)was.lost, now.settled, now.lowest, (unsigned)now.lost, now.used, now.held);
+                }
+                CHECK(now.lost == 0u && now.settled >= was.settled, "nothing lost, and no less than before");
+                /* what the link carries, three quarters of it: one 3-slot packet an exchange */
+                const uint32_t room = 1000000u / asks_us * 75u / 100u; /* a second */
+                CHECK(btc_rate_load(&r, btc_rate_step_up(&r, now.settled)) * 345u / 1000u >= room || now.settled >= 50u,
+                      "three quarters of the exchanges are used");
+            }
+        }
+    }
+    return 0;
 }
 
 /* The first seconds: gaps at a receiver that buffers 150 ms, with and without btc_rate_start_watch. At bitpool 35 the
@@ -5574,6 +5690,7 @@ int main(void)
     if (test_rate_follows_the_link() != 0) return 1;
     if (test_rate_on_a_link_that_falls_behind() != 0) return 1;
     if (test_rate_at_the_start() != 0) return 1;
+    if (test_rate_when_asked() != 0) return 1;
     if (test_l2cap_avdtp_avrcp() != 0) return 1;
     if (test_upper_keeps_a_trace_of_the_l2cap_frames() != 0) return 1;
     if (test_upper_refused_audio_channel_is_asked_for_again() != 0) return 1;

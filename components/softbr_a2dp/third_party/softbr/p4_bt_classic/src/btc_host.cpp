@@ -543,6 +543,9 @@ static void upper_reset(BtcRuntime *rt)
  * credit back; s_link_busy_us collects it for the stream task's window. */
 static std::atomic<int64_t>  s_link_busy_since_us{0};
 static std::atomic<uint32_t> s_link_busy_us{0};
+/* Local change: BR_VS_GET_LOAD's answer, answers in the low half, spare ones in the high half; 0: none. Written by the
+ * receive thread. */
+static std::atomic<uint32_t> s_load{0};
 #if SOFTBR_WITH_ERTM
 static std::atomic<bool>     s_gap_waits{false}; /* for the radio to have nothing to send */
 #endif
@@ -1730,6 +1733,12 @@ static bool on_hci_rx(const uint8_t *data, uint32_t len)
                 keep_c6_chan(rt, &p[9], &p[9 + BR_NUM_CHANNELS]);
                 return true; /* the same, every ten seconds */
             }
+            if (SOFTBR_WITH_SOURCE != 0 && SOFTBR_WITH_INCOMING != 0 && op == BR_HCI_OP_VENDOR_BRC6 &&
+                plen >= 4u + 5u + 4u && p[8] == BR_VS_GET_LOAD) { /* local change */
+                s_load.store((uint32_t)p[9] | (uint32_t)p[10] << 8 | (uint32_t)p[11] << 16 | (uint32_t)p[12] << 24,
+                             std::memory_order_relaxed);
+                return true;
+            }
             if (SOFTBR_WITH_HOP_MAP != 0 && op == BR_HCI_OP_VENDOR_BRC6 &&
                 plen >= 4u + 5u + 2u * BR_NUM_CHANNELS && p[8] == BR_VS_GET_CHAN_WINDOW) {
                 keep_chan_window(rt, &p[9], &p[9 + BR_NUM_CHANNELS]);
@@ -2388,7 +2397,7 @@ static uint16_t rate_frame_bytes(void *ctx, uint8_t bitpool)
 }
 
 /* The share of the last window, in percent, in which the controller held data; starts the next window. */
-static uint32_t take_link_busy_pct(int64_t window_start_us, int64_t now_us)
+static uint32_t take_link_held_pct(int64_t window_start_us, int64_t now_us)
 {
     uint32_t busy_us = s_link_busy_us.exchange(0u, std::memory_order_relaxed);
     int64_t since = s_link_busy_since_us.load(std::memory_order_relaxed);
@@ -2402,6 +2411,14 @@ static uint32_t take_link_busy_pct(int64_t window_start_us, int64_t now_us)
     }
     const uint64_t pct = (uint64_t)busy_us * 100u / (uint64_t)window_us;
     return pct > 100u ? 100u : (uint32_t)pct;
+}
+
+/* Local change: asks for s_load at the start of a window, to start counting, and shortly before its end. */
+static void ask_load(void)
+{
+    const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_GET_LOAD };
+    s_load.store(0u, std::memory_order_relaxed);
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, ask, sizeof(ask));
 }
 
 #if SOFTBR_WITH_AAC
@@ -2594,6 +2611,10 @@ static void stream_worker_task(void *arg)
     uint8_t  sbc_pkt[BTC_MEDIA_PKT_MAX];
     /* The bitpool follows the link (btc_rate.h): judged every kRateWindowUs while the stream runs. */
     static constexpr int64_t kRateWindowUs = 2000000;
+    static constexpr int64_t kLoadAskUs    = 150000; /* local change: the answer is there by the window's end */
+    enum { LOAD_START, LOAD_COUNTS, LOAD_ASKED } load_state = LOAD_ASKED; /* local change: ask_load; */
+    /* ... in either role, which a role switch can change: the central's counts are 0, and 0 is no count */
+    static constexpr bool kLoadCounted = SOFTBR_WITH_INCOMING != 0 && SOFTBR_WITH_SOURCE != 0;
     btc_rate_t rate           = {};
     /* Local change: what it found holds for a while, on the same link and for a stream of the same kind. */
     static constexpr int64_t kRateHoldsUs = 60000000;
@@ -2732,16 +2753,21 @@ static void stream_worker_task(void *arg)
             rate_running   = true;
             rate_window_us = esp_timer_get_time();
             rate_lost_seen = s_media_lost.load(std::memory_order_relaxed);
-            (void)take_link_busy_pct(rate_window_us, rate_window_us);
+            (void)take_link_held_pct(rate_window_us, rate_window_us);
+            load_state = kLoadCounted ? LOAD_START : LOAD_ASKED;
         } else if (stood) {
             rate_window_us = esp_timer_get_time();
             rate_lost_seen = s_media_lost.load(std::memory_order_relaxed);
-            (void)take_link_busy_pct(rate_window_us, rate_window_us);
+            (void)take_link_held_pct(rate_window_us, rate_window_us);
+            load_state = kLoadCounted ? LOAD_START : LOAD_ASKED;
         } else if (esp_timer_get_time() - rate_window_us >= kRateWindowUs) {
             btc_rate_set_limits(&rate, s_rate_up_pct.load(std::memory_order_relaxed),
                                 s_rate_down_pct.load(std::memory_order_relaxed));
             const int64_t  now      = esp_timer_get_time();
-            const uint32_t busy_pct = take_link_busy_pct(rate_window_us, now);
+            const uint32_t load     = s_load.exchange(0u, std::memory_order_relaxed); /* local change */
+            const uint32_t busy_pct = btc_rate_busy(take_link_held_pct(rate_window_us, now), (uint16_t)load,
+                                                    (uint16_t)(load >> 16));
+            load_state = kLoadCounted ? LOAD_COUNTS : LOAD_ASKED;
             const uint32_t lost_now = s_media_lost.load(std::memory_order_relaxed);
 #if SOFTBR_WITH_ERTM
             if (s_gap_sent.exchange(false, std::memory_order_relaxed)) {
@@ -2755,6 +2781,11 @@ static void stream_worker_task(void *arg)
             s_rate_windows.fetch_add(1u, std::memory_order_relaxed);
             rate_window_us = now;
             rate_lost_seen = lost_now;
+        }
+        if (load_state == LOAD_START || (load_state == LOAD_COUNTS &&
+                                         esp_timer_get_time() - rate_window_us >= kRateWindowUs - kLoadAskUs)) {
+            ask_load(); /* local change */
+            load_state = load_state == LOAD_START ? LOAD_COUNTS : LOAD_ASKED;
         }
         if (rate.bitpool != rt->sbc_cfg.bitpool) {
             std::lock_guard<std::mutex> sl(rt->state_mtx);

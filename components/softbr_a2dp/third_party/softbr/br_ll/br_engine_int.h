@@ -255,6 +255,8 @@ typedef struct {
 	br_slot_after_t slot_after[2]; /* local change: after a 1-slot [0] or 3-slot [1] answer of ours */
 	uint8_t  ks_d[2];         /* local change: clock ticks from an exchange that heard nothing [0], or a packet [1], to
 	                           * the one after it, as last time (sl_ks_ahead; 0: not known) */
+	uint16_t load_n;          /* local change: BR_VS_GET_LOAD */
+	uint16_t load_spare;
 	uint8_t  coin;            /* local change: random bits for the phase step (sl_coin) */
 	uint8_t  coin_n;
 

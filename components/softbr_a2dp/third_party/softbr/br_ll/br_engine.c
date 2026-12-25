@@ -2974,6 +2974,18 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		break;
 	}
 #endif
+#if SOFTBR_WITH_INCOMING && SOFTBR_WITH_SOURCE
+	case BR_VS_GET_LOAD: { /* local change */
+		br_slave_t *s = &e->sl;
+		const uint8_t ret[9] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
+		                         BR_VS_GET_LOAD, (uint8_t)s->load_n, (uint8_t)(s->load_n >> 8), (uint8_t)s->load_spare,
+		                         (uint8_t)(s->load_spare >> 8) };
+		s->load_n     = 0u;
+		s->load_spare = 0u;
+		send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x00u, ret, sizeof(ret));
+		break;
+	}
+#endif
 	case BR_VS_SET_KNOBS: {
 		if (plen < 9u) {
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x12u, NULL, 0u);
