@@ -178,6 +178,10 @@ struct BtcRuntime {
 
     /* Protocol engines */
     btc_lmp_t            lmp              = {};
+#if SOFTBR_WITH_OOB
+    btc_oob_t            oob              = {}; /* local change: pairing data passed another way; under proto_mtx */
+    std::atomic<uint32_t> cod             = { 0u }; /* the class of device that was set */
+#endif
     btc_upper_t          upper            = {};
     sbc_enc_t            sbc              = {};
     sbc_params_t         sbc_cfg          = {};
@@ -3499,6 +3503,9 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
     btc_lmp_init(&rt->lmp, &lmp_ops, rt->local_bdaddr, rt->dev_name, rt->pin_str);
     btc_lmp_set_voice(&rt->lmp, is_voice()); /* local change */
     btc_lmp_set_secure(&rt->lmp, SOFTBR_WITH_SECURE_CONNECTIONS != 0); /* local change */
+#if SOFTBR_WITH_OOB
+    btc_lmp_set_oob(&rt->lmp, &rt->oob);
+#endif
     lmp_sniff_setting(rt);
     btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, false); /* local change */
 
@@ -3661,6 +3668,62 @@ extern "C" esp_err_t bt_classic_pairing_key(uint32_t id, char key)
 }
 #endif
 
+#if SOFTBR_WITH_OOB
+extern "C" esp_err_t bt_classic_oob_create(uint8_t *block, size_t size, size_t *len)
+{
+    BtcRuntime *rt = g_rt;
+    *len = 0u;
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    btc_oob_t      made = {};
+    btc_oob_data_t d;
+    btc_oob_create(&made, SOFTBR_WITH_SECURE_CONNECTIONS != 0,
+                   [](void *, uint8_t *out, size_t n) { esp_fill_random(out, n); }, nullptr, &d); /* outside the lock: slow */
+    memcpy(d.addr, rt->local_bdaddr, 6u);
+    d.cod = rt->cod.load(std::memory_order_relaxed);
+    snprintf(d.name, sizeof(d.name), "%.*s", (int)sizeof(d.name) - 1, rt->dev_name);
+    const size_t n = btc_oob_write(&d, block, size);
+    esp_err_t    e = n != 0u ? ESP_OK : ESP_ERR_INVALID_SIZE;
+    if (e == ESP_OK) {
+        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+        if (pl.held() && !btc_lmp_oob_busy(&rt->lmp)) {
+            btc_oob_put(&rt->oob, &made);
+            *len = n;
+        } else {
+            e = ESP_ERR_INVALID_STATE;
+        }
+    }
+    memset(&made, 0, sizeof(made));
+    memset(&d, 0, sizeof(d));
+    return e;
+}
+
+extern "C" esp_err_t bt_classic_oob_accept(const uint8_t *block, size_t len, uint8_t addr[6])
+{
+    BtcRuntime *rt = g_rt;
+    btc_oob_data_t d = {};
+    if (!rt || !rt->initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (block && !btc_oob_read(block, len, &d)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
+    if (!pl.held() || btc_lmp_oob_busy(&rt->lmp)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (SOFTBR_WITH_SECURE_CONNECTIONS == 0 && d.p256.set && !d.p192.set) {
+        return ESP_ERR_NOT_SUPPORTED; /* not "nothing to check": there is, and we cannot */
+    }
+    btc_oob_accept(&rt->oob, &d);
+    if (addr) {
+        memcpy(addr, d.addr, 6u);
+    }
+    return !block || rt->oob.peer != 0u ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+#endif
+
 #if SOFTBR_WITH_SNIFF
 extern "C" esp_err_t bt_classic_set_sniff(uint32_t after_ms, uint16_t interval_ms)
 {
@@ -3729,6 +3792,9 @@ extern "C" esp_err_t bt_classic_set_scan(bool discoverable, bool connectable, ui
         if (!send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_COD, cod, sizeof(cod), 500u)) {
             return ESP_FAIL;
         }
+#if SOFTBR_WITH_OOB
+        rt->cod.store(class_of_device, std::memory_order_relaxed);
+#endif
     }
 #if SOFTBR_WITH_EIR
     if (discoverable && !write_eir(rt)) {

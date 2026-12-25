@@ -19,6 +19,15 @@ static const fn_t s_used[] = {
 #if CONFIG_SOFTBR_DIAG
     F(softbr_a2dp_diag_text),
 #endif
+#if CONFIG_SOFTBR_PAIRING_CONFIRM
+    F(softbr_a2dp_set_pairing),
+    F(softbr_a2dp_answer_pairing),
+    F(softbr_a2dp_pairing_key),
+#endif
+#if CONFIG_SOFTBR_OOB
+    F(softbr_a2dp_oob_create),
+    F(softbr_a2dp_oob_accept),
+#endif
 #if APP_SOURCE && CONFIG_SOFTBR_A2DP_SOURCE
     F(softbr_a2dp_init),
     F(softbr_a2dp_set_event_cb),
@@ -44,11 +53,6 @@ static const fn_t s_used[] = {
 #endif
 #if CONFIG_SOFTBR_INCOMING
     F(softbr_a2dp_set_scan),
-#endif
-#if CONFIG_SOFTBR_PAIRING_CONFIRM
-    F(softbr_a2dp_set_pairing),
-    F(softbr_a2dp_answer_pairing),
-    F(softbr_a2dp_pairing_key),
 #endif
 #if CONFIG_SOFTBR_SNIFF
     F(softbr_a2dp_set_sniff),

@@ -71,17 +71,34 @@ secure() {
     done
 }
 secure > "$BUILD/test_secure.log" 2>&1 & N=$!
+# Local change: pairing data passed another way, with one curve and with both; and built in and not used
+variant test_bt_classic_oob -DSOFTBR_WITH_OOB=1 -Wno-missing-field-initializers \
+    "$BTC/src/btc_oob.cpp" > "$BUILD/test_bt_classic_oob.log" 2>&1 & O=$!
+oob() { # 0 or 1: Secure Connections
+    d="$DEFS -DSOFTBR_WITH_OOB=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=$1"
+    for f in br_crypto br_aes br_proto; do
+        $CC -std=c11 -O2 -g -Wall -Wextra -Werror $SAN $d -I"$BR" -c "$BR/$f.c" -o "$BUILD/oob$1_$f.o" || return 1
+    done
+    $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-missing-field-initializers $SAN $d -I"$BR" -I"$BTC/include" \
+        -I"$BTC/src" "$DIR/test_oob.cpp" "$BTC/src/btc_oob.cpp" "$BTC/src/btc_lmp.cpp" "$BTC/src/btc_p256.cpp" \
+        "$BUILD/oob$1_br_crypto.o" "$BUILD/oob$1_br_aes.o" "$BUILD/oob$1_br_proto.o" -o "$BUILD/test_oob$1" && "$BUILD/test_oob$1"
+}
+oob 0 > "$BUILD/test_oob0.log" 2>&1 & O0=$!
+oob 1 > "$BUILD/test_oob1.log" 2>&1 & O1=$!
 FAILED=0
 wait $A || FAILED=1
 wait $W || FAILED=1
 wait $E || FAILED=1
 wait $S || FAILED=1
 wait $N || FAILED=1
+wait $O || FAILED=1
+wait $O0 || FAILED=1
+wait $O1 || FAILED=1
 wait $M || FAILED=1
 wait $B || FAILED=1
 wait $C || FAILED=1
 cat "$BUILD/test_bt_classic.log" "$BUILD/test_bt_classic_hold.log" "$BUILD/test_bt_classic_aac.log" \
     "$BUILD/test_bt_classic_no_msbc.log" "$BUILD/test_bt_classic_browse.log" "$BUILD/test_ertm.log" \
-    "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log"
+    "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log" "$BUILD/test_bt_classic_oob.log" "$BUILD/test_oob0.log" "$BUILD/test_oob1.log"
 "$BUILD/test_aac" || FAILED=1
 exit $FAILED

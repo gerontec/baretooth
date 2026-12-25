@@ -746,6 +746,24 @@ esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key)
 }
 #endif
 
+#if SOFTBR_WITH_OOB
+_Static_assert(SOFTBR_A2DP_OOB_BLOCK >= BTC_OOB_BLOCK_MAX, "the longest block fits");
+
+esp_err_t softbr_a2dp_oob_create(uint8_t *block, size_t size, size_t *len)
+{
+    if (!block || !len) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *len = 0;
+    return softbr_host_up() ? bt_classic_oob_create(block, size, len) : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t softbr_a2dp_oob_accept(const uint8_t *block, size_t len, uint8_t addr[6])
+{
+    return softbr_host_up() ? bt_classic_oob_accept(block, len, addr) : ESP_ERR_INVALID_STATE;
+}
+#endif
+
 #if SOFTBR_WITH_SNIFF
 esp_err_t softbr_a2dp_set_sniff(uint32_t after_ms, uint16_t interval_ms)
 {

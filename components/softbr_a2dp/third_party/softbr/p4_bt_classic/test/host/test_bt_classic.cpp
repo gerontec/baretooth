@@ -5179,7 +5179,7 @@ static int test_pairing_with_the_user(void)
         CHECK(btc_lmp_confirm(first, true), "one yes");
         h.pump();
         CHECK(h.failed() && !h.ca.u.done && !h.cb.u.done, "one yes is not enough");
-        CHECK(!btc_lmp_confirm(first, true), "answered already");
+        CHECK(!btc_lmp_confirm(first, true) && !btc_lmp_confirm(first, false), "answered already");
         CHECK(btc_lmp_confirm(second, true), "the other yes");
         h.pump();
         CHECK(h.paired(), "paired after two");
@@ -5555,6 +5555,133 @@ static int test_pairing_with_a_keyboard(void)
     return 0;
 }
 
+/* What an outside review of the pairing found (2026-12-25) */
+static int test_pairing_holds_its_course(void)
+{
+    enum { NONE = BTC_CONFIRM_NONE, DISPLAY = BTC_CONFIRM_DISPLAY };
+    /* another setting while the number is on the displays: it is for the next pairing */
+    for (int i = 0; i < 2; i++) {
+        PairBench h(DISPLAY, DISPLAY, 300u + (uint32_t)i);
+        btc_lmp_t *changes = i ? &h.a : &h.b, *other = i ? &h.b : &h.a;
+        h.start();
+        btc_lmp_set_confirm(changes, NONE);
+        CHECK(btc_lmp_confirm(other, true), "the other user says yes");
+        h.pump();
+        CHECK(h.failed() && !h.ca.u.done && !h.cb.u.done, "ours has still to be asked");
+        CHECK(btc_lmp_confirm(changes, true), "and says yes too");
+        h.pump();
+        CHECK(h.paired(), "paired after two");
+        btc_lmp_set_confirm(changes, NONE); /* the host says it again and again */
+        CHECK(changes->confirm == NONE, "for the next one");
+    }
+    /* a refusal of our request that comes when the request has been answered long since */
+    for (int late = 0; late < 2; late++) {
+        PairBench h(DISPLAY, DISPLAY, 310u);
+        h.start();
+        CHECK(last_is(h.ca.u, 1u, BTC_PAIR_COMPARE, 0u), "asked");
+        const uint8_t no[5] = { (uint8_t)(127u << 1 | 1u), 2u, (uint8_t)(late ? 127u : 125u), 25u, (uint8_t)(late ? 0x24u : 0x18u) };
+        btc_lmp_on_pdu(&h.a, no, 5u);
+        for (int t = 0; t < 8; t++) { btc_lmp_on_tick(&h.a); }
+        h.pump();
+        CHECK(h.ca.u.asked.size() == 1u && h.a.ssp_active && !h.ca.u.done, "changes nothing");
+        btc_lmp_confirm(&h.a, true);
+        btc_lmp_confirm(&h.b, true);
+        h.pump();
+        CHECK(h.paired(), "paired");
+    }
+    { /* the same between the answer and our key: a retry would start in the middle of the pairing */
+        PairBench h(NONE, NONE, 311u);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        unsigned refusals = 0u, asked = 0u;
+        for (int guard = 0; !h.wire.empty() && guard < 2000; guard++) {
+            LmpPkt p = std::move(h.wire.front());
+            h.wire.pop_front();
+            asked += p.from_master && (p.bytes[0] >> 1) == 127u && p.bytes[1] == 25u;
+            if (!p.from_master && p.bytes.size() >= 2u && (p.bytes[0] >> 1) == 3u && p.bytes[1] == 17u) {
+                btc_lmp_on_encryption_state(&h.a, 0x00u, true);
+            }
+            btc_lmp_on_pdu(p.from_master ? &h.b : &h.a, p.bytes.data(), (uint8_t)p.bytes.size());
+            if (h.a.ssp_active && h.a.tx_encap_hdr_sent && !h.a.local_pk_sent && refusals++ == 0u) {
+                const uint8_t no[5] = { (uint8_t)(127u << 1 | 1u), 2u, 127u, 25u, 0x24u };
+                btc_lmp_on_pdu(&h.a, no, 5u);
+                for (int t = 0; t < 8; t++) { btc_lmp_on_tick(&h.a); }
+            }
+        }
+        CHECK(refusals != 0u && asked == 1u && h.paired(), "one request, and paired");
+    }
+    { /* before the answer, a refusal of something else */
+        PairBench h(NONE, NONE, 312u);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        bool said = false;
+        for (int guard = 0; !h.wire.empty() && guard < 2000; guard++) {
+            const LmpPkt p = h.wire.front();
+            h.wire.pop_front();
+            btc_lmp_on_pdu(p.from_master ? &h.b : &h.a, p.bytes.data(), (uint8_t)p.bytes.size());
+            if (h.a.ssp_active && !h.a.tx_encap_hdr_sent && !said) {
+                const uint8_t no[5] = { (uint8_t)(127u << 1 | 1u), 2u, 125u, 25u, 0x18u };
+                btc_lmp_on_pdu(&h.a, no, 5u);
+                CHECK(h.a.ssp_active && !h.ca.u.done, "not of our request");
+                said = true;
+            }
+        }
+        CHECK(said && h.ca.u.lk && h.cb.u.lk, "paired");
+    }
+    { /* a PIN that waits for the user, and another setting meanwhile */
+        PairBench h(NONE, BTC_CONFIRM_ASK, 313u);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        h.wire.clear();
+        const uint8_t in_rand[17] = { 8u << 1 };
+        for (int again = 0; again < 2; again++) {
+            btc_lmp_on_pdu(&h.b, in_rand, 17u);
+            CHECK(last_is(h.cb.u, 1u, BTC_PAIR_ASK, 0u) && h.wire.empty(), "the user is asked, once, and nothing said before");
+            btc_lmp_set_confirm(&h.b, NONE);
+        }
+    }
+    /* a key that is none: said so, instead of LMP_accepted and silence (4.2.7.4.1) */
+    for (int i = 0; i < 2; i++) {
+        PairBench h(NONE, NONE, 320u);
+        btc_lmp_start_peripheral(&h.b, kPairA);
+        btc_lmp_start(&h.a, kPairB, BTC_LMP_GOAL_CONNECT);
+        const bool from_a = i == 0;
+        unsigned part = 0u;
+        std::vector<std::vector<uint8_t>> answers;
+        for (int guard = 0; !h.wire.empty() && guard < 2000; guard++) {
+            LmpPkt p = std::move(h.wire.front());
+            h.wire.pop_front();
+            const uint8_t op = p.bytes[0] >> 1;
+            if (p.from_master == from_a && op == 62u) {
+                std::memset(&p.bytes[1], 0x11, 16u); /* a point that is not on the curve */
+                part++;
+            }
+            if (p.from_master != from_a && part != 0u && (op == 3u || op == 4u) && p.bytes[1] == 62u) { answers.push_back(p.bytes); }
+            btc_lmp_on_pdu(p.from_master ? &h.b : &h.a, p.bytes.data(), (uint8_t)p.bytes.size());
+        }
+        CHECK(part == 3u && answers.size() == 3u, "three parts");
+        CHECK((answers[1][0] >> 1) == 3u && (answers[2][0] >> 1) == 4u && answers[2][2] == 0x05u, "the last one refused");
+        CHECK(h.failed(), "no key");
+    }
+    /* a pairing has failed: no other one on this link, with a PIN either */
+    for (int i = 0; i < 2; i++) {
+        PairBench h(DISPLAY, DISPLAY, 330u);
+        h.start();
+        btc_lmp_t *l = i ? &h.a : &h.b;
+        l->peer_ssp_ctrl = l->peer_ssp_host = false; /* had it said that it is from before 2.1 */
+        btc_lmp_confirm(&h.a, false);
+        h.pump();
+        CHECK(h.failed(), "no");
+        const size_t asked = (i ? h.ca : h.cb).u.asked.size();
+        h.wire.clear();
+        uint8_t in_rand[17] = { (uint8_t)(8u << 1 | (i ? 1u : 0u)) };
+        btc_lmp_on_pdu(l, in_rand, 17u);
+        CHECK(h.wire.size() == 1u && h.wire[0].bytes == (std::vector<uint8_t>{ (uint8_t)(4u << 1 | (i ? 1u : 0u)), 8u, 0x18u }), "refused");
+        CHECK((i ? h.ca : h.cb).u.asked.size() == asked, "and nobody asked again");
+    }
+    std::printf("PASS: a pairing holds its course\n");
+    return 0;
+}
+
 static bool type(btc_lmp_t *l, const char *keys)
 {
     bool all = true;
@@ -5565,7 +5692,7 @@ static bool type(btc_lmp_t *l, const char *keys)
 /* The number typed here: the peer shows it. */
 static int test_typing_the_number(void)
 {
-    enum { RIGHT, ZEROS, MENDED, WRONG, NO, SLOW, RUSH, CASES };
+    enum { RIGHT, ZEROS, MENDED, WRONG, NO, LATE_NO, SLOW, RUSH, CASES };
     for (int turn = 0; turn < 2 * CASES; turn++) {
         const bool we_start = (turn & 1) != 0;
         const int  what     = turn / 2;
@@ -5625,6 +5752,9 @@ static int test_typing_the_number(void)
             break;
         case WRONG: CHECK(type(&l, "583017\r"), "one digit wrong"); break;
         case NO: CHECK(type(&l, "583") && btc_lmp_confirm(&l, false) && !btc_lmp_pair_key(&l, '0'), "called off"); break;
+        case LATE_NO:
+            CHECK(type(&l, "583016\r") && !btc_lmp_confirm(&l, true) && btc_lmp_confirm(&l, false) && !btc_lmp_confirm(&l, false), "called off after Enter, once");
+            break;
         case SLOW:
             CHECK(type(&l, "583016"), "all of it, but no Enter");
             for (unsigned t = 0; t < BTC_LMP_PAIR_TICKS; t++) {
@@ -5657,11 +5787,11 @@ static int test_typing_the_number(void)
         } else {
             CHECK(!k.key && !c.u.lk && k.refused && c.u.done && !c.u.ok && c.u.err == 0x05u, "no key");
             CHECK(last_is(c.u, 2u, BTC_PAIR_DONE, 0u) && l.passkey == 0u, "over");
-            CHECK(k.commits == (what == WRONG ? 1u : 0u), "at the first bit, or with nothing said");
+            CHECK(k.commits == (what == WRONG || what == LATE_NO ? 1u : 0u), "at the first bit, or with nothing said");
         }
         const std::vector<uint8_t> six{ 0u, 1u, 1u, 1u, 1u, 1u, 1u }, mended{ 0u, 1u, 1u, 1u, 2u, 1u, 1u, 1u, 1u, 2u, 2u, 2u, 1u, 1u, 1u, 4u };
         std::vector<uint8_t> want = six;
-        if (what == RIGHT || what == WRONG) { want.push_back(4u); }
+        if (what == RIGHT || what == WRONG || what == LATE_NO) { want.push_back(4u); }
         if (what == ZEROS) { want = { 0u, 1u, 1u, 1u, 4u }; }
         if (what == MENDED) { want = mended; }
         if (what == NO) { want = { 0u, 1u, 1u, 1u }; }
@@ -5857,6 +5987,7 @@ int main(void)
     if (test_pairing_with_the_user() != 0) return 1; /* local change */
     if (test_pairing_with_a_keyboard() != 0) return 1; /* local change */
     if (test_typing_the_number() != 0) return 1; /* local change */
+    if (test_pairing_holds_its_course() != 0) return 1; /* local change */
     if (test_pairing_keeps_the_order() != 0) return 1; /* local change */
     if (test_strangers_get_nothing() != 0) return 1; /* local change */
     if (test_lmp_encrypted_means_proven() != 0) return 1; /* local change */

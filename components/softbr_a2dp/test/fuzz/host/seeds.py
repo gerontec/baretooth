@@ -306,18 +306,41 @@ def main():
     emit("fuzz_avrcp", avrcp)
 
     # The answer to a search: headphones (services, whole name, transmit power), a short name after a cut-off list
-    # Two sides pairing: byte 0 who is asked and how, byte 1 the random numbers; 0xD4 and 0xD5 deliver up to four PDUs
-    # to the central and the peripheral, 0x0E and 0x0F are their users' yes, 0x10 and 0x11 a no.
+    # Two sides pairing: byte 0 who is asked and how, byte 1 the random numbers, byte 2 who has data of the other; 0xD4 and
+    # 0xD5 deliver up to four PDUs to the central and the peripheral, 0x0E and 0x0F are their users' yes, 0x10 and 0x11 a no.
     talk = bytes([0xD4, 0xD5]) * 60
     emit("fuzz_pair", [
-        ("two_displays", bytes([0x0A, 1]) + talk + bytes([0x0E, 0x0F]) + talk),
-        ("the_other_first", bytes([0x0A, 2]) + talk + bytes([0x0F]) + talk + bytes([0x0E]) + talk),
-        ("one_says_no", bytes([0x0A, 3]) + talk + bytes([0x0E, 0x11]) + talk),
-        ("no_display", bytes([0x08, 4]) + talk + bytes([0x0F]) + talk),
-        ("button_only", bytes([0x05, 5]) + talk + bytes([0x0F]) + talk),
-        ("nobody_asked", bytes([0x00, 6]) + talk),
-        ("keys_only", bytes([0x1A, 7]) + talk + bytes([0x10]) + talk),
-        ("made_up", bytes([0x0A, 8]) + bytes([0xD4, 0xD5]) * 20 + bytes([0x13, 2]) + talk),
+        # with Secure Connections: the peripheral asks for the pause that a new key takes
+        ("the_peripheral_pauses", bytes.fromhex(
+            "01000004000000016dfb00010001ff6464fc64da03f2ba9b0f2effd0fffffe5f9af5ffffffff575d"
+            "ff9afffe5d9afefffefefffefffeff005dfe5d005d45fefffeff005dfe5d005d4545005d45454445"
+            "ffbaff08f005316431fffe5dfe75fffe5dfe75d0")),
+        # paired with data, which is used up then, and once more on the same link
+        ("data_then_none", bytes.fromhex(
+            "0005d505d4d4d5d4d5d4d5d4d5d4d5d42b2b2a2b2a2a2a2bd5d5d4d5d4d5d49f670500570"
+            "5d4d5d4d5d41a0700d49f3c92ff617c0000d5b695064ed4d5d4d5d4d5d4d5d40f0a04d4d5"
+            "d4d5d4d5d4d5d4d5d4d5d4d5d4d5d4f5d5d4d5d4d5d4d5d4d5d4d5d4d5d42b2b2a2b2a2b2a"
+            "2bd5d5d4d5d4d5d49f67573c13b6e25fcfdeb23c")),
+        ("two_displays", bytes([0x0A, 1, 0]) + talk + bytes([0x0E, 0x0F]) + talk),
+        ("the_other_first", bytes([0x0A, 2, 0]) + talk + bytes([0x0F]) + talk + bytes([0x0E]) + talk),
+        ("one_says_no", bytes([0x0A, 3, 0]) + talk + bytes([0x0E, 0x11]) + talk),
+        ("no_display", bytes([0x08, 4, 0]) + talk + bytes([0x0F]) + talk),
+        ("button_only", bytes([0x05, 5, 0]) + talk + bytes([0x0F]) + talk),
+        ("nobody_asked", bytes([0x00, 6, 0]) + talk),
+        ("keys_only", bytes([0x1A, 7, 0]) + talk + bytes([0x10]) + talk),
+        ("made_up", bytes([0x0A, 8, 0]) + bytes([0xD4, 0xD5]) * 20 + bytes([0x13, 2]) + talk),
+        ("data_for_the_caller", bytes([0x00, 9, 0x01]) + talk),
+        ("data_for_the_called", bytes([0x0F, 10, 0x04]) + talk),
+        ("data_for_both", bytes([0x05, 11, 0x05]) + talk),
+        ("wrong_hash", bytes([0x00, 9, 0x22]) + talk),
+        ("wrong_secret", bytes([0x00, 9, 0x4C]) + talk),
+    ])
+    block = bytes([6, 5, 4, 3, 2, 1, 4, 0x0D, 4, 4, 0x24, 17, 0x0E]) + bytes(range(16)) + bytes([17, 0x0F]) + bytes(range(16))
+    emit("fuzz_oob", [
+        ("one_curve", bytes([len(block) + 2, 0]) + block),
+        ("both_and_a_name", bytes([len(block) + 45, 0]) + block + bytes([17, 0x1D]) + bytes(range(16)) + bytes([17, 0x1E]) +
+         bytes(range(16)) + bytes([6, 0x09]) + b"Board"),
+        ("an_address", bytes([8, 0, 6, 5, 4, 3, 2, 1])),
     ])
 
     emit("fuzz_eir", [

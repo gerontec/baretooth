@@ -391,10 +391,32 @@ esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_p
  * over, so a yes that comes late never counts for the next one. */
 esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes);
 /* A key pressed for SOFTBR_A2DP_PAIRING_TYPE: '0' to '9' (six at most; a further one is ignored), '\b' takes the last one
- * back, '\r' or '\n' is Enter. The other device is told of each key, not which. Each gives 25 s for the next one; 40 s are
- * the limit for them all. ESP_ERR_INVALID_ARG: another key. ESP_ERR_INVALID_STATE: that question is over.
+ * back, '\r' or '\n' is Enter. The other device is told of each key, not which. Each gives 25 s for the next one; the limit
+ * for them all is 40 s, or 70 s when this board made the connection. ESP_ERR_INVALID_ARG: another key. ESP_ERR_INVALID_STATE: that question is over.
  * ESP_ERR_NO_MEM: 16 keys are waiting (each takes 20 to 100 ms). */
 esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key);
+
+/* ---- Pairing with data passed another way, for sources, sinks and calls alike ----
+ * One device hands the other a block of data over NFC, a cable or another radio, and Bluetooth then checks that it talks to
+ * the one the block came from: nobody can sit between, and no display is needed. One direction is enough. The block is
+ * the standard one ("application/vnd.bluetooth.ep.oob" on an NFC tag, as phones read it). Needs SOFTBR_OOB.
+ *
+ * To give: softbr_a2dp_oob_create makes a new block about this board, good for one pairing. Whoever has it may pair, also
+ * while the board is only connectable and whatever softbr_a2dp_set_pairing says, so give it to nobody else. It is good
+ * until a pairing has used it, a newer one is made or the board restarts. The task that calls it computes for 30 ms, or
+ * 200 with SOFTBR_SECURE_CONNECTIONS, and needs 3 KB of stack. ESP_ERR_INVALID_SIZE: `size`. ESP_ERR_INVALID_STATE: no
+ * init yet, or a pairing uses the last block right now.
+ *
+ * To take: softbr_a2dp_oob_accept reads a block of another device and says whose it is: connect to `addr`
+ * (softbr_a2dp_connect_addr), or let it connect. It then pairs only as the block says. When that fails the block is used
+ * up, and the device is refused until there is a new one, or until NULL here takes the demand back: it then pairs without a
+ * check, as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of
+ * this is known. ESP_ERR_NOT_FOUND: an address alone, as on the tag of many headphones (`addr` has it): nothing to check,
+ * it pairs as ever. ESP_ERR_NOT_SUPPORTED: the block is for Secure Connections only, which this build does not have.
+ * ESP_ERR_INVALID_ARG: no such block. ESP_ERR_INVALID_STATE: no init yet, or a pairing is under way right now. */
+#define SOFTBR_A2DP_OOB_BLOCK 120 /* room for any block that softbr_a2dp_oob_create makes */
+esp_err_t softbr_a2dp_oob_create(uint8_t *block, size_t size, size_t *len);
+esp_err_t softbr_a2dp_oob_accept(const uint8_t *block, size_t len, uint8_t addr[6]);
 
 /* ---- Sniff mode, for sources, sinks and calls alike ----
  * While nothing plays the two devices can agree to meet only every so often: both radios are off in between, and what is

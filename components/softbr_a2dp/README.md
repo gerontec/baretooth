@@ -260,6 +260,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_BROWSING` (off) | `SOFTBR_WITH_BROWSING` | on: folders and tracks, shown by a source (`softbr_a2dp_set_library`) or browsed by a sink (`softbr_a2dp_sink_browse_open`); needs `SOFTBR_TRACK_INFO` | costs 16.0 KB as a source, 16.3 KB as a sink, and 1.9 KB of RAM |
 | `SOFTBR_COVER_ART` (off) | `SOFTBR_WITH_COVER_ART` | on: the picture of the track that plays, given by a source (`softbr_a2dp_set_cover`) or received by a sink (`softbr_a2dp_sink_set_cover_cb`); needs `SOFTBR_TRACK_INFO` | costs 11.6 KB as a source, 11.5 KB as a sink, and 1.4 KB of RAM; 7.3 and 7.2 KB on top of browsing, which uses the same kind of channel |
 | `SOFTBR_ROLE_SWITCH` (off) | `SOFTBR_WITH_ROLE_SWITCH` | on: swapping central and peripheral | costs 7.6 KB |
+| `SOFTBR_OOB` (off) | `SOFTBR_WITH_OOB` | on: pairing with a block of data that goes over NFC, a cable or another radio (`softbr_a2dp_oob_create`, `softbr_a2dp_oob_accept`) | costs 3.0 KB |
 | `SOFTBR_SECURE_CONNECTIONS` (off) | `SOFTBR_WITH_SECURE_CONNECTIONS` | on: pairing with P-256 and encryption with AES-CCM, with devices that have them too (`secure` in the status); on the C3 and S3 only without `SOFTBR_INCOMING` | costs 13.1 KB |
 
 A program that uses every feature that is on by default takes 734,096 bytes on the C3, one with the least 499,520. `test/features` is that program; it must link with any selection.

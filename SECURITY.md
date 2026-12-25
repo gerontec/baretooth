@@ -22,9 +22,15 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   check). On a board with a display
   `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: the same six digits on both devices. On one
   with keys and no display `SOFTBR_A2DP_PAIRING_KEYBOARD` does: the digits that the other device shows are typed here.
-  It cannot help with a device that says it has no display, which an attacker's can say as well: the callback then gets
-  `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the connection, no question at all, and an application that wants
-  only checked pairings says no to the first and does not connect to such devices. Peers without SSP fall back to legacy
+  It cannot help with a device that says it has no display, or that it is from before 2.1, and an attacker's can say so in
+  the place of one that has a display: the callback then gets `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the
+  connection, no question at all. An application that wants only checked pairings says no to the first; for connections
+  that the board makes there is no such setting yet, and only data passed another way helps. With such data
+  (`SOFTBR_OOB`) the check needs neither display nor keys. It is as good as that way: whoever reads the block may pair, also
+  while the board is not discoverable, until it is used, replaced or the board restarts. It is used up by a pairing that
+  fails too, so anybody near can make it useless by saying that they have it: a nuisance, not a way in. When the pairing
+  with a block that was taken in fails, the device is refused until the application gets a new block or takes the demand
+  back (`softbr_a2dp_oob_accept(NULL, 0, NULL)`). Peers without SSP fall back to legacy
   Bluetooth 2.0 PIN pairing (default `"0000"`, retrying `"1234"`); `SOFTBR_PIN` off refuses it. A peer that has SSP
   cannot ask for the PIN instead (up to 0.2.0 it could).
 - **A device that says it lost the key (`btc_lmp.cpp`)**: when this board makes the connection and the other side has no

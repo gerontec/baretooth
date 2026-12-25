@@ -110,6 +110,13 @@ menu "Soft-BR A2DP"
                 when both have a display, or to type when one has keys only. Off: every pairing goes through by itself, as it does with this on until the
                 application calls that function.
 
+        config SOFTBR_OOB
+            bool "Pairing with data passed another way (NFC and such)"
+            default n
+            help
+                softbr_a2dp_oob_create and softbr_a2dp_oob_accept: a block of data that goes from one device to the other over
+                NFC, a cable or another radio shows each that it pairs with the right one, without a display.
+
         config SOFTBR_SECURE_CONNECTIONS
             bool "Secure Connections (P-256 and AES-CCM)"
             default n

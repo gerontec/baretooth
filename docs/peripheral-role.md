@@ -425,6 +425,39 @@ that shows the number says no, the one that types hears of it with its next mess
 
 `SOFTBR_PAIRING_CONFIRM` off leaves the questions out.
 
+## Pairing with data passed another way (2026-12-25)
+
+`SOFTBR_OOB`, off by default (Out of Band, Core Spec Vol 2 Part H 7.2.2, Part C 4.2.7.3.5). One device hands the other a
+block of up to 119 bytes over NFC, a cable, a QR code or another radio: `softbr_a2dp_oob_create` makes it,
+`softbr_a2dp_oob_accept` takes it. For each curve it carries a hash of the public key that the device will pair with, and a
+secret:
+
+- the one that has the block checks the key that comes over Bluetooth against the hash, so nobody can put another in its
+  place;
+- the one that made the block learns from the secret that the other side has read it.
+
+One direction is therefore enough, and nobody is asked anything. The strength is that of the other way: a tag that anybody can
+read shows whom you pair with, and not who read it.
+
+| | What happens |
+|---|---|
+| a block of the other device is there | it pairs as the block says or not at all, also when it only knows PINs or the block has nothing for the curve of the link |
+| the other device has our block | it may pair while the board is connectable and not discoverable, without a question in every mode of `softbr_a2dp_set_pairing` |
+| the other device says that it has our block, and none was given out | the pairing fails: the secret is then a random number that nobody knows |
+| neither | as without all this |
+
+A block is good for one pairing, also for one that failed; after a failure the device is refused until there is a new block
+or the application takes the demand back. A link that breaks off before the outcome leaves the block as it was. The library
+does the Bluetooth part: reading or writing an NFC tag (record type `application/vnd.bluetooth.ep.oob`) is up to the
+application.
+
+On two boards (2026-12-25, a C3 and a C6, each as the source; the blocks went over the serial consoles): 16 cases twice in
+each of three runs, 96 in all, every one as it should be. A block for the source, for the sink, for both; with displays, with
+a button; the board that gave it hidden; a wrong hash, a wrong secret and an outdated block on either side, all refused. The
+third run was with Secure Connections, and every link that paired was encrypted with AES. A pairing took 0.6 to 0.95 s with
+P-192 and 1.2 to 1.6 s with P-256; making a block 24 to 31 ms, and 184 to 196 ms where it is for both curves. Not yet tried:
+an NFC tag, a phone.
+
 ## Secure Connections (2026-12-25)
 
 `SOFTBR_SECURE_CONNECTIONS`, off by default (Core Spec Vol 2 Part C 4.2.2, 4.2.5 and 4.2.7, Part H 7.7 and 9). With a
@@ -656,7 +689,7 @@ shifts that are not whole bytes need the bits moved back into the engine's frami
 ### Items refused while the C6 pages
 
 The C6 as the central refuses about 2 640 of its own items in 16.5 s of paging ("items refused"). It was so before the
-peripheral work: the same image at the last commit before it (b5feb9e) refused 2 641, this branch 2 641, in three pages
+peripheral work: the same image from before it refused 2 641, this branch 2 641, in three pages
 of 5.5 s each of an address that does not answer. All of them are page ID TX items, refused by the scheduler although
 they were 1.1 ms ahead, one for every speculative FHS (2 641 of those). The FHS's ack window asks for 220 us, but the
 adapter makes every RX item that does not say `allow_short` 500 us long (`BR_RX_MIN_US`), so the window reaches into

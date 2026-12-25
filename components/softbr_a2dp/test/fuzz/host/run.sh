@@ -15,7 +15,7 @@ B="$T/build"
 
 INC="-I$W/src -I$BTC/src -I$BTC/include -I$BR -I$OI/shim -I$OI/include"
 DEFS="-DSBC_ENC_FIXED=1 -DSOFTBR_WITH_ROLE_SWITCH=1"
-TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_lmp_sc fuzz_pair_sc fuzz_l2cap fuzz_avrcp fuzz_media fuzz_eir fuzz_pair fuzz_browse fuzz_cover"
+TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_lmp_sc fuzz_pair_sc fuzz_l2cap fuzz_avrcp fuzz_media fuzz_eir fuzz_pair fuzz_oob fuzz_browse fuzz_cover"
 
 # Build one target. $1 target, $2 output binary, $3 fuzz|replay.
 build_target() {
@@ -41,9 +41,9 @@ build_target() {
     extra=""
     case "$t" in
         fuzz_lmp_sc|fuzz_pair_sc)
-            cxx_srcs="$T/${t%_sc}.cpp $BTC/src/btc_lmp.cpp $BTC/src/btc_p256.cpp"
+            cxx_srcs="$T/${t%_sc}.cpp $BTC/src/btc_lmp.cpp $BTC/src/btc_p256.cpp $BTC/src/btc_oob.cpp"
             c_srcs="$BR/br_crypto.c $BR/br_aes.c"
-            extra="-DSOFTBR_WITH_SECURE_CONNECTIONS=1"
+            extra="-DSOFTBR_WITH_SECURE_CONNECTIONS=1 -DSOFTBR_WITH_OOB=1"
             ;;
         fuzz_lmp|fuzz_lmp_hold)
             src="$T/$t.cpp"
@@ -55,8 +55,14 @@ build_target() {
             c_srcs="$BR/br_crypto.c"
             ;;
         fuzz_pair)
-            cxx_srcs="$T/fuzz_pair.cpp $BTC/src/btc_lmp.cpp"
+            cxx_srcs="$T/fuzz_pair.cpp $BTC/src/btc_lmp.cpp $BTC/src/btc_oob.cpp"
             c_srcs="$BR/br_crypto.c"
+            extra="-DSOFTBR_WITH_OOB=1"
+            ;;
+        fuzz_oob)
+            cxx_srcs="$T/fuzz_oob.cpp $BTC/src/btc_oob.cpp $BTC/src/btc_lmp.cpp"
+            c_srcs="$BR/br_crypto.c"
+            extra="-DSOFTBR_WITH_OOB=1"
             ;;
         fuzz_l2cap)
             cxx_srcs="$T/fuzz_l2cap.cpp $BTC/src/btc_l2cap_avdtp.cpp $BTC/src/btc_avrcp.cpp"

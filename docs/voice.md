@@ -309,7 +309,7 @@ and its SNR and level checked, both ways, each node as the central once. Node 0 
 
 mSBC loses a whole frame (two packets) for one lost packet, so its concealed share is about twice the packet loss;
 with the window it is near zero. The C3 central runs give the ACL (L2CAP frames both ways in these runs) about one
-instance in 5; since voice2 the central's packet still goes out in such an instance (`docs/hardware-hacks.md` 93), so
+instance in 5; since 0.2.0 the central's packet still goes out in such an instance (`docs/hardware-hacks.md` 93), so
 only the central's own reception loses it (before: 7.1 to 8.3 % concealed both ways with CVSD, 24.2 to 30.7 % of mSBC
 frames). Checks: 28 dB (CVSD) or 45 dB (mSBC) where under 1 % is concealed, 20 dB where more, 18 dB past 30 %; the
 level within 15 %.
@@ -366,7 +366,7 @@ against a central that takes a window, and asked first by the peripheral; a cent
 and then EV5 (countered with EV3, Tesco 6), a peripheral that does; a peer that refuses eSCO (SCO next for CVSD, from
 either role; eSCO alone told 0x1A; no eSCO in its features: SCO at once, nothing for mSBC); crossing requests from
 either role and from two of ours with SCO allowed (one eSCO link, no SCO tried); the controller refusing after LMP
-agreed; a role switch under way. `test_lmp_voice_review` (fix-voice): a phone that asks 2-EV3 first on five calls in
+agreed; a role switch under way. `test_lmp_voice_review`: a phone that asks 2-EV3 first on five calls in
 a row (countered each time), a peripheral's D 0 and an odd one (state 0), SCO with transparent data from either side
 (0x1D), a stray LMP_accepted_ext during an SCO request, 0x2A and 0x23 (asked again, no SCO), the controller refusing a
 counter proposal we took (no SCO after it).
@@ -494,7 +494,7 @@ central; mSBC, C6 AG; 2 minutes each):
 A2DP next to it (`rowa`, 180 s, the C3 a source and central, the C6 a USB sink, voice2's images): v2-a2 sent 10 361
 packets, 0 dropped, 0 underruns, 0 breaks (86 losses on the USB side). v2-a1, right after the voice sessions, had one
 link restart on the C6 5 s into the stream (its supervision timeout; the source went on without noticing) and one
-broken 5 ms block there; the integration branch's first board check had the same. Found since (fix-voice): the bench
+broken 5 ms block there; the integration branch's first board check had the same. Found since: the bench
 reset the C3 under the link. Each serial port opened on an ESP32-C3 resets it, and the scripts open it twice after
 flashing (the 2 s check of `flash.sh`, then the logger): an instance that had paged the C6 in between was gone a
 second later, the C6 kept the dead link for its 5 s supervision timeout, and the logged instance got in at once
@@ -565,22 +565,22 @@ The service level connection is up 2 s after the link, as the music goes first. 
 ## State and what is next
 
 Done:
-- Host (89c8989): RFCOMM, the AT state machines, SDP records and client, the voice link, all host-tested.
-- Engine (5af6cb0, fa62d35): SCO and eSCO in both roles, LMP for SCO and eSCO requests of either side, in
+- Host: RFCOMM, the AT state machines, SDP records and client, the voice link, all host-tested.
+- Engine: SCO and eSCO in both roles, LMP for SCO and eSCO requests of either side, in
   `make test` and the host tests.
-- Audio (db776d3, `voice_audio.c`): CVSD and mSBC through 30-byte packets with concealment, host-tested and end to
+- Audio (`voice_audio.c`): CVSD and mSBC through 30-byte packets with concealment, host-tested and end to
   end in `sim_duplex --audio`, in `make test`.
 - On the boards: the host glue, `softbr_voice.h`, `examples/voice_bench`, the C3 central's yields, the C6
   peripheral's retry, CVSD in 32 bits; C6 and C3, both as either side, CVSD (SCO and eSCO) and mSBC, 5 minutes each,
   tones both ways (above).
-- Devices that are not ours (voice2): LMP negotiates within what the engine takes and falls back from eSCO to SCO
+- Devices that are not ours: LMP negotiates within what the engine takes and falls back from eSCO to SCO
   (CVSD) and from mSBC to CVSD; a link the controller refuses is removed at LMP level and the host told; the hop map
   changes during a call on both sides at the instant, and the voice host updates it; the peripheral's listening in
   the second free central slot measured, with a test central that sends its ACL only there; the C3/S3 central's own
   packet still goes out in an instance it gives to the ACL. Simulator only: the negotiation against the scripted peers
   (insist-w2, offer-t12, refuse-esco, race), the controller's refusal path, the adaptive map's judging of a call's
   channels (the forced maps ran on hardware). Hardware: the calls and tests below.
-- A review of the voice2 change (fix-voice): LMP's counter proposals counted per transaction, a peripheral's D not
+- A review of that: LMP's counter proposals counted per transaction, a peripheral's D not
   checked, no transparent data on SCO, acceptances matched by type, collisions asked again instead of SCO, no SCO
   after the controller refused; `BR_SCO_FLAG_ACL_SECOND` only where a second free slot exists; simulator checks that
   check what they say (`test_lmp_voice_review`, `sim_duplex --acl-second`, `--afh-change`, `--lmp-peer`).
@@ -599,7 +599,7 @@ Open:
   second's answer picked in the radio interrupt would close it (`docs/hardware-hacks.md` 92).
 - The C3/S3 central: an instance given to the ACL still loses the peer's packet (an mSBC frame for the C3's speaker):
   0.8 % while idle, up to one in 4 while the ACL is busy (AT commands, LMP); T other than 6 is not agreed to. A
-  quality gap next to a C6, one way since voice2.
+  quality gap next to a C6, one way since 0.2.0.
 - An EV3 needs a length byte of 42 or more where the radio takes its length from the sync word; the C3/S3 central
   relies on its own LAP's (`docs/hardware-hacks.md` 87).
 - The central sends a new hop map once the last one's instant has passed, without also waiting for the baseband
@@ -610,5 +610,3 @@ Open:
   C6: it may want the same as CVSD); a shorter interpolator (two stages) would be the next step if a chip runs short.
   The idle task keeps 22 to 38 % in every run above.
 - The C3 prints `BLE_ERR_x_84_x_144` once or twice a session; not from `port/rwbt`, not traced (no effect seen).
-- `components/softbr_a2dp/test/run.sh` stops at `test_sbc_transcode.c` on Linux (`M_PI` with `-std=c11`); older
-  than this work.

@@ -433,6 +433,29 @@ Asks a person before a new device pairs, for sources, sinks and calls alike. Nee
 
 Only a number, compared or typed, shows that nobody sits between the two devices; see [SECURITY.md](../../../SECURITY.md).
 
+### `softbr_a2dp_oob_create`, `softbr_a2dp_oob_accept`
+
+```c
+#define SOFTBR_A2DP_OOB_BLOCK 120
+esp_err_t softbr_a2dp_oob_create(uint8_t *block, size_t size, size_t *len);
+esp_err_t softbr_a2dp_oob_accept(const uint8_t *block, size_t len, uint8_t addr[6]);
+```
+
+Pairing with a block of data that one device hands the other over NFC, a cable or another radio (Out of Band), for sources, sinks and calls alike. Needs `SOFTBR_OOB`. Bluetooth then checks that it talks to the device that the block came from, so nobody can sit between and nobody is asked; one direction is enough. The library makes and reads the block, which is the standard one (`application/vnd.bluetooth.ep.oob` on an NFC tag); how it travels is up to the application.
+
+```c
+uint8_t block[SOFTBR_A2DP_OOB_BLOCK], addr[6];
+size_t len;
+softbr_a2dp_oob_create(block, sizeof(block), &len);   /* on the one: to the tag, the cable, ... */
+
+if (softbr_a2dp_oob_accept(block, len, addr) == ESP_OK) {   /* on the other */
+    softbr_a2dp_connect_addr(addr);
+}
+```
+
+- A block from `softbr_a2dp_oob_create` is good for one pairing, until a newer one is made or the board restarts. Whoever has it may pair while the board is connectable, also when it is not discoverable and whatever `softbr_a2dp_set_pairing` says. The call computes for about 30 ms, or 200 ms with `SOFTBR_SECURE_CONNECTIONS`, on the task that makes it, which needs 3 KB of free stack. `ESP_ERR_INVALID_SIZE`: `size` is too small. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing uses the last block right now.
+- After `softbr_a2dp_oob_accept` that device pairs as the block says or not at all, whichever side connects. When the pairing fails the block is used up, and the device is refused until you pass a new block, or `NULL`, which takes the demand back: it then pairs without a check, as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of this is known. `addr` may be `NULL`. `ESP_ERR_NOT_FOUND`: the block has an address and nothing to check, as on the tag of many headphones; `addr` has it, and the device pairs as ever. `ESP_ERR_NOT_SUPPORTED`: the block is for Secure Connections only, and the build has none. `ESP_ERR_INVALID_ARG`: no such block. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing is under way right now.
+
 ### `softbr_a2dp_set_sniff`, `softbr_a2dp_sniff_interval`
 
 ```c

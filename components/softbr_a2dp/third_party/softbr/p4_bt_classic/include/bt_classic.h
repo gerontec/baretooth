@@ -175,6 +175,9 @@ void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *c
 esp_err_t bt_classic_answer_pairing(uint32_t id, bool yes);
 /* A key pressed for BTC_PAIR_TYPE (btc_lmp_pair_key), from any task. ESP_ERR_INVALID_ARG: no key of ours; _NO_MEM: 16 wait. */
 esp_err_t bt_classic_pairing_key(uint32_t id, char key);
+/* Local change, pairing with data passed another way (btc_oob.h): softbr_a2dp_oob_create and _accept; block NULL: forget. */
+esp_err_t bt_classic_oob_create(uint8_t *block, size_t size, size_t *len);
+esp_err_t bt_classic_oob_accept(const uint8_t *block, size_t len, uint8_t addr[6]);
 
 /* Local change, Sniff mode (btc_lmp_set_sniff): ask for it after after_ms without traffic (0: only take the peer's
  * requests), with interval_ms from one meeting to the next (may be 0 when after_ms is). May be set before

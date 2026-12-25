@@ -45,6 +45,9 @@
 #ifndef SOFTBR_WITH_PAIRING_CONFIRM
 #define SOFTBR_WITH_PAIRING_CONFIRM 1 /* the user's yes to a pairing, with a number to compare (softbr_a2dp_set_pairing) */
 #endif
+#ifndef SOFTBR_WITH_OOB
+#define SOFTBR_WITH_OOB 0        /* pairing with data passed another way, such as NFC (softbr_a2dp_oob_create); off by default */
+#endif
 #ifndef SOFTBR_WITH_SECURE_CONNECTIONS
 #define SOFTBR_WITH_SECURE_CONNECTIONS 0 /* pair with P-256 and encrypt with AES-CCM, with devices that can; off by default */
 #endif

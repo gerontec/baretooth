@@ -43,6 +43,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Pairing with a person's yes** (`softbr_a2dp_set_pairing`): a button on the board, a display on which the same six
   digits appear as on the phone, or keys to type what the phone shows (`softbr_a2dp_pairing_key`). For sources, sinks and
   calls; without a call to it a device pairs by itself, as before.
+- **Pairing with a block of data** that the devices hand each other over NFC, a cable or another radio (Out of Band):
+  `softbr_a2dp_oob_create` and `softbr_a2dp_oob_accept`. Each then knows that it pairs with the right one, without a display
+  or a question. Off by default, `SOFTBR_OOB` (3.0 KB).
 - **Folders and tracks** (AVRCP browsing), both ways: a source shows its library to a car radio, which picks what plays
   (`softbr_a2dp_set_library`), and a sink with a display goes through the phone's (`softbr_a2dp_sink_browse_open`). The
   music goes first: browsing uses the gaps it leaves. Off by default, `SOFTBR_BROWSING` (16 KB).

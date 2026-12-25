@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "btc_oob.h"
 #include "softbr_features.h"
 
 #ifdef __cplusplus
@@ -268,6 +269,12 @@ typedef struct btc_lmp {
     uint8_t sw_last_status;       /* of the last HCI_Role_Change: 0 done, else the error (0xFF none yet) */
     bool    no_pairing;           /* local change: btc_lmp_set_pairable(false); kept from one start to the next */
     /* Local change, pairing with the user (btc_lmp_set_confirm; confirm is kept from one start to the next) */
+#if SOFTBR_WITH_OOB
+    btc_oob_t *oob;               /* btc_lmp_set_oob; kept from one start to the next */
+    bool    oob_on;               /* this pairing goes by it */
+    uint8_t oob_r_own[16];        /* the secret of what we gave out, and of what we got; zeros where nothing was used */
+    uint8_t oob_r_peer[16];
+#endif
     uint8_t confirm;              /* BTC_CONFIRM_* */
     uint8_t pair_prompt;          /* what the user was asked last, BTC_PAIR_* + 1; 0: nothing, or it is settled */
     uint8_t pair_answer;          /* BTC_ANSWER_* */
@@ -383,6 +390,14 @@ enum { BTC_CONFIRM_NONE = 0, BTC_CONFIRM_ASK, BTC_CONFIRM_DISPLAY, BTC_CONFIRM_K
 enum { BTC_PAIR_COMPARE = 0, BTC_PAIR_ASK, BTC_PAIR_SHOW, BTC_PAIR_TYPE, BTC_PAIR_DONE };
 enum { BTC_ANSWER_NONE = 0, BTC_ANSWER_WAIT, BTC_ANSWER_YES, BTC_ANSWER_NO };
 void btc_lmp_set_confirm(btc_lmp_t *lmp, uint8_t confirm);
+#if SOFTBR_WITH_OOB
+/* Local change: pairing with data passed another way (btc_oob.h), which `oob` holds: it stays the caller's, and is changed
+ * between two calls only. A device that has our data, or whose data we have, pairs without a question, also when btc_lmp_set_pairable
+ * is false; the second pairs with it or not at all. Used up by a pairing, whether it succeeds or fails. NULL: none. */
+void btc_lmp_set_oob(btc_lmp_t *lmp, btc_oob_t *oob);
+/* A pairing goes by it right now: what it holds must stay as it is. */
+bool btc_lmp_oob_busy(const btc_lmp_t *lmp);
+#endif
 /* The user's answer to the last question. A no to BTC_PAIR_SHOW or _TYPE calls the pairing off, a yes says nothing. No answer in
  * BTC_LMP_PAIR_TICKS ticks (25 to 30 s; the peer waits 30 s for our next message) is a no. After a no BTC_PAIR_DONE
  * comes at once, whenever the peer hears of it. False: nothing was asked. */
