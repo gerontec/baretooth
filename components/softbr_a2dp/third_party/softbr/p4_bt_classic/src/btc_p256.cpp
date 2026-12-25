@@ -239,7 +239,8 @@ void times(const fe *k, const fe *x, const fe *y, fe *ox, fe *oy)
     /* what is left on the stack of the private key's way */
     volatile uint8_t *s = (volatile uint8_t *)&sum, *c = (volatile uint8_t *)&acc;
     for (size_t i = 0u; i < sizeof(pt); i++) {
-        s[i] = c[i] = 0u;
+        s[i] = 0u;
+        c[i] = 0u;
     }
 }
 

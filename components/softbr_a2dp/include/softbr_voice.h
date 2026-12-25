@@ -202,6 +202,7 @@ typedef void (*softbr_voice_speaker_cb_t)(const int16_t *pcm, size_t n, uint32_t
 
 typedef struct {
     bool link, slc, audio;
+    bool secure;              /* the link is encrypted with AES-CCM (Secure Connections) */
     uint8_t codec;            /* of the audio connection, 0 none */
     bool esco;
     uint8_t call;             /* as SOFTBR_VOICE_EVT_CALL */

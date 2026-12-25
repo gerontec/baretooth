@@ -58,14 +58,14 @@ target_setup() {
         libsrc="$W/src/voice_codec.c"
         ;;
     air)
-        defs=
+        defs="-DSOFTBR_WITH_SECURE_CONNECTIONS=1"
         inc="-I$BR"
         libsrc="$BR/br_air.c $BR/br_proto.c"
         ;;
     engine)
-        defs="-DSOFTBR_WITH_ROLE_SWITCH=1"
+        defs="-DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1"
         inc="-I$BR"
-        libsrc="$BR/br_proto.c $BR/br_hop.c $BR/br_air.c $BR/br_fast.c $BR/br_crypto.c \
+        libsrc="$BR/br_proto.c $BR/br_hop.c $BR/br_air.c $BR/br_fast.c $BR/br_crypto.c $BR/br_aes.c \
                 $BR/br_engine.c $BR/br_slave.c $BR/br_sco.c"
         wrap="-Wl,--wrap=br_air_build_packet_tx -Wl,--wrap=br_air_build_sync_tx"
         wrap="$wrap -Wl,--wrap=br_fast_tx_set_header -Wl,--wrap=br_air_tx_to_bitstream"

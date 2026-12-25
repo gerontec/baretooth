@@ -217,8 +217,8 @@ about 36 KB) by itself when nothing calls them.
 
 The component combines four layers inside one firmware image:
 
-- **Soft-BR engine (`third_party/softbr/br_ll`)**: A portable C Basic Rate link layer. It builds every air packet in software (access code, header with HEC, payload with CRC, whitening, E0 encryption, AFH, ARQ, and 1-slot or 3-slot packets) and hands raw 1 Msym/s GFSK transmit and receive items to the chip's radio port.
-- **Classic host (`third_party/softbr/p4_bt_classic`)**: Implements LMP (SSP P-192 ECDH Just Works, legacy PIN fallback, link-key authentication, E0 setup, AFH, SCO and eSCO), L2CAP, SDP, AVDTP 1.3 source and sink, AVRCP, adaptive SBC bitpool control, and a fixed-point integer SBC encoder (`SBC_ENC_FIXED=1`, `BTC_SINGLE_CHIP=1`).
+- **Soft-BR engine (`third_party/softbr/br_ll`)**: A portable C Basic Rate link layer. It builds every air packet in software (access code, header with HEC, payload with CRC, whitening, E0 or AES-CCM encryption, AFH, ARQ, and 1-slot or 3-slot packets) and hands raw 1 Msym/s GFSK transmit and receive items to the chip's radio port.
+- **Classic host (`third_party/softbr/p4_bt_classic`)**: Implements LMP (Secure Simple Pairing with P-192, or P-256 as an option, legacy PIN fallback, link-key authentication, E0 or AES-CCM setup, AFH, SCO and eSCO), L2CAP, SDP, AVDTP 1.3 source and sink, AVRCP, adaptive SBC bitpool control, and a fixed-point integer SBC encoder (`SBC_ENC_FIXED=1`, `BTC_SINGLE_CHIP=1`).
 - **In-process HCI (`port/common/esp_hosted_cyberdeck.h`)**: The Classic host speaks standard HCI H4 (plus vendor command/event `0xFC31` for LMP, encryption, AFH, and diagnostics). Each chip port implements this transport in-process rather than over SDIO.
 - **Radio ports (`port/<chip>`, `port/common/softbr_port.h`)**: Selected at CMake configure time based on `IDF_TARGET`.
 
@@ -260,6 +260,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_BROWSING` (off) | `SOFTBR_WITH_BROWSING` | on: folders and tracks, shown by a source (`softbr_a2dp_set_library`) or browsed by a sink (`softbr_a2dp_sink_browse_open`); needs `SOFTBR_TRACK_INFO` | costs 16.0 KB as a source, 16.3 KB as a sink, and 1.9 KB of RAM |
 | `SOFTBR_COVER_ART` (off) | `SOFTBR_WITH_COVER_ART` | on: the picture of the track that plays, given by a source (`softbr_a2dp_set_cover`) or received by a sink (`softbr_a2dp_sink_set_cover_cb`); needs `SOFTBR_TRACK_INFO` | costs 11.6 KB as a source, 11.5 KB as a sink, and 1.4 KB of RAM; 7.3 and 7.2 KB on top of browsing, which uses the same kind of channel |
 | `SOFTBR_ROLE_SWITCH` (off) | `SOFTBR_WITH_ROLE_SWITCH` | on: swapping central and peripheral | costs 7.6 KB |
+| `SOFTBR_SECURE_CONNECTIONS` (off) | `SOFTBR_WITH_SECURE_CONNECTIONS` | on: pairing with P-256 and encryption with AES-CCM, with devices that have them too (`secure` in the status); on the C3 and S3 only without `SOFTBR_INCOMING` | costs 13.1 KB |
 
 A program that uses every feature that is on by default takes 734,096 bytes on the C3, one with the least 499,520. `test/features` is that program; it must link with any selection.
 

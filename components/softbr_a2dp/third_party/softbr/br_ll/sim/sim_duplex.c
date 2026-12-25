@@ -395,6 +395,13 @@ static int op_rx(void *ctx, const br_radio_rx_req_t *rx)
 static int op_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx)
 {
 	node_t *n = (node_t *)ctx;
+	/* the C3's baseband ends an item that is still on the air 175 us before the next one, the window, which opens 20 us
+	 * early (br_c3_radio.c, c3_long_tx) */
+	if (W.c3 && n->id == C &&
+	    (int32_t)(tx->anchor_us - tx->lead_us + tx->duration_us - 24u - (rx->anchor_us - 20u - 175u)) > 0) {
+		fprintf(stderr, "SIM FAIL: a packet of %u bytes is too long for the C3 before its answer\n", tx->tx_len);
+		g_fail = 1;
+	}
 	if (put_tx(n, tx, true) != 0) {
 		return -1;
 	}

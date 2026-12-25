@@ -77,14 +77,14 @@ duplex: $(BUILD)/sim_duplex
 # sim_duplex --audio: the voice codec and its concealment (voice_audio.c with CVSD, the integer SBC encoder and the
 # OI decoder) built in, with the flags of components/softbr_a2dp/test/voice/run.sh
 # sim_duplex --lmp-peer: our LMP (btc_lmp.cpp) on node 0, built with the C++ compiler and linked in
-$(BUILD)/sim_duplex: $(BR)/sim/sim_duplex.c $(BR_SRC) $(VA_SRC) $(OI_SRC) $(BTC)/src/btc_lmp.cpp $(BTC)/src/btc_lmp.h
+$(BUILD)/sim_duplex: $(BR)/sim/sim_duplex.c $(BR_SRC) $(VA_SRC) $(OI_SRC) $(BTC)/src/btc_lmp.cpp $(BTC)/src/btc_lmp.h $(BTC)/src/btc_p256.cpp
 	@mkdir -p $(BUILD)/va $(BUILD)/lmp $(BUILD)/br
 	@for f in $(BR_SRC); do $(CC) $(BR_CFLAGS) -c $$f -o $(BUILD)/br/$$(basename $$f .c).o || exit 1; done
 	@for f in $(OI_SRC); do $(CC) $(VA_CFLAGS) -fwrapv -fno-sanitize=shift,signed-integer-overflow -c $$f -o $(BUILD)/va/oi_$$(basename $$f .c).o || exit 1; done
 	@for f in $(VA_SRC); do $(CC) $(VA_CFLAGS) -c $$f -o $(BUILD)/va/$$(basename $$f .c).o || exit 1; done
-	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(SAN) -DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -I$(BR) -I$(BTC)/src -I$(BTC)/include -c $(BTC)/src/btc_lmp.cpp -o $(BUILD)/lmp/btc_lmp.o
+	@for f in btc_lmp btc_p256; do $(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(SAN) -DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -I$(BR) -I$(BTC)/src -I$(BTC)/include -c $(BTC)/src/$$f.cpp -o $(BUILD)/lmp/$$f.o || exit 1; done
 	$(CC) $(BR_CFLAGS) -DSIM_VOICE_AUDIO=1 -DSIM_LMP=1 $(VA_INC) -c $< -o $(BUILD)/lmp/sim_duplex.o
-	$(CXX) $(SAN) -o $@ $(BUILD)/lmp/sim_duplex.o $(BUILD)/br/*.o $(BUILD)/va/*.o $(BUILD)/lmp/btc_lmp.o -lm
+	$(CXX) $(SAN) -o $@ $(BUILD)/lmp/sim_duplex.o $(BUILD)/br/*.o $(BUILD)/va/*.o $(BUILD)/lmp/btc_lmp.o $(BUILD)/lmp/btc_p256.o -lm
 
 # the upstream scenarios on the C3 radio model with the C6-like baseline (must match sim_br), then the N=1 speaker
 c3: $(BUILD)/sim_c3

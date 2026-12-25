@@ -148,6 +148,7 @@ extern void r_priv_sdk_config_insert_proc_time_set(uint16_t us);
 #define BR_CUT_MIC_RAW    203u
 #define BR_EARLY_MIC_US   48u
 #define BR_CUT_MIC_US     47u
+#define BR_EARLY_GUESS_US 24u  /* and the early look comes this much sooner than that, to have an answer ready (early_look) */
 #define BR_RESTART_US     62   /* ble_single_tx_rx_transition restarts the timeline at least 58 us before word 2 */
 #define BR_REPLY_LOST_US  2600u /* no END interrupt this long after the window (the length byte can ask for 2040 us) */
 #define BR_RX_LINKED_US   500u /* the controller still has the item in its queue: look again this much later */
@@ -1612,11 +1613,38 @@ static bool BR_C6_ISR_CODE early_look(gptimer_handle_t tmr, const gptimer_alarm_
 		return false;
 	}
 	s->early_ts = now - (BR_LAND_BASE_US + s->shift) - 8u * next - (BR_STAMP_US - 40u);
+	br_radio_rx_ind_t ind;
+	br_hw_slot_t *x = &s_slots[s->mate];
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	/* Secure Connections: from the end of a packet with a MIC to the last moment for the restart are 29 us, and checking
+	 * it takes longer (C3 to C6, 2026-12-25: 1231 answers of 1236 too late). So the header says which answer it will be, the
+	 * timeline is restarted at that one as soon as the packet is in, and the real one is written over it after the check:
+	 * the same length and channel, and its bytes have until after the frame's start. */
+	const br_radio_tx_req_t *guess = NULL;
+	if (s->mic) {
+		uint8_t n = 0u;
+		s->early = true;
+		reply_ind(s, &ind);
+		guess = br_engine_reply_guess(eng, s->slot_tag, &ind, &n);
+		if (n != 1u) {
+			guess = NULL;
+		}
+	}
+#endif
 	while ((int32_t)(BR_REG(BR_HW_CLOCK) - (s->early_ts + (s->ev3 ? BR_EARLY_HAVE_EV3_US : BR_EARLY_HAVE_US) +
 	                                         (s->mic ? BR_EARLY_MIC_US : 0u) - BR_LONG_SHIFT + s->shift)) < 0 &&
 	       BR_REG(BR_HW_CLOCK) - t < 60u) {
 	}
-	br_radio_rx_ind_t ind;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (guess != NULL) {
+		const uint32_t start = reply_start(s->early_ts + 625u, guess->lead_us);
+		if ((int32_t)(start + BR_SCH_PAD_US - BR_REG(BR_HW_CLOCK)) >= BR_RESTART_US) {
+			reply_move(x, guess, start);
+		} else {
+			guess = NULL;
+		}
+	}
+#endif
 	s->early = true;
 	reply_ind(s, &ind);
 	const uint8_t pk = br_engine_peek(eng, s->slot_tag, &ind);
@@ -1636,7 +1664,6 @@ static bool BR_C6_ISR_CODE early_look(gptimer_handle_t tmr, const gptimer_alarm_
 			 * and the packet when the reception is in (cut_now); the baseband ends a reception that is still running
 			 * when the item behind it is due (P14), so the answer needs no restart of the timeline */
 			if ((pk & BR_PEEK_ANSWER) != 0u) {
-				br_hw_slot_t *x = &s_slots[s->mate];
 				const int32_t off = (int32_t)(reply_start(s->early_ts + 3u * 625u, x->tx_lead) - x->sch[11]);
 				if (off >= -BR_REPLY_SLACK_US && off <= BR_REPLY_SLACK_US) {
 					x->armed  = true;
@@ -1647,9 +1674,21 @@ static bool BR_C6_ISR_CODE early_look(gptimer_handle_t tmr, const gptimer_alarm_
 		}
 		return false;
 	}
-	br_hw_slot_t *x = &s_slots[s->mate];
 	const br_radio_tx_req_t *tx = br_engine_pick_reply(eng, s->slot_tag, &ind);
 	now = BR_REG(BR_HW_CLOCK);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (guess != NULL) {
+		if (tx != NULL) {
+			x->slot_tag = tx->slot_tag;
+			load_tx_packet(x, tx);
+			s_rstats.reply_early++;
+		} else { /* never seen: the guess and the pick read the same header */
+			x->ls[5] &= ~BR_LS5_TX_READY;
+			x->armed  = false;
+		}
+		tx = NULL;
+	}
+#endif
 	if (tx != NULL) {
 		const uint32_t start = reply_start(tx->anchor_us, tx->lead_us);
 		if ((int32_t)(start + BR_SCH_PAD_US - now) >= BR_RESTART_US) {
@@ -1791,7 +1830,8 @@ static void early_arm(const br_hw_slot_t *s)
 	uint64_t count = 0u;
 	const UBaseType_t key = portSET_INTERRUPT_MASK_FROM_ISR();
 	(void)gptimer_get_raw_count(s_early_tmr, &count);
-	const int32_t in = (int32_t)(s->expect + BR_EARLY_US + (s->mic ? BR_EARLY_MIC_US : 0u) - BR_LONG_SHIFT + s->shift -
+	const int32_t in = (int32_t)(s->expect + BR_EARLY_US + (s->mic ? BR_EARLY_MIC_US - BR_EARLY_GUESS_US : 0u) -
+	                              BR_LONG_SHIFT + s->shift -
 	                              BR_REG(BR_HW_CLOCK));
 	portCLEAR_INTERRUPT_MASK_FROM_ISR(key);
 	if (in < 20) {

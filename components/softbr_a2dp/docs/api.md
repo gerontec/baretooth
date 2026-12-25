@@ -70,7 +70,8 @@ Snapshot populated by `softbr_a2dp_get_status`.
 |---|---|---|
 | `state` | `softbr_a2dp_state_t` | Current link/stream state. |
 | `bonded` | `bool` | `true` if at least one bonded device is stored. |
-| `encrypted` | `bool` | `true` if the current ACL link is E0-encrypted. |
+| `encrypted` | `bool` | `true` if the current ACL link is encrypted. |
+| `secure` | `bool` | `true` if it is encrypted with AES-CCM (Secure Connections: `SOFTBR_SECURE_CONNECTIONS`, and the device has it too); otherwise the cipher is E0. |
 | `avrcp` | `bool` | `true` if the AVRCP channel is open (volume and media keys). |
 | `sample_rate` | `uint32_t` | Negotiated SBC sample rate (`44100`, `48000`, or `32000` after `softbr_a2dp_set_sample_rate(32000)`), or `0` before negotiation. |
 | `bitpool` | `uint8_t` | Current SBC bitpool (adapts to link load while streaming). |
@@ -195,7 +196,7 @@ Return values:
 esp_err_t softbr_a2dp_connect(const softbr_a2dp_device_t *dev);
 ```
 
-Disconnects any existing link, pages `dev`, runs LMP setup, authentication/pairing (using a stored link key if present, otherwise SSP Just Works or legacy PIN), E0 encryption, SDP, and AVDTP OPEN. Blocks until the audio channel is open or the attempt fails (up to about 30 s: 3 page attempts of 5.5 s for R0/R1 or 10.6 s for R2, plus up to 12 s for upper-layer setup).
+Disconnects any existing link, pages `dev`, runs LMP setup, authentication/pairing (using a stored link key if present, otherwise SSP Just Works or legacy PIN), encryption, SDP, and AVDTP OPEN. Blocks until the audio channel is open or the attempt fails (up to about 30 s: 3 page attempts of 5.5 s for R0/R1 or 10.6 s for R2, plus up to 12 s for upper-layer setup).
 
 Parameters:
 - `dev`: Device descriptor, typically obtained from `softbr_a2dp_scan`.

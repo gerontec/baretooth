@@ -17,7 +17,7 @@ $CC -std=c11 -O2 -g -Wall -Wextra -Werror $SAN $DEFS \
     -I"$BR" -I"$BTC/include" -I"$BTC/src" \
     -c "$BR/br_proto.c" -o "$BUILD/br_proto.o"
 
-$CC -std=c11 -O2 -g -Wall -Wextra -Werror $SAN $DEFS \
+$CC -std=c11 -O2 -g -Wall -Wextra -Werror $SAN $DEFS -DSOFTBR_WITH_SECURE_CONNECTIONS=1 \
     -I"$BR" -I"$BTC/include" -I"$BTC/src" \
     -c "$BR/br_crypto.c" -o "$BUILD/br_crypto.o"
 
@@ -55,14 +55,33 @@ variant test_bt_classic_browse -DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=
 $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -DSOFTBR_WITH_BROWSING=1 -I"$BR" -I"$BTC/include" -I"$BTC/src" \
     "$DIR/test_ertm.cpp" "$BTC/src/btc_ertm.cpp" -o "$BUILD/test_ertm"
 "$BUILD/test_ertm" > "$BUILD/test_ertm.log" 2>&1 & E=$!
+# Local change: Secure Connections: built in and not used the same tests as ever; its ciphers; and the link manager with it
+variant test_bt_classic_sc -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -Wno-missing-field-initializers \
+    "$BTC/src/btc_p256.cpp" > "$BUILD/test_bt_classic_sc.log" 2>&1 & S=$!
+secure() {
+    for f in br_crypto br_aes br_proto; do
+        $CC -std=c11 -O2 -g -Wall -Wextra -Werror $SAN $DEFS -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -I"$BR" -c "$BR/$f.c" \
+            -o "$BUILD/sc_$f.o" || return 1
+    done
+    for t in test_secure test_sc_lmp; do
+        $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror -Wno-missing-field-initializers $SAN $DEFS \
+            -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -I"$BR" -I"$BTC/include" -I"$BTC/src" "$DIR/$t.cpp" "$BTC/src/btc_lmp.cpp" \
+            "$BTC/src/btc_p256.cpp" "$BUILD/sc_br_crypto.o" "$BUILD/sc_br_aes.o" "$BUILD/sc_br_proto.o" -o "$BUILD/$t" || return 1
+        "$BUILD/$t" || return 1
+    done
+}
+secure > "$BUILD/test_secure.log" 2>&1 & N=$!
 FAILED=0
 wait $A || FAILED=1
 wait $W || FAILED=1
 wait $E || FAILED=1
+wait $S || FAILED=1
+wait $N || FAILED=1
 wait $M || FAILED=1
 wait $B || FAILED=1
 wait $C || FAILED=1
 cat "$BUILD/test_bt_classic.log" "$BUILD/test_bt_classic_hold.log" "$BUILD/test_bt_classic_aac.log" \
-    "$BUILD/test_bt_classic_no_msbc.log" "$BUILD/test_bt_classic_browse.log" "$BUILD/test_ertm.log"
+    "$BUILD/test_bt_classic_no_msbc.log" "$BUILD/test_bt_classic_browse.log" "$BUILD/test_ertm.log" \
+    "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log"
 "$BUILD/test_aac" || FAILED=1
 exit $FAILED

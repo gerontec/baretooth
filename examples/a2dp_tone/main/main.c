@@ -179,8 +179,8 @@ static bool connect_any(void)
             ESP_LOGI(TAG, "%s by %s", state_name(st.state), st.peer_name);
             return true;
         }
-        ESP_LOGI(TAG, "%s bonded %d encrypted %d, last disconnect reason 0x%02X", state_name(st.state), st.bonded,
-                 st.encrypted, st.last_disconnect_reason);
+        ESP_LOGI(TAG, "%s bonded %d encrypted %d%s, last disconnect reason 0x%02X", state_name(st.state), st.bonded,
+                 st.encrypted, st.secure ? " (AES-CCM)" : "", st.last_disconnect_reason);
         peripheral_text();
         vTaskDelay(pdMS_TO_TICKS(2000));
     }

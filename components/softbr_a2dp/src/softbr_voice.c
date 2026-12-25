@@ -1410,6 +1410,9 @@ void softbr_voice_get_status(softbr_voice_status_t *out)
     }
     out->link = v->link;
     out->slc = v->slc;
+    bt_classic_status_t st;
+    bt_classic_get_status(&st);
+    out->secure = v->link && st.secure;
     out->audio = atomic_load(&v->audio);
     out->codec = out->audio ? atomic_load(&v->codec) : 0u;
     out->esco = atomic_load(&v->esco);

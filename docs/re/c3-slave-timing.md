@@ -442,6 +442,13 @@ transmission end to B's start (300 down to 60 us, so A still on the air for up t
 pre-fetch setting (150, 140, 130, 120 us). So an answer pushed at priority 31 does not need the window before it to be
 over at its pre-fetch.
 
+*Corrected 2026-12-25*: that does not hold for a transmission. A was not still on the air: the pre-fetch abort, set 50 us
+before the pre-fetch in every case, had ended it, and nobody looked at A's end with the sniffer. On a link, with the abort at
+165 us, a packet of ours was over 145 us before the window behind it, 5 us after that window's pre-fetch, and the window
+never started, at priority 31 as at 5. A transmission is cut off about 5 us after the abort instant and its item is over
+20 us after it, so the instant has to be at least 172 us (`docs/hardware-hacks.md` 115). For a reception (the
+peripheral's case, which this was for) it stands: the window's packet is in before, and links ran for hours.
+
 | Probe | Result |
 |---|---|
 | P1, shorter pre-fetch | 120..140 us with the TX power-up at 100: B starts. 100 us with the power-up at 100: the ring stalls at the first B (`sch_prog.c` 563, 560, interrupt watchdog). TX power-up (`0x60031080[7:0]`) 80: B goes out 9 us late (A to B 634.0 us instead of 625.0) with one sync word bit error more; 60: B unreadable (9 to 12 sync word errors); 40: nothing on the air. Nothing to gain: the pre-fetch stays at 150 us. |

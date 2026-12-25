@@ -978,6 +978,83 @@ static void cb_peripheral_encryption(void *ctx, bool on, const uint8_t kc_prime[
     send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
 }
 
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+#if defined(BTC_SECURE_CENTRAL_ONLY) && SOFTBR_WITH_INCOMING
+/* Local change: as the peripheral these radios have no time for AES-CCM between a packet and the answer to it. Said on the
+ * links we open alone it would be worse than not at all: a device keeps a key made with it for such links only, and
+ * would refuse to connect to us itself. */
+#error "softbr_a2dp: on the ESP32-C3 and ESP32-S3 SOFTBR_WITH_SECURE_CONNECTIONS needs SOFTBR_WITH_INCOMING off"
+#endif
+/* Local change: the same two for a link with AES-CCM: the key is an AES key, and its IV comes after it. */
+static void cb_start_encryption_aes(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8])
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.phase = BTC_PHASE_ENCRYPTING;
+    }
+    uint8_t p[47] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_START_ENC,
+                      (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu) };
+    memcpy(&p[7], en_rand, 16u);
+    memcpy(&p[23], key, 16u);
+    memcpy(&p[39], iv, 8u);
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+
+#if SOFTBR_WITH_INCOMING
+static void cb_peripheral_encryption_aes(void *ctx, const uint8_t key[16], const uint8_t iv[8])
+{
+    BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        rt->status.phase = BTC_PHASE_ENCRYPTING;
+    }
+    uint8_t p[32] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VS_SLAVE_ENC,
+                      (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), 1u };
+    memcpy(&p[8], key, 16u);
+    memcpy(&p[24], iv, 8u);
+    send_hci_cmd_fire_and_forget(BR_HCI_OP_VENDOR_BRC6, p, sizeof(p));
+}
+#endif
+#endif
+
+#if defined(BTC_CENTRAL_RX_BY_LAP) || defined(BTC_PERIPHERAL_RX_BY_LAP)
+/* Local change: whether the radio takes 3-slot packets on a link whose access code comes from this address, the
+ * central's (br_pick_offsets), and with a MIC in them */
+static uint8_t rx_slots_by(const uint8_t bdaddr[6], bool mic)
+{
+    const uint64_t sw = br_syncword_from_lap((uint32_t)bdaddr[0] | ((uint32_t)bdaddr[1] << 8) | ((uint32_t)bdaddr[2] << 16));
+    br_offsets_t of;
+    if (mic) {
+        br_pick_offsets_mic(sw, &of);
+    } else {
+        br_pick_offsets(sw, &of);
+    }
+    return of.has_long ? 3u : 1u;
+}
+
+static void lmp_rx_slots(BtcRuntime *rt, bool central, const uint8_t bdaddr[6])
+{
+    if (central) {
+        btc_lmp_set_central_rx_slots(&rt->lmp, rx_slots_by(bdaddr, false));
+    } else {
+        btc_lmp_set_peripheral_rx_slots(&rt->lmp, rx_slots_by(bdaddr, false));
+    }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    const uint8_t mic = rx_slots_by(bdaddr, true);
+    btc_lmp_set_secure_rx_slots(&rt->lmp, mic, mic);
+#endif
+}
+#endif
+
+/* Local change: the key of a remembered device, and what it was made with */
+#define BTC_BOND_P256 0x0001u /* btc_bond_t flags */
+static void lmp_take_key(BtcRuntime *rt, const btc_bond_t *bond)
+{
+    btc_lmp_set_link_key(&rt->lmp, bond->link_key);
+    btc_lmp_set_key_secure(&rt->lmp, (bond->flags & BTC_BOND_P256) != 0u);
+}
+
 static void cb_random_bytes(void *ctx, uint8_t *out, size_t len)
 {
     (void)ctx;
@@ -1019,6 +1096,7 @@ static void cb_on_link_key(void *ctx, const uint8_t peer_bdaddr[6], const uint8_
     /* A new device goes to the front of the list; with the list full the one used longest ago is forgotten. */
     btc_bond_t *bond = btc_bonds_touch(&rt->bonds, peer_bdaddr);
     memcpy(bond->link_key, link_key, 16u);
+    bond->flags = (uint16_t)((bond->flags & ~BTC_BOND_P256) | (btc_lmp_key_secure(&rt->lmp) ? BTC_BOND_P256 : 0u));
     if (rt->status.peer_name[0] != '\0') {
         copy_name(bond->name, sizeof(bond->name), rt->status.peer_name);
     } else if (bond->name[0] == '\0') {
@@ -1044,6 +1122,11 @@ static void cb_on_setup_done(void *ctx, bool ok, uint8_t err_reason)
             }
         }
     }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT) { /* local change */
+        ESP_LOGI(kTag, "Classic: %s", btc_lmp_link_secure(&rt->lmp) ? "Secure Connections (AES-CCM)" : "no Secure Connections (E0)");
+    }
+#endif
     if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT && !came_in(rt) && !voice_only()) {
         btc_upper_start_initiator(&rt->upper);
     }
@@ -2020,7 +2103,7 @@ static void evt_worker_task(void *arg)
                  * stayed off: free the board's only link */
                 const uint8_t disc[3] = { (uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu),
                                           (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), 0x13u };
-                ESP_LOGW(kTag, "Classic: the link is not encrypted, or its key is too old: ending it");
+                ESP_LOGW(kTag, "Classic: the link is not encrypted, its key is too old, or nothing shows that the device is there: ending it");
                 send_hci_cmd_fire_and_forget(BR_HCI_OP_DISCONNECT, disc, sizeof(disc));
             }
             btc_upper_on_tick(&rt->upper);
@@ -2170,7 +2253,7 @@ static void evt_worker_task(void *arg)
                     upper_reset(rt);
                     btc_upper_trace_clear(&rt->upper);
                     if (btc_bond_t *bond = bond_of(rt, &p[3])) {
-                        btc_lmp_set_link_key(&rt->lmp, bond->link_key);
+                        lmp_take_key(rt, bond);
                     } else {
                         btc_lmp_clear_link_key(&rt->lmp);
                     }
@@ -2180,12 +2263,7 @@ static void evt_worker_task(void *arg)
                     /* local change: the radio takes 3-slot packets from a central whose sync word has a long enough
                      * length byte at one of the offsets it can put the access address at (br_pick_offsets; port.cmake,
                      * PORT_DEFS): most centrals, our own boards always */
-                    {
-                        br_offsets_t of;
-                        br_pick_offsets(br_syncword_from_lap((uint32_t)p[3] | ((uint32_t)p[4] << 8) |
-                                                             ((uint32_t)p[5] << 16)), &of);
-                        btc_lmp_set_peripheral_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
-                    }
+                    lmp_rx_slots(rt, false, &p[3]);
 #endif
                     {
                         /* local change: ask to become the central when our radio receives better so: 3-slot packets
@@ -2246,20 +2324,12 @@ static void evt_worker_task(void *arg)
                          central ? "central" : "peripheral");
                 if (st == 0u && central) {
 #ifdef BTC_CENTRAL_RX_BY_LAP
-                    br_offsets_t of;
-                    br_pick_offsets(br_syncword_from_lap((uint32_t)rt->local_bdaddr[0] |
-                                                         ((uint32_t)rt->local_bdaddr[1] << 8) |
-                                                         ((uint32_t)rt->local_bdaddr[2] << 16)), &of);
-                    btc_lmp_set_central_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
+                    lmp_rx_slots(rt, true, rt->local_bdaddr);
 #endif
                 } else if (st == 0u) {
                     rt->afh_on.store(false, std::memory_order_release); /* the new central's maps */
 #ifdef BTC_PERIPHERAL_RX_BY_LAP
-                    br_offsets_t of;
-                    br_pick_offsets(br_syncword_from_lap((uint32_t)rt->status.peer_addr[0] |
-                                                         ((uint32_t)rt->status.peer_addr[1] << 8) |
-                                                         ((uint32_t)rt->status.peer_addr[2] << 16)), &of);
-                    btc_lmp_set_peripheral_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
+                    lmp_rx_slots(rt, false, rt->status.peer_addr);
 #endif
                 }
                 btc_lmp_on_role_change(&rt->lmp, st, central);
@@ -2287,6 +2357,13 @@ static void evt_worker_task(void *arg)
                     }
                     note_standstill(rt);
                 }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+                else if (sub == BR_VSEVT_MIC_FAILED && plen >= 8u) { /* local change */
+                    ESP_LOGW(kTag, "Classic: a packet that is not the device's, or damaged unseen (%u with this key)", p[7]);
+                    btc_lmp_on_mic_failed(&rt->lmp, p[7]);
+                    note_standstill(rt);
+                }
+#endif
             }
         }
     }
@@ -3095,7 +3172,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
         }
 
         if (btc_bond_t *bond = bond_of(rt, addr)) {
-            btc_lmp_set_link_key(&rt->lmp, bond->link_key);
+            lmp_take_key(rt, bond);
             if (clk_off == 0u) {
                 /* Called by address alone (a remembered device picked from the list): what the last page of it
                  * needed is the best guess for this one. */
@@ -3207,13 +3284,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
             /* local change: the access code of the link is ours, so a radio that receives as far as a length byte of
              * the sync word says takes 3-slot packets of any peripheral when our own LAP has a long one (port.cmake,
              * PORT_DEFS) */
-            {
-                br_offsets_t of;
-                br_pick_offsets(br_syncword_from_lap((uint32_t)rt->local_bdaddr[0] |
-                                                     ((uint32_t)rt->local_bdaddr[1] << 8) |
-                                                     ((uint32_t)rt->local_bdaddr[2] << 16)), &of);
-                btc_lmp_set_central_rx_slots(&rt->lmp, of.has_long ? 3u : 1u);
-            }
+            lmp_rx_slots(rt, true, rt->local_bdaddr);
 #endif
             lmp_confirm_setting(rt);
             btc_lmp_start(&rt->lmp, addr, BTC_LMP_GOAL_CONNECT);
@@ -3393,9 +3464,18 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         .sniff            = nullptr,
         .on_sniff         = nullptr,
 #endif
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        .start_encryption_aes = cb_start_encryption_aes,
+#if SOFTBR_WITH_INCOMING
+        .peripheral_encryption_aes = cb_peripheral_encryption_aes,
+#else
+        .peripheral_encryption_aes = nullptr,
+#endif
+#endif
     };
     btc_lmp_init(&rt->lmp, &lmp_ops, rt->local_bdaddr, rt->dev_name, rt->pin_str);
     btc_lmp_set_voice(&rt->lmp, is_voice()); /* local change */
+    btc_lmp_set_secure(&rt->lmp, SOFTBR_WITH_SECURE_CONNECTIONS != 0); /* local change */
     lmp_sniff_setting(rt);
     btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, false); /* local change */
 
@@ -4234,6 +4314,7 @@ extern "C" void bt_classic_get_status(bt_classic_status_t *out)
     }
     std::lock_guard<std::mutex> sl(rt->state_mtx);
     *out = rt->status;
+    out->secure = out->encrypted && btc_lmp_link_secure(&rt->lmp); /* local change */
     if (rt->bonds.count > 0u) {
         std::snprintf(out->bond_name, sizeof(out->bond_name), "%s", rt->bonds.items[0].name);
     }

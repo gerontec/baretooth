@@ -138,6 +138,7 @@ typedef struct {
     bool                      discoverable, connectable; /* softbr_a2dp_sink_set_scan */
     bool                      bonded;
     bool                      encrypted;
+    bool                      secure;         /* encrypted with AES-CCM (Secure Connections) */
     bool                      avrcp;          /* remote control channel up */
     softbr_a2dp_sink_stream_t stream;
     uint8_t                   volume;         /* 0..127 */

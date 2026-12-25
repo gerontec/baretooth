@@ -573,8 +573,8 @@ static void status_line(void)
     tally_text(&w, tw, sizeof tw);
     tally_text(&a, ta, sizeof ta);
     const uint32_t lost_pm = st.packets_rx ? (uint32_t)((uint64_t)st.packets_lost * 1000u / st.packets_rx) : 0u;
-    ESP_LOGI(TAG, "link %d slc %d audio %s %s call %u other %u | rx %lu lost %lu (%lu.%lu%%) concealed %lu over %lu | tx %lu "
-             "dropped %lu | usb dropped %lu", st.link, st.slc, st.audio ? (st.codec == 2 ? "mSBC" : "CVSD") : "off",
+    ESP_LOGI(TAG, "link %d%s slc %d audio %s %s call %u other %u | rx %lu lost %lu (%lu.%lu%%) concealed %lu over %lu | tx %lu "
+             "dropped %lu | usb dropped %lu", st.link, st.secure ? " (AES-CCM)" : "", st.slc, st.audio ? (st.codec == 2 ? "mSBC" : "CVSD") : "off",
              st.audio ? (st.esco ? "eSCO" : "SCO") : "", st.call, st.other_call, (unsigned long)st.packets_rx,
              (unsigned long)st.packets_lost, (unsigned long)(lost_pm / 10u), (unsigned long)(lost_pm % 10u),
              (unsigned long)st.frames_concealed, (unsigned long)st.rx_overflow, (unsigned long)st.packets_tx,
@@ -830,10 +830,12 @@ void app_main(void)
              (unsigned)test.hop_flip_s, test.acl_second, (unsigned)test.echo_bytes);
     ESP_ERROR_CHECK(softbr_voice_set_test(&test));
 #endif
+#if CONFIG_SOFTBR_INCOMING
     const esp_err_t scan = softbr_voice_set_scan(true, true);
     if (scan != ESP_OK) {
         ESP_LOGW(TAG, "not discoverable or connectable: %s", esp_err_to_name(scan));
     }
+#endif
     xTaskCreate(console_task, "console", 4096, NULL, 3, NULL);
 #ifdef VOICE_BENCH_MUSIC
     if (AG) {

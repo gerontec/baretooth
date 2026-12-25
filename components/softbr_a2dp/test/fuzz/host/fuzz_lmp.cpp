@@ -14,7 +14,9 @@
  *  - btc_lmp_sync_open2() / btc_lmp_sync_close() / btc_lmp_sync_add_failed() / btc_lmp_request_switch(): called from
  *    the host event task.
  *  - No mutable static state exists in btc_lmp.cpp; br_crypto.c initialises constant lookup tables once.
- *  - Built both with default BTC_RX_HOLDS_NEXT_SLOT=0 and with -DBTC_RX_HOLDS_NEXT_SLOT=1 (fuzz_lmp_hold).
+ *  - Built both with default BTC_RX_HOLDS_NEXT_SLOT=0 and with -DBTC_RX_HOLDS_NEXT_SLOT=1 (fuzz_lmp_hold), and with
+ *    Secure Connections on every link (fuzz_lmp_sc). A link that has it must never be encrypted with E0, nor with a key
+ *    that no authentication went before.
  */
 #include "btc_lmp.h"
 
@@ -87,6 +89,7 @@ struct FuzzCtx {
     bool           take_sync_req = true;
     bool           take_sync_add = true;
     volatile uint8_t sink        = 0u;
+    const btc_lmp_t *lmp         = nullptr;
 
     uint8_t next_rand()
     {
@@ -107,9 +110,38 @@ void cb_send_lmp(void *ctx, const uint8_t *pdu, uint8_t len)
     f->sink ^= acc;
 }
 
+void no_e0_here(const FuzzCtx *f)
+{
+    if (f->lmp && (btc_lmp_link_secure(f->lmp) || f->lmp->link_over)) {
+        std::abort();
+    }
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+void cb_aes(FuzzCtx *f, const uint8_t key[16], const uint8_t iv[8])
+{
+    if (f->lmp && (!btc_lmp_link_secure(f->lmp) || !f->lmp->sc_aco_ok || f->lmp->link_over)) {
+        std::abort();
+    }
+    f->sink ^= key[0] ^ key[15] ^ iv[0] ^ iv[7];
+}
+
+void cb_start_aes(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8])
+{
+    static_cast<FuzzCtx *>(ctx)->sink ^= en_rand[0] ^ en_rand[15];
+    cb_aes(static_cast<FuzzCtx *>(ctx), key, iv);
+}
+
+void cb_periph_aes(void *ctx, const uint8_t key[16], const uint8_t iv[8])
+{
+    cb_aes(static_cast<FuzzCtx *>(ctx), key, iv);
+}
+#endif
+
 void cb_start_enc(void *ctx, const uint8_t en_rand[16], const uint8_t kc_prime[16])
 {
     FuzzCtx *f = static_cast<FuzzCtx *>(ctx);
+    no_e0_here(f);
     uint8_t  acc = 0u;
     for (int i = 0; i < 16; i++) {
         acc ^= en_rand[i] ^ kc_prime[i];
@@ -155,6 +187,9 @@ void cb_periph_enc(void *ctx, bool on, const uint8_t kc_prime[16])
 {
     FuzzCtx *f = static_cast<FuzzCtx *>(ctx);
     f->sink ^= static_cast<uint8_t>(on ? 1u : 0u);
+    if (on) {
+        no_e0_here(f);
+    }
     if (kc_prime) {
         f->sink ^= kc_prime[0] ^ kc_prime[15];
     }
@@ -276,6 +311,10 @@ btc_lmp_ops_t make_fuzz_ops(FuzzCtx *f)
     ops.on_pairing            = cb_pairing;
     ops.sniff                 = cb_sniff;
     ops.on_sniff              = cb_on_sniff;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    ops.start_encryption_aes      = cb_start_aes;
+    ops.peripheral_encryption_aes = cb_periph_aes;
+#endif
     return ops;
 }
 
@@ -323,6 +362,20 @@ void pair_periph_enc(void *ctx, bool on, const uint8_t kc_prime[16])
     btc_lmp_on_encryption_state(s->w->node[s->id], 0x00u, on);
 }
 
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+void pair_start_aes(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8])
+{
+    (void)iv;
+    pair_start_enc(ctx, en_rand, key);
+}
+
+void pair_periph_aes(void *ctx, const uint8_t key[16], const uint8_t iv[8])
+{
+    (void)iv;
+    pair_periph_enc(ctx, true, key);
+}
+#endif
+
 void pair_pump(PairWire &w)
 {
     int guard = 0;
@@ -353,7 +406,12 @@ void setup_connected_pair(btc_lmp_t *dut, FuzzCtx *fctx, bool dut_is_periph, boo
         ops.start_encryption      = pair_start_enc;
         ops.random_bytes          = pair_rand;
         ops.peripheral_encryption = pair_periph_enc;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        ops.start_encryption_aes      = pair_start_aes;
+        ops.peripheral_encryption_aes = pair_periph_aes;
+#endif
         btc_lmp_init(w.node[k], &ops, k == 0 ? kLocalAddr : kPeerAddr, k == 0 ? "Local" : "Peer", "0000");
+        btc_lmp_set_secure(w.node[k], true);
         btc_lmp_set_link_key(w.node[k], kLinkKey);
         btc_lmp_set_role_switch(w.node[k], true, false);
         btc_lmp_set_voice(w.node[k], true);
@@ -385,12 +443,14 @@ void init_state(btc_lmp_t *lmp, FuzzCtx *fctx, uint8_t mode)
     switch (mode % 10u) {
     case 0u:
         btc_lmp_init(lmp, &ops, kLocalAddr, "SoftBR", "0000");
+        btc_lmp_set_secure(lmp, true);
         btc_lmp_set_role_switch(lmp, true, false);
         btc_lmp_set_voice(lmp, true);
         btc_lmp_start(lmp, kPeerAddr, BTC_LMP_GOAL_CONNECT);
         break;
     case 1u:
         btc_lmp_init(lmp, &ops, kLocalAddr, "SoftBR", "0000");
+        btc_lmp_set_secure(lmp, true);
         btc_lmp_set_link_key(lmp, kLinkKey);
         btc_lmp_set_role_switch(lmp, true, false);
         btc_lmp_set_voice(lmp, true);
@@ -398,16 +458,19 @@ void init_state(btc_lmp_t *lmp, FuzzCtx *fctx, uint8_t mode)
         break;
     case 2u:
         btc_lmp_init(lmp, &ops, kLocalAddr, "SoftBR", "0000");
+        btc_lmp_set_secure(lmp, true);
         btc_lmp_start(lmp, kPeerAddr, BTC_LMP_GOAL_NAME_ONLY);
         break;
     case 3u:
         btc_lmp_init(lmp, &ops, kLocalAddr, "SoftBR", "0000");
+        btc_lmp_set_secure(lmp, true);
         btc_lmp_set_role_switch(lmp, true, true);
         btc_lmp_set_voice(lmp, true);
         btc_lmp_start_peripheral(lmp, kPeerAddr);
         break;
     case 4u:
         btc_lmp_init(lmp, &ops, kLocalAddr, "SoftBR", "0000");
+        btc_lmp_set_secure(lmp, true);
         btc_lmp_set_link_key(lmp, kLinkKey);
         btc_lmp_set_peripheral_rx_slots(lmp, 1u);
         btc_lmp_set_role_switch(lmp, true, false);
@@ -417,6 +480,7 @@ void init_state(btc_lmp_t *lmp, FuzzCtx *fctx, uint8_t mode)
     case 5u: {
         /* Central ready for SSP responder PDUs (after features + host connection accepted). */
         btc_lmp_init(lmp, &ops, kLocalAddr, "SoftBR", "0000");
+        btc_lmp_set_secure(lmp, true);
         btc_lmp_set_role_switch(lmp, true, false);
         btc_lmp_set_voice(lmp, true);
         btc_lmp_start(lmp, kPeerAddr, BTC_LMP_GOAL_CONNECT);
@@ -460,6 +524,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     fctx.prng ^= static_cast<uint32_t>(mode) * 0x01010101u;
     btc_lmp_t lmp = {};
     init_state(&lmp, &fctx, mode);
+    fctx.lmp = &lmp;
     btc_lmp_set_sniff(&lmp, true, 0u, 800u); /* after the setup's features: nothing asks for it before a step below does */
 
     for (size_t step = 0u; step < kMaxSteps && r.has(1u); step++) {
@@ -531,6 +596,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             case 11u:
                 btc_lmp_link_ended(&lmp);
                 break;
+            case 12u:
+                btc_lmp_on_mic_failed(&lmp, static_cast<uint8_t>(arg & 7u));
+                btc_lmp_set_secure_rx_slots(&lmp, static_cast<uint8_t>((arg >> 3) & 3u), static_cast<uint8_t>((arg >> 5) & 3u));
+                break;
             case 0u:
                 fctx.take_sync_req = (arg & 1u) != 0u;
                 fctx.take_sync_add = (arg & 2u) != 0u;
@@ -560,6 +629,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             case 5u:
                 if (arg & 1u) {
                     btc_lmp_set_link_key(&lmp, kLinkKey);
+                    btc_lmp_set_key_secure(&lmp, (arg & 2u) != 0u);
                 } else {
                     btc_lmp_clear_link_key(&lmp);
                 }

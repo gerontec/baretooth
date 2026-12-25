@@ -979,6 +979,9 @@ static void begin_encryption_flow(btc_lmp_t *lmp)
 
 static void send_start_enc_to_controller(btc_lmp_t *lmp)
 {
+    if (lmp->link_over) {
+        return; /* local change: a late answer; what is left of the keys is none */
+    }
     lmp->enc_settled = true; /* local change */
     uint8_t en_rand[16];
     fill_rand(lmp, en_rand, 16u);
@@ -2466,6 +2469,7 @@ extern "C" bool btc_lmp_link_useless(const btc_lmp_t *lmp)
 extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
 {
     if (lmp) {
+        lmp->link_over  = true;
         lmp->ssp_active = false;
         lmp->pin_held   = false;
         pair_done(lmp, false);
@@ -3622,6 +3626,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             lmp->link_key[i] = (uint8_t)(lmp->comb_ka_local[i] ^ comb_kb[i]);
         }
         lmp->has_link_key = true;
+        btc_lmp_set_key_secure(lmp, false); /* local change */
         lmp->legacy_active = false;
         pair_wipe(lmp); /* local change */
         if (lmp->ops.on_link_key) {
@@ -3704,7 +3709,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, is_periph(lmp) ? 0x06u : 0x24u, tid);
             break;
         }
-        if (lmp->encrypted || lmp->enc_settled) {
+        if (lmp->encrypted || lmp->enc_settled || lmp->link_over) {
             tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x24u, tid); /* local change: one at a time */
             break;
         }
@@ -4152,6 +4157,8 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     case LMP_PAUSE_ENCRYPTION_AES_REQ:
         if (len >= 17u) {
             ep_on_pause_aes(lmp, &pdu[1], tid);
+        } else {
+            tx_not_accepted(lmp, LMP_PAUSE_ENCRYPTION_AES_REQ, sc_ours(lmp) ? 0x1Eu : 0x1Au, tid);
         }
         break;
 #endif

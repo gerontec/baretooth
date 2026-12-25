@@ -822,7 +822,8 @@ static uint16_t l2cap_body(const br_engine_t *e, const acl_sdu_slot_t *sdu, uint
 		chunk    = cap1;
 	} else {
 		pkt_type = use_fec ? BR_PKT_DM3 : BR_PKT_DH3;
-		const uint16_t cap3 = use_fec ? BR_MAX_DM3_BYTES : max_dh3;
+		/* local change: with a MIC one byte less: it has to be over 175 us before the answer's window (br_c3_radio.c) */
+		const uint16_t cap3 = use_fec ? (uint16_t)(BR_MAX_DM3_BYTES - ((BR_CCM(e) && e->enc_tx_on) ? 1u : 0u)) : max_dh3;
 		chunk    = (rem > cap3) ? cap3 : rem;
 	}
 	uint8_t acl_hdr[2];

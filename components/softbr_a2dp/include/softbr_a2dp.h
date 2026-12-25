@@ -88,6 +88,7 @@ typedef struct {
     softbr_a2dp_state_t state;
     bool bonded;
     bool encrypted;
+    bool secure;               /* encrypted with AES-CCM (SOFTBR_SECURE_CONNECTIONS, and the device has it too) */
     bool avrcp;                /* remote control channel up (volume, play/pause keys) */
     uint32_t sample_rate;      /* negotiated: 44100, 48000, or 32000 (softbr_a2dp_set_sample_rate); 0 before */
     uint8_t bitpool;           /* current SBC bitpool (it adapts to the link) */

@@ -212,7 +212,7 @@ size_t __wrap_br_air_tx_to_bitstream(const br_radio_tx_req_t *tx, uint8_t *out, 
 
 /* ==== The stages ==== */
 
-enum { ST_SCAN = 0, ST_PAGE, ST_CONN, ST_3SLOT, ST_ENC, ST_SCO, ST_ESCO, ST_ESCO_W, STAGES };
+enum { ST_SCAN = 0, ST_PAGE, ST_CONN, ST_3SLOT, ST_ENC, ST_SCO, ST_ESCO, ST_ESCO_W, ST_AES, ST_AES_ESCO, STAGES };
 
 static struct {
 	uint8_t w[sizeof(W)];
@@ -241,6 +241,7 @@ static void load(int s)
 	C      = g_snap[s].c;
 	P      = g_snap[s].p;
 	v_mode = g_snap[s].v;
+	g_aes  = s >= ST_AES;
 }
 
 static void need(bool ok)
@@ -309,6 +310,22 @@ static void stages(void)
 		run_until(NULL, 40u);
 		save(ST_SCO + v - 1);
 	}
+	/* the same with AES-CCM, and a call on it: eSCO only */
+	load(ST_3SLOT);
+	g_aes     = true;
+	W.turn_us = 190u;
+	need(start_enc() == 0);
+	run_until(NULL, 20u);
+	save(ST_AES);
+	v_mode = 2;
+	uint8_t add[10] = { 0x00u, 0x0Bu, 1u, 2u, 6u, 2u, 0u, 0u, BR_SCO_PKT_BYTES, 0x55u };
+	for (int k = 0; k < 2; k++) {
+		send_vendor(&W.n[k], BR_VS_SCO_ADD, add, 10u);
+		need(W.n[k].h.last_status == 0u);
+		voice_on(&W.n[k]);
+	}
+	run_until(NULL, 40u);
+	save(ST_AES_ESCO);
 }
 
 /* ==== One input ==== */

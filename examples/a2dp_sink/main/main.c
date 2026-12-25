@@ -124,10 +124,12 @@ void app_main(void)
     }
     softbr_a2dp_sink_set_event_cb(on_event, NULL);
     ESP_LOGI(TAG, "\"%s\" on %s", cfg.device_name, softbr_a2dp_backend());
+#if CONFIG_SOFTBR_INCOMING
     const esp_err_t scan = softbr_a2dp_sink_set_scan(true, true);
     if (scan != ESP_OK) {
         ESP_LOGE(TAG, "not discoverable or connectable: %s", esp_err_to_name(scan));
     }
+#endif
     connect_first();
 
 #if defined(A2DP_SINK_DIAG) && CONFIG_IDF_TARGET_ESP32C6 && defined(SOFTBR_C6_OFFSET_PROBE)
@@ -168,8 +170,10 @@ void app_main(void)
 #if !CONFIG_IDF_TARGET_ESP32C6
         br_c3_radio_text(diag, sizeof diag);
         printf("%s", diag);
+#if CONFIG_SOFTBR_INCOMING
         br_c3_peripheral_text(diag, sizeof diag);
         ESP_LOGI(TAG, "%s", diag);
+#endif
 #endif
 #endif
         softbr_a2dp_sink_status_t st;

@@ -680,6 +680,7 @@ void softbr_a2dp_get_status(softbr_a2dp_status_t *out)
     out->state = map_state(st.state);
     out->bonded = st.bonded;
     out->encrypted = st.encrypted;
+    out->secure = st.secure;
     out->avrcp = st.avrcp_connected;
     out->sample_rate = st.sample_rate;
     out->bitpool = st.sbc_bitpool;

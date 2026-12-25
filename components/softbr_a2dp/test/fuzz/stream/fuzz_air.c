@@ -38,6 +38,8 @@
 #define MAX_STEPS       64u
 #define RAW_MAX_1SLOT   40u
 #define RAW_MAX_3SLOT   197u
+#define RAW_MAX_1SLOT_MIC 46u  /* Secure Connections: four bytes more in the payload (br_air_extract_rx_mic) */
+#define RAW_MAX_3SLOT_MIC 203u
 #define RAW_MAX_EV3     42u
 #define RAW_MAX_FHS     44u
 #define SCO_LEN_MAX     30u
@@ -133,7 +135,16 @@ static void extract_packet(air_ctx_t *c, const br_radio_rx_ind_t *ind, bool sync
         ok = br_air_extract_sync(c->sw_air, c->uap, c->seed7, cipher, cipher_ctx, ind, sync_len, c->sco_crc,
                                  &dec);
     } else {
-        ok = br_air_extract_rx(c->sw_air, c->uap, c->seed7, c->scenario == 2u, cipher, cipher_ctx, ind, &dec);
+        const bool acl = c->scenario < 2u;
+        if (acl) {
+            br_rx_decoded_t mic;
+            memset(&mic, 0, sizeof(mic));
+            if (br_air_extract_rx_mic(c->sw_air, c->uap, c->seed7, ind, &mic)) {
+                post_decode(&mic);
+            }
+        }
+        ok = (!acl || ind->raw_len <= (c->scenario == 0u ? RAW_MAX_1SLOT : RAW_MAX_3SLOT)) &&
+             br_air_extract_rx(c->sw_air, c->uap, c->seed7, c->scenario == 2u, cipher, cipher_ctx, ind, &dec);
     }
     if (ok) {
         post_decode(&dec);
@@ -234,13 +245,13 @@ static void setup_state(air_ctx_t *c, uint8_t mode)
         c->sw_air = br_syncword_from_lap(0x954B80u);
         c->uap = 0x47u;
         c->seed7 = br_whiten_seed_clk(c->clk);
-        c->raw_cap = RAW_MAX_1SLOT;
+        c->raw_cap = RAW_MAX_1SLOT_MIC;
         break;
     case 1u:
         c->sw_air = br_syncword_from_lap(0x954B80u);
         c->uap = 0x47u;
         c->seed7 = br_whiten_seed_clk(c->clk);
-        c->raw_cap = RAW_MAX_3SLOT;
+        c->raw_cap = RAW_MAX_3SLOT_MIC;
         break;
     case 2u:
         c->sw_air = br_syncword_from_lap(BR_LAP_GIAC);

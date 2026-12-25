@@ -1333,6 +1333,7 @@ void softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out)
     out->connectable = s->connectable;
     out->bonded = st.bonded;
     out->encrypted = st.encrypted;
+    out->secure = st.secure;
     out->avrcp = st.avrcp_connected;
     memcpy(out->peer_addr, st.peer_addr, sizeof(out->peer_addr));
     memcpy(out->peer_name, st.peer_name, sizeof(out->peer_name));

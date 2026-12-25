@@ -107,10 +107,12 @@ typedef struct {
      * it has. on_sniff: the devices meet every t_slots from now on; 0: Active mode again. Both may be NULL. */
     void (*sniff)(void *ctx, uint8_t what, uint8_t tid, const btc_lmp_sniff_t *p);
     void (*on_sniff)(void *ctx, uint16_t t_slots);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
     /* Local change, Secure Connections (btc_lmp_set_secure): start_encryption and peripheral_encryption for a link with
      * AES-CCM: the key with its most significant octet first, and the IV. */
     void (*start_encryption_aes)(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8]);
     void (*peripheral_encryption_aes)(void *ctx, const uint8_t key[16], const uint8_t iv[8]);
+#endif
 } btc_lmp_ops_t;
 
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
@@ -186,6 +188,7 @@ typedef struct btc_lmp {
     bool    enc_started;
     bool    encrypted;
     bool    setup_finished;
+    bool    link_over;           /* local change: ended; no encryption starts until btc_lmp_start */
     bool    peer_setup_complete; /* local change: the peer's LMP_setup_complete came */
     bool    setup_complete_sent; /* local change: LMP_setup_complete goes out once, sent first or as the answer */
     uint8_t enc_key_size;

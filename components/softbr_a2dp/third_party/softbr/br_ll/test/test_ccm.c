@@ -16,11 +16,13 @@
 	} \
 } while (0)
 
-static uint32_t g_now, g_mic, g_mic_n;
+static uint32_t g_now, g_mic, g_mic_n, g_acl;
+static uint8_t  g_llid = BR_LLID_L2CAP_START; /* of what sealed() makes */
 
 static int  m_tx(void *ctx, const br_radio_tx_req_t *tx) { (void)ctx; (void)tx; return 0; }
 static int  m_rx(void *ctx, const br_radio_rx_req_t *rx) { (void)ctx; (void)rx; return 0; }
-static int  m_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx) { (void)ctx; (void)tx; (void)rx; return 0; }
+static br_radio_tx_req_t g_tx; /* the central's last packet */
+static int  m_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx) { (void)ctx; (void)rx; g_tx = *tx; return 0; }
 static void m_void(void *ctx) { (void)ctx; }
 static void m_caps(void *ctx, br_radio_caps_t *out) { (void)ctx; out->sched_lead_us = 200u; out->max_pipelined_slots = 4u; }
 static uint32_t m_now(void *ctx) { (void)ctx; return g_now; }
@@ -33,6 +35,7 @@ static void m_host(void *ctx, const uint8_t *h4, uint16_t len)
 		g_mic++;
 		g_mic_n = h4[10];
 	}
+	g_acl += h4[0] == 0x02u ? 1u : 0u;
 }
 
 static uint64_t g_mem[2][32768u / 8u];
@@ -129,7 +132,9 @@ static int lengths(void)
 		const uint8_t type = k_types[t].type;
 		for (uint16_t n = 0u; n <= k_types[t].most; n++) {
 			uint8_t body[240], plain[240], raw[300], got[256];
-			const uint16_t hb = br_acl_hdr_pack(br_pkt_is_multislot(type), BR_LLID_L2CAP_START, 1u, n, body);
+			/* "a zero-length ... with LLID 01" has a nonce of its own (Vol 2 Part H 9.1): both kinds of an empty one */
+			const uint8_t llid = n == 0u && br_pkt_is_multislot(type) ? BR_LLID_L2CAP_CONT : BR_LLID_L2CAP_START;
+			const uint16_t hb = br_acl_hdr_pack(br_pkt_is_multislot(type), llid, 1u, n, body);
 			for (uint16_t i = 0u; i < n; i++) {
 				body[hb + i] = (uint8_t)(i * 7u + n);
 			}
@@ -196,8 +201,10 @@ static uint8_t g_body[64];
 static uint16_t sealed(br_engine_t *from, uint8_t mark, bool next)
 {
 	const br_pkt_hdr_t hdr = { .lt_addr = 1u, .type = BR_PKT_DH1 };
-	const uint16_t hb = br_acl_hdr_pack(false, BR_LLID_L2CAP_START, 1u, 10u, g_body);
+	const uint16_t hb = br_acl_hdr_pack(false, g_llid, 1u, 10u, g_body);
 	memset(&g_body[hb], mark, 10u);
+	g_body[hb]      = 6u; /* a whole L2CAP frame */
+	g_body[hb + 1u] = 0u;
 	return br_i_seal(from, &hdr, g_body, (uint16_t)(hb + 10u), next);
 }
 
@@ -206,7 +213,7 @@ static bool opens(br_engine_t *to, const uint8_t *body, uint16_t len, uint8_t ma
 	const br_pkt_hdr_t hdr = { .lt_addr = 1u, .type = BR_PKT_DH1 };
 	uint8_t b[64];
 	memcpy(b, body, sizeof(b));
-	return br_i_open(to, &hdr, b, &len) && len == 11u && b[1] == mark && b[10] == mark;
+	return br_i_open(to, &hdr, b, &len) && len == 11u && b[1] == 6u && b[3] == mark && b[10] == mark;
 }
 
 static int counters(void)
@@ -232,6 +239,21 @@ static int counters(void)
 	CHECK(!opens(p, first, n, 0x11u), "not a second time");
 	CHECK(opens(p, again, n, 0x22u) && p->ccm.rx_count == 2u, "the second one");
 	CHECK(!opens(p, again, n, 0x22u) && !opens(p, first, n, 0x11u) && p->ccm.rx_count == 2u, "none again");
+
+	/* The packet made ahead went out in the answer to the acknowledgement of the one before it (br_slave.c) */
+	{
+		static br_next_pkt_t nx;
+		memset(&nx, 0, sizeof(nx));
+		nx.valid = nx.is_l2cap = nx.encrypt = true;
+		nx.type     = BR_PKT_DH1;
+		nx.body_len = 11u;
+		nx.seqn     = (uint8_t)(p->tx_seqn ^ 1u);
+		(void)sealed(p, 0x66u, true);
+		br_i_commit_next(p, &nx);
+		CHECK(p->ccm.sealed && p->ccm.tx_count == 0u, "it is the one in flight");
+		br_i_process_acl_ack(p);
+		CHECK(p->ccm.tx_count == 1u, "and counts with its acknowledgement");
+	}
 
 	/* its own packet sent back to it */
 	c = linked(0, false);
@@ -278,6 +300,133 @@ static int wrong_mics(bool periph)
 	return 0;
 }
 
+/* What comes from the air with a wrong MIC and the right CRC, by the whole way through the engine */
+#define CLK 0x402u
+static uint8_t g_raw[300];
+static void packet_at(uint64_t sw, uint8_t uap, uint8_t type, uint8_t seqn, uint8_t *body, uint16_t len, uint16_t raw, br_radio_rx_ind_t *ind)
+{
+	const br_pkt_hdr_t hdr = { .lt_addr = 1u, .type = type, .flow = 1u, .arqn = 0u, .seqn = seqn };
+	br_radio_tx_req_t tx;
+	(void)br_air_build_packet_tx(sw, uap, br_whiten_seed_clk(CLK), &hdr, body, len, NULL, NULL, 11u, 1000u, 0, &tx);
+	on_air(&tx, raw, g_raw, ind);
+	ind->sync_matched    = true;
+	ind->rx_timestamp_us = g_now;
+}
+
+/* The central's pair is over; the ARQN of the packet after it, 9 if there is none */
+static uint8_t report(br_engine_t *c, const br_radio_rx_ind_t *ind)
+{
+	c->pair_in_flight = true;
+	c->pair_rx_tag    = TAG_MAKE(PHASE_ACL, CLK);
+	memset(&g_tx, 0, sizeof(g_tx));
+	br_engine_on_rx_done(c, c->pair_rx_tag, ind);
+	br_radio_rx_ind_t out;
+	br_rx_decoded_t   dec;
+	on_air(&g_tx, BR_RX_LEN_1SLOT_MIC, g_raw, &out);
+	out.sync_matched = true;
+	return br_air_extract_rx_mic(SW, UAP, br_whiten_seed_clk(TAG_CLK(g_tx.slot_tag)), &out, &dec) && dec.hec_ok ? dec.hdr.arqn : 9u;
+}
+
+static int wrong_mic_at_the_central(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	c->enc_tx_on    = true;
+	c->local_cac_sw = SW;
+	c->local_uap    = UAP;
+	c->last_rx_seqn = 0u;
+	g_mic = g_acl = 0u;
+	const uint8_t seqn = (uint8_t)(c->last_rx_seqn ^ 1u);
+	uint16_t n = sealed(p, 0x21u, false);
+	br_radio_rx_ind_t ind;
+	g_body[4] ^= 0x10u;
+	packet_at(SW, UAP, BR_PKT_DH1, seqn, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	c->peer_arqn_to_send = 1u;
+	CHECK(report(c, &ind) == 0u && g_mic == 1u && g_acl == 0u && c->last_rx_seqn != seqn, "not acknowledged, not passed on: it will come again");
+	CHECK(c->ccm.rx_count == 0u && c->stats.rx_crc_ok == 0u, "and has not counted");
+	n = sealed(p, 0x21u, false);
+	packet_at(SW, UAP, BR_PKT_DH1, seqn, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	CHECK(report(c, &ind) == 1u && g_mic == 1u && g_acl == 1u && c->last_rx_seqn == seqn && c->ccm.rx_count == 1u, "the same one as it should be");
+	return 0;
+}
+
+/* An exchange of the peripheral, as the radio's interrupt and then the engine see it */
+static void window(br_engine_t *e, bool try_plain)
+{
+	br_slave_t *s = &e->sl;
+	br_xchg_t  *x = &s->x;
+	s->st      = SL_LINK;
+	s->pclk    = CLK;
+	s->pclk_us = s->sync_us = e->last_peer_rx_us = g_now;
+	memset(x, 0, sizeof(*x));
+	x->kind      = XK_LINK;
+	x->clk       = CLK;
+	x->expect_us = g_now;
+	x->rx_tag    = TAG_MAKE(PHASE_XCHG, CLK);
+	x->rx_enc    = x->armed = true;
+	x->try_plain = try_plain;
+	br_fast_rx_prepare(&x->fast, SW, UAP, br_whiten_seed_clk(CLK), NULL, 32u + BR_MIC_BYTES);
+	br_fast_rx_prepare(&x->fast_plain, SW, UAP, br_whiten_seed_clk(CLK), NULL, 32u + BR_MIC_BYTES);
+	x->fast.mic = true;
+}
+
+static int wrong_mic_at_the_peripheral(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	p->sl.enc_tentative = false;
+	p->last_rx_seqn     = 0u;
+	g_mic = g_acl = 0u;
+	const uint8_t seqn = (uint8_t)(p->last_rx_seqn ^ 1u);
+	uint16_t n = sealed(c, 0x21u, false);
+	br_radio_rx_ind_t ind;
+	g_body[4] ^= 0x10u;
+	/* our acknowledgement is lost and it comes again: one failure, one packet */
+	for (unsigned i = 0u; i < 2u; i++) {
+		packet_at(SW, UAP, BR_PKT_DH1, seqn, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+		window(p, false);
+		(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+		CHECK(p->sl.x.res.crc_ok && p->sl.arqn == 1u, "acknowledged by its CRC");
+		br_slave_give_up(p);
+		CHECK(g_mic == 1u && g_acl == 0u && p->last_rx_seqn == seqn && p->ccm.rx_count == 1u, "a wrong MIC, once, and the host gets nothing of it");
+	}
+	c->ccm.tx_count = 1u;
+	n = sealed(c, 0x22u, false);
+	packet_at(SW, UAP, BR_PKT_DH1, (uint8_t)(seqn ^ 1u), g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	window(p, false);
+	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+	br_slave_give_up(p);
+	CHECK(g_mic == 1u && g_acl == 1u && p->ccm.rx_count == 2u, "the next one is right again");
+	/* one for the link manager, which would take anything */
+	c->ccm.tx_count = 2u;
+	g_llid = BR_LLID_LMP;
+	n = sealed(c, 0x23u, false);
+	g_llid = BR_LLID_L2CAP_START;
+	g_body[4] ^= 0x10u;
+	packet_at(SW, UAP, BR_PKT_DH1, seqn, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	window(p, false);
+	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+	br_slave_give_up(p);
+	CHECK(g_mic == 2u && p->stats.lmp_rx_cnt == 0u && p->ccm.rx_count == 3u, "nor does the link manager");
+	return 0;
+}
+
+/* LMP_start_encryption_req once more, in clear, received by a modem that took no more than there is of it */
+static int again_in_clear(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	uint8_t body[18] = { 0u };
+	(void)br_acl_hdr_pack(false, BR_LLID_LMP, 1u, 17u, body);
+	body[1] = (uint8_t)(17u << 1);
+	br_radio_rx_ind_t ind;
+	packet_at(SW, UAP, BR_PKT_DM1, 1u, body, 18u, (uint16_t)((122u - 48u + 240u + 7u) / 8u), &ind);
+	window(p, true);
+	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+	CHECK(p->sl.x.plain && p->sl.x.res.crc_ok && p->sl.x.res.body_len == 18u && p->sl.arqn == 1u, "taken, and acknowledged");
+	return 0;
+}
+
 static int fourth(void)
 {
 	br_engine_t *e = linked(0, true), *o = linked(1, false);
@@ -317,6 +466,12 @@ static int days(void)
 		CHECK(br_i_ccm_day(e, 0x0FFFFFFFu) == (d & 0x7FFu), "until midnight");
 		CHECK(br_i_ccm_day(e, 0x00000010u) == ((d + 1u) & 0x7FFu), "after it");
 	}
+	/* a new central: another clock, counted from its first voice packet on */
+	e->rs.phase = RS_NEW;
+	br_rs_peripheral_up(e);
+	CHECK(!e->ccm.day_on, "the days of a clock end with it");
+	br_i_voice_ks(e, 0x100u, 30u, a);
+	CHECK(e->ccm.day == (e->sco.init2 ? 1u : 0u), "and begin again");
 	/* E0: as before */
 	start(o, e, false);
 	return 0;
@@ -366,6 +521,7 @@ static int offsets(void)
 int main(void)
 {
 	if (lengths() != 0 || counters() != 0 || wrong_mics(false) != 0 || wrong_mics(true) != 0 || fourth() != 0 ||
+	    wrong_mic_at_the_central() != 0 || wrong_mic_at_the_peripheral() != 0 || again_in_clear() != 0 ||
 	    days() != 0 || off_and_other() != 0 || offsets() != 0) {
 		return 1;
 	}

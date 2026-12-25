@@ -12,6 +12,9 @@
  *  - a link key only when nobody had to be asked, or after a yes to the last question (a number to be typed on the
  *    peer: after the 20 rounds it takes);
  *  - each question is settled (BTC_PAIR_DONE) once, before the next one, and none is left when the link is gone.
+ * With Secure Connections (fuzz_pair_sc; the second byte says which side has it) also:
+ *  - a link where both have it is encrypted with AES-CCM, after an authentication, or not at all, and off only for a pause;
+ *  - each start has another IV than the one before it.
  */
 #include "btc_lmp.h"
 
@@ -46,6 +49,8 @@ struct Side {
     bool       yes  = false;    /* and was answered with yes */
     bool       peer_opened = false;
     bool       needs_yes = false;
+    bool       started = false; /* with AES */
+    uint8_t    iv[8] = {};
 };
 
 void on_send(void *ctx, const uint8_t *pdu, uint8_t len)
@@ -60,6 +65,7 @@ void on_send(void *ctx, const uint8_t *pdu, uint8_t len)
 void on_start_enc(void *ctx, const uint8_t en_rand[16], const uint8_t kc[16])
 {
     (void)kc;
+    MUST(!btc_lmp_link_secure(static_cast<Side *>(ctx)->lmp));
     uint8_t p[17] = { static_cast<uint8_t>(17u << 1) };
     std::memcpy(&p[1], en_rand, 16u);
     on_send(ctx, p, sizeof(p));
@@ -68,8 +74,44 @@ void on_start_enc(void *ctx, const uint8_t en_rand[16], const uint8_t kc[16])
 void on_periph_enc(void *ctx, bool on, const uint8_t kc[16])
 {
     (void)kc;
-    btc_lmp_on_encryption_state(static_cast<Side *>(ctx)->lmp, 0u, on);
+    btc_lmp_t *lmp = static_cast<Side *>(ctx)->lmp;
+    MUST(!btc_lmp_link_secure(lmp) || (!on && lmp->ep_state == BTC_EP_STOPPING));
+    btc_lmp_on_encryption_state(lmp, 0u, on);
 }
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+void aes_started(Side *s, const uint8_t iv[8])
+{
+    MUST(btc_lmp_link_secure(s->lmp) && s->lmp->sc_aco_ok);
+    /* ours is new each time; the peer's is its own business, and an old one again is ours to send here */
+    MUST(!s->started || !s->lmp->ep_ours || std::memcmp(s->iv, iv, 8u) != 0);
+    s->started = true;
+    std::memcpy(s->iv, iv, 8u);
+}
+
+void on_start_aes(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8])
+{
+    (void)key;
+    aes_started(static_cast<Side *>(ctx), iv);
+    uint8_t p[17] = { static_cast<uint8_t>(17u << 1) };
+    std::memcpy(&p[1], en_rand, 16u);
+    on_send(ctx, p, sizeof(p));
+}
+
+void on_periph_aes(void *ctx, const uint8_t key[16], const uint8_t iv[8])
+{
+    (void)key;
+    aes_started(static_cast<Side *>(ctx), iv);
+    btc_lmp_on_encryption_state(static_cast<Side *>(ctx)->lmp, 0u, true);
+}
+
+void on_stop(void *ctx)
+{
+    MUST(static_cast<Side *>(ctx)->lmp->ep_state == BTC_EP_STOPPING);
+    const uint8_t p[1] = { static_cast<uint8_t>(18u << 1) };
+    on_send(ctx, p, sizeof(p));
+}
+#endif
 
 void on_rand(void *ctx, uint8_t *out, size_t len)
 {
@@ -132,7 +174,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         ops.on_link_key           = on_key;
         ops.on_pairing            = on_pairing;
         ops.peripheral_encryption = i == 1 ? on_periph_enc : nullptr;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        ops.start_encryption_aes      = on_start_aes;
+        ops.peripheral_encryption_aes = i == 1 ? on_periph_aes : nullptr;
+        ops.stop_encryption           = on_stop;
+#endif
         btc_lmp_init(&lmp[i], &ops, kAddr[i], i ? "peripheral" : "central", "0000");
+        btc_lmp_set_secure(&lmp[i], (data[1] & 3u) == 0u || ((data[1] >> i) & 1u) != 0u);
         const uint8_t confirm = static_cast<uint8_t>(((setup >> (2 * i)) & 3u) % 3u);
         btc_lmp_set_confirm(&lmp[i], confirm);
         side[i].needs_yes = i == 1 && confirm != BTC_CONFIRM_NONE;
@@ -189,7 +237,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         }
         case 9u: /* one made up */
             if (i + 1u < size) {
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+                static const uint8_t kOps[] = { 3u, 4u, 8u, 9u, 11u, 12u, 61u, 62u, 63u, 64u, 65u, 15u, 16u, 17u, 18u, 66u };
+#else
                 static const uint8_t kOps[] = { 3u, 4u, 8u, 9u, 11u, 12u, 61u, 62u, 63u, 64u, 65u };
+#endif
                 std::vector<uint8_t> p(17u, static_cast<uint8_t>(i));
                 p[0] = static_cast<uint8_t>((kOps[data[i + 1u] % sizeof(kOps)] << 1) | (1 - who));
                 p[1] = data[i + 1u];
@@ -197,6 +249,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 q.push_front(p);
             }
             break;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        case 10u: /* time for a new key */
+            if (op & 0x20u) {
+                btc_lmp_on_mic_failed(&lmp[who], 3u);
+            } else if (lmp[who].encrypted) {
+                lmp[who].key_ticks = BTC_LMP_KEY_PERIPH;
+                lmp[who].key_next  = 0u;
+                btc_lmp_on_tick(&lmp[who]);
+            }
+            break;
+#endif
         default: { /* most of the time: on it goes, a few at once */
             for (int n = 0; n <= (op >> 6) && !q.empty(); n++) {
                 std::vector<uint8_t> p = q.front();
@@ -212,6 +275,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                     btc_lmp_on_encryption_state(&lmp[0], 0u, true);
                 }
                 btc_lmp_on_pdu(&lmp[who], p.data(), static_cast<uint8_t>(p.size()));
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+                if (who == 1 && p.size() == 1u && p[0] == static_cast<uint8_t>(18u << 1) && lmp[0].ep_state == BTC_EP_STOPPING) {
+                    btc_lmp_on_encryption_state(&lmp[0], 0u, false); /* the central's controller, once it is through */
+                }
+#endif
             }
             break;
         }

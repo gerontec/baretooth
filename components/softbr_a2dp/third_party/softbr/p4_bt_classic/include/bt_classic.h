@@ -104,6 +104,7 @@ typedef struct {
     bool c6_soft_br_ready;      /* True if C6 answered BR_VS_PING ('BRC6' v1.5.0+) */
     bool bonded;
     bool encrypted;
+    bool secure; /* local change: with Secure Connections (AES-CCM) */
     bool avrcp_connected;
     uint32_t sample_rate;       /* Negotiated A2DP SBC sample rate (44100 or 48000) */
     uint8_t sbc_bitpool;        /* Negotiated SBC bitpool */

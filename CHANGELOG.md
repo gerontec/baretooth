@@ -55,6 +55,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   has used. A link that stays up for 20 hours gets a new key, for which encryption pauses for a moment (LMP pause and
   resume): music goes on without a gap, a call loses up to 0.1 s of sound. The board also answers when a phone asks for
   it. With a device that cannot pause, a call that is still on after 22.5 hours ends with the link.
+- **Secure Connections** (`SOFTBR_SECURE_CONNECTIONS`, off by default): pairing with the P-256 curve, both sides checked
+  at once, and encryption with AES-CCM, with devices that have it too; `secure` in the status says so. On the ESP32-C6 in
+  both roles, on the ESP32-C3 and S3 only in builds without `SOFTBR_INCOMING`. It has run between our own boards only.
 
 ### Changed
 - **ESP32-C6 as the side that connects: it takes 3-slot packets now**, three times as much as before in that direction. An

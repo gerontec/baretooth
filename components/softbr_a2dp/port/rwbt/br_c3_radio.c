@@ -146,6 +146,13 @@ _Static_assert(C3_POOL_DEFAULT_PAIRS >= 1u && C3_POOL_DEFAULT_PAIRS <= C3_POOL_M
 /* The engine's max_len says what may come (br_rx_len_long). As the central the reception takes the length byte of our own
  * LAP (46) in a window for 1-slot packets, which holds an EV3 whole, and a DM1 with a MIC up to the payload's last bit. */
 #define C3_PREFETCH_GAP_US     190u
+/* The baseband itself ends an item that is still on the air some time before the next one: TIMGENCNTL [25:16], 200 us
+ * after init. A transmission goes on for about 5 us then and its item is over after 20, which has to be before the
+ * pre-fetch: 165 us was too late by 5 (C3, 2026-12-25). */
+#define C3_TIMGENCNTL          0x600310E0u
+#define C3_ABORT_INIT          200u
+#define C3_ABORT_LONG          175u /* after a packet that needs the time (c3_long_tx) */
+#define C3_RX_EARLY_LONG_US    20u  /* and the window for its answer opens this long before its anchor */
 #define C3_RX_EARLY_MIN_US     30u
 
 typedef struct {
@@ -2514,6 +2521,26 @@ static uint32_t rx_prefetch_shift(uint32_t rx_air_us)
     return shift > cap ? cap : shift;
 }
 
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+static bool s_abort_long; /* C3_ABORT_LONG is set */
+
+/* Secure Connections: with a MIC a full DM1 lasts to 426 us after its slot's start, and 595 is where the window for its
+ * answer opens: the baseband cut it off at 400, and the peripheral never got one whole (C3 to C6, 2026-12-25). True: this
+ * packet needs the later instant, which then stays until an ID goes out again (pairs are queued ahead), and the later
+ * window. The baseband ends such an item, not the end timer, whose abort takes 95 us. */
+static bool c3_long_tx(const br_radio_tx_req_t *tx, uint32_t rx_anchor_us)
+{
+    const uint32_t end  = tx->anchor_us - (uint32_t)tx->lead_us + tx->duration_us - 24u;
+    const bool     over = tx->duration_us >= 24u &&
+                      (int32_t)(end - (rx_anchor_us - C3_RX_EARLY_MIN_US - C3_ABORT_INIT)) > 0;
+    if (over != s_abort_long && (over || tx->tx_len <= 9u)) {
+        s_abort_long = over;
+        REG32(C3_TIMGENCNTL) = (REG32(C3_TIMGENCNTL) & ~0x03FF0000u) | ((over ? C3_ABORT_LONG : C3_ABORT_INIT) * 2u << 16);
+    }
+    return over;
+}
+#endif
+
 static int c3_sched_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx)
 {
     (void)ctx;
@@ -2535,10 +2562,16 @@ static int c3_sched_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio
         }
     }
     const uint32_t tx_air_us = tx->anchor_us - (uint32_t)tx->lead_us;
-    const uint32_t tx_end    = c3_tx_end_off_us(tx);
+    uint32_t tx_end = c3_tx_end_off_us(tx);
     s_last_tx_end_us    = tx_air_us + tx_end;
     s_last_tx_end_valid = true;
-    const uint32_t rx_shift  = rx_prefetch_shift(rx->anchor_us - C3_RX_EARLY_US);
+    uint32_t rx_shift = rx_prefetch_shift(rx->anchor_us - C3_RX_EARLY_US);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (c3_long_tx(tx, rx->anchor_us)) {
+        rx_shift = C3_RX_EARLY_US - C3_RX_EARLY_LONG_US;
+        tx_end   = 0u;
+    }
+#endif
     const uint32_t rx_air_us = rx->anchor_us - C3_RX_EARLY_US + rx_shift;
     uint32_t tx_hs, tx_hus, rx_hs, rx_hus;
     int32_t  tx_delta = 0, rx_delta = 0;
@@ -2755,7 +2788,6 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
 #define C3_PUSH_LEAD_US  230u  /* a direct push at least this long before the item (probe stage 2: 218 ok, 198 not) */
 #define C3_WIN_SETUP_US  150u  /* c3_sched_rx_reply takes less than that until the window is queued */
 #define C3_FETCH_US      150u  /* TIMGENCNTL pre-fetch: the item's control structure and TXDESC are read then */
-#define C3_TIMGENCNTL    0x600310E0u
 #define C3_ABORT_ANSWER  165u  /* TIMGENCNTL [25:16] (us) while an answer is queued: the instant the item before it is
                                 * told to stop. 200 after init cut the central's FHS 10 us before its end under an ID
                                 * answer (an ID starts 60 us before its slot): 27 of 27 FHS failed their CRC (run rd3) */

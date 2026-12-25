@@ -14,6 +14,8 @@ and the library has no per-link mutable statics (only one-time constant table se
   encryption, role switch, power control, SCO and eSCO. Starts idle, paired, connected and with SCO or eSCO open.
 - `fuzz_lmp_hold` (`fuzz_lmp.cpp` with `-DBTC_RX_HOLDS_NEXT_SLOT=1`): the same with the port/rwbt voice rule
   (no eSCO window), as built by `components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/host/run.sh`.
+- `fuzz_lmp_sc` and `fuzz_pair_sc` (`fuzz_lmp.cpp`, `fuzz_pair.cpp` with `-DSOFTBR_WITH_SECURE_CONNECTIONS=1`): the same with
+  P-256, secure authentication and AES-CCM: never E0 on such a link, never a start without an authentication.
 - `fuzz_l2cap` (`fuzz_l2cap.cpp`): `btc_l2cap_avdtp.cpp`, `btc_avrcp.cpp`. L2CAP signalling, SDP, AVDTP, AVCTP,
   AVRCP and RFCOMM, as source, sink, streaming and voice.
 - `fuzz_avrcp` (`fuzz_avrcp.cpp`): `btc_avrcp.cpp` over an open AVCTP channel as a sink: capabilities,

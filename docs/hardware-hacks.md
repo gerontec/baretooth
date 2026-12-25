@@ -111,6 +111,8 @@ Evidence tags used throughout:
   - [112. C3/S3 peripheral: no window while an answer of ours can still be on the air at its fetch](#112-c3s3-peripheral-no-window-while-an-answer-of-ours-can-still-be-on-the-air-at-its-fetch)
   - [113. Peripheral: the slot in which the central answers is learned (radios that skip central slots)](#113-peripheral-the-slot-in-which-the-central-answers-is-learned-radios-that-skip-central-slots)
   - [114. C3/S3 peripheral: windows pushed straight into the ROM ring when the scheduler wants more notice](#114-c3s3-peripheral-windows-pushed-straight-into-the-rom-ring-when-the-scheduler-wants-more-notice)
+  - [115. C3/S3 central: long 1-slot packets, cut off by the baseband itself (Secure Connections)](#115-c3s3-central-long-1-slot-packets-cut-off-by-the-baseband-itself-secure-connections)
+  - [116. C6 peripheral: the answer goes out while the packet is still being checked (Secure Connections)](#116-c6-peripheral-the-answer-goes-out-while-the-packet-is-still-being-checked-secure-connections)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -1343,6 +1345,46 @@ Evidence tags used throughout:
   `C3_PUSH_LEAD_US`, `C3_WIN_LEAD_US`, `C3_WIN_SETUP_US`); the count of such windows is "past the scheduler" in the
   diagnostics
 - **Status**: in use
+
+### 115. C3/S3 central: long 1-slot packets, cut off by the baseband itself (Secure Connections)
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-25)
+- **Problem**: With the four bytes of a message integrity code a full DM1 lasts to 426 us after its slot's start instead of
+  366. The baseband ends an item that is still on the air some time before the next one (`TIMGENCNTL` [25:16], 200 us
+  after init), here the window for the answer, which opened at 595 us: every such packet lost its last 25 bits. The
+  first one of a link is the answer to a name request, sent again for ever; the headers were all right, so the link
+  looked healthy. Two repairs did not work:
+  1. *165 us instead of 200*, as for the peripheral's answers (entry 94): a transmission goes on for about 5 us after that
+     instant and its item is over after 20, which was 5 us after the next one's pre-fetch. The window then never started,
+     its entry stayed in the ring, and 250 ms later the ring came round to it: `sch_prog.c` 563, 560 and a restart.
+  2. *A higher priority for the window*: no difference. Probe stage 1 (`docs/re/c3-slave-timing.md` 11) had seemed to show
+     that such an item starts on time over one that is still on the air, but the same instant had already ended that one.
+- **What was done**: For a packet that needs it the instant is 175 us, and the window for its answer opens 20 us before its
+  slot instead of 30. That leaves about 5 us at both ends: the packet may last to 435 us, and its item is over before the
+  pre-fetch. The baseband ends such an item, not the end timer, whose abort takes 95 us. The value stays until an ID goes
+  out again. A DM3 with the code is held to 120 bytes, one less than would fit it.
+- **Evidence**: **hardware measured**, with the port's own trace (`SOFTBR_RW_PROG_TRACE`): C3 source to C6 sink with
+  AES-CCM, before no stream at all, now 10,592 media packets in 230 s with none lost and no baseband error. The
+  simulator stops when a packet of the C3 as the central is longer than that (`op_tx_rx`).
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_long_tx`, `c3_sched_tx_rx`, `C3_ABORT_LONG`,
+  `C3_RX_EARLY_LONG_US`), `br_ll/br_engine.c` (`l2cap_body`)
+- **Status**: in use with `SOFTBR_SECURE_CONNECTIONS`
+
+### 116. C6 peripheral: the answer goes out while the packet is still being checked (Secure Connections)
+- **Chips**: C6
+- **Origin**: local change (2026-12-25)
+- **Problem**: A 1-slot packet in a window for 3-slot packets is answered by the early look (entry 76), which restarts the
+  timeline at the answer. The last moment for that is about 462 us after the packet's start. With an integrity code the
+  packet is in at 433, and checking it (AES-CCM) and picking the answer takes longer than the 29 us between: 1,231 of
+  1,236 answers came too late, the C3 sent the same packet for ever and the link ended with 0x08.
+- **What was done**: The look comes 24 us sooner and takes from the header which answer it will be
+  (`br_engine_reply_guess`, made for the C3's answers). When the packet is in, the timeline is restarted at that one at
+  once; then the packet is checked and the real answer, of the same length and channel, is written over it. Its bytes have
+  until after the frame's start. The answer that waits says NAK until then.
+- **Evidence**: **hardware measured**: 0 late answers in 7,686, music without a loss (entry 115), at most 60 us in the
+  interrupt.
+- **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` (`early_look`, `early_arm`)
+- **Status**: in use with `SOFTBR_SECURE_CONNECTIONS`
 
 ## Voice
 

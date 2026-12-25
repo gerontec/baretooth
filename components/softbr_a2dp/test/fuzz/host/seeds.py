@@ -242,6 +242,7 @@ def main():
     ]
     emit("fuzz_lmp", lmp)
     emit("fuzz_lmp_hold", lmp)
+    emit("fuzz_lmp_sc", lmp)
 
     # L2CAP: streaming AVDTP sessions. Mode 4 is a source (btc_upper_start_initiator) and mode 5 a sink, both
     # driven through SDP, AVDTP OPEN and START by setup_a2dp_pair() in fuzz_l2cap.cpp.

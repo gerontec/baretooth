@@ -236,10 +236,11 @@ def seeds_air():
 
 # ==== engine (fuzz_engine.c: stage byte, then opcode steps) ====
 def seeds_engine():
-    # Stages are ST_SCAN=0, ST_PAGE=1, ST_CONN=2, ST_3SLOT=3, ST_ENC=4, ST_SCO=5, ST_ESCO=6, ST_ESCO_W=7.
+    # Stages are ST_SCAN=0, ST_PAGE=1, ST_CONN=2, ST_3SLOT=3, ST_ENC=4, ST_SCO=5, ST_ESCO=6, ST_ESCO_W=7,
+    # ST_AES=8, ST_AES_ESCO=9.
     # A time step (op 0) lets the stage's valid link run on; bit 6 selects the ESP32-C6 receive path.
     for stage, name in ((0, "scan"), (1, "page"), (2, "conn"), (3, "3slot"), (4, "enc"),
-                        (5, "sco"), (6, "esco"), (7, "esco_w")):
+                        (5, "sco"), (6, "esco"), (7, "esco_w"), (8, "aes"), (9, "aes_esco")):
         write_seed("engine", "%02d_%s_time.seed" % (stage + 1, name),
                    bytes([stage, 0, 10]))
         write_seed("engine", "%02d_%s_c6.seed" % (stage + 1, name),
@@ -247,6 +248,7 @@ def seeds_engine():
     # Host L2CAP frames (op 6) on the connected and encrypted stages; the length byte gives 4..668 bytes.
     write_seed("engine", "09_conn_sdu.seed", bytes([2, 6, 0xFF, 0, 5]))
     write_seed("engine", "10_enc_sdu.seed", bytes([4, 6, 0x80, 0, 5]))
+    write_seed("engine", "14_aes_sdu.seed", bytes([8, 6, 0xFF, 0, 5, 0x86, 0x80, 0, 5]))
     # Sniff mode on both sides (which node an opcode is for: its bit 7), with time and a frame, and out of it
     write_seed("engine", "13_sniff.seed", bytes([2, 13, 1, 20, 13, 3, 20, 0x8D, 3, 20, 15, 200, 6, 0x20, 15, 200,
                                                  13, 0, 0, 0x8D, 0, 0, 15, 50]))

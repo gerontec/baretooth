@@ -191,6 +191,39 @@ static int stop_with_a_piece_in_flight(void)
 	return 0;
 }
 
+/* The requests that end a stretch of cipher, ours or the peer's: the user's frames wait from then on, until a refusal. */
+static int asked_and_refused(void)
+{
+	static const uint8_t k_aes[17] = { (uint8_t)(66u << 1), 1u, 2u };
+	static const struct { const uint8_t *ask; uint8_t n; const uint8_t no[5]; uint8_t no_n; } k[] = {
+		{ k_no_encryption, 2u, { (uint8_t)(4u << 1), 15u, 0x23u }, 3u },
+		{ k_pause, 2u, { (uint8_t)(127u << 1), 2u, 127u, 23u, 0x23u }, 5u },
+		{ k_aes, 17u, { (uint8_t)(4u << 1), 66u, 0x23u }, 3u }, /* LMP_pause_encryption_aes_req */
+	};
+	for (unsigned i = 0u; i < 6u; i++) {
+		const bool ours = i >= 3u;
+		br_engine_t *e = linked(i % 2u != 0u);
+		queue_frame(e, 20u);
+		uint8_t p[18] = { k[i % 3u].n };
+		memcpy(&p[1], k[i % 3u].ask, k[i % 3u].n);
+		if (ours) {
+			vendor(e, BR_VS_SEND_LMP, p, (uint8_t)(1u + k[i % 3u].n));
+		} else {
+			heard(e, k[i % 3u].ask, k[i % 3u].n);
+		}
+		CHECK(e->enc_hold && !br_i_acl_open(e), "asked: the frames wait");
+		p[0] = k[i % 3u].no_n;
+		memcpy(&p[1], k[i % 3u].no, k[i % 3u].no_n);
+		if (ours) {
+			heard(e, k[i % 3u].no, k[i % 3u].no_n);
+		} else {
+			vendor(e, BR_VS_SEND_LMP, p, (uint8_t)(1u + k[i % 3u].no_n));
+		}
+		CHECK(!e->enc_hold && br_i_acl_open(e), "refused: they go on");
+	}
+	return 0;
+}
+
 /* Voice while one side may be in cipher and the other not: an HV3 would be noise, an EV3 fails its CRC. */
 static int voice_meanwhile(void)
 {
@@ -218,7 +251,7 @@ static int voice_meanwhile(void)
 int main(void)
 {
 	if (stop_and_stray(k_no_pause, 5u) != 0 || stop_and_stray(k_no_mode, 3u) != 0 || stop_and_stray(k_started, 2u) != 0 ||
-	    stop_with_a_piece_in_flight() != 0 || voice_meanwhile() != 0) {
+	    stop_with_a_piece_in_flight() != 0 || asked_and_refused() != 0 || voice_meanwhile() != 0) {
 		return 1;
 	}
 	printf("test_enc_hold: OK\n");

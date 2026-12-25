@@ -35,6 +35,7 @@
       "+<third_party/softbr/br_ll/br_air.c>",
       "+<third_party/softbr/br_ll/br_fast.c>",
       "+<third_party/softbr/br_ll/br_crypto.c>",
+      "+<third_party/softbr/br_ll/br_aes.c>",
       "+<third_party/softbr/br_ll/br_engine.c>",
       "+<third_party/softbr/br_ll/br_slave.c>",
       "+<third_party/softbr/br_ll/br_sco.c>",
@@ -57,7 +58,8 @@
       "-DSBC_ENC_FIXED=1",
       "-DBTC_CENTRAL_RX_BY_LAP=1",
       "-DBTC_PERIPHERAL_RX_BY_LAP=1",
-      "-DBTC_RX_HOLDS_NEXT_SLOT=1"
+      "-DBTC_RX_HOLDS_NEXT_SLOT=1",
+      "-DBTC_SECURE_CENTRAL_ONLY=1"
     ]
   }
 }

@@ -411,6 +411,48 @@ one that nobody answers ends after 29 s. A phone's display has not been tried.
 
 `SOFTBR_PAIRING_CONFIRM` off leaves the questions out.
 
+## Secure Connections (2026-12-25)
+
+`SOFTBR_SECURE_CONNECTIONS`, off by default (Core Spec Vol 2 Part C 4.2.2, 4.2.5 and 4.2.7, Part H 7.7 and 9). With a
+device that has it too, which both see from the features of pages 1 and 2:
+
+- pairing uses the curve P-256 instead of P-192, with the same questions and the same six digits as above;
+- authentication goes both ways in one exchange, and the peripheral shows first that it has the key;
+- encryption is AES-CCM instead of E0. Every ACL packet with data carries four more bytes, a message integrity code (MIC),
+  which shows when a packet was changed or comes from somebody else. After three packets with a wrong one the key is
+  renewed, after a fourth with the same key the link ends;
+- such a link is never without encryption: it cannot be switched off, only paused for a new key, and calls use eSCO only;
+- a link on which nothing with a MIC has come for 20 s is asked for a sign of life (`LMP_ping_req`) and ends after 30.
+
+With all others everything stays as it was. The status says which one a link has (`secure`).
+
+**Which chip in which role.** The four bytes come off the time for the answer, and AES-CCM takes longer than E0, whose key
+stream can be made before the packet comes. The C6 does it in both roles: as the peripheral it answers while it is still
+checking (`docs/hardware-hacks.md` 116). The C3 and the S3 cannot: they have to pick their answer before the MIC is in. They
+have Secure Connections in builds that are never the peripheral (without `SOFTBR_INCOMING`), where the time does not
+matter. Their longest packets needed a change in the radio port (`docs/hardware-hacks.md` 115).
+
+**Packet lengths.** A window takes as many bytes as the sync word's length field says (see "Receiving", above), and with the
+MIC a 1-slot packet has 46 of them instead of 40. 89 % of all addresses allow 3-slot packets with it, 95 % without.
+
+### On the boards
+
+C3 and C6, the C3 as the central each time, a new key every 40 s instead of every 20 h in the first two (2026-12-25):
+
+| | Length | Result |
+|---|---|---|
+| Music from the C3 to the C6 | 230 s | 10,592 packets sent, 0 lost, bitpool 28 throughout, 5 new keys without a break |
+| Music from the C6 to the C3 | 227 s | 10,943 packets sent, 0 lost, bitpool 28 throughout, 5 new keys without a break |
+| Pairing with P-256 and six digits, answers as in "Pairing with a yes" | 24 rounds | 24 as they should be; 2.0 to 2.4 s with both answers after 1 s |
+| Calls next to music, the C3 as the gateway | 46 steps (second calls, hold, join, voice recognition, audio on and off) | all as they should be, mSBC; of 1,981 blocks of 20 ms heard on the two boards 6 broken and 9 silent, around the starts |
+| Calls next to music, the C3 as the headset | the same | the same; of 2,436 blocks 14 broken and 13 silent |
+| Calls alone, the C3 as the gateway, then as the headset | 19 steps each | all as they should be |
+
+The curve, the key functions and AES-CCM were checked against another library (`p4_bt_classic/test/host/secure_vectors.py`)
+and FIPS 197, and the link in the simulator (`sim_duplex --aes`, 96 runs with loss and drift). What neither those tests nor
+two boards with the same library can show is a mistake in how we read the specification, in the order of the bytes of the
+IV, for example. No phone and no headphones of another make have been tried.
+
 ## Sniff mode (2026-12-24)
 
 An idle link of 0.2.0 kept both radios busy: the peripheral listened in every slot of the central, and a phone or a pair
