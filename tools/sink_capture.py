@@ -176,7 +176,7 @@ def main():
     args = ap.parse_args()
 
     parser, rec = Parser(), Recorder(args.out)
-    rec.marks = open(args.marks, 'w') if args.marks else None
+    rec.marks = open(args.marks, 'w', buffering=1) if args.marks else None
     line = b''
     shown = 0.0
     try:

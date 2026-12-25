@@ -42,6 +42,8 @@ extern uint8_t sch_prog_env[];
 #define IP_SLOT_RXDESC_CHECK   (0x2a4 / 4)
 #define IP_SLOT_RXDESC_FREE    (0x2a8 / 4)
 #define IP_SLOT_SCH_PROG_PUSH  (0x6c8 / 4)
+#define IP_SLOT_PROG_RESET_ALL (0x900 / 4) /* r_sch_prog_et_state_reset(): after a core reset, reports every entry left as skipped or ended */
+#define IP_SLOT_PROG_RESET_FLAG (0x920 / 4) /* uint8_t *(void): set when the core was reset */
 #define IP_SLOT_SCH_ARB_INSERT (0x6b0 / 4) /* uint8_t r_sch_arb_insert(elt): 0 = taken */
 #define IP_SLOT_SCH_ARB_REMOVE (0x6b8 / 4) /* r_sch_arb_remove(elt, true): the event is over */
 
@@ -56,6 +58,7 @@ extern uint8_t sch_prog_env[];
 #define BLE_RWBLECNTL          0x60031000u
 #define BLE_RWBLECNTL_WHIT_DSB (1u << 14)
 #define BLE_RWBLECNTL_ABORT    (1u << 26)
+#define BLE_RWBLECNTL_SOFT_RST (1u << 31)
 #define BLE_CLKNCNT            0x6003101cu
 #define BLE_FINECNT            0x60031020u
 #define BLE_FT_PTR             0x60031078u
@@ -383,7 +386,9 @@ IRAM_ATTR static void bb_time_get(uint32_t *out_hs, uint16_t *out_hus)
  * b irq type), A abort (a slot, b ET status), R reap (a slot, b running seq), I arbiter insert (a dummy, b time_hs),
  * X insert refused, C arbiter cancel (a dummy). */
 #include "esp_rom_sys.h"
-#define C3_TR_N 192u
+#ifndef C3_TR_N
+#define C3_TR_N 192u /* fewer when the interrupt watchdog cuts the dump short */
+#endif
 typedef struct {
     uint32_t hs;
     uint32_t a;
@@ -1157,6 +1162,7 @@ IRAM_ATTR static void push_et(uint8_t cs_idx, uint32_t dummy, uint32_t time_hs, 
 static volatile uint32_t s_err_count;
 static volatile uint32_t s_err_or;
 static volatile uint32_t s_err_last;
+static volatile bool     s_ring_bad;
 
 #if CONFIG_SOFTBR_RW_PROG_TRACE
 static void dump_at_first_error(uint32_t err);
@@ -1167,6 +1173,9 @@ IRAM_ATTR static int err_filter(uint32_t err)
     s_err_count++;
     s_err_or  |= err;
     s_err_last = err;
+    if ((err & 0x30u) != 0u) {
+        s_ring_bad = true; /* bits 4 and 5: the scheduler met two entries too close together, and stands still */
+    }
 #if CONFIG_SOFTBR_RW_PROG_TRACE
     TR('B', err, s_err_count);
     dump_at_first_error(err);
@@ -1217,14 +1226,13 @@ void br_c3_radio_set_arbiter(bool on)
  * waiting behind something that is. */
 #define C3_REABORT_US    150u
 #define C3_REWAIT_MAX    200u /* checks (30 ms) while the item has not started or its end callback is pending */
+#define C3_ABORT_TRIES   20u  /* an item still on air after so many aborts (3 ms): the baseband stands still, see ring_unstick */
 typedef struct {
     uint32_t seq;    /* 0 = empty */
     uint64_t due_us; /* s_end_tmr counter value when this item must be aborted (then: next check) */
     uint32_t dummy;  /* the item's dummy word, to find its entry in the ROM ring */
     uint16_t waits;
-#if CONFIG_SOFTBR_RW_PROG_TRACE
     uint16_t again;  /* aborts for this item so far */
-#endif
 } end_pend_t;
 
 static gptimer_handle_t  s_end_tmr;
@@ -1339,13 +1347,46 @@ IRAM_ATTR static uint8_t et_status_of(uint32_t dummy)
     return 0xFFu;
 }
 
+/* The baseband reads an entry 150 us before its start. When the item before it is still on air then, because something
+ * kept the interrupts off and it was ended too late, the entry never starts or the baseband reports an error, its
+ * scheduler stands still, and the controller asserts when the ROM's ring is full (sch_prog.c 563 and 560;
+ * docs/hardware-hacks.md 119). What gets it going again is what the controller does after some of its scheduler errors
+ * (r_sch_prog_hw_reset_try): a soft reset of the core, which keeps the registers and the clock, and a pass over the ring
+ * that reports every entry to c3_frm_cbk. This runs in the end timer's interrupt, which cannot come into the
+ * controller's own (level 3, the same core). */
+IRAM_ATTR static void ring_unstick(bool dead)
+{
+    portENTER_CRITICAL_ISR(&s_mux);
+    const uint8_t  curr = sch_prog_env[256] & 15u;
+    const uint8_t *e    = &sch_prog_env[(uint32_t)curr * 16u];
+    if (sch_prog_env[258] != 0u && e[12] != 0u) {
+        const uint32_t hs = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
+        const uint8_t  st = (((volatile uint16_t *)em_ptr(EM_ET_OFF))[(uint32_t)curr * 8u] >> 3) & 7u;
+        uint32_t now_hs;
+        uint16_t now_hus;
+        bb_time_get(&now_hs, &now_hus);
+        /* not read (0) or read and not started (1), and past the end of the half slot it was to start in */
+        if (dead || (st <= 1u && br_bb_diff_us(hs, 624u, now_hs, now_hus) < 0)) {
+            TR('U', curr | ((uint32_t)st << 8) | (dead ? 0x10000u : 0u), hs);
+            REG32(BLE_RWBLECNTL) |= BLE_RWBLECNTL_SOFT_RST;
+            for (uint32_t i = 0u; i < 1000u && (REG32(BLE_RWBLECNTL) & BLE_RWBLECNTL_SOFT_RST) != 0u; i++) {
+            }
+            *((uint8_t *(*)(void))r_ip_funcs_p[IP_SLOT_PROG_RESET_FLAG])() = 1u;
+            ((void (*)(void))r_ip_funcs_p[IP_SLOT_PROG_RESET_ALL])();
+            s_stats.ring_unstuck++;
+        }
+    }
+    portEXIT_CRITICAL_ISR(&s_mux);
+}
+
 IRAM_ATTR static bool end_tmr_cb(gptimer_handle_t t, const gptimer_alarm_event_data_t *ev, void *ctx)
 {
     (void)t;
     (void)ctx;
     portENTER_CRITICAL_ISR(&s_end_mux);
     uint64_t now = ev->count_value;
-    bool aborted = false;
+    bool aborted = false, stuck = false, dead = s_ring_bad;
+    s_ring_bad = false;
     for (int pass = 0; pass < 2; pass++) {
         for (uint8_t i = 0u; i < C3_POOL_MAX_SLOTS; i++) {
             end_pend_t *pe = &s_end_pend[i];
@@ -1363,11 +1404,11 @@ IRAM_ATTR static bool end_tmr_cb(gptimer_handle_t t, const gptimer_alarm_event_d
             }
             /* 2: still on air. 1: past its deadline and not started, so whatever is on air is overrunning it */
             const bool on_air = (st == 1u || st == 2u || st == 7u);
-#if CONFIG_SOFTBR_RW_PROG_TRACE
-            if (on_air && ++pe->again >= 6u) {
-                dump_at_first_error(0xA0000000u | i); /* overdue: it never started, or does not end */
+            stuck = stuck || st <= 1u;
+            if (on_air && ++pe->again >= C3_ABORT_TRIES) {
+                pe->again = 0u;
+                dead = true; /* it never started, or does not end */
             }
-#endif
             if (on_air && !aborted) {
                 TR('A', i, st);
                 REG32(BLE_RWBLECNTL) |= BLE_RWBLECNTL_ABORT;
@@ -1391,6 +1432,9 @@ IRAM_ATTR static bool end_tmr_cb(gptimer_handle_t t, const gptimer_alarm_event_d
     }
     end_tmr_program_locked(now);
     portEXIT_CRITICAL_ISR(&s_end_mux);
+    if (stuck || dead) {
+        ring_unstick(dead);
+    }
     return false;
 }
 
@@ -1419,9 +1463,7 @@ IRAM_ATTR static void end_tmr_arm(uint8_t slot_id, uint32_t dummy, uint32_t hs, 
         s_end_pend[slot_id].due_us = now + (uint64_t)delay;
         s_end_pend[slot_id].dummy = dummy;
         s_end_pend[slot_id].waits = 0u;
-#if CONFIG_SOFTBR_RW_PROG_TRACE
         s_end_pend[slot_id].again = 0u;
-#endif
         end_tmr_program_locked(now);
     }
     portEXIT_CRITICAL_ISR(&s_end_mux);
@@ -1617,20 +1659,23 @@ IRAM_ATTR void br_c3_radio_dump_prog(void)
                    sch_prog_env[258], (unsigned)s_err_count, (unsigned)s_err_or, (unsigned)s_stats.pairs_reaped,
                    (unsigned)s_stats.arb_cancelled, (unsigned)s_stats.arb_refused, (unsigned)s_stats.push_late,
                    (unsigned)s_end_reaborts);
+    volatile uint16_t *et = (volatile uint16_t *)em_ptr(EM_ET_OFF);
+    for (uint32_t i = 0u; i < 16u; i++) {
+        const uint8_t *e = &sch_prog_env[i * 16u];
+        if (e[12] == 0u) {
+            continue; /* over */
+        }
+        const uint32_t tm = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
+        const uint32_t d = (uint32_t)e[8] | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
+        esp_rom_printf(" ring %2u time %07x dummy %08x | ET %04x %04x %04x %04x st %u\n", (unsigned)i,
+                       (unsigned)tm, (unsigned)d, et[i * 8u], et[i * 8u + 1u], et[i * 8u + 2u],
+                       et[i * 8u + 3u], (unsigned)((et[i * 8u] >> 3) & 7u));
+    }
     for (uint32_t k = w - n; k != w; k++) {
         const c3_tr_t *t = &s_tr[k % C3_TR_N];
         esp_rom_printf(" %c hs %07x.%03u c%u n%u nb%u a %08x b %08x\n", t->ev, (unsigned)t->hs, (unsigned)t->hus,
                        (unsigned)(t->cnn >> 4), (unsigned)(t->cnn & 15u), (unsigned)t->nb, (unsigned)t->a,
                        (unsigned)t->b);
-    }
-    volatile uint16_t *et = (volatile uint16_t *)em_ptr(EM_ET_OFF);
-    for (uint32_t i = 0u; i < 16u; i++) {
-        const uint8_t *e = &sch_prog_env[i * 16u];
-        const uint32_t tm = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
-        const uint32_t d = (uint32_t)e[8] | ((uint32_t)e[9] << 8) | ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
-        esp_rom_printf(" ring %2u valid %u time %07x dummy %08x | ET %04x %04x %04x %04x st %u\n", (unsigned)i,
-                       e[12], (unsigned)tm, (unsigned)d, et[i * 8u], et[i * 8u + 1u], et[i * 8u + 2u],
-                       et[i * 8u + 3u], (unsigned)((et[i * 8u] >> 3) & 7u));
     }
 }
 

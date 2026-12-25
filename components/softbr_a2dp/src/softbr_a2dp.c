@@ -892,11 +892,11 @@ size_t softbr_a2dp_diag_text(char *out, size_t size)
     out[0] = '\0';
     softbr_port_stats_t ps;
     softbr_port_get_stats(&ps);
-    int n = snprintf(out, size, "port %s: h2c %lu (fail %lu) c2h %lu radio tx %lu rx %lu skip %lu err %lu (bits 0x%08lx) reabort %lu heard %lu sync %lu long %lu/%lu\n",
+    int n = snprintf(out, size, "port %s: h2c %lu (fail %lu) c2h %lu radio tx %lu rx %lu skip %lu err %lu (bits 0x%08lx) reabort %lu stuck %lu heard %lu sync %lu long %lu/%lu\n",
                      softbr_port_name(), (unsigned long)ps.h2c, (unsigned long)ps.h2c_fail, (unsigned long)ps.c2h,
                      (unsigned long)ps.radio_tx, (unsigned long)ps.radio_rx, (unsigned long)ps.radio_skip,
                      (unsigned long)ps.radio_err, (unsigned long)ps.radio_err_bits,
-                     (unsigned long)ps.radio_reabort, (unsigned long)ps.radio_rx_desc,
+                     (unsigned long)ps.radio_reabort, (unsigned long)ps.radio_unstuck, (unsigned long)ps.radio_rx_desc,
                      (unsigned long)ps.radio_rx_sync, (unsigned long)ps.radio_rx_long_sync,
                      (unsigned long)ps.radio_rx_long);
     if (n < 0 || (size_t)n >= size) {

@@ -55,6 +55,7 @@ Evidence tags used throughout:
   - [36. C3/S3 shared ROM dispatch table, EM offsets, and HCI_Reset buffer invalidation](#36-c3s3-shared-rom-dispatch-table-em-offsets-and-hci_reset-buffer-invalidation)
   - [37. Engine pair guard timeout and C3/S3 slot reaper for lost radio reports](#37-engine-pair-guard-timeout-and-c3s3-slot-reaper-for-lost-radio-reports)
   - [118. C3/S3 cancel: wait for waiting scan windows to leave the ROM ring](#118-c3s3-cancel-wait-for-waiting-scan-windows-to-leave-the-rom-ring)
+  - [119. C3/S3 late interrupts: a soft reset of the baseband when its scheduler stands still](#119-c3s3-late-interrupts-a-soft-reset-of-the-baseband-when-its-scheduler-stands-still)
 - [Paging and inquiry](#paging-and-inquiry)
   - [38. C6 self-test aborts active inquiry on first host command](#38-c6-self-test-aborts-active-inquiry-on-first-host-command)
   - [108. The order of the inquiry frequencies](#108-the-order-of-the-inquiry-frequencies)
@@ -550,6 +551,39 @@ Evidence tags used throughout:
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_cancel_all`, `ring_waits`, `left_in_ring_locked`,
   `find_free_slot_locked`, `C3_LEFT_MAX_US`, `end_tmr_cb`), `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c`
   (`queue_pair`)
+- **Status**: in use
+
+### 119. C3/S3 late interrupts: a soft reset of the baseband when its scheduler stands still
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-26; the bug is in all versions since 0.2.0)
+- **Problem**: An application that keeps interrupts off for some 200 us, or one with slow interrupts of its own, could stop
+  the board with `BLE assert sch_prog.c 563` or `560`. Every item on the air is ended by a timer interrupt (entry 30).
+  When that comes late, the item is still on the air 150 us before the next one starts, which is when the baseband reads
+  the next entry. That entry then never starts, or the baseband reports an entry error (`ERRORTYPESTAT` bit 5, seen as
+  `0x00400020`). Either way its scheduler stands still, nothing more ends, and the controller asserts when its ring of 16
+  entries is full. Most often it happened while a call was going out to a device that did not answer.
+- **What was done**: `ring_unstick` does what the controller does itself after some other scheduler errors
+  (`r_sch_prog_hw_reset_try`): a soft reset of the baseband core (`RWBLECNTL` bit 31), which keeps the registers and the
+  clock, then the controller's own pass over the ring (`r_ip_funcs_p[0x900]`, with the flag behind `[0x920]` set), which
+  reports every entry left as skipped or ended. The engine takes it as packets without an answer. It runs at the end of
+  the end timer's interrupt in three cases: the entry at the head has not started and its half slot is over; the baseband
+  has reported bit 4 or 5; or an item is still on the air after 20 aborts (`C3_ABORT_TRIES`, 3 ms). Reporting the stuck
+  entry as skipped without the reset was not enough: the asserts went away and the radio stayed silent.
+- **Evidence**: **hardware measured** on the C3 with a build that keeps interrupts off at random moments, about 300 times
+  a second (`-DSOFTBR_TEST_STALL_US=<n>`):
+
+  | interrupts off for up to | doing | time | before | after |
+  |---|---|---|---|---|
+  | 200 us | calling, nobody answers | 40 s | 125 asserts, 82 restarts | not run again |
+  | 200 us | music to a C6 | 60 s | not run | 43 resets, no packet lost, no gap |
+  | 600 us | calling, nobody answers | 60 s | not run | no assert |
+  | 600 us | music to a C6 | 60 s | not run | 57 resets, no packet lost, no gap |
+  | 3 ms | music to a C6 | 45 s | not run | no assert, 338 packets lost, 12 gaps |
+  | 3 ms | calling, nobody answers | 40 s | not run | 5 asserts (`sch_prog.c` 208 and 201), 5 restarts |
+
+  The last row is open: 3 ms is longer than several items together. `softbr_a2dp_diag_text` counts the resets ("stuck").
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`ring_unstick`, `end_tmr_cb`, `err_filter`, `C3_ABORT_TRIES`),
+  `components/softbr_a2dp/port/rwbt/softbr_port_rw.c` (`stall_task`)
 - **Status**: in use
 
 ---

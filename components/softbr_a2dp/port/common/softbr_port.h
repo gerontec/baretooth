@@ -48,6 +48,7 @@ typedef struct {
     uint32_t radio_skip;/* radio items the controller skipped or refused */
     uint32_t radio_err; /* baseband errors (counted, not fatal) */
     uint32_t radio_reabort; /* C3/S3: aborts repeated because an item was still on air (it started late) */
+    uint32_t radio_unstuck;  /* C3/S3: queued items that never started and were taken out (interrupts were off too long) */
     uint32_t radio_err_bits; /* C3/S3: baseband error status bits seen (ORed); C6: 0 */
     uint32_t radio_rx_desc;  /* C3/S3: RX descriptors the baseband filled (any packet heard); C6: 0 */
     uint32_t radio_rx_sync;  /* C3/S3: RX windows that matched the sync word; C6: 0 */

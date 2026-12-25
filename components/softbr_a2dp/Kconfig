@@ -395,7 +395,7 @@ menu "Soft-BR A2DP"
         default n
         depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
         help
-            Records the last 64 schedule events (pushes, frame callbacks, aborts, reaps, arbiter inserts and
+            Records the last 192 schedule events (pushes, frame callbacks, aborts, reaps, arbiter inserts and
             cancels) with the controller's ring state, and prints them, the ring and every exchange-table status
             when the controller first asserts, at the baseband's first error, or when one item had to be ended 6 times.
             For debugging the radio pool; costs a little time in every radio interrupt.

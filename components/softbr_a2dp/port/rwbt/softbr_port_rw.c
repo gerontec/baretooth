@@ -130,12 +130,32 @@ static void eng_task(void *arg)
     }
 }
 
+#ifdef SOFTBR_TEST_STALL_US
+#include "esp_random.h"
+#include "esp_rom_sys.h"
+/* idf.py ... -DSOFTBR_TEST_STALL_US=<n>: interrupts off for up to n us about 300 times a second, as an application might */
+static void stall_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(1 + (esp_random() & 3u));
+        esp_rom_delay_us(esp_random() % 900u);
+        portDISABLE_INTERRUPTS();
+        esp_rom_delay_us(esp_random() % (SOFTBR_TEST_STALL_US));
+        portENABLE_INTERRUPTS();
+    }
+}
+#endif
+
 esp_err_t softbr_port_start(void)
 {
     if (s_up) {
         return ESP_OK;
     }
     SOFTBR_HEAP("port start");
+#ifdef SOFTBR_TEST_STALL_US
+    xTaskCreate(stall_task, "stall", 2048, NULL, configMAX_PRIORITIES - 2, NULL);
+#endif
     if (!s_eng_mem) {
         s_eng_mem = heap_caps_aligned_alloc(8, br_engine_storage_size(), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (!s_eng_mem) {
@@ -327,6 +347,7 @@ void softbr_port_get_stats(softbr_port_stats_t *out)
     br_c3_radio_errors(&errs, &or_bits, false);
     out->radio_err = errs;
     out->radio_reabort = br_c3_radio_end_reaborts();
+    out->radio_unstuck = rs.ring_unstuck;
     out->radio_err_bits = or_bits;
     out->radio_rx_desc = rs.rx_descs_seen;
     out->radio_rx_sync = rs.rx_sync_hits;
