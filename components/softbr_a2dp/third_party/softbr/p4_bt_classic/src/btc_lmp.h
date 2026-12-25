@@ -107,6 +107,10 @@ typedef struct {
      * it has. on_sniff: the devices meet every t_slots from now on; 0: Active mode again. Both may be NULL. */
     void (*sniff)(void *ctx, uint8_t what, uint8_t tid, const btc_lmp_sniff_t *p);
     void (*on_sniff)(void *ctx, uint16_t t_slots);
+    /* Local change, Secure Connections (btc_lmp_set_secure): start_encryption and peripheral_encryption for a link with
+     * AES-CCM: the key with its most significant octet first, and the IV. */
+    void (*start_encryption_aes)(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8]);
+    void (*peripheral_encryption_aes)(void *ctx, const uint8_t key[16], const uint8_t iv[8]);
 } btc_lmp_ops_t;
 
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
@@ -123,6 +127,13 @@ typedef struct {
     uint8_t tick; /* btc_lmp_on_tick calls since btc_lmp_start, about two a second; stops at 255 */
     uint8_t d[5]; /* its first bytes: opcode << 1 | TID, then the extended opcode or the first parameters */
 } btc_lmp_rec_t;
+
+/* Local change: octets of a coordinate of the pairing's public keys at most (P-192; P-256 with Secure Connections) */
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+#define BTC_LMP_PK_W 32u
+#else
+#define BTC_LMP_PK_W 24u
+#endif
 
 typedef struct btc_lmp {
     btc_lmp_ops_t  ops;
@@ -197,12 +208,12 @@ typedef struct btc_lmp {
     bool    ssp_we_initiated;
     uint8_t local_iocap[3]; /* [io_cap, oob, auth_req] in LMP wire order (LSO..MSO) */
     uint8_t peer_iocap[3];
-    uint8_t priv_d_le[24];
-    uint8_t local_pk_le[48]; /* X[24] || Y[24] in LMP little-endian */
-    uint8_t peer_pk_le[48];
-    uint8_t dhkey_le[24];
+    uint8_t priv_d_le[BTC_LMP_PK_W];
+    uint8_t local_pk_le[2u * BTC_LMP_PK_W]; /* X || Y in LMP little-endian, 24 octets each or (local change, ssp_p256) 32 */
+    uint8_t peer_pk_le[2u * BTC_LMP_PK_W];
+    uint8_t dhkey_le[BTC_LMP_PK_W];
     bool    dhkey_ready;
-    uint8_t tx_encap_idx;    /* 0..3 */
+    uint8_t tx_encap_idx;    /* 0..3, or 0..4 with P-256 */
     bool    tx_encap_hdr_sent;
     bool    local_pk_sent;
     bool    rx_encap_hdr;    /* local change: the peer has announced its key, which is on its way */
@@ -305,6 +316,31 @@ typedef struct btc_lmp {
     uint8_t  sn_held_len;
     uint8_t  sn_sync_types;       /* ... and our host's own for a synchronous link (btc_lmp_sync_open2) */
     uint8_t  sn_sync_air;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    /* Local change, Secure Connections. The first four are kept from one start to the next, sc_key_p256 with the key. */
+    bool     sc_can;              /* btc_lmp_set_secure: the features say so */
+    uint8_t  sc_central_slots;    /* central_rx_slots and peripheral_rx_slots for packets with a MIC */
+    uint8_t  sc_periph_slots;
+    bool     sc_key_p256;         /* the link key was made with P-256: never used without Secure Connections */
+    bool     peer_sc_host;        /* the peer's features, page 1 */
+    bool     peer_sc_ctrl;        /* ... and page 2 */
+    bool     peer_ping;
+    bool     sc_settled;          /* the peer's features have been acted on: they do not change any more */
+    bool     sc_asked;            /* our request for page 2 is out */
+    bool     ssp_p256;            /* the pairing under way */
+    uint8_t  sa_state;            /* BTC_SA_*: a secure authentication (4.2.1.4) */
+    uint8_t  sa_tid;
+    uint8_t  sa_expected[4];      /* the peer's answer in it */
+    uint8_t  sa_ours[4];          /* and ours */
+    uint8_t  sa_aco[8];           /* what comes of it */
+    bool     sc_aco_ok;
+    uint8_t  sc_aco[8];           /* of the last one that was right */
+    bool     sc_aco_central;      /* our role in it: the key is made with the addresses in that order */
+    bool     sc_enc_agreed;       /* LMP_encryption_mode_req was accepted, encryption is not on yet */
+    uint8_t  sc_pause_rand[8];    /* of the EN_RAND in the last LMP_pause_encryption_aes_req */
+    uint8_t  sc_iv[8];            /* in use */
+    uint8_t  sc_quiet;            /* btc_lmp_on_tick calls since the last LMP PDU of an encrypted link */
+#endif
     btc_lmp_rec_t trace[BTC_LMP_TRACE]; /* a ring: record i is trace[i % BTC_LMP_TRACE] */
     uint16_t      trace_n;              /* PDUs since btc_lmp_start */
     uint8_t       trace_tick;
@@ -404,6 +440,27 @@ void btc_lmp_sniff_work(btc_lmp_t *lmp, bool busy, uint32_t sent, uint32_t recei
 bool btc_lmp_sniff_leave(btc_lmp_t *lmp);
 /* The interval in slots; 0 in Active mode. */
 uint16_t btc_lmp_sniff_slots(const btc_lmp_t *lmp);
+
+/* Local change, Secure Connections (Core Spec Vol 2 Part C 4.2.1.4, 4.2.5, 4.2.7): with a peer that has it too, pairing with
+ * P-256, authentication of both sides at once, and AES-CCM, which also proves where each packet comes from. can: the
+ * controller has it in both roles, or never is the peripheral (the features have to be the same on every link). Off after
+ * init. All kept from one start to the next. Without SOFTBR_WITH_SECURE_CONNECTIONS none of these does anything. */
+enum { BTC_SA_IDLE = 0, BTC_SA_ASKED, BTC_SA_ANSWERED };
+void btc_lmp_set_secure(btc_lmp_t *lmp, bool can);
+/* As btc_lmp_set_central_rx_slots and btc_lmp_set_peripheral_rx_slots, for packets with a MIC (4 bytes longer). */
+void btc_lmp_set_secure_rx_slots(btc_lmp_t *lmp, uint8_t central, uint8_t peripheral);
+/* After btc_lmp_set_link_key: whether that key was made with P-256 (btc_lmp_key_secure when it was saved). Such a key is
+ * used with Secure Connections only: a peer that had it and says it has not may be someone else. */
+void btc_lmp_set_key_secure(btc_lmp_t *lmp, bool p256);
+bool btc_lmp_key_secure(const btc_lmp_t *lmp);
+/* Both sides have it: this link is, or will be, encrypted with AES-CCM. */
+bool btc_lmp_link_secure(const btc_lmp_t *lmp);
+/* BR_VSEVT_MIC_FAILED: the n-th packet with a wrong MIC since this key is in use. */
+void btc_lmp_on_mic_failed(btc_lmp_t *lmp, uint8_t n);
+/* An encrypted link on which no LMP PDU has come for so many ticks (20 s) is asked for one (LMP_ping_req): "the
+ * authenticated payload timeout", 30 s, after which the link counts as useless. */
+#define BTC_LMP_PING_TICKS  40u
+#define BTC_LMP_QUIET_TICKS 60u
 
 /* Processes an incoming LMP PDU (`BR_VSEVT_LMP_RX`). */
 void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len);

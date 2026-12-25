@@ -161,7 +161,7 @@ static uint32_t ccm(const br_aes_t *a, const uint8_t nonce[BR_CCM_NONCE], uint8_
 		k[2] = c[2];
 		k[3] = c3 | i;
 		rounds(a, k);
-		if (n - at >= 16u) {
+		if ((uint32_t)(n - at) >= 16u) {
 			for (unsigned j = 0u; j < 4u; j++) {
 				const uint32_t in = get32(&body[at + 4u * j]), out = in ^ k[j];
 				x[j] ^= seal ? in : out;

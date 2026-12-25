@@ -4,6 +4,7 @@
  * Bluetooth Classic Link Manager Protocol (LMP) & Security Engine.
  */
 #include "btc_lmp.h"
+#include "btc_p256.h"
 
 #include <string.h>
 
@@ -457,6 +458,7 @@ enum {
     LMP_SIMPLE_PAIRING_CONFIRM  = 63,
     LMP_SIMPLE_PAIRING_NUMBER   = 64,
     LMP_DHKEY_CHECK             = 65,
+    LMP_PAUSE_ENCRYPTION_AES_REQ = 66, /* local change */
     LMP_ESCAPE_4                = 127,
 };
 
@@ -480,6 +482,8 @@ enum {
     LMP_EXT_KEYPRESS                = 30, /* local change */
     LMP_EXT_POWER_CONTROL_REQ       = 31,
     LMP_EXT_POWER_CONTROL_RES       = 32,
+    LMP_EXT_PING_REQ                = 33, /* local change */
+    LMP_EXT_PING_RES                = 34, /* local change */
 };
 
 /* Our Baseband LMP Features Page 0:
@@ -504,6 +508,31 @@ static inline bool is_periph(const btc_lmp_t *lmp) { return SOFTBR_WITH_INCOMING
 static inline bool voice_on(const btc_lmp_t *lmp) { return SOFTBR_WITH_VOICE != 0 && lmp->voice_ok; }
 static inline bool pin_active(const btc_lmp_t *lmp) { return SOFTBR_WITH_PIN != 0 && lmp->legacy_active; }
 static inline bool switch_ok(const btc_lmp_t *lmp) { return SOFTBR_WITH_ROLE_SWITCH != 0 && lmp->role_switch_ok; }
+static uint8_t my_init_tid(const btc_lmp_t *lmp);
+static void tx_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len);
+/* Secure Connections: whether we have it, and whether both have, which decides how all of the below is done */
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+static inline bool sc_ours(const btc_lmp_t *lmp) { return lmp->sc_can; }
+static inline bool sc_link(const btc_lmp_t *lmp) { return lmp->sc_can && lmp->peer_sc_host && lmp->peer_sc_ctrl; }
+static inline bool ssp_p256(const btc_lmp_t *lmp) { return lmp->ssp_p256; }
+#else
+static inline bool sc_ours(const btc_lmp_t *) { return false; }
+static inline bool sc_link(const btc_lmp_t *) { return false; }
+static inline bool ssp_p256(const btc_lmp_t *) { return false; }
+#endif
+/* octets of a coordinate, and parts of a public key as it is sent */
+static inline uint8_t pk_w(const btc_lmp_t *lmp) { return ssp_p256(lmp) ? 32u : 24u; }
+static inline uint8_t pk_parts(const btc_lmp_t *lmp) { return ssp_p256(lmp) ? 4u : 3u; }
+/* The longest packet the peer may send: with a MIC they are longer on the air */
+static inline uint8_t rx_slots(const btc_lmp_t *lmp, bool periph)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (sc_link(lmp)) {
+        return periph ? lmp->sc_periph_slots : lmp->sc_central_slots;
+    }
+#endif
+    return periph ? lmp->peripheral_rx_slots : lmp->central_rx_slots;
+}
 static inline uint8_t sync_st(const btc_lmp_t *lmp)
 {
     return SOFTBR_WITH_VOICE != 0 ? (uint8_t)lmp->sync_state : (uint8_t)BTC_SYNC_IDLE;
@@ -539,6 +568,61 @@ static void local_features0(const btc_lmp_t *lmp, uint8_t out[8])
         out[2] = (uint8_t)(out[2] | (SOFTBR_WITH_MSBC != 0 ? 0x09u : 0x01u));
         out[3] = (uint8_t)(out[3] | 0x80u);
     }
+}
+
+/* Local change: pages 0 to 2 as sent; the last page that says something */
+static uint8_t local_features_ext(const btc_lmp_t *lmp, uint8_t page, uint8_t out[8])
+{
+    memset(out, 0, 8u);
+    if (page == 0u) {
+        local_features0(lmp, out);
+    } else if (page == 1u) {
+        memcpy(out, kLocalFeaturesPage1, 8u);
+        out[0] = (uint8_t)(out[0] | (sc_ours(lmp) ? 0x08u : 0u)); /* Secure Connections (Host Support) */
+    } else if (page == 2u && sc_ours(lmp)) {
+        out[1] = 0x03u; /* Secure Connections (Controller Support), Ping */
+    }
+    return sc_ours(lmp) ? 2u : 1u;
+}
+
+/* Local change: the peer's page 1 or 2. What was acted on stays. */
+static void peer_features_ext(btc_lmp_t *lmp, uint8_t page, const uint8_t f[8])
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (page == 1u && !lmp->sc_settled) {
+        lmp->peer_sc_host = (f[0] & 0x08u) != 0u;
+    } else if (page == 2u && !lmp->sc_settled) {
+        lmp->peer_sc_ctrl = (f[1] & 0x01u) != 0u;
+        lmp->peer_ping    = (f[1] & 0x02u) != 0u;
+    }
+#else
+    (void)lmp; (void)page; (void)f;
+#endif
+}
+
+static void tx_features_ext(btc_lmp_t *lmp, uint8_t op, uint8_t page, uint8_t tid)
+{
+    uint8_t p[12];
+    p[0] = (uint8_t)((LMP_ESCAPE_4 << 1) | tid);
+    p[1] = op;
+    p[2] = page;
+    p[3] = local_features_ext(lmp, page, &p[4]);
+    tx_pdu(lmp, p, 12u);
+}
+
+/* Local change: asks for page 2 when page 1 (its last page: `last`) says that the peer's host has Secure Connections. */
+static bool ask_page_2(btc_lmp_t *lmp, uint8_t last)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp->sc_can && lmp->peer_sc_host && !lmp->peer_sc_ctrl && last >= 2u && !lmp->sc_asked && !lmp->sc_settled) {
+        lmp->sc_asked = true;
+        tx_features_ext(lmp, LMP_EXT_FEATURES_REQ, 2u, my_init_tid(lmp));
+        return true;
+    }
+#else
+    (void)lmp; (void)last;
+#endif
+    return false;
 }
 
 /* local change, voice: the peer's feature page 0 (its bytes 0..7) */
@@ -651,7 +735,7 @@ static bool central_takes_3(const btc_lmp_t *lmp)
     if (lmp->voice_hold && (sync_st(lmp) == BTC_SYNC_ON || sync_st(lmp) == BTC_SYNC_REMOVING)) {
         return false;
     }
-    return !is_periph(lmp) && lmp->central_rx_slots >= 3u;
+    return !is_periph(lmp) && rx_slots(lmp, false) >= 3u;
 }
 
 static void tx_max_slot_1(btc_lmp_t *lmp)
@@ -689,6 +773,16 @@ static void ask_name(btc_lmp_t *lmp, uint8_t offset)
     lmp->name_off   = offset;
     const uint8_t p[2] = { (uint8_t)((LMP_NAME_REQ << 1) | my_init_tid(lmp)), offset };
     tx_pdu(lmp, p, 2u);
+}
+
+/* The central's setup goes on once it knows what the peer can do. */
+static void features_known(btc_lmp_t *lmp)
+{
+    if (!is_periph(lmp) && lmp->goal == BTC_LMP_GOAL_CONNECT && !lmp->host_conn_sent) {
+        lmp->host_conn_sent = true;
+        ask_name(lmp, 0u);
+        tx_simple(lmp, LMP_HOST_CONNECTION_REQ, my_init_tid(lmp));
+    }
 }
 
 /* Local change: how long either side waits for the other before the link counts as lost. A peripheral that is told nothing
@@ -746,8 +840,122 @@ static void finish_setup(btc_lmp_t *lmp, bool ok, uint8_t err_reason)
     }
 }
 
+static void start_ssp_pairing(btc_lmp_t *lmp);
+static void start_legacy_pin_pairing(btc_lmp_t *lmp);
+static void begin_encryption_flow(btc_lmp_t *lmp);
+
+/* Local change: the peer has not the key we have: a new pairing. */
+static void key_is_stale(btc_lmp_t *lmp)
+{
+    btc_lmp_clear_link_key(lmp);
+    if (lmp->peer_ssp_ctrl && lmp->peer_ssp_host) {
+        start_ssp_pairing(lmp);
+    } else {
+        start_legacy_pin_pairing(lmp);
+    }
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* ---- Local change: secure authentication (4.2.1.4) ----
+ * Both sides send a random number, the initiator first, and each proves with both that it has the link key: the peripheral
+ * first, so that a central never answers a device that has not. */
+static void sa_send_rand(btc_lmp_t *lmp, uint8_t tid)
+{
+    fill_rand(lmp, lmp->pending_au_rand, 16u);
+    lmp->sa_tid = tid;
+    uint8_t p[17];
+    p[0] = (uint8_t)((LMP_AU_RAND << 1) | tid);
+    memcpy(&p[1], lmp->pending_au_rand, 16u);
+    tx_pdu(lmp, p, 17u);
+}
+
+static void sa_send_sres(btc_lmp_t *lmp)
+{
+    uint8_t p[5];
+    p[0] = (uint8_t)((LMP_SRES << 1) | lmp->sa_tid);
+    memcpy(&p[1], lmp->sa_ours, 4u);
+    tx_pdu(lmp, p, 5u);
+}
+
+static void sa_on_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
+{
+    if (lmp->sa_state == BTC_SA_ASKED && tid != lmp->sa_tid) {
+        /* both have asked: "the Central shall reject the Peripheral's", which then answers the central's */
+        if (!is_periph(lmp)) {
+            tx_not_accepted(lmp, LMP_AU_RAND, 0x23u /* LMP Error Transaction Collision */, tid);
+            return;
+        }
+        lmp->sa_state = BTC_SA_IDLE;
+    }
+    /* not while encryption is on its way, or paused: the two sides could use different ACOs for its key (4.2.5.1) */
+    if (lmp->sa_state != BTC_SA_ASKED &&
+        (lmp->sc_enc_agreed || lmp->enc_settled || lmp->ep_state != BTC_EP_OFF || (lmp->enc_started && !lmp->encrypted))) {
+        tx_not_accepted(lmp, LMP_AU_RAND, 0x24u, tid);
+        return;
+    }
+    if (lmp->sa_state != BTC_SA_ASKED) {
+        sa_send_rand(lmp, tid);
+    }
+    const bool central = !is_periph(lmp);
+    br_sc_h4_h5(lmp->link_key, central ? lmp->local_bdaddr : lmp->peer_bdaddr,
+                central ? lmp->peer_bdaddr : lmp->local_bdaddr, central ? lmp->pending_au_rand : rand,
+                central ? rand : lmp->pending_au_rand, central ? lmp->sa_ours : lmp->sa_expected,
+                central ? lmp->sa_expected : lmp->sa_ours, lmp->sa_aco);
+    lmp->sa_state = BTC_SA_ANSWERED;
+    if (!central) {
+        sa_send_sres(lmp);
+    }
+}
+
+static void sa_on_sres(btc_lmp_t *lmp, const uint8_t sres[4], uint8_t tid)
+{
+    if (lmp->sa_state != BTC_SA_ANSWERED || tid != lmp->sa_tid) {
+        return;
+    }
+    lmp->sa_state = BTC_SA_IDLE;
+    const bool central = !is_periph(lmp);
+    if (memcmp(sres, lmp->sa_expected, 4u) != 0) {
+        if (central && !lmp->encrypted) {
+            key_is_stale(lmp);
+        } else {
+            finish_setup(lmp, false, 0x05u /* Authentication Failure */);
+            lmp->setup_ok = false; /* also after the setup: see btc_lmp_link_useless */
+        }
+        return;
+    }
+    if (central) {
+        sa_send_sres(lmp);
+    }
+    memcpy(lmp->sc_aco, lmp->sa_aco, 8u);
+    lmp->sc_aco_ok      = true;
+    lmp->sc_aco_central = central;
+    lmp->authenticated  = true;
+    if (!lmp->setup_finished) {
+        begin_encryption_flow(lmp);
+    }
+}
+
+/* The key (h3, Vol 2 Part H 7.7.6) and the IV: at a start of the ACO, after a pause of the EN_RAND in its request (9.1). The
+ * EN_RAND of LMP_start_encryption_req goes into neither. */
+static void sc_key(const btc_lmp_t *lmp, uint8_t key[16], uint8_t iv[8])
+{
+    const bool c = lmp->sc_aco_central;
+    br_sc_h3(lmp->link_key, c ? lmp->local_bdaddr : lmp->peer_bdaddr, c ? lmp->peer_bdaddr : lmp->local_bdaddr,
+             lmp->sc_aco, lmp->enc_key_size, key);
+    memcpy(iv, lmp->ep_paused && lmp->ep_state != BTC_EP_OFF ? lmp->sc_pause_rand : lmp->sc_aco, 8u);
+}
+#endif
+
 static void start_au_rand_challenge(btc_lmp_t *lmp)
 {
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sc_settled = true;
+    if (sc_link(lmp)) {
+        sa_send_rand(lmp, my_init_tid(lmp));
+        lmp->sa_state = BTC_SA_ASKED;
+        return;
+    }
+#endif
     fill_rand(lmp, lmp->pending_au_rand, 16u);
     br_crypto_e1(lmp->link_key, lmp->pending_au_rand, lmp->peer_bdaddr,
                  lmp->expected_sres, lmp->pending_aco);
@@ -774,6 +982,15 @@ static void send_start_enc_to_controller(btc_lmp_t *lmp)
     lmp->enc_settled = true; /* local change */
     uint8_t en_rand[16];
     fill_rand(lmp, en_rand, 16u);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (sc_link(lmp)) {
+        sc_key(lmp, lmp->last_kc_prime, lmp->sc_iv);
+        if (lmp->ops.start_encryption_aes) {
+            lmp->ops.start_encryption_aes(lmp->ops.ctx, en_rand, lmp->last_kc_prime, lmp->sc_iv);
+        }
+        return;
+    }
+#endif
 
     uint8_t cof[12];
     if (lmp->has_aco) {
@@ -896,6 +1113,40 @@ static void pair_failed(btc_lmp_t *lmp, uint8_t err)
     finish_setup(lmp, false, err);
 }
 
+/* A new pair of keys: of P-256 when both sides have Secure Connections (4.2.7.2). */
+static void ssp_keys(btc_lmp_t *lmp)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sa_state   = BTC_SA_IDLE;
+    lmp->sc_settled = true;
+    lmp->ssp_p256   = sc_link(lmp);
+    if (lmp->ssp_p256) {
+        uint8_t seed32[32];
+        do {
+            fill_rand(lmp, seed32, 32u);
+        } while (!btc_p256_gen_keypair(seed32, lmp->priv_d_le, lmp->local_pk_le));
+        return;
+    }
+#endif
+    uint8_t seed[24];
+    fill_rand(lmp, seed, 24u);
+    btc_p192_gen_keypair(seed, lmp->priv_d_le, lmp->local_pk_le);
+}
+
+/* The peer's is there: the secret. False: it is no key, or our own sent back to us (Core Spec Vol 2 Part H 7.6). */
+static bool ssp_secret(btc_lmp_t *lmp)
+{
+    if (memcmp(lmp->peer_pk_le, lmp->local_pk_le, pk_w(lmp)) == 0) {
+        return false;
+    }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp->ssp_p256) {
+        return btc_p256_compute_dhkey(lmp->priv_d_le, lmp->peer_pk_le, lmp->dhkey_le);
+    }
+#endif
+    return btc_p192_compute_dhkey(lmp->priv_d_le, lmp->peer_pk_le, lmp->dhkey_le);
+}
+
 /* A new pairing, whatever became of the last one. */
 static void ssp_begin(btc_lmp_t *lmp, bool we_initiate)
 {
@@ -922,9 +1173,7 @@ static void ssp_begin(btc_lmp_t *lmp, bool we_initiate)
     lmp->passkey_round = 0u;
     set_iocap(lmp);
 
-    uint8_t seed[24];
-    fill_rand(lmp, seed, 24u);
-    btc_p192_gen_keypair(seed, lmp->priv_d_le, lmp->local_pk_le);
+    ssp_keys(lmp);
     fill_rand(lmp, lmp->local_nonce_le, 16u);
 }
 
@@ -937,9 +1186,9 @@ static bool user_agrees(btc_lmp_t *lmp)
     if (lmp->pair_answer == BTC_ANSWER_NONE) {
         if (lmp->local_iocap[0] == 0x01u && lmp->peer_iocap[0] <= 0x01u) {
             const bool     we = lmp->ssp_we_initiated;
-            const uint32_t g  = br_ssp_g(we ? lmp->local_pk_le : lmp->peer_pk_le, we ? lmp->peer_pk_le : lmp->local_pk_le,
-                                         we ? lmp->local_nonce_le : lmp->peer_nonce_le,
-                                         we ? lmp->peer_nonce_le : lmp->local_nonce_le);
+            const uint32_t g  = br_ssp_g_w(we ? lmp->local_pk_le : lmp->peer_pk_le, we ? lmp->peer_pk_le : lmp->local_pk_le,
+                                           pk_w(lmp), we ? lmp->local_nonce_le : lmp->peer_nonce_le,
+                                           we ? lmp->peer_nonce_le : lmp->local_nonce_le);
             pair_ask(lmp, BTC_PAIR_COMPARE, g % 1000000u);
         } else if (lmp->peer_opened) {
             pair_ask(lmp, BTC_PAIR_ASK, 0u);
@@ -964,7 +1213,7 @@ static void send_dhkey_check(btc_lmp_t *lmp)
 {
     uint8_t r[16], p[17];
     ssp_r(lmp, r);
-    br_ssp_f3(lmp->dhkey_le, lmp->local_nonce_le, lmp->peer_nonce_le, r, lmp->local_iocap, lmp->local_bdaddr,
+    br_ssp_f3_w(lmp->dhkey_le, pk_w(lmp), lmp->local_nonce_le, lmp->peer_nonce_le, r, lmp->local_iocap, lmp->local_bdaddr,
               lmp->peer_bdaddr, &p[1]);
     lmp->dhkey_check_sent = true;
     p[0] = (uint8_t)((LMP_DHKEY_CHECK << 1) | my_init_tid(lmp));
@@ -991,7 +1240,7 @@ static void send_pairing_confirm(btc_lmp_t *lmp, uint8_t tid)
 {
     uint8_t p[17];
     p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_CONFIRM << 1) | tid);
-    br_ssp_f1(&lmp->local_pk_le[0], &lmp->peer_pk_le[0], lmp->local_nonce_le, ssp_z(lmp), &p[1]);
+    br_ssp_f1_w(&lmp->local_pk_le[0], &lmp->peer_pk_le[0], pk_w(lmp), lmp->local_nonce_le, ssp_z(lmp), &p[1]);
     tx_pdu(lmp, p, 17u);
 }
 
@@ -999,7 +1248,7 @@ static void send_pairing_confirm(btc_lmp_t *lmp, uint8_t tid)
 static bool commitment_holds(const btc_lmp_t *lmp)
 {
     uint8_t c[16];
-    br_ssp_f1(&lmp->peer_pk_le[0], &lmp->local_pk_le[0], lmp->peer_nonce_le, ssp_z(lmp), c);
+    br_ssp_f1_w(&lmp->peer_pk_le[0], &lmp->local_pk_le[0], pk_w(lmp), lmp->peer_nonce_le, ssp_z(lmp), c);
     return lmp->peer_confirm_rcvd && memcmp(c, lmp->peer_confirm_le, 16u) == 0;
 }
 
@@ -1059,16 +1308,16 @@ static void send_encap_pubkey_header(btc_lmp_t *lmp)
     lmp->tx_encap_idx = 0u;
     uint8_t p[4] = {
         (uint8_t)((LMP_ENCAPSULATED_HEADER << 1) | my_init_tid(lmp)),
-        1u, /* Major = 1 (P-192 Public Key) */
-        1u, /* Minor = 1 */
-        48u,
+        1u, /* Major type 1: a public key */
+        (uint8_t)(ssp_p256(lmp) ? 2u : 1u), /* Minor type 1: of P-192, 2 (local change): of P-256 */
+        (uint8_t)(2u * pk_w(lmp)),
     };
     tx_pdu(lmp, p, 4u);
 }
 
 static void send_next_encap_pubkey_chunk(btc_lmp_t *lmp)
 {
-    if (lmp->tx_encap_idx >= 3u) {
+    if (lmp->tx_encap_idx >= pk_parts(lmp)) {
         return;
     }
     uint8_t p[17];
@@ -1085,8 +1334,9 @@ static void derive_ssp_link_key(btc_lmp_t *lmp)
     const uint8_t *a1 = lmp->ssp_we_initiated ? lmp->local_bdaddr   : lmp->peer_bdaddr;
     const uint8_t *a2 = lmp->ssp_we_initiated ? lmp->peer_bdaddr    : lmp->local_bdaddr;
 
-    br_ssp_f2_btlk(lmp->dhkey_le, n1, n2, a1, a2, lmp->link_key);
+    br_ssp_f2_btlk_w(lmp->dhkey_le, pk_w(lmp), n1, n2, a1, a2, lmp->link_key);
     lmp->has_link_key = true;
+    btc_lmp_set_key_secure(lmp, ssp_p256(lmp)); /* local change */
     lmp->ssp_active   = false;
     pair_wipe(lmp); /* local change */
     if (lmp->ops.on_link_key) {
@@ -1178,13 +1428,22 @@ static void pair_tick(btc_lmp_t *lmp)
     }
 }
 
+/* Local change: a key made with P-256 is one of a device with Secure Connections. A peer that says it has not would only
+ * have to pass the older authentication, which asks one side alone and whose encryption proves nothing. */
+static bool key_usable(const btc_lmp_t *lmp)
+{
+    return !sc_ours(lmp) || sc_link(lmp) || !btc_lmp_key_secure(lmp);
+}
+
 static void start_auth_or_pairing_if_ready(btc_lmp_t *lmp)
 {
     if (is_periph(lmp) || lmp->goal == BTC_LMP_GOAL_NAME_ONLY || lmp->auth_started) {
         return;
     }
     lmp->auth_started = true;
-    if (lmp->has_link_key) {
+    if (lmp->has_link_key && !key_usable(lmp)) {
+        finish_setup(lmp, false, 0x05u /* Authentication Failure */); /* local change: the key stays */
+    } else if (lmp->has_link_key) {
         start_au_rand_challenge(lmp);
     } else if (lmp->peer_ssp_ctrl && lmp->peer_ssp_host) {
         start_ssp_pairing(lmp);
@@ -1478,8 +1737,8 @@ static void sync_gone(btc_lmp_t *lmp, uint8_t reason)
 static void sync_on_req(btc_lmp_t *lmp, const btc_lmp_sync_t *p, uint8_t tid, uint8_t pkt_cp, uint8_t pkt_pc,
                         uint16_t len_cp, uint16_t len_pc)
 {
-    if (!voice_on(lmp)) {
-        sync_refuse(lmp, p->esco, 0x1Au, tid); /* as before: unsupported */
+    if (!voice_on(lmp) || (!p->esco && sc_link(lmp))) {
+        sync_refuse(lmp, p->esco, 0x1Au, tid); /* as before: unsupported; nor SCO on a link with AES-CCM (4.6.1) */
         return;
     }
     const bool central = !is_periph(lmp);
@@ -1658,12 +1917,28 @@ static void tx_enc_mode(btc_lmp_t *lmp, uint8_t mode)
     tx_pdu(lmp, p, 2u);
 }
 
+static void ep_refused(btc_lmp_t *lmp, uint8_t err);
+
 /* Asks for encryption to go off; ep_is_off when it has. */
 static void ep_begin(btc_lmp_t *lmp)
 {
     lmp->ep_ours   = true;
     lmp->ep_paused = lmp->peer_pause;
     ep_enter(lmp, BTC_EP_ASKED);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (sc_link(lmp)) {
+        if (!lmp->peer_pause) {
+            ep_refused(lmp, 0x1Au); /* and stopped it cannot be */
+            return;
+        }
+        uint8_t p[17];
+        p[0] = (uint8_t)((LMP_PAUSE_ENCRYPTION_AES_REQ << 1) | my_init_tid(lmp));
+        fill_rand(lmp, &p[1], 16u);
+        memcpy(lmp->sc_pause_rand, &p[1], 8u);
+        tx_pdu(lmp, p, 17u);
+        return;
+    }
+#endif
     if (lmp->peer_pause) {
         tx_ext(lmp, LMP_EXT_PAUSE_ENCRYPTION_REQ, my_init_tid(lmp));
     } else {
@@ -1738,6 +2013,11 @@ static void ep_on_pause(btc_lmp_t *lmp, uint8_t tid)
         return;
     }
     const bool asked = lmp->ep_state == BTC_EP_ASKED;
+    if (sc_link(lmp) && (!asked || is_periph(lmp))) {
+        /* only the peripheral's answer to our request: the IV of the next start is in the request (ep_on_pause_aes) */
+        tx_not_accepted_ext(lmp, LMP_ESCAPE_4, LMP_EXT_PAUSE_ENCRYPTION_REQ, 0x24u, tid);
+        return;
+    }
     lmp->ep_ours   = asked;
     lmp->ep_paused = true;
     ep_enter(lmp, BTC_EP_STOPPING);
@@ -1747,6 +2027,34 @@ static void ep_on_pause(btc_lmp_t *lmp, uint8_t tid)
         tx_ext(lmp, LMP_EXT_PAUSE_ENCRYPTION_REQ, 1u);
     }
 }
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* LMP_pause_encryption_aes_req, always the peer's own request. When both have asked, the central's goes on (2.5.1). */
+static void ep_on_pause_aes(btc_lmp_t *lmp, const uint8_t en_rand[16], uint8_t tid)
+{
+    const bool periph = is_periph(lmp);
+    if (!sc_link(lmp) || !lmp->encrypted || (periph ? !lmp->ops.peripheral_encryption : !lmp->ops.stop_encryption)) {
+        tx_not_accepted(lmp, LMP_PAUSE_ENCRYPTION_AES_REQ, sc_ours(lmp) ? 0x24u : 0x1Au, tid);
+        return;
+    }
+    if (lmp->ep_state == BTC_EP_STOPPING || (lmp->ep_state == BTC_EP_ASKED && !periph)) {
+        tx_not_accepted(lmp, LMP_PAUSE_ENCRYPTION_AES_REQ, 0x23u, tid);
+        return;
+    }
+    if (lmp->ep_state == BTC_EP_ASKED) {
+        ep_refused(lmp, 0x23u);
+    }
+    memcpy(lmp->sc_pause_rand, en_rand, 8u);
+    lmp->ep_ours   = false;
+    lmp->ep_paused = true;
+    ep_enter(lmp, BTC_EP_STOPPING);
+    if (periph) {
+        tx_ext(lmp, LMP_EXT_PAUSE_ENCRYPTION_REQ, 1u);
+    } else {
+        lmp->ops.stop_encryption(lmp->ops.ctx);
+    }
+}
+#endif
 
 static void ep_on_pause_refused(btc_lmp_t *lmp, uint8_t err)
 {
@@ -2099,6 +2407,11 @@ extern "C" bool btc_lmp_sniff_leave(btc_lmp_t *lmp)
 
 extern "C" void btc_lmp_sniff_work(btc_lmp_t *lmp, bool busy, uint32_t sent, uint32_t received)
 {
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp && received != 0u) {
+        lmp->sc_quiet = 0u; /* sc_tick */
+    }
+#endif
     if (!lmp || !sniff_on(lmp)) {
         return;
     }
@@ -2117,10 +2430,37 @@ extern "C" uint16_t btc_lmp_sniff_slots(const btc_lmp_t *lmp)
     return lmp && (sn_st(lmp) == BTC_SN_ON || sn_st(lmp) == BTC_SN_LEAVING) ? lmp->sn.t : 0u;
 }
 
+/* Local change: "the Link Manager shall send an LMP_PING_REQ PDU when the remote device has not sent a packet containing a
+ * payload protected by a MIC within an authenticated payload timeout" (4.1.13): everything else a peer sends on an idle link
+ * (POLL, NULL) can come from anyone. */
+static bool sc_silent(const btc_lmp_t *lmp)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    return lmp->sc_quiet >= BTC_LMP_QUIET_TICKS;
+#else
+    (void)lmp;
+    return false;
+#endif
+}
+
+static void sc_tick(btc_lmp_t *lmp)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (!sc_link(lmp) || !lmp->encrypted || !lmp->peer_ping || lmp->sc_quiet == 0xFFu) {
+        return;
+    }
+    if (++lmp->sc_quiet == BTC_LMP_PING_TICKS) {
+        tx_ext(lmp, LMP_EXT_PING_REQ, my_init_tid(lmp));
+    }
+#else
+    (void)lmp;
+#endif
+}
+
 extern "C" bool btc_lmp_link_useless(const btc_lmp_t *lmp)
 {
     return lmp && ((lmp->setup_finished && !lmp->setup_ok) || lmp->clear_ticks >= BTC_LMP_CLEAR_TICKS ||
-                   lmp->ep_ticks >= BTC_LMP_EP_TICKS || lmp->key_ticks >= BTC_LMP_KEY_END);
+                   lmp->ep_ticks >= BTC_LMP_EP_TICKS || lmp->key_ticks >= BTC_LMP_KEY_END || sc_silent(lmp));
 }
 
 extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
@@ -2140,6 +2480,13 @@ extern "C" void btc_lmp_link_ended(btc_lmp_t *lmp)
         memset(lmp->latest_aco, 0, sizeof(lmp->latest_aco));
         memset(lmp->pending_aco, 0, sizeof(lmp->pending_aco));
         memset(lmp->last_kc_prime, 0, sizeof(lmp->last_kc_prime));
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        lmp->sa_state  = BTC_SA_IDLE;
+        lmp->sc_aco_ok = false;
+        lmp->sc_quiet  = 0u;
+        memset(lmp->sa_aco, 0, sizeof(lmp->sa_aco));
+        memset(lmp->sc_aco, 0, sizeof(lmp->sc_aco));
+#endif
         lmp->sn_held_len       = 0u; /* local change */
         lmp->sn_sync_types     = 0u;
         if (sn_st(lmp) != BTC_SN_OFF) {
@@ -2194,6 +2541,7 @@ extern "C" bool btc_lmp_sync_open2(btc_lmp_t *lmp, uint8_t types, uint8_t air_mo
         esco = esco && lmp->peer_feat_esco;
         sco  = sco && lmp->peer_feat_sco;
     }
+    sco = sco && !sc_link(lmp); /* "shall not initiate a SCO connection ... while AES-CCM encryption is in use" (4.6.1) */
     if (!esco && !sco) {
         return false;
     }
@@ -2317,6 +2665,66 @@ extern "C" void btc_lmp_set_link_key(btc_lmp_t *lmp, const uint8_t link_key[16])
     }
     memcpy(lmp->link_key, link_key, 16u);
     lmp->has_link_key = true;
+    btc_lmp_set_key_secure(lmp, false); /* local change */
+}
+
+extern "C" void btc_lmp_set_secure(btc_lmp_t *lmp, bool can)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp) {
+        lmp->sc_can = can;
+    }
+#else
+    (void)lmp; (void)can;
+#endif
+}
+
+extern "C" void btc_lmp_set_secure_rx_slots(btc_lmp_t *lmp, uint8_t central, uint8_t peripheral)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp) {
+        lmp->sc_central_slots = central >= 3u ? 3u : 1u;
+        lmp->sc_periph_slots  = peripheral >= 3u ? 3u : 1u;
+    }
+#else
+    (void)lmp; (void)central; (void)peripheral;
+#endif
+}
+
+extern "C" void btc_lmp_set_key_secure(btc_lmp_t *lmp, bool p256)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (lmp) {
+        lmp->sc_key_p256 = p256;
+    }
+#else
+    (void)lmp; (void)p256;
+#endif
+}
+
+extern "C" bool btc_lmp_key_secure(const btc_lmp_t *lmp)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    return lmp && lmp->has_link_key && lmp->sc_key_p256;
+#else
+    (void)lmp;
+    return false;
+#endif
+}
+
+extern "C" bool btc_lmp_link_secure(const btc_lmp_t *lmp)
+{
+    return lmp && sc_link(lmp);
+}
+
+/* "The third authentication failure shall initiate an encryption key refresh" (Vol 2 Part H 9.5); the controller ends the
+ * link at the next one if the key is still the same then. */
+extern "C" void btc_lmp_on_mic_failed(btc_lmp_t *lmp, uint8_t n)
+{
+    if (lmp && sc_link(lmp) && n == 3u && lmp->encrypted && lmp->ep_state == BTC_EP_OFF && lmp->setup_finished &&
+        lmp->setup_ok && sw_st(lmp) == BTC_SW_IDLE) {
+        ep_begin(lmp);
+    }
 }
 
 extern "C" void btc_lmp_clear_link_key(btc_lmp_t *lmp)
@@ -2361,6 +2769,10 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     const bool voice_hold = lmp->voice_hold;
     const bool sniff_ok = lmp->sniff_ok;
     const uint16_t sniff_after = lmp->sniff_after, sniff_t = lmp->sniff_t;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    const bool sc_can = lmp->sc_can, key_p256 = lmp->sc_key_p256;
+    const uint8_t sc_central = lmp->sc_central_slots, sc_periph = lmp->sc_periph_slots;
+#endif
 
     memset(lmp, 0, sizeof(*lmp));
     lmp->ops = saved_ops;
@@ -2385,6 +2797,12 @@ extern "C" void btc_lmp_start(btc_lmp_t *lmp, const uint8_t peer_bdaddr[6], btc_
     lmp->sniff_ok = sniff_ok;
     lmp->sniff_after = sniff_after;
     lmp->sniff_t = sniff_t;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sc_can = sc_can;
+    lmp->sc_key_p256 = key_p256 && lmp->has_link_key;
+    lmp->sc_central_slots = sc_central;
+    lmp->sc_periph_slots  = sc_periph;
+#endif
     lmp->lsto_slots = BTC_LMP_SUPERVISION_SLOTS; /* what the controller has on a new link */
     lmp->sw_last_status = 0xFFu;
     lmp->goal = goal;
@@ -2462,6 +2880,10 @@ extern "C" void btc_lmp_on_encryption_state(btc_lmp_t *lmp, uint8_t status, bool
         return;
     }
     lmp->enc_settled = false; /* local change */
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sc_enc_agreed = false;
+    lmp->sc_quiet      = 0u;
+#endif
     if (status == 0u && enc_on) {
         lmp->clear_ticks = 0u; /* local change: the next pause has its full time (btc_lmp_on_tick) */
         ep_enter(lmp, BTC_EP_OFF);
@@ -2516,6 +2938,7 @@ extern "C" void btc_lmp_on_tick(btc_lmp_t *lmp)
     lmp->clear_ticks = lmp->encrypted ? 0u : (uint8_t)(lmp->clear_ticks + (lmp->clear_ticks < 0xFFu ? 1u : 0u));
     pair_tick(lmp);
     ep_tick(lmp); /* local change */
+    sc_tick(lmp);
     if (sniff_on(lmp)) {
         sniff_tick(lmp); /* local change */
     }
@@ -2575,6 +2998,9 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         return;
     }
     trace_put(lmp, 1u, pdu, len);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sc_quiet = 0u;
+#endif
 
     uint8_t tid = pdu[0] & 1u;
     uint8_t opcode = (uint8_t)(pdu[0] >> 1);
@@ -2592,18 +3018,11 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (page == 1u && (pdu[4] & 0x01u) != 0u) {
                 lmp->peer_ssp_host = true;
             }
-            uint8_t res[12];
-            res[0] = (uint8_t)((LMP_ESCAPE_4 << 1) | tid);
-            res[1] = LMP_EXT_FEATURES_RES;
-            res[2] = page;
-            res[3] = 1u;
-            memset(&res[4], 0, 8u);
-            if (page == 0u) {
-                local_features0(lmp, &res[4]);
-            } else if (page == 1u) {
-                memcpy(&res[4], kLocalFeaturesPage1, 8u);
+            peer_features_ext(lmp, page, &pdu[4]);
+            tx_features_ext(lmp, LMP_EXT_FEATURES_RES, page, tid);
+            if (page == 1u && is_periph(lmp)) {
+                (void)ask_page_2(lmp, pdu[3]); /* local change: a central may not ask for ours, and so not show its own */
             }
-            tx_pdu(lmp, res, 12u);
             break;
         }
         case LMP_EXT_FEATURES_RES: {
@@ -2613,11 +3032,11 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (page == 1u) {
                 lmp->peer_ssp_host = (pdu[4] & 0x01u) != 0u;
             }
-            if (!is_periph(lmp) && lmp->goal == BTC_LMP_GOAL_CONNECT && !lmp->host_conn_sent) {
-                lmp->host_conn_sent = true;
-                ask_name(lmp, 0u);
-                tx_simple(lmp, LMP_HOST_CONNECTION_REQ, my_init_tid(lmp));
+            peer_features_ext(lmp, page, &pdu[4]);
+            if (page == 1u && lmp->goal == BTC_LMP_GOAL_CONNECT && ask_page_2(lmp, pdu[3])) {
+                break; /* local change: on with the setup when that is known */
             }
+            features_known(lmp);
             break;
         }
         case LMP_EXT_PACKET_TYPE_TABLE_REQ: {
@@ -2733,6 +3152,16 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         case LMP_EXT_RESUME_ENCRYPTION_REQ:
             ep_on_resume(lmp, tid); /* local change */
             break;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        case LMP_EXT_PING_REQ:
+        case LMP_EXT_PING_RES:
+            if (!sc_ours(lmp)) {
+                tx_not_accepted_ext(lmp, LMP_ESCAPE_4, ext_op, 0x1Au, tid);
+            } else if (ext_op == LMP_EXT_PING_REQ) {
+                tx_ext(lmp, LMP_EXT_PING_RES, tid);
+            }
+            break;
+#endif
         case LMP_EXT_REMOVE_ESCO_LINK_REQ:
             if (len < 4u) {
                 break;
@@ -2764,6 +3193,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
                 ep_on_pause_refused(lmp, pdu[4]); /* local change */
                 break;
             }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+            if (len >= 5u && pdu[2] == LMP_ESCAPE_4 && pdu[3] == LMP_EXT_FEATURES_REQ && lmp->sc_asked) {
+                features_known(lmp); /* no page 2: no Secure Connections */
+                break;
+            }
+#endif
             /* [escape | TID][not_accepted_ext][escape opcode][extended opcode][error]. Only a refusal of our pairing
              * request matters here; it used to be dropped, and the setup then waited for a peer that had nothing
              * more to say until the host gave up.
@@ -2827,13 +3262,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
 
         if (!is_periph(lmp) && lmp->goal == BTC_LMP_GOAL_CONNECT) {
             if (has_ext) {
-                uint8_t ext[12];
-                ext[0] = (uint8_t)((LMP_ESCAPE_4 << 1) | my_init_tid(lmp));
-                ext[1] = LMP_EXT_FEATURES_REQ;
-                ext[2] = 1u;
-                ext[3] = 1u;
-                memcpy(&ext[4], kLocalFeaturesPage1, 8u);
-                tx_pdu(lmp, ext, 12u);
+                tx_features_ext(lmp, LMP_EXT_FEATURES_REQ, 1u, my_init_tid(lmp));
             } else if (!lmp->host_conn_sent) {
                 lmp->host_conn_sent = true;
                 ask_name(lmp, 0u);
@@ -2959,7 +3388,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         uint8_t req_slots = (len >= 2u) ? pdu[1] : 1u;
         /* local change: as the peripheral, up to what our radio can take of this central (the ESP32-C6 receives to the
          * end of a length that the central's sync word decides) */
-        if (req_slots <= 1u || (is_periph(lmp) && req_slots <= lmp->peripheral_rx_slots)) {
+        if (req_slots <= 1u || (is_periph(lmp) && req_slots <= rx_slots(lmp, true))) {
             tx_accepted(lmp, LMP_MAX_SLOT_REQ, tid);
         } else if (central_takes_3(lmp) && req_slots <= 3u) {
             /* local change: as the central, what central_rx_slots allows, the controller told first */
@@ -3101,6 +3530,17 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_AU_RAND, 0x06u /* PIN or Key Missing */, tid);
             break;
         }
+        if (!key_usable(lmp)) { /* local change */
+            tx_not_accepted(lmp, LMP_AU_RAND, 0x05u /* Authentication Failure */, tid);
+            break;
+        }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        lmp->sc_settled = true;
+        if (sc_link(lmp)) {
+            sa_on_rand(lmp, &pdu[1], tid);
+            break;
+        }
+#endif
         uint8_t sres[4];
         br_crypto_e1(lmp->link_key, &pdu[1], lmp->local_bdaddr, sres, lmp->latest_aco);
         lmp->has_aco = true;
@@ -3112,6 +3552,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     }
 
     case LMP_SRES: {
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        if (len >= 5u && sc_link(lmp)) {
+            sa_on_sres(lmp, &pdu[1], tid);
+            break;
+        }
+#endif
         if (len < 5u || !lmp->waiting_sres) break;
         lmp->waiting_sres = false;
         if (memcmp(&pdu[1], lmp->expected_sres, 4u) == 0) {
@@ -3121,12 +3567,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             begin_encryption_flow(lmp);
         } else {
             /* Stale Link Key: clear and fall back to fresh pairing! */
-            btc_lmp_clear_link_key(lmp);
-            if (lmp->peer_ssp_ctrl && lmp->peer_ssp_host) {
-                start_ssp_pairing(lmp);
-            } else {
-                start_legacy_pin_pairing(lmp);
-            }
+            key_is_stale(lmp);
         }
         break;
     }
@@ -3199,8 +3640,13 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         if (mode == 0u && sync_st(lmp) != BTC_SYNC_IDLE) {
             /* local change: not during a call (Encryption Mode Not Acceptable) */
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid);
+        } else if (mode == 0u && sc_link(lmp)) {
+            tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid); /* local change: "shall not be allowed" */
         } else if (mode <= 2u) {
             tx_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, tid);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+            lmp->sc_enc_agreed = mode != 0u && !lmp->encrypted; /* local change */
+#endif
             if (mode == 0u && lmp->ep_state == BTC_EP_STOPPING) {
                 break; /* local change: asked for again, and on its way: its time is not */
             }
@@ -3237,7 +3683,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_ENCRYPTION_KEY_SIZE_REQ, 0x24u, tid);
             break;
         }
-        if (ksz >= BTC_LMP_ENC_KEY_MIN && ksz <= 16u) {
+        if (ksz >= (sc_link(lmp) ? 16u : BTC_LMP_ENC_KEY_MIN) && ksz <= 16u) { /* local change: nobody with AES has less */
             lmp->enc_key_size = ksz;
             tx_accepted(lmp, LMP_ENCRYPTION_KEY_SIZE_REQ, tid);
             if (!is_periph(lmp) && lmp->enc_started && !lmp->encrypted && lmp->has_link_key) {
@@ -3262,6 +3708,24 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x24u, tid); /* local change: one at a time */
             break;
         }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        if (sc_link(lmp)) {
+            if (!lmp->sc_aco_ok || !lmp->ops.peripheral_encryption_aes) {
+                tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x24u, tid); /* nobody has shown that they have the key */
+                break;
+            }
+            uint8_t key[16], iv[8];
+            sc_key(lmp, key, iv);
+            lmp->kc_again = memcmp(key, lmp->last_kc_prime, 16u) == 0 && memcmp(iv, lmp->sc_iv, 8u) == 0;
+            memcpy(lmp->last_kc_prime, key, 16u);
+            memcpy(lmp->sc_iv, iv, 8u);
+            lmp->enc_settled = true;
+            lmp->ops.peripheral_encryption_aes(lmp->ops.ctx, key, iv); /* before the accepted */
+            tx_accepted(lmp, LMP_START_ENCRYPTION_REQ, tid);
+            ask_name(lmp, 0u); /* as below */
+            break;
+        }
+#endif
         uint8_t cof[12];
         if (lmp->has_aco) {
             memcpy(cof, lmp->latest_aco, 12u);
@@ -3320,7 +3784,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_ENCAPSULATED_HEADER, 0x24u /* LMP PDU not allowed */, tid);
             break;
         }
-        if (pdu[1] == 1u && pdu[2] == 1u && pdu[3] == 48u) {
+        if (pdu[1] == 1u && pdu[2] == (ssp_p256(lmp) ? 2u : 1u) && pdu[3] == 2u * pk_w(lmp)) {
             lmp->rx_encap_hdr   = true;
             lmp->rx_encap_bytes = 0u;
             tx_accepted(lmp, LMP_ENCAPSULATED_HEADER, tid);
@@ -3340,18 +3804,16 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         lmp->rx_encap_bytes = (uint8_t)(lmp->rx_encap_bytes + 16u);
         tx_accepted(lmp, LMP_ENCAPSULATED_PAYLOAD, tid);
 
-        if (lmp->rx_encap_bytes >= 48u) {
+        if (lmp->rx_encap_bytes >= 2u * pk_w(lmp)) {
             lmp->rx_encap_hdr = false;
             lmp->peer_pk_rcvd = true;
-            /* local change: our own key sent back to us is no key of a peer (Core Spec Vol 2 Part H 7.6) */
-            if (memcmp(lmp->peer_pk_le, lmp->local_pk_le, 24u) == 0 ||
-                !btc_p192_compute_dhkey(lmp->priv_d_le, lmp->peer_pk_le, lmp->dhkey_le)) {
-                pair_failed(lmp, 0x05u /* Invalid peer P-192 point */);
+            if (!ssp_secret(lmp)) {
+                pair_failed(lmp, 0x05u /* Invalid peer point */);
                 break;
             }
             lmp->dhkey_ready = true;
             if (!lmp->ssp_we_initiated && !lmp->local_pk_sent) {
-                /* SSP Responder now sends its 48-byte P-192 public key */
+                /* SSP Responder now sends its public key */
                 send_encap_pubkey_header(lmp);
             } else if (lmp->ssp_we_initiated && passkey_entry(lmp)) {
                 passkey_begin(lmp); /* local change */
@@ -3432,7 +3894,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         /* the peer's: f3(DHKey, its nonce, ours, R, its IO capability, its address, ours) */
         uint8_t r[16], e[16];
         ssp_r(lmp, r);
-        br_ssp_f3(lmp->dhkey_le, lmp->peer_nonce_le, lmp->local_nonce_le, r, lmp->peer_iocap, lmp->peer_bdaddr,
+        br_ssp_f3_w(lmp->dhkey_le, pk_w(lmp), lmp->peer_nonce_le, lmp->local_nonce_le, r, lmp->peer_iocap, lmp->peer_bdaddr,
                   lmp->local_bdaddr, e);
         if (memcmp(e, &pdu[1], 16u) != 0 || lmp->pair_answer == BTC_ANSWER_NO) {
             tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x05u, tid);
@@ -3518,7 +3980,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             if (!lmp->ssp_active || lmp->tx_encap_idx == 0u || lmp->local_pk_sent) {
                 break; /* local change: not the answer to a part of ours */
             }
-            if (lmp->tx_encap_idx < 3u) {
+            if (lmp->tx_encap_idx < pk_parts(lmp)) {
                 send_next_encap_pubkey_chunk(lmp);
             } else {
                 lmp->local_pk_sent = true;
@@ -3583,17 +4045,21 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             }
             break;
         case LMP_AU_RAND:
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+            if (lmp->sa_state == BTC_SA_ASKED && tid == lmp->sa_tid) {
+                lmp->sa_state = BTC_SA_IDLE;
+                if (!is_periph(lmp) && !lmp->encrypted) {
+                    key_is_stale(lmp);
+                }
+                break;
+            }
+#endif
             if (!lmp->waiting_sres) {
                 break; /* local change: we asked nothing, the saved key stays */
             }
             /* Saved Link Key missing on speaker (0x06): automatically run fresh SSP or Legacy PIN pairing! */
             lmp->waiting_sres = false;
-            btc_lmp_clear_link_key(lmp);
-            if (lmp->peer_ssp_ctrl && lmp->peer_ssp_host) {
-                start_ssp_pairing(lmp);
-            } else {
-                start_legacy_pin_pairing(lmp);
-            }
+            key_is_stale(lmp);
             break;
         case LMP_SWITCH_REQ:
             /* local change: refused (or lost to the central's own request); encryption again if we stopped it */
@@ -3628,6 +4094,13 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
                 lmp->setup_ok = false; /* local change: also when it was to come back on after a pause */
             }
             break;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        case LMP_PAUSE_ENCRYPTION_AES_REQ:
+            if (lmp->ep_state == BTC_EP_ASKED && sc_link(lmp)) {
+                ep_refused(lmp, err);
+            }
+            break;
+#endif
         case LMP_SCO_LINK_REQ:
             /* local change, voice: our request (or our answer to the peripheral's) refused */
             if (sync_st(lmp) == BTC_SYNC_ASKED && !lmp->sync.esco && lmp->sync_tid == tid) {
@@ -3674,6 +4147,14 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         }
         break;
     }
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    case LMP_PAUSE_ENCRYPTION_AES_REQ:
+        if (len >= 17u) {
+            ep_on_pause_aes(lmp, &pdu[1], tid);
+        }
+        break;
+#endif
 
     default:
         /* local change: a feature we do not have, or an opcode that nobody has (Unknown LMP PDU) */
