@@ -35,7 +35,9 @@ struct Item {
 };
 struct Library {
     std::map<uint64_t, std::vector<Item>> folders;
-    std::vector<uint64_t>                 played;
+    std::vector<uint64_t>                 played, added;
+    std::vector<std::string>              searched; /* the folder and the text */
+    size_t                                room = 1000;
     btc_library_t                         lib{};
 };
 
@@ -75,6 +77,35 @@ static void library_init(Library &l)
         return uid != 1u; /* the one that cannot be played */
     };
     l.lib.serial = 7;
+}
+
+/* Search and the playing list: a library may be without them, as it is above. */
+static void library_find(Library &l, uint64_t folder, const std::string &text)
+{
+    const std::vector<Item> in = l.folders[folder];
+    std::vector<Item>      &out = l.folders[BTC_FOLDER_RESULTS];
+    for (const Item &i : in) {
+        const auto have = [&](const Item &o) { return o.uid == i.uid; };
+        if (i.name.find(text) != std::string::npos && std::none_of(out.begin(), out.end(), have)) out.push_back(i);
+        if (i.folder) library_find(l, i.uid, text);
+    }
+}
+static void library_more(Library &l)
+{
+    l.lib.search = [](void *c, uint64_t folder, const char *text) {
+        Library &b = *static_cast<Library *>(c);
+        b.searched.push_back(std::to_string(folder) + " " + text);
+        b.folders[BTC_FOLDER_RESULTS].clear();
+        library_find(b, folder, text);
+        return (uint32_t)b.folders[BTC_FOLDER_RESULTS].size();
+    };
+    l.lib.add = [](void *c, uint64_t uid) {
+        Library &b = *static_cast<Library *>(c);
+        if (b.folders[BTC_FOLDER_NOW_PLAYING].size() >= b.room) return false;
+        b.added.push_back(uid);
+        b.folders[BTC_FOLDER_NOW_PLAYING].push_back({ uid, false, true, "Added " + std::to_string(uid), "", "", 0 });
+        return true;
+    };
 }
 
 /* ---- what a sink is told ---- */
@@ -272,8 +303,10 @@ static int test_channel(void)
     const Bytes no = sig(0x0B, 0x61, le16(2) + le16(0) + Bytes{ 0, 0, 0, 0 });
     const Bytes yes = sig(0x0B, 0x61, le16(2) + le16(0) + Bytes{ 8, 0, 0, 0 });
     const Bytes ask_avrcp = { 0x06, 0, 1, 0, 15, 0x35, 0x03, 0x19, 0x11, 0x0C, 0x02, 0x00, 0x35, 0x05, 0x0A, 0, 0, 0xFF, 0xFF, 0 };
-    const Bytes browsing = { 0x09, 0x00, 0x0D, 0x35, 0x12, 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B,
-                             0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 };
+    const Bytes channel = { 0x35, 0x10, 0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x1B,
+                            0x35, 0x06, 0x19, 0x00, 0x17, 0x09, 0x01, 0x04 };
+    const uint8_t cover = SOFTBR_WITH_COVER_ART; /* then the pictures' channel stands behind it */
+    const Bytes browsing = Bytes{ 0x09, 0x00, 0x0D, 0x35, (uint8_t)(cover ? 0x21 : 0x12) } + channel;
     uint16_t res = 0;
     for (const bool with : { false, true }) {
         Wire w;
@@ -284,7 +317,7 @@ static int test_channel(void)
         to_host(h, sdp, ask_avrcp);
         const std::vector<Bytes> r = take(0x0060);
         CHECK(r.size() == 1 && r[0][0] == 0x07 && holds(r[0], browsing) == with &&
-                  holds(r[0], with ? Bytes{ 0x09, 0x03, 0x11, 0x09, 0x00, 0x53 } : Bytes{ 0x09, 0x03, 0x11, 0x09, 0x00, 0x13 }),
+                  holds(r[0], { 0x09, 0x03, 0x11, 0x09, cover, (uint8_t)(with ? 0x53 : 0x13) }),
               "the record has the channel and the feature");
         CHECK(browse_open(h, mtu(335) + rfc(3, 8, 10, 0, 0, 335), &res) == 0 && res == 2, "not before AVCTP");
         CHECK(raw_open(h, 0x0017, kCtrl) != 0, "AVCTP");
@@ -357,7 +390,7 @@ static int test_channel(void)
         const uint16_t sdp = raw_open(h, 0x0001, 0x0060);
         to_host(h, sdp, { 0x06, 0, 1, 0, 15, 0x35, 0x03, 0x19, 0x11, 0x0F, 0x02, 0x00, 0x35, 0x05, 0x0A, 0, 0, 0xFF, 0xFF, 0 });
         r = take(0x0060);
-        CHECK(r.size() == 1 && r[0][0] == 0x07 && holds(r[0], browsing) &&
+        CHECK(r.size() == 1 && r[0][0] == 0x07 && holds(r[0], Bytes{ 0x09, 0x00, 0x0D, 0x35, 0x12 } + channel) &&
                   holds(r[0], Bytes{ 0x09, 0x03, 0x11, 0x09, 0x00, 0x41 }),
               "the controller's record has the channel too");
     }
@@ -425,7 +458,7 @@ static int test_target(uint16_t their_mtu, uint16_t their_mps)
     take(1);
     CHECK(ln.cid != 0, "open");
     const Bytes none = { 0xFF }, all = { 0 };
-    const Bytes player = be16(1) + Bytes{ 1 } + be32(0) + Bytes{ 1, 0, 0, 0, 0, 0, 0xB7, 0x01, 0x4C, 0x02, 0, 0, 0, 0, 0, 0, 0 } +
+    const Bytes player = be16(1) + Bytes{ 1 } + be32(0) + Bytes{ 1, 0, 0, 0, 0, 0, 0xB7, 0x01, 0x4C, 0x0A, 0, 0, 0, 0, 0, 0, 0 } +
                          text("Test player");
     ASK(0x71, list(0, 0, 9, none), (Bytes{ 0x71, 4 } + be16(7) + be16(1) + Bytes{ 1 } + be16((uint32_t)player.size()) + player),
         "one player");
@@ -600,11 +633,179 @@ static int test_target(uint16_t their_mtu, uint16_t their_mps)
     return 0;
 }
 
+/* ---- 2b. search and the playing list ---- */
+
+static int test_target_search(void)
+{
+    static Library l;
+    static Host    h;
+    Wire w;
+    g_wire = &w;
+    library_init(l);
+    library_more(l);
+    l.lib.list = 5;
+    source_init(h, &l);
+    btc_player_no_track();
+    const uint16_t ctl = raw_open(h, 0x0017, kCtrl);
+    take(kCtrl);
+    Line ln;
+    ln.mps = 662;
+    ln.cid = browse_open(h, mtu(662) + rfc(3, 63, 10, 0, 0, 662));
+    take(1);
+    CHECK(ln.cid != 0, "open");
+    const Bytes none = { 0xFF }, all = { 0 };
+    auto control = [&](uint8_t pdu, const Bytes &p) {
+        s_label = (uint8_t)((s_label + 1) & 15);
+        to_host(h, ctl, vendor((uint8_t)(s_label << 4), 0x00, pdu, p));
+        const std::vector<Bytes> r = take(kCtrl);
+        return r.size() == 1 && r[0].size() == 14 && r[0][9] == pdu ? Bytes{ r[0][3], r[0][13] } : Bytes();
+    };
+    auto can = [&]() { /* octet 7 of what the player can do */
+        const Bytes a = ask(h, ln, 0x71, list(0, 0, 0, none));
+        return a.size() > 9 + 8 + 7 ? a[9 + 8 + 7] : 0;
+    };
+    const auto search = l.lib.search;
+    const auto add    = l.lib.add;
+    CHECK(can() == 0x7C, "both");
+    l.lib.search = nullptr;
+    CHECK(can() == 0x6C, "only adding");
+    ASK(0x80, text("x"), (Bytes{ 0x80, 0x0F }), "no search");
+    ASK(0x75, Bytes{ 2 }, (Bytes{ 0x75, 0x0A }), "so there is no such list");
+    l.lib.search = search;
+    l.lib.add    = nullptr;
+    CHECK(can() == 0x5C && control(0x90, Bytes{ 1 } + be64(1) + be16(7)) == Bytes({ 0x0A, 0x00 }), "only a search");
+    const std::vector<Item> now = l.folders[BTC_FOLDER_NOW_PLAYING];
+    auto has_list = [&]() { /* octet 8: the playing list */
+        const Bytes a = ask(h, ln, 0x71, list(0, 0, 0, none));
+        return a.size() > 9 + 8 + 8 && (a[9 + 8 + 8] & 0x02) != 0;
+    };
+    CHECK(has_list(), "it has a playing list");
+    l.folders[BTC_FOLDER_NOW_PLAYING].clear();
+    CHECK(!has_list(), "none, and nothing can be put there");
+    l.lib.add = add;
+    CHECK(has_list(), "an empty one that takes items");
+    l.folders[BTC_FOLDER_NOW_PLAYING] = now;
+
+    /* before the first one */
+    const Bytes gone[3] = { { 0x71, 0x14 }, { 0x75, 0x14 }, { 0x73, 0x14 } };
+    const Bytes one = Bytes{ 2 } + be64(0x100000002ull) + be16(7);
+    auto results = [&](bool there) { /* all four ways to ask for them */
+        const size_t played = l.played.size();
+        const Bytes a = ask(h, ln, 0x71, list(2, 0, 0, none)), b = ask(h, ln, 0x75, { 2 }), c = ask(h, ln, 0x73, one + all),
+                    d = control(0x74, one);
+        return there ? a[1] == 4 && b[1] == 4 && c[1] == 4 && d == Bytes({ 0x09, 4 }) && l.played.size() == played + 1
+                     : a == gone[0] && b == gone[1] && c == gone[2] && d == Bytes({ 0x0A, 0x14 }) && l.played.size() == played;
+    };
+    CHECK(results(false), "nothing was searched");
+    for (const Bytes &bad : { Bytes{}, be16(0x6A), be16(0x6A) + be16(0), be16(0x6A) + be16(2) + str("x"), be16(4) + be16(1) + str("x"),
+                              be16(0x6A) + Bytes{ 0 } }) {
+        ASK(0x80, bad, (Bytes{ 0x80, 0x01 }), "for what?");
+    }
+    ASK(0x80, (be16(0x6A) + be16(3) + Bytes{ 0, 'a', 'b' }), (Bytes{ 0x80, 0x01 }), "it ends before it begins");
+    ASK(0x80, text(std::string(130, '\x80')), (Bytes{ 0x80, 0x01 }), "nothing left when it is cut");
+    CHECK(l.searched.empty() && results(false), "the library was not asked");
+
+    /* what it finds is a list like the others */
+    ASK(0x80, text("Track 1"), (Bytes{ 0x80, 4 } + be16(7) + be32(1 + 11 + 11 + 11 + 11)), "in all of it");
+    CHECK(l.searched == std::vector<std::string>{ "0 Track 1" } && results(true), "from the root down");
+    const std::vector<Item> found = l.folders[BTC_FOLDER_RESULTS];
+    ASK(0x75, Bytes{ 2 }, (Bytes{ 0x75, 4 } + be16(7) + be32(45)), "as many as it said");
+    ASK(0x71, list(2, 1, 2, all), (Bytes{ 0x71, 4 } + be16(7) + be16(2) + put(found[1], 0xFF) + put(found[2], 0xFF)), "some of them");
+    ASK(0x71, list(2, 45, 50, none), (Bytes{ 0x71, 0x0B }), "behind the end");
+    ASK(0x73, one + all, (Bytes{ 0x73, 4, 4 } + attr(1, "Track 1") + attr(2, "Artist 0") + attr(3, "Album 0") + attr(7, "1000")), "one of them");
+    ASK(0x73, Bytes{ 2 } + be64(0x100000001ull) + be16(7) + all, (Bytes{ 0x73, 0x09 }), "not one of them");
+    ASK(0x73, Bytes{ 2 } + be64(0x100000002ull) + be16(6) + all, (Bytes{ 0x73, 0x05 }), "an older library");
+    ASK(0x80, be16(3) + be16(5) + str("Album"), (Bytes{ 0x80, 4 } + be16(7) + be32(6)), "ASCII is UTF-8 as well");
+    ASK(0x80, text("nowhere"), (Bytes{ 0x80, 4 } + be16(7) + be32(0)), "nothing");
+    ASK(0x71, list(2, 0, 9, none), (Bytes{ 0x71, 0x0B }), "an empty list, not a missing one");
+    ASK(0x75, Bytes{ 2 }, (Bytes{ 0x75, 4 } + be16(7) + be32(0)), "of none");
+
+    /* how long it counts */
+    ASK(0x80, text("Track 1"), (Bytes{ 0x80, 4 } + be16(7) + be32(45)), "again");
+    ASK(0x72, be16(7) + Bytes{ 1 } + be64(999), (Bytes{ 0x72, 0x09 }), "no such folder");
+    ASK(0x70, be16(2), (Bytes{ 0x70, 0x11 }), "no such player");
+    CHECK(results(true), "still there");
+    ASK(0x72, be16(7) + Bytes{ 1 } + be64(100), (Bytes{ 0x72, 4 } + be32(5)), "another folder");
+    CHECK(results(false), "whose results are none yet");
+    ASK(0x80, text("Album 3"), (Bytes{ 0x80, 4 } + be16(7) + be32(1)), "in there");
+    CHECK(l.searched.back() == "100 Album 3", "the folder it is in");
+    ASK(0x72, be16(7) + Bytes{ 0 } + be64(0), (Bytes{ 0x72, 4 } + be32(3)), "up");
+    ASK(0x71, list(2, 0, 9, none), gone[0], "not of this folder");
+    ASK(0x80, text("Track 1"), (Bytes{ 0x80, 4 } + be16(7) + be32(45)), "again");
+    ASK(0x70, be16(1), (Bytes{ 0x70, 4 } + be16(7) + be32(3) + be16(0x6A) + Bytes{ 0 }), "the player again");
+    CHECK(results(false), "from the start");
+    ASK(0x80, text("Track 1"), (Bytes{ 0x80, 4 } + be16(7) + be32(45)), "again");
+
+    /* a text that is too long is cut at a character */
+    std::string wide = "x";
+    for (int i = 0; i < 90; i++) wide += "\xC3\xA9";
+    ASK(0x80, text(wide), (Bytes{ 0x80, 4 } + be16(7) + be32(0)), "cut");
+    CHECK(l.searched.back() == "0 " + wide.substr(0, 127), "to 127 bytes");
+    ASK(0x80, text(wide.substr(1)), (Bytes{ 0x80, 4 } + be16(7) + be32(0)), "cut");
+    CHECK(l.searched.back() == "0 " + wide.substr(1, 126), "or the character before");
+
+    /* the playing list */
+    ASK(0x80, text("Track 1"), (Bytes{ 0x80, 4 } + be16(7) + be32(45)), "again");
+    l.played.clear();
+    const size_t had = l.folders[BTC_FOLDER_NOW_PLAYING].size();
+    CHECK(control(0x90, one) == Bytes({ 0x09, 4 }) && control(0x90, Bytes{ 1 } + be64(1) + be16(7)) == Bytes({ 0x09, 4 }) &&
+              control(0x90, Bytes{ 1 } + be64(101) + be16(7)) == Bytes({ 0x09, 4 }) &&
+              control(0x90, Bytes{ 3 } + be64(0x200000001ull) + be16(7)) == Bytes({ 0x09, 4 }),
+          "one that was found, one of the folder, a whole folder, one that is in it already");
+    CHECK(l.added == std::vector<uint64_t>({ 0x100000002ull, 1, 101, 0x200000001ull }) && l.played.empty() &&
+              l.folders[BTC_FOLDER_NOW_PLAYING].size() == had + 4,
+          "added, not played");
+    CHECK(control(0x90, Bytes{ 1 } + be64(100) + be16(7)) == Bytes({ 0x0A, 0x0C }) &&
+              control(0x90, Bytes{ 1 } + be64(77) + be16(7)) == Bytes({ 0x0A, 0x09 }) &&
+              control(0x90, Bytes{ 1 } + be64(1) + be16(6)) == Bytes({ 0x0A, 0x05 }) &&
+              control(0x90, Bytes{ 0 } + be64(1) + be16(7)) == Bytes({ 0x0A, 0x0A }) &&
+              control(0x90, Bytes{ 1 } + be64(1) + Bytes{ 0 }) == Bytes({ 0x0A, 0x01 }),
+          "a folder that cannot be played, no such item, an older library, no such list, cut short");
+    l.room = had + 4;
+    CHECK(control(0x90, one) == Bytes({ 0x0A, 0x0E }) && l.added.size() == 4, "full");
+
+    /* another playing list: the numbers of items stay */
+    auto reg = [&](uint8_t ev) {
+        s_label = (uint8_t)((s_label + 1) & 15);
+        to_host(h, ctl, vendor((uint8_t)(s_label << 4), 0x03, 0x31, Bytes{ ev } + be32(0)));
+        const std::vector<Bytes> r = take(kCtrl);
+        return r.size() == 1 && r[0][3] == 0x0F;
+    };
+    auto told = [&]() { /* at a tick; without the source's own questions */
+        btc_upper_on_tick(&h.up);
+        Bytes e;
+        for (const Bytes &x : take(kCtrl)) {
+            if (x[3] == 0x0D) e.push_back(x[13]);
+        }
+        std::sort(e.begin(), e.end());
+        return e;
+    };
+    CHECK(reg(9) && reg(12) && told().empty(), "nothing has changed since the start");
+    l.lib.list++;
+    CHECK(told() == Bytes{ 9 } && results(true), "told, and what was found is still there");
+    CHECK(told().empty() && reg(9) && told().empty(), "once, also for one that asks again");
+    l.lib.serial = 8;
+    CHECK(told() == Bytes({ 9, 12 }), "the library: both");
+    ASK(0x71, list(2, 0, 9, none), gone[0], "and nothing is found in it yet");
+    ASK(0x80, text("Track 1"), (Bytes{ 0x80, 4 } + be16(8) + be32(45)), "again");
+    to_host(h, 1, sig(0x06, 0x57, le16(ln.cid) + le16(kTheirs)));
+    take(1);
+    CHECK(!h.up.br.e.open, "closed");
+    ln.cid = browse_open(h, mtu(662) + rfc(3, 63, 10, 0, 0, 662));
+    ln.tx = ln.rx = 0;
+    take(1);
+    CHECK(ln.cid != 0, "and opened again");
+    ASK(0x71, list(2, 0, 9, none), gone[0], "from the start");
+    CHECK(!ln.bad, "every frame as it should be");
+    return 0;
+}
+
 /* ---- 3. the controller ---- */
 
-static bool request(Host &h, btc_browse_op_t op, uint32_t first = 0, uint32_t count = 0, uint64_t uid = 0, bool playing = false)
+static bool request(Host &h, btc_browse_op_t op, uint32_t first = 0, uint32_t count = 0, uint64_t uid = 0,
+                    btc_browse_in_t in = BTC_IN_FOLDER, const char *text = nullptr)
 {
-    const btc_browse_request_t r = { op, playing, first, count, uid };
+    const btc_browse_request_t r = { op, in, first, count, uid, text };
     return btc_upper_browse(&h.up, &r);
 }
 static Bytes a_player(uint16_t id, uint8_t status, uint8_t octet7)
@@ -622,6 +823,8 @@ static int test_controller(void)
     CHECK(features_of(h) == sig(0x0B, 0x61, le16(2) + le16(0) + Bytes{ 8, 0, 0, 0 }), "the mode is offered");
     CHECK(request(h, BTC_BROWSE_LIST, 0, 5) && last(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_ERR_NO_CHANNEL, 0) &&
               request(h, BTC_BROWSE_PLAY, 0, 0, 1) && last(BTC_BROWSE_EVT_PLAYS, BTC_BROWSE_ERR_NO_CHANNEL, 0) &&
+              request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, "x") && last(BTC_BROWSE_EVT_FOUND, BTC_BROWSE_ERR_NO_CHANNEL, 0) &&
+              request(h, BTC_BROWSE_ADD, 0, 0, 1) && last(BTC_BROWSE_EVT_ADDED, BTC_BROWSE_ERR_NO_CHANNEL, 0) &&
               request(h, BTC_BROWSE_OPEN) && last(BTC_BROWSE_EVT_OPENED, BTC_BROWSE_ERR_NO_CHANNEL, 0),
           "nothing is open");
     s_told.clear();
@@ -723,7 +926,7 @@ static int test_controller(void)
     answer(0x71, Bytes{ 4 } + be16(0x0103) + be16(3) + put(bare, 0xFF) + put(f, 0) + put(t, 0));
     CHECK(s_told.size() == 5 && same(s_told[2].item, bare) && last(BTC_BROWSE_EVT_LISTED, 4, 4), "no more than asked for");
     ln.sdus(h);
-    CHECK(request(h, BTC_BROWSE_LIST, 0, 9, 0, true), "the list that plays");
+    CHECK(request(h, BTC_BROWSE_LIST, 0, 9, 0, BTC_IN_PLAYING), "the list that plays");
     CHECK((came() == Bytes{ 0x71, 3 } + be32(0) + be32(8) + three), "asked");
     answer(0x71, Bytes{ 4 } + be16(0x0103) + be16(1) + put(t, 0xFF));
     came();
@@ -773,7 +976,7 @@ static int test_controller(void)
     /* playing: the player has to be addressed first */
     auto commands = [&]() { /* the questions about track and battery left out */
         std::vector<Bytes> q = take(kCtrl);
-        q.erase(std::remove_if(q.begin(), q.end(), [](const Bytes &x) { return x[9] != 0x60 && x[9] != 0x74; }), q.end());
+        q.erase(std::remove_if(q.begin(), q.end(), [](const Bytes &x) { return x[9] != 0x60 && x[9] != 0x74 && x[9] != 0x90; }), q.end());
         return q;
     };
     auto control = [&](uint8_t ctype, uint8_t st) {
@@ -787,15 +990,118 @@ static int test_controller(void)
     CHECK(control(0x09, 4) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && control(0x09, 4) == play, "addressed, and once more");
     CHECK(last(BTC_BROWSE_EVT_PLAYS, 4, 0), "plays");
     const Bytes play5 = Bytes{ 0x00, 0x74, 3 } + be64(5) + be16(0x0103);
-    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5, true) && control(0x0A, 0x13) == play5 &&
+    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5, BTC_IN_PLAYING) && control(0x0A, 0x13) == play5 &&
               control(0x09, 4) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && control(0x0A, 0x13) == play5 &&
               last(BTC_BROWSE_EVT_PLAYS, 0x13, 0) && commands().empty(),
           "another player may have been picked since; tried once for each request");
-    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5, true) && control(0x0A, 0x13) == play5 &&
+    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5, BTC_IN_PLAYING) && control(0x0A, 0x13) == play5 &&
               control(0x0A, 0x11) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && last(BTC_BROWSE_EVT_PLAYS, 0x11, 0) &&
               commands().empty(),
           "it cannot be addressed");
     CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 5) && !control(0x08, 0).empty() && last(BTC_BROWSE_EVT_PLAYS, 0, 0), "not implemented");
+
+    /* a search */
+    char what[300] = "beat";
+    CHECK(!request(h, BTC_BROWSE_SEARCH) && !request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, ""), "for nothing");
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && came() == Bytes{ 0x80 } + text("beat"), "asked");
+    CHECK(!request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what), "one at a time");
+    s_told.clear();
+    answer(0x71, Bytes{ 4 } + be16(1) + be16(0));
+    CHECK(s_told.empty(), "that is another answer");
+    answer(0x80, Bytes{ 4 } + be16(0x0110) + be32(12));
+    CHECK(last(BTC_BROWSE_EVT_FOUND, 4, 12) && s_told.size() == 1, "twelve");
+    ln.sdus(h);
+    const Bytes ask_found = Bytes{ 0x71, 2 } + be32(3) + be32(4) + three;
+    CHECK(request(h, BTC_BROWSE_LIST, 3, 2, 0, BTC_IN_RESULTS) && came() == ask_found, "two of them");
+    answer(0x71, Bytes{ 4 } + be16(0x0110) + be16(2) + put(t, 0xFF) + put(bare, 0));
+    CHECK(last(BTC_BROWSE_EVT_LISTED, 4, 2) && s_told[1].value == 3 && same(s_told[1].item, t), "these");
+    ln.sdus(h);
+    CHECK(request(h, BTC_BROWSE_LIST, 0, 2, 0, BTC_IN_RESULTS) && !came().empty(), "the first");
+    answer(0x71, { 0x14 });
+    CHECK(last(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_ERR_NO_RESULTS, 0), "they count no longer");
+    ln.sdus(h);
+    const std::pair<Bytes, uint8_t> refused[] = { { { 0x0F }, 0x0F }, { Bytes{ 4 } + be16(1) + Bytes{ 0, 0, 1 }, 3 } };
+    for (const auto &x : refused) {
+        CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && !came().empty(), "asked");
+        answer(0x80, x.first);
+        CHECK(last(BTC_BROWSE_EVT_FOUND, x.second, 0), "no search, half an answer");
+        ln.sdus(h);
+    }
+    s_told.clear();
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && came() == Bytes{ 0x80 } + text("beat"), "asked");
+    answer(0x80, { 0x13 });
+    CHECK(s_told.empty() && control(0x09, 4) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && came() == Bytes{ 0x80 } + text("beat"),
+          "only when it is addressed: once more");
+    answer(0x80, { 0x13 });
+    CHECK(last(BTC_BROWSE_EVT_FOUND, 0x13, 0) && commands().empty(), "tried once");
+    ln.sdus(h);
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && !came().empty(), "asked");
+    answer(0x80, { 0x13 });
+    CHECK(control(0x0A, 0x11) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && last(BTC_BROWSE_EVT_FOUND, 0x11, 0), "it cannot be addressed");
+    /* a text that is nothing when it is cut, and one that does not fit into the peer's packets */
+    s_told.clear();
+    CHECK(!request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, std::string(130, '\x80').c_str()) && s_told.empty(), "for nothing");
+    const uint16_t their = h.up.br.mtu;
+    h.up.br.mtu = 48;
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, std::string(38, 'a').c_str()) &&
+              came() == Bytes{ 0x80 } + text(std::string(38, 'a')), "it just fits");
+    answer(0x80, Bytes{ 4 } + be16(0x0110) + be32(1));
+    ln.sdus(h);
+    s_told.clear();
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, std::string(39, 'a').c_str()) && ln.sdus(h).empty() &&
+              last(BTC_BROWSE_EVT_FOUND, 3, 0) && s_told.size() == 1, "too long for this device");
+    h.up.br.mtu = their;
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && !came().empty(), "asked");
+    answer(0xA0, { 0x00 });
+    CHECK(last(BTC_BROWSE_EVT_FOUND, 0, 0), "it does not know that");
+    ln.sdus(h);
+    const Bytes item = be64(t.uid) + be16(0x0110);
+    const Bytes item2 = be64(t.uid) + be16(0x0111); /* after the next search */
+    const Bytes play_found = Bytes{ 0x00, 0x74, 2 } + item, add_found = Bytes{ 0x00, 0x90, 2 } + item2,
+                add_here = Bytes{ 0x00, 0x90, 1 } + item2;
+    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, t.uid, BTC_IN_RESULTS) && control(0x09, 4) == play_found &&
+              last(BTC_BROWSE_EVT_PLAYS, 4, 0),
+          "plays one of them, with the number of the library from the search");
+    /* too long, and the caller's text is gone before the queue has room */
+    std::string wide;
+    for (int i = 0; i < 90; i++) wide += "\xC3\xA9";
+    snprintf(what, sizeof(what), "%s", wide.c_str());
+    CHECK(request(h, BTC_BROWSE_LIST, 0, 1), "a list");
+    for (int i = 0; i < 21; i++) btc_upper_on_tick(&h.up);
+    CHECK(last(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_ERR_NO_ANSWER, 0) && !btc_ertm_idle(&h.up.br.e), "neither an answer nor an acknowledgement");
+    CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && h.up.br.unsent, "it has to wait");
+    memset(what, 'z', sizeof(what) - 1u);
+    CHECK(came()[0] == 0x71 && h.up.br.unsent, "the list, which is acknowledged now");
+    to_host(h, ln.cid, ln.frame(0x0081, {})); /* and the answer to its poll */
+    btc_upper_on_tick(&h.up);
+    const Bytes q = came();
+    CHECK(q == Bytes{ 0x80 } + text(wide.substr(0, 126)), "as it was, cut at a character");
+    answer(0x80, Bytes{ 4 } + be16(0x0111) + be32(1));
+    CHECK(last(BTC_BROWSE_EVT_FOUND, 4, 1), "one");
+    ln.sdus(h);
+
+    /* into the playing list */
+    CHECK(request(h, BTC_BROWSE_ADD, 0, 0, t.uid, BTC_IN_RESULTS) && control(0x09, 4) == add_found &&
+              last(BTC_BROWSE_EVT_ADDED, 4, 0),
+          "added");
+    CHECK(request(h, BTC_BROWSE_ADD, 0, 0, t.uid) && control(0x0A, 0x13) == add_here &&
+              control(0x09, 4) == Bytes({ 0x00, 0x60, 0x12, 0x34 }) && control(0x0A, 0x0E) == add_here &&
+              last(BTC_BROWSE_EVT_ADDED, BTC_BROWSE_ERR_LIST_FULL, 0),
+          "addressed first, then full");
+    s_told.clear();
+    CHECK(request(h, BTC_BROWSE_ADD, 0, 0, t.uid) && commands().size() == 1, "asked");
+    to_host(h, ctl, vendor(0x02, 0x09, 0x74, { 4 }));
+    answer(0x71, Bytes{ 4 } + be16(1) + be16(1) + put(t, 0xFF));
+    CHECK(s_told.empty(), "the answers to other commands");
+    ln.sdus(h);
+    to_host(h, ctl, vendor(0x02, 0x08, 0x90, {}));
+    CHECK(last(BTC_BROWSE_EVT_ADDED, 0, 0), "not implemented");
+    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, t.uid) && commands().size() == 1, "asked");
+    s_told.clear();
+    to_host(h, ctl, vendor(0x02, 0x09, 0x90, { 4 }));
+    CHECK(s_told.empty(), "and the other way round");
+    to_host(h, ctl, vendor(0x02, 0x09, 0x74, { 4 }));
+    CHECK(last(BTC_BROWSE_EVT_PLAYS, 4, 0), "plays");
 
     /* a player that can be browsed only when it is addressed */
     CHECK(request(h, BTC_BROWSE_OPEN) && came() == players, "which players are there");
@@ -895,6 +1201,7 @@ static int test_both(uint32_t percent, uint32_t seed)
     w      = Wire();
     g_wire = &w;
     library_init(l);
+    library_more(l);
     source_init(src, &l);
     sink_init(snk);
     src.peer = &snk;
@@ -917,10 +1224,11 @@ static int test_both(uint32_t percent, uint32_t seed)
         return false;
     };
     /* One request may find no answer when frames are lost: asked again, as a person would. */
-    auto go = [&](btc_browse_event_id_t id, btc_browse_op_t op, uint32_t count = 0, uint64_t uid = 0, bool playing = false) {
+    auto go = [&](btc_browse_event_id_t id, btc_browse_op_t op, uint32_t count = 0, uint64_t uid = 0,
+                  btc_browse_in_t in = BTC_IN_FOLDER, const char *text = nullptr) {
         for (int i = 0; i < (percent ? 6 : 1); i++) {
             s_told.clear();
-            if (request(snk, op, 0, count, uid, playing) && run(id)) return true;
+            if (request(snk, op, 0, count, uid, in, text) && run(id)) return true;
             if (s_told.empty() || s_told.back().status < 0xFE) return false;
         }
         return false;
@@ -941,8 +1249,16 @@ static int test_both(uint32_t percent, uint32_t seed)
               go(BTC_BROWSE_EVT_MOVED, BTC_BROWSE_ENTER, 0, 203) && s_told.back().value == 63,
           "up, and into an album");
     CHECK(go(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_LIST, 63) && listed(203), "all of it");
-    CHECK(go(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_LIST, 100, 0, true) && listed(BTC_FOLDER_NOW_PLAYING), "what plays");
+    CHECK(go(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_LIST, 100, 0, BTC_IN_PLAYING) && listed(BTC_FOLDER_NOW_PLAYING), "what plays");
     CHECK(go(BTC_BROWSE_EVT_PLAYS, BTC_BROWSE_PLAY, 0, 0x400000005ull) && l.played.back() == 0x400000005ull, "plays one");
+    CHECK(go(BTC_BROWSE_EVT_FOUND, BTC_BROWSE_SEARCH, 0, 0, BTC_IN_FOLDER, "Track 2") && l.searched.back() == "203 Track 2" &&
+              s_told.back().value == 11,
+          "a search in the album");
+    CHECK(go(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_LIST, 100, 0, BTC_IN_RESULTS) && listed(BTC_FOLDER_RESULTS), "what it found");
+    CHECK(go(BTC_BROWSE_EVT_ADDED, BTC_BROWSE_ADD, 0, 0x400000003ull, BTC_IN_RESULTS) && l.added.back() == 0x400000003ull, "one of them is added");
+    CHECK(go(BTC_BROWSE_EVT_LISTED, BTC_BROWSE_LIST, 100, 0, BTC_IN_PLAYING) && listed(BTC_FOLDER_NOW_PLAYING) &&
+              s_told[s_told.size() - 2].item.uid == 0x400000003ull,
+          "at the end of what plays");
     btc_player_track("Track 4", nullptr, nullptr, nullptr, 0, 0, 0, 0x400000005ull);
     btc_upper_player_changed(&src.up);
     l.lib.serial++;
@@ -1014,12 +1330,148 @@ static int test_pace(void)
     return 0;
 }
 
+#if SOFTBR_WITH_COVER_ART
+/* ---- the pictures of items: attribute 8, byte by byte (the pictures themselves: test_cover.cpp) ---- */
+
+static uint32_t some_picture(void *, uint32_t, uint32_t, uint8_t *, uint32_t, btc_picture_t *) { return 0; }
+
+static int test_pictures_target(void)
+{
+    static Library l;
+    static Host    h;
+    static btc_cover_t cover;
+    Wire w;
+    g_wire = &w;
+    library_init(l);
+    l.lib.item = [](void *c, uint64_t, uint32_t i, btc_item_t *o) {
+        if (i > 1) return false;
+        o->uid     = 5u + i;
+        o->folder  = i == 1u;
+        o->name    = "Ab";
+        o->picture = *static_cast<Library *>(c)->folders[0].begin()->name.c_str() == 'A' ? 42u : 0u;
+        return true;
+    };
+    l.lib.picture = some_picture;
+    source_init(h, &l);
+    h.up.ops.cover = &cover;
+    btc_player_no_track();
+    const uint16_t ctl = raw_open(h, 0x0017, kCtrl);
+    take(kCtrl);
+    Line ln;
+    ln.mps = 662;
+    ln.cid = browse_open(h, mtu(662) + rfc(3, 63, 10, 0, 0, 662));
+    take(1);
+    CHECK(ln.cid != 0, "open");
+    const Bytes player = ask(h, ln, 0x71, list(0, 0, 0, { 0xFF }));
+    CHECK(player.size() > 9 + 8 + 8 && player[9 + 8 + 8] == 0x1A, "the player has cover art");
+    const Bytes name = attr(1, "Ab"), hd = attr(8, "5000042");
+    const Bytes folder = Bytes{ 2 } + be16(16) + be64(6) + Bytes{ 0, 0 } + text("Ab");
+    auto items = [&](uint8_t count, const Bytes &attrs) {
+        const Bytes b = be64(5) + Bytes{ 0 } + text("Ab") + Bytes{ count } + attrs;
+        return Bytes{ 0x71, 4 } + be16(7) + be16(2) + Bytes{ 3 } + be16((uint32_t)b.size()) + b + folder;
+    };
+    const Bytes every = list(1, 0, 1, { 0 }), picture = list(1, 0, 1, Bytes{ 1 } + be32(8)), title = list(1, 0, 1, Bytes{ 1 } + be32(1));
+    ASK(0x71, every, items(1, name), "no handle without a session for the pictures");
+    h.up.cv.connected = true;
+    ASK(0x71, every, items(2, name + hd), "among all of them, and none for the folder");
+    ASK(0x71, picture, items(1, hd), "alone");
+    ASK(0x71, title, items(1, name), "not when it is not wanted");
+    const Bytes one = Bytes{ 1 } + be64(5) + be16(7);
+    ASK(0x73, one + Bytes{ 1 } + be32(8), (Bytes{ 0x73, 4, 1 } + hd), "of one item");
+    l.lib.picture = nullptr;
+    ASK(0x71, picture, items(0, {}), "a library without pictures");
+    l.lib.picture = some_picture;
+    l.folders[0][0].name = "x";
+    ASK(0x71, every, items(1, name), "a track without one");
+    (void)ctl;
+    return 0;
+}
+
+static int test_pictures_controller(void)
+{
+    static Host h;
+    static std::vector<uint32_t> pictures;
+    Wire w;
+    g_wire = &w;
+    sink_init(h);
+    pictures.clear();
+    h.up.ops.on_cover  = [](void *, const btc_cover_event_t *) {};
+    h.up.ops.on_browse = [](void *, const btc_browse_event_t *e) {
+        if (e->item) pictures.push_back(e->item->picture);
+    };
+    raw_open(h, 0x0017, kCtrl);
+    take(kCtrl);
+    CHECK(request(h, BTC_BROWSE_OPEN), "open");
+    std::vector<Bytes> r = take(1);
+    CHECK(r.size() == 1 && r[0][0] == 0x0A, "can it?");
+    to_host(h, 1, sig(0x0B, r[0][1], le16(2) + le16(0) + Bytes{ 8, 0, 0, 0 }));
+    r = take(1);
+    Line ln;
+    ln.mps = 662;
+    ln.cid = rd_le(r[0], 6);
+    to_host(h, 1, sig(0x03, r[0][1], le16(kTheirs) + le16(ln.cid) + le16(0) + le16(0)));
+    r = take(1);
+    to_host(h, 1, sig(0x04, 0x33, le16(ln.cid) + le16(0) + mtu(662) + rfc(3, 8, 10, 0, 0, 662)));
+    to_host(h, 1, sig(0x05, r[0][1], le16(ln.cid) + le16(0) + le16(0) + rfc(3, 8, 10, 2000, 12000, 662)));
+    take(1);
+    uint8_t label = 0;
+    auto came = [&] {
+        const std::vector<Bytes> q = ln.sdus(h);
+        if (q.size() != 1) return Bytes();
+        label = q[0][0];
+        return Bytes{ q[0][3] } + Bytes(q[0].begin() + 6, q[0].end());
+    };
+    auto answer = [&](uint8_t pdu, const Bytes &p) {
+        ln.send(h, Bytes{ (uint8_t)(label | 2), 0x11, 0x0E, pdu } + be16((uint32_t)p.size()) + p);
+    };
+    CHECK(!came().empty(), "which players");
+    answer(0x71, Bytes{ 4 } + be16(1) + be16(1) + a_player(5, 1, 0x08));
+    CHECK(!came().empty(), "that one");
+    answer(0x70, Bytes{ 4 } + be16(1) + be32(40) + be16(0x6A) + Bytes{ 0 });
+    came();
+    CHECK(request(h, BTC_BROWSE_LIST, 0, 2) &&
+              (came() == Bytes{ 0x71, 1 } + be32(0) + be32(1) + Bytes{ 3 } + be32(2) + be32(3) + be32(7)), "without a session");
+    answer(0x71, { 0x0B });
+    ln.sdus(h);
+    h.up.cv.connected = true;
+    const std::pair<std::string, uint32_t> handles[] = { { "0000000", 1 }, { "0000041", 42 }, { "9999999", 10000000 }, { "", 0 },
+        { "000004", 0 }, { "00000041", 0 }, { "000004a", 0 }, { "a000004", 0 }, { "00/0041", 0 }, { "00:0041", 0 }, { "       ", 0 } };
+    for (const auto &x : handles) {
+        CHECK(request(h, BTC_BROWSE_LIST, 0, 2) &&
+                  (came() == Bytes{ 0x71, 1 } + be32(0) + be32(1) + Bytes{ 4 } + be32(2) + be32(3) + be32(7) + be32(8)), "with them");
+        const Bytes a = be64(9) + Bytes{ 0 } + text("A") + Bytes{ 2 } + attr(2, "Me") + attr(8, x.first);
+        const Bytes b = be64(8) + Bytes{ 0 } + text("B") + Bytes{ 0 };
+        pictures.clear();
+        answer(0x71, Bytes{ 4 } + be16(1) + be16(2) + Bytes{ 3 } + be16((uint32_t)a.size()) + a + Bytes{ 3 } + be16((uint32_t)b.size()) + b);
+        ln.sdus(h);
+        CHECK(pictures == std::vector<uint32_t>({ x.second, 0 }), "its own, and nothing of it in the next item");
+    }
+    /* six digits, and what follows them looks like a seventh */
+    CHECK(request(h, BTC_BROWSE_LIST, 0, 1) && !came().empty(), "one more");
+    const Bytes six = be64(9) + Bytes{ 0 } + text("A") + Bytes{ 2 } + attr(8, "000004") + attr(0x31000000, "x");
+    pictures.clear();
+    answer(0x71, Bytes{ 4 } + be16(1) + be16(1) + Bytes{ 3 } + be16((uint32_t)six.size()) + six);
+    ln.sdus(h);
+    CHECK(pictures == std::vector<uint32_t>({ 0 }), "none");
+    /* a sink that has not asked for pictures gets no handles */
+    h.up.ops.on_cover = nullptr;
+    CHECK(request(h, BTC_BROWSE_LIST, 0, 2) &&
+              (came() == Bytes{ 0x71, 1 } + be32(0) + be32(1) + Bytes{ 3 } + be32(2) + be32(3) + be32(7)), "without them");
+    return 0;
+}
+#endif
+
 int main()
 {
-    if (test_pace() != 0 || test_channel() != 0 || test_target(662, 662) != 0 || test_target(335, 100) != 0 || test_target(1000, 48) != 0 ||
-        test_controller() != 0 || test_both(0, 0) != 0) {
+    if (test_pace() != 0 || test_channel() != 0 || test_target(662, 662) != 0 || test_target(335, 100) != 0 ||
+        test_target(1000, 48) != 0 || test_target_search() != 0 || test_controller() != 0 || test_both(0, 0) != 0) {
         return 1;
     }
+#if SOFTBR_WITH_COVER_ART
+    if (test_pictures_target() != 0 || test_pictures_controller() != 0) {
+        return 1;
+    }
+#endif
     for (uint32_t run = 0; run < 60u; run++) {
         const uint32_t percent = 5u << (run % 3u);
         if (test_both(percent, run) != 0) {

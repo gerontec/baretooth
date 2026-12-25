@@ -35,6 +35,7 @@ void btc_player_streaming(bool on);
  * changed; ESP_ERR_INVALID_STATE: called from a callback, which may be one of the library's. */
 esp_err_t btc_host_library(const btc_library_t *library, void (*keep)(const void *arg), const void *arg);
 esp_err_t btc_host_library_changed(void); /* the same library with other contents */
+esp_err_t btc_host_list_changed(void);    /* only the list that plays: the numbers of items stay as they are */
 #endif
 #if SOFTBR_WITH_COVER_ART
 /* btc_host.cpp's: the picture of a source's track (btc_cover.h), whose bytes are read until the next call returns; NULL:

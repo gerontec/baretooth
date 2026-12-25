@@ -317,6 +317,7 @@ esp_err_t softbr_a2dp_set_battery(softbr_a2dp_battery_t level);
  * Needs SOFTBR_BROWSING, which is off unless asked for. */
 #define SOFTBR_A2DP_FOLDER_ROOT        ((uint64_t)0u)
 #define SOFTBR_A2DP_FOLDER_NOW_PLAYING (~(uint64_t)0u) /* not a folder: the list that is playing */
+#define SOFTBR_A2DP_FOLDER_RESULTS     (~(uint64_t)1u) /* nor is this: what the last search has found */
 /* A folder or a track. Texts are UTF-8, NULL or empty when there is none; 127 bytes of each are told. */
 typedef struct {
     uint64_t    uid;         /* its own in the whole library, never 0 */
@@ -326,7 +327,14 @@ typedef struct {
     const char *artist;
     const char *album;
     uint32_t    duration_ms; /* 0: unknown */
+    uint32_t    picture;     /* a track's; 0: none. In a library a number of your own, 1 to 4,999,999, which `picture`
+                              * below then gets; tracks of one album can share it. Another picture, another number:
+                              * devices keep them. From a source: for softbr_a2dp_sink_browse_picture */
 } softbr_a2dp_item_t;
+typedef struct {
+    size_t   len;           /* of the whole JPEG; 0: there is none (any more) */
+    uint16_t width, height;
+} softbr_a2dp_picture_t;
 /* The library as the device sees it: it goes from folder to folder, at most 8 deep, and asks for the items in each.
  * The calls come from the host's task, which the link waits for: answer from memory within a few ms, and call no
  * function of this library that blocks. */
@@ -337,13 +345,27 @@ typedef struct {
                                                                        * next call */
     bool      (*play)(void *ctx, uint64_t uid);                       /* play this one: note it and return; false: no */
     void       *ctx;
+    /* Both may be left out. */
+    uint32_t  (*search)(void *ctx, uint64_t folder, const char *text); /* look in this folder and all below it: how many
+                                                                       * match, which `item` then gives as those of
+                                                                       * SOFTBR_A2DP_FOLDER_RESULTS until the next one */
+    bool      (*add)(void *ctx, uint64_t uid);                        /* put it into the list that plays: note it, return,
+                                                                       * then softbr_a2dp_playing_list_changed; false:
+                                                                       * the list is full */
+    /* The pictures of the tracks, if there are any: a JPEG of 200 x 200 pixels, asked for a piece at a time while the
+     * music goes on. The bytes from `at` on go into `to`, as many as are there and `room` at most; return how many, and
+     * say in `out` what the whole picture is, every time. A file on a card is slow: the first call has a few ms like the
+     * others. Needs SOFTBR_COVER_ART. */
+    size_t    (*picture)(void *ctx, uint32_t picture, size_t at, void *to, size_t room, softbr_a2dp_picture_t *out);
 } softbr_a2dp_library_t;
 /* NULL: none. Before a device connects: it asks for what there is at the start. The struct is copied. From a task of
  * your own: ESP_ERR_INVALID_STATE in a callback. ESP_ERR_TIMEOUT: a callback of the application keeps the host's task,
  * and the library is the one it was. */
 esp_err_t softbr_a2dp_set_library(const softbr_a2dp_library_t *library);
-/* After any change of the library or of the list that plays: the device then forgets what it knew. */
+/* After any change of the library: the device then forgets what it knew, also the numbers of items. */
 esp_err_t softbr_a2dp_library_changed(void);
+/* After a change of the list that plays alone: the device asks for that list again and stays in its folder. */
+esp_err_t softbr_a2dp_playing_list_changed(void);
 uint8_t softbr_a2dp_get_volume(void);
 
 void softbr_a2dp_get_status(softbr_a2dp_status_t *out);

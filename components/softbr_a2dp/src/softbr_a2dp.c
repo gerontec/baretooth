@@ -592,7 +592,7 @@ esp_err_t softbr_a2dp_set_cover(const void *jpeg, size_t len, uint16_t width, ui
 #endif
 
 #if SOFTBR_WITH_BROWSING
-/* lib_count, lib_item and lib_play read it, lib_keep changes it: see btc_host_library */
+/* The functions after it read it, lib_keep changes it: see btc_host_library */
 static softbr_a2dp_library_t s_library;
 
 static uint32_t lib_count(void *ctx, uint64_t folder)
@@ -609,7 +609,8 @@ static bool lib_item(void *ctx, uint64_t folder, uint32_t index, btc_item_t *out
         return false;
     }
     *out = (btc_item_t){ .uid = it.uid, .folder = it.folder, .playable = it.playable, .name = it.name,
-                         .artist = it.artist, .album = it.album, .duration_ms = it.duration_ms };
+                         .artist = it.artist, .album = it.album, .duration_ms = it.duration_ms,
+                         .picture = it.picture };
     return true;
 }
 
@@ -618,6 +619,29 @@ static bool lib_play(void *ctx, uint64_t uid)
     const softbr_a2dp_library_t *l = ctx;
     return l->play && l->play(l->ctx, uid);
 }
+
+static uint32_t lib_search(void *ctx, uint64_t folder, const char *text)
+{
+    const softbr_a2dp_library_t *l = ctx;
+    return l->search(l->ctx, folder, text);
+}
+
+static bool lib_add(void *ctx, uint64_t uid)
+{
+    const softbr_a2dp_library_t *l = ctx;
+    return l->add(l->ctx, uid);
+}
+
+#if SOFTBR_WITH_COVER_ART
+static uint32_t lib_picture(void *ctx, uint32_t number, uint32_t at, uint8_t *to, uint32_t room, btc_picture_t *info)
+{
+    const softbr_a2dp_library_t *l = ctx;
+    softbr_a2dp_picture_t pic = { 0 };
+    const size_t n = l->picture(l->ctx, number, at, to, room, &pic);
+    *info = (btc_picture_t){ .len = (uint32_t)pic.len, .width = pic.width, .height = pic.height };
+    return (uint32_t)n;
+}
+#endif
 
 static void lib_keep(const void *library)
 {
@@ -633,13 +657,23 @@ esp_err_t softbr_a2dp_set_library(const softbr_a2dp_library_t *library)
         return btc_host_library(NULL, NULL, NULL);
     }
     const btc_library_t l = { .ctx = &s_library, .name = library->name, .count = lib_count, .item = lib_item,
-                              .play = lib_play };
+                              .play = lib_play, .search = library->search ? lib_search : NULL,
+                              .add = library->add ? lib_add : NULL,
+#if SOFTBR_WITH_COVER_ART
+                              .picture = library->picture ? lib_picture : NULL,
+#endif
+    };
     return btc_host_library(&l, lib_keep, library);
 }
 
 esp_err_t softbr_a2dp_library_changed(void)
 {
     return btc_host_library_changed();
+}
+
+esp_err_t softbr_a2dp_playing_list_changed(void)
+{
+    return btc_host_list_changed();
 }
 #endif
 

@@ -575,7 +575,8 @@ softbr_a2dp_set_library(&library); /* before a device connects: it asks for what
 - `softbr_a2dp_set_library` copies the struct, not the name and the texts, and takes `NULL` for no library. It waits for the host's task: call it from a task of your own (`ESP_ERR_INVALID_STATE` in a callback). `ESP_ERR_TIMEOUT`: a callback of the application kept that task, and the library is the one it was.
 
 - The calls come from the host's task, and the link waits for them: answer from memory within a few ms. Reading a file or a directory there is too slow; load the names first.
-- `softbr_a2dp_library_changed()` after any change of the library or of the list that plays. Numbers that a device still has from before are refused then, and it asks again.
+- `softbr_a2dp_library_changed()` after any change of the library. Numbers that a device still has from before are refused then, and it asks again. `softbr_a2dp_playing_list_changed()` when only the list that plays is another one: numbers stay good, and the device asks for that list alone.
+- Two more callbacks, both may be left out. `search(ctx, folder, text)` looks for a text (UTF-8, up to 127 bytes) in a folder and all below it, and returns how many items match; `count` and `item` are then asked for those with `SOFTBR_A2DP_FOLDER_RESULTS`, until the next search. The link waits for it like for the others: go through names in memory, not through files. `add(ctx, uid)` puts an item into the list that plays: note it, return `true`, and call `softbr_a2dp_playing_list_changed()` when it is there; `false` means that the list is full. Without them the device is told that this player has neither.
 - `uid` in `softbr_a2dp_track_t` tells the device which item of the library is playing.
 - While music plays, answers go in the gaps it leaves, so that browsing does not cost sound quality: about 8 items every 0.4 s, all at once when nothing plays.
 - `SOFTBR_A2DP_FOLDER_NOW_PLAYING` is the list that is playing; `count` returns 0 for it when there is none.
@@ -593,7 +594,31 @@ softbr_a2dp_set_track(&track);                                         /* then i
 
 - The bytes are not copied: they stay as they are until a later `softbr_a2dp_set_cover` has returned `ESP_OK`; after an error the old picture is still read. A length of 0 is a track without a picture; without a call the next track keeps the picture of the last one.
 - The music goes first: the picture goes in the gaps it leaves. 15 KB took under a second while nothing played and 3 to 7 s under music (two boards, 2026-12-24), so a small file is worth it: 200 x 200 pixels need 5 to 15 KB.
-- There is one picture, that of the track that plays; the items of a library have none.
+- This is the picture of the track that plays. The tracks of a library can have theirs too:
+
+### The pictures of the library's tracks
+
+With both options on, a device that shows the library can show a picture next to each track. An item says which one it has, by a number of the application's own, and the bytes are asked for later, when the device wants them:
+
+```c
+out->picture = albums[folder - 1].number; /* in item(): 1 to 4,999,999, 0 for none; tracks can share one */
+
+static size_t picture(void *ctx, uint32_t number, size_t at, void *to, size_t room, softbr_a2dp_picture_t *out)
+{
+    const album_t *a = album_by_number(number);
+    if (!a) {
+        return 0; /* out->len stays 0: there is no such picture */
+    }
+    *out = (softbr_a2dp_picture_t){ .len = a->jpeg_len, .width = 200, .height = 200 };
+    const size_t n = at < a->jpeg_len ? a->jpeg_len - at : 0, take = n < room ? n : room;
+    memcpy(to, a->jpeg + at, take); /* or a read of so many bytes from an open file */
+    return take;
+}
+```
+
+- The bytes come out a piece of about 600 at a time, so that no picture has to be in RAM. The call is made from the host's task like the others: a read from a file that is open is fine, opening one on a slow card is better done before.
+- Another picture gets another number: devices keep the pictures they have. The length must stay the same from the first piece to the last, or else the device is told that the picture is gone.
+- Folders have no pictures (the profile has none for them).
 
 ## Sink (`softbr_a2dp_sink.h`)
 
@@ -661,6 +686,8 @@ static void cover(const softbr_a2dp_cover_event_t *e, void *ctx) /* from the hos
 
 `SOFTBR_A2DP_COVER_END` with an error means that what came is of no use; with `ESP_ERR_INVALID_STATE` another track plays, whose picture comes next. `SOFTBR_A2DP_COVER_NONE`: the track that plays has no picture. The first picture comes some seconds after the connection.
 
+`e->picture` is 0 for the picture of the track that plays. With browsing on as well there are also those of the items of a list, see below.
+
 ### Browsing the source's player
 
 With `SOFTBR_BROWSING` on, a sink with a display can show the folders and tracks of the phone's player. Not every phone lets others browse, and some do so only for a few of their music apps.
@@ -669,11 +696,13 @@ With `SOFTBR_BROWSING` on, a sink with a display can show the folders and tracks
 |---|---|---|
 | `softbr_a2dp_sink_set_browse_cb(cb, ctx)` | | Where the answers go. Called from the host's task: copy and return. The next request may be made there. |
 | `softbr_a2dp_sink_browse_open()` | `_OPENED` | Opens the player that plays, or else the first that can be browsed. |
-| `softbr_a2dp_sink_browse_list(now_playing, first, count)` | `_ITEM` each, then `_LISTED` | Items of the folder, or of the list that plays. |
+| `softbr_a2dp_sink_browse_list(in, first, count)` | `_ITEM` each, then `_LISTED` | Items of the folder (`in` is `SOFTBR_A2DP_IN_FOLDER`), of the list that plays (`_IN_PLAYING`) or of what the last search has found (`_IN_RESULTS`). |
 | `softbr_a2dp_sink_browse_enter(folder)`, `softbr_a2dp_sink_browse_leave()` | `_MOVED` | Into a folder of the current one, and back up. |
-| `softbr_a2dp_sink_browse_play(now_playing, uid)` | `_PLAYS` | Plays an item. |
+| `softbr_a2dp_sink_browse_play(in, uid)` | `_PLAYS` | Plays an item. |
+| `softbr_a2dp_sink_browse_search(text)` | `_FOUND` | Looks for a text in the folder and all below it; `value` is how many there are to list. How it matches is up to the player. The results count until the player goes to another folder. |
+| `softbr_a2dp_sink_browse_add(in, uid)` | `_ADDED` | Puts an item into the list that plays. |
 
-One request at a time: another one before the answer returns `ESP_ERR_INVALID_STATE`. An answer always comes: with `ESP_ERR_TIMEOUT` when the phone has said nothing for about 10 s. `SOFTBR_A2DP_BROWSE_CHANGED` comes by itself; after a change of the library (value 0), open it again.
+One request at a time: another one before the answer returns `ESP_ERR_INVALID_STATE`. An answer always comes: with `ESP_ERR_TIMEOUT` when the phone has said nothing for about 10 s. `SOFTBR_A2DP_BROWSE_CHANGED` comes by itself; after a change of the library (value 0), open it again. Not every player can search or add: `ESP_ERR_NOT_SUPPORTED`. `ESP_ERR_INVALID_STATE` in an answer means that the results count no longer, `ESP_ERR_NO_MEM` that the list is full.
 
 ```c
 static void browse(const softbr_a2dp_browse_event_t *e, void *ctx)
@@ -682,9 +711,15 @@ static void browse(const softbr_a2dp_browse_event_t *e, void *ctx)
         return; /* e->err says why */
     }
     if (e->id == SOFTBR_A2DP_BROWSE_OPENED || e->id == SOFTBR_A2DP_BROWSE_MOVED) {
-        softbr_a2dp_sink_browse_list(false, 0, 20); /* the first 20 of e->value items */
+        softbr_a2dp_sink_browse_list(SOFTBR_A2DP_IN_FOLDER, 0, 20); /* the first 20 of e->value items */
     } else if (e->id == SOFTBR_A2DP_BROWSE_ITEM) {
         printf("%s %s\n", e->item->folder ? "folder" : "track ", e->item->name ? e->item->name : "");
     }
 }
 ```
+
+With `SOFTBR_COVER_ART` on too, a track of a list can have a picture: `e->item->picture` is its number, 0 when there is none. `softbr_a2dp_sink_browse_picture(number)` asks for it, and it comes to the callback for pictures (`softbr_a2dp_sink_set_cover_cb`) with that number in `picture`, always with a `_END` or a `_NONE` at last.
+
+- One at a time: another request before that returns `ESP_ERR_INVALID_STATE`; the next one may be made in the callback at the end of the last. Between them come the pictures of the tracks that play, never two at once.
+- Tracks of one album often have the same number: ask once and keep the picture.
+- The numbers are there once the channel for the pictures is, some seconds after the connection. A list from before that has none: ask for it again after the first event of the cover callback.

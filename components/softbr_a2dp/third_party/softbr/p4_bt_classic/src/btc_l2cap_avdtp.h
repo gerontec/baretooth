@@ -450,7 +450,7 @@ typedef struct btc_upper {
         uint16_t regs, due, seen;
         uint8_t  label[BTC_AVRCP_EVENTS];
         uint8_t  status, battery, track_serial, jump_serial;
-        uint16_t library_serial;
+        uint16_t library_serial, library_list;
         uint8_t  mode[BTC_PLAYER_MODES];
         bool     ended;
         uint8_t  held, held_ticks;

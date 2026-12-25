@@ -170,10 +170,11 @@ def browse_msg(pdu, params, sar=0):
     return bytes([0x08 | sar << 4]) + u16le(len(b)) + b
 
 
-def browse_item(folder, uid, name):
+def browse_item(folder, uid, name, handle=b""):
     n = b"\x00\x6A" + len(name).to_bytes(2, "big") + name
-    b = uid.to_bytes(8, "big") + (b"\x00\x01" + n if folder else b"\x00" + n + b"\x02" + bytes([0, 0, 0, 2]) + n +
-                                  bytes([0, 0, 0, 7, 0, 0x6A, 0, 3]) + b"123")
+    b = uid.to_bytes(8, "big") + (b"\x00\x01" + n if folder else b"\x00" + n + (b"\x03" if handle else b"\x02") +
+                                  bytes([0, 0, 0, 2]) + n + bytes([0, 0, 0, 7, 0, 0x6A, 0, 3]) + b"123" +
+                                  (bytes([0, 0, 0, 8, 0, 0x6A, 0, len(handle)]) + handle if handle else b""))
     return bytes([2 if folder else 3]) + len(b).to_bytes(2, "big") + b
 
 
@@ -364,6 +365,11 @@ def main():
             browse_msg(0x73, b"\x01" + b32(0) + b32(3) + b"\x00\x01\x01" + b32(1)), browse_msg(0x80, b"\x00\x6A\x00\x01x"),
             bytes([0x05, 0x00, 0x74, 11]) + b"\x01" + b32(0) + b32(3) + b"\x00\x01", bytes([0x05, 0x03, 0x31, 5, 0x0C]) + bytes(4),
             bytes([0x16, 1, 7]), tick, browse_msg(0x75, b"\x01"))),
+        ("source_searched", browse_seed(
+            8, browse_msg(0x80, b"\x00\x6A\x00\x03abc"), ack, browse_msg(0x71, b"\x02" + b32(0) + b32(50) + b"\xFF"), ack,
+            browse_msg(0x75, b"\x02"), ack, bytes([0x05, 0x00, 0x74, 11]) + b"\x02" + b32(0) + b32(1) + b"\x00\x01",
+            bytes([0x05, 0x00, 0x90, 11]) + b"\x02" + b32(0) + b32(5) + b"\x00\x01", bytes([0x05, 0x03, 0x31, 5, 9]) + bytes(4),
+            bytes([0x36, 3, 9]), tick, browse_msg(0x72, b"\x00\x01\x01" + b32(0) + b32(2)), ack, browse_msg(0x75, b"\x02"))),
         ("sink", browse_seed(
             1, bytes([0x06, 1, 0, 0, 0]),
             browse_msg(0x71, b"\x04\x00\x01\x00\x01\x01" + len(player).to_bytes(2, "big") + player),
@@ -371,6 +377,13 @@ def main():
             browse_msg(0x71, b"\x04\x00\x01\x00\x03" + listing), ack, bytes([0x06, 3, 0, 0, 5]),
             browse_msg(0x72, b"\x04" + b32(9)), ack, bytes([0x06, 5, 0, 0, 6]),
             bytes([0x0D, 0x09, 0x74, 1, 4]), tick, bytes([0x06, 2, 0, 9, 0]), browse_msg(0x71, b"\x0B"))),
+        ("sink_searches", browse_seed(
+            1, bytes([0x06, 1, 0, 0, 0]),
+            browse_msg(0x71, b"\x04\x00\x01\x00\x01\x01" + len(player).to_bytes(2, "big") + player),
+            browse_msg(0x70, b"\x04\x00\x01" + b32(3) + b"\x00\x6A\x00"), ack, bytes([0x06, 6, 200, 0, 0]),
+            browse_msg(0x80, b"\x04\x00\x02" + b32(3)), ack, bytes([0x06, 0x22, 0, 3, 0]),
+            browse_msg(0x71, b"\x04\x00\x02\x00\x03" + listing), ack, bytes([0x06, 0x27, 0, 0, 6]),
+            bytes([0x0D, 0x09, 0x90, 1, 4]))),
     ])
 
     # Cover art: a session with a source, its picture in pieces, the properties, another picture in the middle; then a
@@ -399,6 +412,33 @@ def main():
         ("sink", cover_seed(
             1, ticks, found, bytes([0x03, 0]), bytes([0x0D]), piece, piece, last_piece, bytes([0x15]), piece, bytes([0x1D]), piece,
             obex_msg(0xA0, b""), last_piece, bytes([0x05]), obex_msg(0xC4, b""), tick)),
+    ])
+
+    # The items of a library: their pictures 1 and 2 whole, one that is not there, one that changes in the middle, between
+    # those of the track; then a sink that asks for one while the track's comes, for the next in the callback, and on its own.
+    emit("fuzz_cover_items", [
+        ("source", cover_seed(
+            0, *(bytes([op, how]) + ack for op, how in (
+                (0x03, 0x40), (0x0B, 0x39), *((0x03, 0x01),) * 10, (0x0B, 0x59), (0x0B, 0x79), (0x0B, 0xF9), (0x03, 0x19),
+                (0x03, 0x01), (0x0B, 0x39), (0x03, 0x01))),
+            bytes([0x36]) + u16le(700), *(bytes([op, how]) + ack for op, how in (
+                (0x03, 0x01), (0x0B, 0x39), (0x03, 0x01), (0x0B, 0x79), (0x03, 0x01))))),
+        ("sink", cover_seed(
+            1, ticks, found, bytes([0x03, 0]), bytes([0x0D]), piece, bytes([0x76, 7, 0]), piece, last_piece, piece,
+            last_piece, last_piece, bytes([0x36, 9, 0]), piece, bytes([0x15]), last_piece, last_piece, bytes([0xB6, 9, 9]),
+            obex_msg(0xC4, b""), bytes([0x76, 1, 0]), piece, tick)),
+    ])
+    emit("fuzz_browse_cover", [
+        ("source", browse_seed(
+            0x48, browse_msg(0x71, b"\x01" + b32(0) + b32(50) + b"\x00"), ack,
+            browse_msg(0x71, b"\x01" + b32(0) + b32(3) + b"\x01" + b32(8)), ack,
+            browse_msg(0x73, b"\x01" + b32(0) + b32(3) + b"\x00\x01\x01" + b32(8)), ack)),
+        ("sink", browse_seed(
+            0x49, bytes([0x06, 0, 0, 0, 0]),
+            browse_msg(0x71, b"\x04\x00\x01\x00\x01\x01" + len(player).to_bytes(2, "big") + player),
+            browse_msg(0x70, b"\x04\x00\x01" + b32(3) + b"\x00\x6A\x00"), ack, bytes([0x06, 2, 0, 3, 0]),
+            browse_msg(0x71, b"\x04\x00\x01\x00\x03" + browse_item(True, 5, b"Folder") +
+                       browse_item(False, 6, b"Track", b"9999999") + browse_item(False, 7, b"Other", b"00000x1")))),
     ])
 
     # Media: mode 0 is 44.1 kHz SBC through sink_media_feed (RTP, SBC payload header, 3 frames), mode 1 is the

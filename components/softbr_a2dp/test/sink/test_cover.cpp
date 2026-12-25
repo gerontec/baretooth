@@ -5,10 +5,14 @@
  *  1. the source's target against a scripted controller, byte by byte
  *  2. the sink's controller against a scripted target: finding the channel, the session, pictures, what goes wrong
  *  3. a source and a sink of ours: pictures of all sizes, tracks that change in the middle, frames lost
+ *  4. with browsing: the pictures of the items of a library, the same three ways
  */
 #include "ertm_peer.h"
 #include "btc_avrcp.h"
 #include "btc_player.h"
+
+#include <functional>
+#include <map>
 
 Wire *g_wire;
 
@@ -316,7 +320,7 @@ static int test_long_attributes(void)
     Wire w;
     g_wire = &w;
     source_init(h);
-    set_cover(picture(400, 1), 9999999);
+    set_cover(picture(400, 1), BTC_COVER_SERIALS);
     const std::string s(200, 'x');
     btc_player_track(s.c_str(), s.c_str(), s.c_str(), s.c_str(), 4000000000u, 4000000000u, 4000000000u, 0);
     const uint16_t ctl = raw_open(h, 0x0017, kCtrl);
@@ -324,7 +328,7 @@ static int test_long_attributes(void)
     h.up.cv.connected = true;
     to_host(h, ctl, vendor(0x50, 0x01, 0x20, be32(0) + be32(0) + Bytes{ 0 }));
     const std::vector<Bytes> r = take(kCtrl);
-    CHECK(r.size() == 1 && r[0].size() == 512 && r[0][13] == 8 && holds(r[0], str("9999999")), "512 bytes");
+    CHECK(r.size() == 1 && r[0].size() == 512 && r[0][13] == 8 && holds(r[0], str("4999999")), "512 bytes");
     return 0;
 }
 
@@ -337,10 +341,17 @@ struct Got {
     Bytes    data;
     bool     open = false, wrong = false;
 };
-static Got s_got;
+static Got s_track, s_item;                 /* the pictures of tracks, and of items of the library */
+static Got &s_got = s_track;
+static uint32_t s_item_is;                  /* of which the last one was */
+static std::function<void()> s_item_over;   /* what an application does when one has ended */
+static std::function<void()> s_track_none;  /* ... and when the track has none */
 
 static void on_cover(void *, const btc_cover_event_t *e)
 {
+    Got &s_got = e->item ? s_item : s_track;
+    s_got.wrong |= (e->item ? s_track : s_item).open; /* never two at once */
+    s_item_is = e->item ? e->item : s_item_is;
     switch (e->id) {
     case BTC_COVER_EVT_BEGIN:
         s_got.wrong |= s_got.open;
@@ -367,13 +378,22 @@ static void on_cover(void *, const btc_cover_event_t *e)
         s_got.nones++;
         break;
     }
+    if (e->item && (e->id == BTC_COVER_EVT_END || e->id == BTC_COVER_EVT_NONE) && s_item_over) {
+        const std::function<void()> f = s_item_over;
+        f();
+    }
+    if (!e->item && e->id == BTC_COVER_EVT_NONE && s_track_none) {
+        const std::function<void()> f = s_track_none;
+        f();
+    }
 }
 static void sink_init(Host &h)
 {
     h = Host();
     host_init(h, BTC_UPPER_SINK);
     h.up.ops.on_cover = on_cover;
-    s_got = Got();
+    s_track = s_item = Got();
+    s_item_over = s_track_none = nullptr;
 }
 
 /* The scripted phone */
@@ -996,8 +1016,444 @@ static int test_pace(void)
     return 0;
 }
 
+#if SOFTBR_WITH_BROWSING
+/* ---- 4. the pictures of items ---- */
+
+static std::map<uint32_t, Bytes> s_pics;
+static uint32_t s_pic_room; /* the least room there was */
+static uint32_t s_pic_read; /* bytes read */
+static bool     s_pic_none; /* asked for number 0, which stands for none */
+static bool     s_pic_beyond; /* asked for what is behind its end */
+
+static uint32_t lib_picture(void *, uint32_t number, uint32_t at, uint8_t *to, uint32_t room, btc_picture_t *info)
+{
+    const auto i = s_pics.find(number);
+    s_pic_none |= number == 0u;
+    if (i == s_pics.end()) return 0;
+    const uint32_t len = (uint32_t)i->second.size(), n = at < len ? std::min(len - at, room) : 0u;
+    if (at >= len) {
+        s_pic_beyond = true;
+        return 0; /* and says nothing about it */
+    }
+    *info = { len, 200, 200 };
+    std::memcpy(to, i->second.data() + at, n);
+    s_pic_read += n;
+    if (n < len - at) s_pic_room = std::min(s_pic_room, room);
+    return n;
+}
+
+/* Two lists: the root with a folder and tracks, and a folder that has another picture for each of its tracks */
+static uint32_t s_items, s_items_picture;
+static btc_library_t items_library(void)
+{
+    static btc_library_t l;
+    l         = btc_library_t{};
+    l.name    = "Test player";
+    l.count   = [](void *, uint64_t folder) { return folder == BTC_FOLDER_ROOT ? s_items : 0u; };
+    l.item    = [](void *, uint64_t, uint32_t i, btc_item_t *o) {
+        o->uid     = 100u + i;
+        o->folder  = i == 0u;
+        o->name    = "An item";
+        o->picture = i % 3u == 0u ? 0u : s_items_picture + i; /* some have none */
+        return i < s_items;
+    };
+    l.play    = [](void *, uint64_t) { return true; };
+    l.picture = lib_picture;
+    l.serial  = 1;
+    return l;
+}
+
+static int test_item_target(uint16_t their_mtu, uint16_t packet)
+{
+    static Host h;
+    static btc_library_t lib;
+    Wire w;
+    g_wire = &w;
+    source_init(h);
+    s_items = 0;
+    lib     = items_library();
+    h.up.ops.library = &lib;
+    set_cover(picture(300, 1), 7);
+    raw_open(h, 0x0017, kCtrl);
+    take(kCtrl);
+    uint16_t res = 0;
+    Line ln;
+    ln.cid = cover_open(h, mtu(their_mtu) + rfc(3, 8, 10, 0, 0, 662), &res);
+    std::vector<Bytes> r;
+    auto ask = [&](const Bytes &q) {
+        ln.send(h, q);
+        r = ln.sdus(h);
+        return r.size() == 1 && r[0].size() == (size_t)(r[0][1] << 8 | r[0][2]) && r[0].size() <= their_mtu ? r[0] : Bytes{ 0, 0, 0 };
+    };
+    const Bytes thm = type("x-bt/img-thm"), more = obex(0x83, kSession);
+    const size_t room = std::min({ (size_t)their_mtu, (size_t)std::max<uint16_t>(packet, 255), (size_t)662 });
+    auto get = [&](const std::string &hd) { return ask(obex(0x83, kSession + thm + handle(hd))); };
+    auto whole = [&](const Bytes &first, uint32_t *total) {
+        Bytes out;
+        for (Bytes a = first;; a = ask(more)) {
+            const Bytes part = body(a, total);
+            if (part.empty() || (a[0] != 0x90 && a[0] != 0xA0) || (a[0] == 0x90 && a.size() != room)) return Bytes();
+            out = out + part;
+            if (a[0] == 0xA0) return out;
+        }
+    };
+    char text[8] = "x";
+    btc_cover_item_handle(&h.up, 7, text);
+    CHECK(text[0] == '\0', "no handle without a session");
+    CHECK(ask(obex(0x80, hello(packet) + hdr(0x46, kUuid)))[0] == 0xA0, "a session");
+    for (const auto &x : { std::make_pair(7u, "5000007"), std::make_pair(1u, "5000001"), std::make_pair(4999999u, "9999999"),
+                           std::make_pair(0u, ""), std::make_pair(5000000u, ""), std::make_pair(0xFFFFFFFFu, "") }) {
+        btc_cover_item_handle(&h.up, x.first, text);
+        CHECK(std::string(text) == x.second, "its handle");
+    }
+    s_pics.clear();
+    s_pic_room = ~0u;
+    uint32_t number = 0;
+    for (size_t n : { (size_t)4, room - 12, room - 11, room - 10, 2 * room - 17, 2 * room - 16, 2 * room - 18, (size_t)15000 }) {
+        s_pics[++number] = picture(n, (uint32_t)n);
+        btc_cover_item_handle(&h.up, number, text);
+        uint32_t total = 0;
+        CHECK(whole(get(text), &total) == s_pics[number] && total == n, "the whole picture");
+        CHECK(ask(more) == obex(0xC0, {}), "there is no more");
+    }
+    CHECK(s_pic_room >= room - 11, "asked for as much as fits");
+    s_pics[4999999] = picture(5, 9);
+    uint32_t total = 0;
+    CHECK(whole(get("9999999"), &total) == s_pics[4999999], "the last number");
+    CHECK(whole(get("0000007"), &total) == s_jpeg && s_jpeg != s_pics[7], "the track's is another one");
+    CHECK(get("50000019") == obex(0xC4, {}) && get("500000") == obex(0xC4, {}), "not one of seven digits");
+    CHECK(get("5000000") == obex(0xC4, {}) && get("5000099") == obex(0xC4, {}) && !s_pic_none, "there is none");
+    set_cover(picture(40, 2), BTC_COVER_SERIALS);
+    CHECK(whole(get("4999999"), &total) == s_jpeg, "the last of the tracks' own");
+    s_pic_read = 0;
+    const std::string xml = "<image-properties version=\"1.0\" handle=\"5000008\"><native encoding=\"JPEG\" pixel=\"200*200\" "
+                            "size=\"15000\"/></image-properties>";
+    CHECK(whole(ask(obex(0x83, kSession + type("x-bt/img-properties") + handle("5000008"))), &total) == str(xml), "properties");
+    CHECK(ask(obex(0x83, kSession + type("x-bt/img-properties") + handle("5000099"))) == obex(0xC4, {}), "of none");
+    CHECK(s_pic_read == 0, "nothing of the picture is read for them");
+    /* another picture, or none, in the middle; and a library that says too much */
+    for (int k = 0; k < 3; k++) {
+        s_pics[8] = picture(15000, 15000);
+        CHECK(get("5000008")[0] == 0x90 && ask(more)[0] == 0x90, "in the middle");
+        if (k == 0) s_pics[8] = picture(15001, 1);
+        if (k == 1) s_pics.erase(8);
+        if (k == 2) s_pics[8].resize(400);
+        CHECK(ask(more) == obex(0xC4, {}) && ask(more) == obex(0xC0, {}), "gone");
+    }
+    static uint32_t too_many;
+    lib.picture = [](void *, uint32_t, uint32_t, uint8_t *, uint32_t space, btc_picture_t *info) {
+        *info = { 20000, 200, 200 };
+        return too_many == 1u ? space + 1u : 0u;
+    };
+    for (too_many = 0; too_many < 2; too_many++) CHECK(get("5000001") == obex(0xC4, {}), "more than there is room for, or nothing");
+    lib.picture = [](void *, uint32_t, uint32_t, uint8_t *, uint32_t, btc_picture_t *info) {
+        *info = { 2, 200, 200 };
+        return 3u;
+    };
+    CHECK(get("5000001") == obex(0xC4, {}), "more than the picture has");
+    lib.picture = nullptr;
+    btc_cover_item_handle(&h.up, 7, text);
+    CHECK(text[0] == '\0' && get("5000001") == obex(0xC4, {}), "a library without pictures");
+    h.up.ops.library = nullptr;
+    btc_cover_item_handle(&h.up, 7, text);
+    CHECK(text[0] == '\0' && get("5000001") == obex(0xC4, {}), "no library");
+    return 0;
+}
+
+/* The properties in several pieces, when the peer takes only short packets: they are a text of their own length */
+static int test_properties_in_pieces(void)
+{
+    static btc_library_t lib;
+    auto xml = [](const char *hd, unsigned w, unsigned len) {
+        return "<image-properties version=\"1.0\" handle=\"" + std::string(hd) + "\"><native encoding=\"JPEG\" pixel=\"" + std::to_string(w) +
+               "*" + std::to_string(w) + "\" size=\"" + std::to_string(len) + "\"/></image-properties>";
+    };
+    const std::string big = xml("5000001", 200, 15000);
+    for (const uint16_t their : { (uint16_t)48, (uint16_t)(big.size() - 2 + 6) }) {
+        static Host h;
+        Wire w;
+        g_wire = &w;
+        source_init(h);
+        lib = items_library();
+        h.up.ops.library = &lib;
+        raw_open(h, 0x0017, kCtrl);
+        take(kCtrl);
+        uint16_t res = 0;
+        Line ln;
+        ln.cid = cover_open(h, mtu(their) + rfc(3, 8, 10, 0, 0, 662), &res);
+        auto ask = [&](const Bytes &q) {
+            ln.send(h, q);
+            const std::vector<Bytes> r = ln.sdus(h);
+            return r.size() == 1 && r[0].size() <= their ? r[0] : Bytes{ 0, 0, 0 };
+        };
+        const Bytes more = obex(0x83, kSession);
+        auto props = [&](const char *hd) { return ask(obex(0x83, kSession + type("x-bt/img-properties") + handle(hd))); };
+        auto whole = [&](Bytes a) {
+            std::string out;
+            for (;; a = ask(more)) {
+                if (a.size() < 7 || (a[0] != 0x90 && a[0] != 0xA0)) return std::string("bad");
+                out.append(a.begin() + 6, a.end());
+                if (a[0] == 0xA0) return out;
+            }
+        };
+        CHECK(ask(obex(0x80, hello(255) + hdr(0x46, kUuid)))[0] == 0xA0, "a session");
+        /* a picture that is shorter than the text about it */
+        s_pics.clear();
+        s_pics[1] = picture(5, 1);
+        s_pics[2] = picture(15000, 2);
+        set_cover(picture(4, 1), 9);
+        s_pic_beyond = false;
+        CHECK(whole(props("5000001")) == xml("5000001", 200, 5) && whole(props("5000002")) == xml("5000002", 200, 15000), "items");
+        CHECK(!s_pic_beyond, "never asked for what is behind the end");
+        const std::string own = whole(props("0000009"));
+        CHECK(own.find("size=\"4\"") != std::string::npos, "the track's");
+        /* it gets shorter in between, down to less than what has gone out */
+        Bytes a = props("5000002");
+        size_t sent = a.size() - 6;
+        while (sent + a.size() - 6 < big.size()) {
+            a = ask(more);
+            sent += a.size() - 6;
+        }
+        CHECK(a[0] == 0x90 && sent < big.size() && sent + 4 > big.size() - 38, "nearly all of it");
+        s_pics[2] = picture(5, 2);
+        CHECK(ask(more) == obex(0xC4, {}) && ask(more) == obex(0xC0, {}), "another one: from the start");
+        CHECK(whole(props("5000002")) == xml("5000002", 200, 5), "which works");
+    }
+    return 0;
+}
+
+static int test_item_controller(void)
+{
+    static Host h;
+    static Wire w;
+    w      = Wire();
+    g_wire = &w;
+    sink_init(h);
+    Phone p(h);
+    CHECK(!btc_cover_item(&h.up, 5000008), "no channel yet");
+    CHECK(wanted(p), "up to picture 1");
+    const Bytes pic = picture(1100, 3), more = obex(0x83, kId), abort = obex(0xFF, kId);
+    auto piece = [&](uint8_t code, size_t from, size_t to) {
+        p.ln.send(h, obex(code, hdr(code == 0xA0 ? 0x49 : 0x48, Bytes(pic.begin() + (long)from, pic.begin() + (long)to))));
+    };
+    auto all = [&](Got &g) {
+        const int ends = g.ends;
+        piece(0x90, 0, 600);
+        const bool goes_on = p.came() == more && g.open;
+        piece(0xA0, 600, 1100);
+        return goes_on && g.ends == ends + 1 && g.status == 0 && g.data == pic;
+    };
+    /* asked for while the track's comes: after it */
+    CHECK(!btc_cover_item(&h.up, 0) && !btc_cover_item(&h.up, 10000001), "no such number");
+    CHECK(btc_cover_item(&h.up, 5000008) && !btc_cover_item(&h.up, 5000009) && p.came().empty(), "one at a time");
+    CHECK(all(s_track) && p.came() == wants("5000007") && s_item.begins == 0, "then the item's");
+    CHECK(all(s_item) && s_item_is == 5000008 && s_track.ends == 1 && p.came().empty(), "all of it");
+    /* the first and the last handle there can be */
+    CHECK(btc_cover_item(&h.up, 1) && p.came() == wants("0000000") && all(s_item) && s_item_is == 1, "handle 0");
+    CHECK(btc_cover_item(&h.up, 10000000) && p.came() == wants("9999999") && all(s_item), "handle 9999999");
+    /* another track meanwhile: the item's goes on, the track's follows, before the next item's */
+    CHECK(btc_cover_item(&h.up, 21) && p.came() == wants("0000020"), "20");
+    piece(0x90, 0, 600);
+    CHECK(p.came() == more && p.changed("0000002") == 8 && p.came().empty() && s_item.open, "is not disturbed");
+    s_item_over = [&] { (void)btc_cover_item(&h.up, 22); };
+    piece(0xA0, 600, 1100);
+    CHECK(s_item.data == pic && s_item.status == 0 && p.came() == wants("0000002"), "the track's");
+    s_item_over = nullptr;
+    CHECK(all(s_track) && p.came() == wants("0000021"), "then the one asked for in the callback");
+    p.changed("0000003");
+    p.changed("-");
+    CHECK(s_track.nones == 0, "in its turn");
+    CHECK(all(s_item) && s_item_is == 22 && s_track.nones == 1 && s_track.status == 0 && p.came().empty(), "no picture any more");
+    /* refused, bad, silent */
+    CHECK(btc_cover_item(&h.up, 31) && p.came() == wants("0000030"), "30");
+    p.ln.send(h, obex(0xC4, {}));
+    CHECK(s_item.nones == 1 && s_item.status == 0xC4 && s_item_is == 31 && s_track.nones == 1 && p.came().empty(), "not found");
+    CHECK(btc_cover_item(&h.up, 32) && p.came() == wants("0000031"), "31");
+    piece(0x90, 0, 600);
+    CHECK(p.came() == more && s_item.open, "it begins");
+    s_item_over = [&] { (void)btc_cover_item(&h.up, 33); };
+    p.ln.send(h, Bytes{ 0x90, 0, 8, 0x48, 0, 9, 1, 2 });
+    s_item_over = nullptr;
+    CHECK(s_item.status == BTC_COVER_ERR_BAD && !s_item.open && p.came() == abort, "a header that is too long");
+    CHECK(!btc_cover_item(&h.up, 34), "33 waits");
+    p.ln.send(h, obex(0xA0, {}));
+    CHECK(p.came() == wants("0000032") && all(s_item) && s_item_is == 33, "after the end of the bad one");
+    CHECK(s_item.nones == 1 && !s_item.wrong && !s_track.wrong, "nothing else was told");
+    /* the track changes while an item comes that is refused, or breaks off */
+    CHECK(btc_cover_item(&h.up, 35) && p.came() == wants("0000034") && p.changed("0000004") == 8, "34");
+    p.ln.send(h, obex(0xC4, {}));
+    CHECK(s_item.nones == 2 && p.came() == wants("0000004") && all(s_track) && p.came().empty(), "the track's after it");
+    CHECK(btc_cover_item(&h.up, 36) && p.came() == wants("0000035"), "35");
+    p.ln.send(h, Bytes{ 0x90, 0, 8, 0x48, 0, 9, 1, 2 });
+    CHECK(p.came() == abort && s_item.nones == 3, "bad");
+    p.ln.send(h, obex(0xA0, {}));
+    CHECK(p.changed("0000004") == 8 && p.came().empty(), "the track's is there already");
+    /* asked for when the application hears that the track has none */
+    s_track_none = [&] { (void)btc_cover_item(&h.up, 37); };
+    CHECK(p.changed("-") == 8, "none");
+    s_track_none = nullptr;
+    CHECK(p.came() == wants("0000036") && p.ticks(2) && p.came().empty() && all(s_item) && s_item_is == 37, "once");
+    /* the channel goes: in the middle of one, and while one waits */
+    for (int k = 0; k < 2; k++) {
+        if (k == 1) {
+            CHECK(p.found(20, seq(record(cover_stack(0x1021)))) && p.open(0x1021, 662) && !p.came().empty(), "found again");
+            CHECK(!btc_cover_item(&h.up, 41), "not without a session");
+            p.ln.send(h, kAnswer);
+            CHECK(btc_cover_item(&h.up, 39) && p.came() == wants("0000038") && all(s_item), "nothing is left of the track before");
+            CHECK(p.track("0000005") == 8 && p.came() == wants("0000005"), "5");
+        }
+        const int nones = s_item.nones, ends = s_item.ends;
+        CHECK(btc_cover_item(&h.up, 41), "40");
+        if (k == 0) {
+            p.came();
+            piece(0x90, 0, 600);
+            p.came();
+            CHECK(p.changed("0000006") == 8, "another track");
+        }
+        s_item_over = [&] { s_item.wrong |= btc_cover_item(&h.up, 42); };
+        to_host(h, 1, sig(0x06, 0x35, le16(p.ln.cid) + le16(kTheirs)));
+        s_item_over = nullptr;
+        take(1);
+        take(kTheirs);
+        CHECK(s_item.nones == nones + k && s_item.ends == ends + 1 - k && s_item.status == BTC_COVER_ERR_NO_CHANNEL, "told");
+        CHECK(!s_item.open && !s_track.open && !s_item.wrong && !btc_cover_item(&h.up, 43), "gone");
+    }
+    /* the control channel goes, and the other one with it, only later */
+    CHECK(p.found(20, seq(record(cover_stack(0x1021)))) && p.open(0x1021, 662) && !p.came().empty(), "found again");
+    p.ln.send(h, kAnswer);
+    CHECK(p.track("0000007") == 8 && p.came() == wants("0000007") && all(s_track), "7");
+    CHECK(btc_cover_item(&h.up, 44) && p.came() == wants("0000043") && p.changed("0000008") == 8, "43");
+    {
+        const int before = s_item.nones;
+        s_item_over = [&] { s_item.wrong |= btc_cover_item(&h.up, 45); };
+        to_host(h, 1, sig(0x06, 0x36, le16(p.ctl) + le16(kCtrl)));
+        s_item_over = nullptr;
+        CHECK(s_item.nones == before + 1 && s_item.status == BTC_COVER_ERR_NO_CHANNEL && !s_item.wrong, "told, and no other taken");
+        CHECK(!btc_cover_item(&h.up, 46), "nor now");
+        std::vector<Bytes> last = take(1);
+        CHECK(last.size() == 2 && last[1][0] == 0x06, "ours to close");
+        to_host(h, 1, sig(0x07, last[1][1], le16(kTheirs) + le16(p.ln.cid)));
+        CHECK(p.control() && p.found(4, seq(record(cover_stack(0x1021)))) && p.open(0x1021, 662) && !p.came().empty(), "and all again");
+        p.ln.send(h, kAnswer);
+        CHECK(btc_cover_item(&h.up, 47) && p.came() == wants("0000046") && all(s_item) && s_item_is == 47, "46");
+        to_host(h, 1, sig(0x06, 0x35, le16(p.ln.cid) + le16(kTheirs)));
+        take(1);
+    }
+    /* no answer at all */
+    CHECK(p.found(20, seq(record(cover_stack(0x1021)))) && p.open(0x1021, 662) && !p.came().empty(), "found again");
+    p.ln.send(h, kAnswer);
+    CHECK(p.track("-") == 8 && btc_cover_item(&h.up, 51) && p.came() == wants("0000050"), "50");
+    const int nones = s_item.nones;
+    p.ticks(20);
+    CHECK(s_item.nones == nones, "it may take its time");
+    p.ticks(1);
+    CHECK(s_item.nones == nones + 1 && s_item.status == BTC_COVER_ERR_NO_CHANNEL && s_item_is == 51, "but not for ever");
+    btc_upper_reset(&h.up);
+    CHECK(s_item.nones == nones + 1 && !s_item.wrong && !s_track.wrong, "told once");
+    return 0;
+}
+
+/* A list with pictures from our source, and each of them, while tracks come and go */
+static std::vector<btc_browse_event_id_t> s_events;
+static std::vector<std::pair<uint64_t, uint32_t>> s_listed; /* the UID and the picture */
+
+static int test_items_of_both(uint32_t percent, uint32_t seed)
+{
+    static Host src, snk;
+    static Wire w;
+    static btc_library_t lib;
+    w      = Wire();
+    g_wire = &w;
+    source_init(src);
+    sink_init(snk);
+    s_items         = 14;
+    s_items_picture = seed % 2u ? 1u : 4999980u;
+    lib             = items_library();
+    src.up.ops.library   = &lib;
+    snk.up.ops.on_browse = [](void *, const btc_browse_event_t *e) {
+        s_events.push_back(e->id);
+        if (e->item) s_listed.push_back({ e->item->uid, e->item->picture });
+    };
+    src.peer = &snk;
+    snk.peer = &src;
+    set_cover(picture(3000, seed), 1);
+    btc_player_track("One", "", "", "", 1, 9, 1000, 0);
+    btc_upper_start_initiator(&src.up);
+    pump();
+    CHECK(src.avrcp && snk.avrcp, "AVRCP is up");
+    auto run = [&](const std::function<bool()> &done) {
+        for (int i = 0; i < 400 && !done(); i++) {
+            pump();
+            s_now_us += 500000;
+            btc_upper_on_tick(&src.up);
+            btc_upper_on_tick(&snk.up);
+        }
+        pump();
+        return done();
+    };
+    auto browse = [&](btc_browse_op_t op, btc_browse_event_id_t is, uint32_t count = 0) {
+        btc_browse_request_t r{};
+        r.op    = op;
+        r.count = count;
+        s_events.clear();
+        s_listed.clear();
+        return btc_upper_browse(&snk.up, &r) && run([&] { return !s_events.empty() && s_events.back() == is; });
+    };
+    /* before the pictures' channel is there the items have none */
+    CHECK(browse(BTC_BROWSE_OPEN, BTC_BROWSE_EVT_OPENED) && browse(BTC_BROWSE_LIST, BTC_BROWSE_EVT_LISTED, 100), "listed");
+    if (!snk.up.cv.connected) CHECK(s_listed.size() == s_items && s_listed[1].second == 0, "no pictures yet");
+    CHECK(run([&] { return s_track.data == s_jpeg && !s_track.open; }), "the track's picture");
+    src.lose_percent = snk.lose_percent = percent;
+    src.lose_seed = seed;
+    snk.lose_seed = seed + 1000u;
+    CHECK(browse(BTC_BROWSE_LIST, BTC_BROWSE_EVT_LISTED, 100) && s_listed.size() == s_items, "listed with them");
+    const auto listed = s_listed;
+    s_pics.clear();
+    for (uint32_t i = 0; i < s_items; i++) {
+        CHECK(listed[i].first == 100u + i, "in order");
+        CHECK(listed[i].second == (i % 3u == 0u ? 0u : 5000001u + s_items_picture + i), "its number"); /* the handle, and 1 */
+        if (i % 3u != 0u) s_pics[s_items_picture + i] = picture(2u + (seed * 131u + i * 977u) % 5000u, seed + i);
+    }
+    s_pics.erase(s_items_picture + 5u); /* the application has no longer got this one */
+    uint32_t serial = 2;
+    for (uint32_t i = 0; i < s_items; i++) {
+        if (listed[i].second == 0) continue;
+        const int over = s_item.ends + s_item.nones;
+        CHECK(btc_cover_item(&snk.up, listed[i].second), "asked for");
+        if ((seed + i) % 4u == 0u) {
+            pump((int)((seed + i) % 9u));
+            set_cover(picture(700u + i, i), serial);
+            btc_player_track("Next", "", "", "", serial++, 9, 1000, 0);
+        }
+        CHECK(run([&] { return s_item.ends + s_item.nones > over; }) && s_item_is == listed[i].second, "answered");
+        if (i == 5u) {
+            CHECK(s_item.nones == 1 && s_item.status == 0xC4, "there is none any more");
+        } else {
+            CHECK(s_item.status == 0 && s_item.data == s_pics[s_items_picture + i], "the item's own");
+        }
+        CHECK(!s_item.wrong && !s_track.wrong, "in good order");
+    }
+    CHECK(run([&] { return s_track.data == s_jpeg && !s_track.open; }), "and the track that plays has its own");
+    CHECK(count_chans(snk, BTC_CHAN_ROLE_COVER) == 1 && count_chans(snk, BTC_CHAN_ROLE_BROWSE) == 1, "two channels");
+    return 0;
+}
+#endif
+
 int main()
 {
+#if SOFTBR_WITH_BROWSING
+    if (test_item_target(662, 662) != 0 || test_item_target(335, 255) != 0 || test_item_target(300, 1000) != 0 ||
+        test_properties_in_pieces() != 0 || test_item_controller() != 0) {
+        return 1;
+    }
+    for (uint32_t run = 0; run < 40u; run++) {
+        const uint32_t percent = 5u * (run % 4u);
+        if (test_items_of_both(percent, run) != 0) {
+            std::printf("%u %% lost, seed %u\n", percent, run);
+            return 1;
+        }
+    }
+#endif
     if (test_target(662, 662, 662) != 0 || test_target(1000, 662, 65535) != 0 || test_target(335, 100, 255) != 0 ||
         test_target(48, 48, 1000) != 0 || test_target(662, 662, 100) != 0 || test_long_attributes() != 0 || test_controller() != 0 ||
         test_lengths() != 0 || test_late_end() != 0 || test_no_pictures() != 0 || test_pace() != 0 || test_both(0, 1) != 0) {

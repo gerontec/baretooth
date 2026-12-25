@@ -145,7 +145,7 @@ bool finish(btc_cover_link_t *c, const Packet &o, uint8_t code)
 uint32_t serial_of(const uint8_t *v, uint16_t n)
 {
     uint32_t s = 0u;
-    if (n < 14u) {
+    if (n != 14u && (n < 16u || rd16(&v[14]) != 0u)) {
         return 0u;
     }
     for (uint8_t i = 0u; i < 7u; i++) {
@@ -162,7 +162,33 @@ uint32_t serial_of(const uint8_t *v, uint16_t n)
 void tg_clear(btc_cover_link_t *c)
 {
     c->kind   = NOTHING;
-    c->serial = c->at = 0u;
+    c->serial = c->at = c->all = 0u;
+}
+
+/* A piece of the picture with this handle from byte `at` on: how much. info->len 0: there is none. */
+uint32_t tg_read(const btc_upper_t *u, uint32_t handle, uint32_t at, uint8_t *to, uint32_t room, btc_picture_t *info)
+{
+    *info = btc_picture_t{};
+    if (handle > BTC_COVER_SERIALS) {
+#if SOFTBR_WITH_BROWSING
+        const btc_library_t *l = u->ops.library;
+        const uint32_t  number = handle - BTC_COVER_SERIALS - 1u;
+        if (number != 0u && l && l->picture) {
+            return l->picture(l->ctx, number, at, to, room, info);
+        }
+#endif
+        return 0u;
+    }
+    const btc_cover_t *pic = u->ops.cover;
+    if (!pic || !pic->jpeg || pic->serial != handle) {
+        return 0u;
+    }
+    *info = btc_picture_t{ pic->len, pic->width, pic->height };
+    const uint32_t left = at < pic->len ? pic->len - at : 0u, n = left < room ? left : room;
+    if (n != 0u) {
+        memcpy(to, &pic->jpeg[at], n);
+    }
+    return n;
 }
 
 /* A request for the picture, or for more of it. */
@@ -206,28 +232,39 @@ uint8_t tg_get(btc_upper_t *u, const uint8_t *p, uint16_t len, Packet *o)
         tg_clear(c);
         return ERR_REQUEST;
     }
-    const btc_cover_t *pic = u->ops.cover;
-    if (!pic || !pic->jpeg || pic->serial != c->serial) {
+    /* [length, before the first piece of a picture][body]: its bytes go to their place at once */
+    const uint16_t head = c->kind != PROPERTIES && c->at == 0u ? 5u : 0u;
+    uint8_t *const to   = &o->p[o->at + head + 3u];
+    uint16_t       room = c->mtu < c->packet ? c->mtu : c->packet;
+    room = (uint16_t)((room < BTC_ERTM_SDU ? room : BTC_ERTM_SDU) - o->at - head - 3u);
+    btc_picture_t info;
+    const bool    about = c->kind == PROPERTIES; /* a text about it, which `at` counts then */
+    uint32_t      n_put = tg_read(u, c->serial, about ? 0u : c->at, to, about ? 0u : room, &info);
+    uint32_t      all   = info.len;
+    if (c->kind == PROPERTIES && all != 0u) {
+        char text[160];
+        all   = (uint32_t)snprintf(text, sizeof(text), "<image-properties version=\"1.0\" handle=\"%07lu\"><native encoding=\"JPEG\" "
+                                   "pixel=\"%u*%u\" size=\"%lu\"/></image-properties>", (unsigned long)c->serial,
+                                   (unsigned)info.width, (unsigned)info.height, (unsigned long)info.len);
+        const uint32_t left = c->at < all ? all - c->at : 0u; /* none when it has become shorter in between */
+        n_put = left < room ? left : room;
+        if (n_put != 0u) {
+            memcpy(to, &text[c->at], n_put);
+        }
+    }
+    if (n_put == 0u || n_put > room || (c->at != 0u && all != c->all) || n_put > all - c->at) {
         tg_clear(c); /* also when it is replaced in the middle */
         return ERR_NOT_FOUND;
     }
-    char           text[160];
-    const uint8_t *src = pic->jpeg;
-    uint32_t       all = pic->len;
-    if (c->kind == PROPERTIES) {
-        all = (uint32_t)snprintf(text, sizeof(text), "<image-properties version=\"1.0\" handle=\"%07lu\"><native encoding=\"JPEG\" "
-                                 "pixel=\"%u*%u\" size=\"%lu\"/></image-properties>", (unsigned long)pic->serial,
-                                 (unsigned)pic->width, (unsigned)pic->height, (unsigned long)pic->len);
-        src = reinterpret_cast<const uint8_t *>(text);
-    } else if (c->at == 0u) {
+    if (head != 0u) {
         o->n32(HDR_LENGTH, all);
     }
-    uint16_t room = c->mtu < c->packet ? c->mtu : c->packet;
-    room = (uint16_t)((room < BTC_ERTM_SDU ? room : BTC_ERTM_SDU) - o->at - 3u);
-    const uint32_t left = all - c->at;
-    const bool     last = left <= room;
-    o->bytes(last ? HDR_BODY_END : HDR_BODY, &src[c->at], last ? (uint16_t)left : room);
-    c->at += last ? left : room;
+    c->at += n_put;
+    c->all = all;
+    const bool last = c->at == all;
+    o->p[o->at] = last ? HDR_BODY_END : HDR_BODY;
+    wr16(&o->p[o->at + 1u], (uint16_t)(n_put + 3u));
+    o->at = (uint16_t)(o->at + 3u + n_put);
     if (last) {
         tg_clear(c);
     }
@@ -291,7 +328,19 @@ void tell(btc_upper_t *u, btc_cover_event_id_t id, uint8_t status, uint32_t tota
           uint16_t len = 0u)
 {
     if (u->ops.on_cover) {
-        const btc_cover_event_t ev = { id, status, total, data, len };
+        const btc_cover_event_t ev = { id, status, total, data, len, u->cv.of_item ? u->cv.item : 0u };
+        u->ops.on_cover(u->ops.ctx, &ev);
+    }
+}
+
+/* The last word about the picture that comes. During the call the next item may be asked for. */
+void over(btc_upper_t *u, btc_cover_event_id_t id, uint8_t status)
+{
+    btc_cover_link_t *c = &u->cv;
+    const btc_cover_event_t ev = { id, status, 0u, nullptr, 0u, c->of_item ? c->item : 0u };
+    c->item    = c->of_item ? 0u : c->item;
+    c->of_item = c->begun = false;
+    if (u->ops.on_cover) {
         u->ops.on_cover(u->ops.ctx, &ev);
     }
 }
@@ -300,8 +349,17 @@ void tell(btc_upper_t *u, btc_cover_event_id_t id, uint8_t status, uint32_t tota
 void end(btc_upper_t *u, uint8_t status)
 {
     if (u->cv.begun) {
-        u->cv.begun = false;
-        tell(u, BTC_COVER_EVT_END, status);
+        over(u, BTC_COVER_EVT_END, status);
+    }
+}
+
+/* No more pictures: also the item that waits for its turn has its answer. */
+void end_all(btc_upper_t *u)
+{
+    end(u, BTC_COVER_ERR_NO_CHANNEL);
+    if (u->cv.item != 0u) {
+        u->cv.of_item = true;
+        over(u, BTC_COVER_EVT_NONE, BTC_COVER_ERR_NO_CHANNEL);
     }
 }
 
@@ -326,8 +384,13 @@ void ask(btc_upper_t *u, uint8_t step)
         }
         if (step == PICTURE) {
             uint8_t handle[16] = {}; /* UTF-16, with an end */
+            char    text[8];
+            memcpy(text, c->handle, sizeof(text));
+            if (c->of_item) {
+                snprintf(text, sizeof(text), "%07lu", (unsigned long)((c->item - 1u) % 10000000u));
+            }
             for (uint8_t i = 0u; i < 7u; i++) {
-                handle[2u * i + 1u] = (uint8_t)c->handle[i];
+                handle[2u * i + 1u] = (uint8_t)text[i];
             }
             o.bytes(HDR_TYPE, kTypes[0], (uint16_t)(strlen(kTypes[0]) + 1u));
             o.bytes(HDR_HANDLE, handle, sizeof(handle));
@@ -337,7 +400,7 @@ void ask(btc_upper_t *u, uint8_t step)
     c->unsent = !ok;
 }
 
-/* The picture of the track that plays now. */
+/* The picture of the track that plays now, if it has not been asked for; then the item's. */
 void next(btc_upper_t *u)
 {
     btc_cover_link_t *c = &u->cv;
@@ -345,9 +408,16 @@ void next(btc_upper_t *u)
     c->empty = 0u;
     c->total = c->got = 0u;
     c->step  = READY;
-    if (c->handle[0] == '\0') {
+    if (c->due) {
+        c->due = false;
+        if (c->handle[0] != '\0') {
+            ask(u, PICTURE);
+            return;
+        }
         tell(u, BTC_COVER_EVT_NONE, BTC_COVER_OK);
-    } else if (strcmp(c->handle, kUnknown) != 0) {
+    }
+    if (c->step == READY && c->item != 0u) {
+        c->of_item = true;
         ask(u, PICTURE);
     }
 }
@@ -355,16 +425,17 @@ void next(btc_upper_t *u)
 /* Asked for no more, for `status`: the track counts as one without a picture if nothing of it came. */
 void give_up(btc_upper_t *u, uint8_t status, bool more)
 {
-    btc_cover_link_t *c = &u->cv;
-    const bool        begun = c->begun;
-    c->step = READY;
-    end(u, status);
-    if (!begun) {
-        tell(u, BTC_COVER_EVT_NONE, status);
+    if (more) {
+        if (!u->cv.of_item) {
+            memcpy(u->cv.handle, kUnknown, sizeof(u->cv.handle)); /* once more when it is told again */
+        }
+        ask(u, ABORT); /* the next one after its answer */
+    } else {
+        u->cv.step = READY;
     }
-    if (more && c->step == READY) {
-        memcpy(c->handle, kUnknown, sizeof(c->handle)); /* not at once again */
-        ask(u, ABORT);
+    over(u, u->cv.begun ? BTC_COVER_EVT_END : BTC_COVER_EVT_NONE, status);
+    if (u->cv.step == READY) {
+        next(u);
     }
 }
 
@@ -419,6 +490,9 @@ void ct_piece(btc_upper_t *u, const uint8_t *p, uint16_t len)
         c->tries = 0u;
         c->step  = READY;
         end(u, BTC_COVER_OK);
+        if (c->step == READY) {
+            next(u);
+        }
     }
 }
 
@@ -478,7 +552,8 @@ void ct_handle(btc_upper_t *u, const uint8_t *text, uint16_t len)
         return;
     }
     memcpy(c->handle, h, sizeof(h));
-    if (c->step == PICTURE || c->step == MORE) {
+    c->due = true;
+    if ((c->step == PICTURE || c->step == MORE) && !c->of_item) {
         end(u, BTC_COVER_ERR_REPLACED);
         if (!c->unsent) {
             c->stale = true; /* its answer comes first */
@@ -507,8 +582,9 @@ void btc_cover_stop(btc_upper_t *u)
     btc_cover_link_t *c = &u->cv;
     c->step = IDLE;
     c->wait = c->tries = 0u;
+    c->due  = false;
     if (kController) {
-        end(u, BTC_COVER_ERR_NO_CHANNEL);
+        end_all(u);
     }
 }
 
@@ -553,7 +629,8 @@ void btc_cover_closed(btc_upper_t *u)
     if (kController && c->step != IDLE) {
         c->step = IDLE;
         c->wait = ++c->tries > kTries ? (uint8_t)0u : kAgain;
-        end(u, BTC_COVER_ERR_NO_CHANNEL);
+        c->due  = false;
+        end_all(u);
     }
 }
 
@@ -614,6 +691,32 @@ void btc_cover_handle(const btc_upper_t *u, char (&text)[8])
     if (u->cv.connected && pic && pic->jpeg) {
         snprintf(text, sizeof(text), "%07lu", (unsigned long)(pic->serial % (BTC_COVER_SERIALS + 1u)));
     }
+}
+
+void btc_cover_item_handle(const btc_upper_t *u, uint32_t number, char (&text)[8])
+{
+    text[0] = '\0';
+#if SOFTBR_WITH_BROWSING
+    if (u->cv.connected && number >= 1u && number <= BTC_COVER_ITEMS && u->ops.library && u->ops.library->picture) {
+        snprintf(text, sizeof(text), "%07lu", (unsigned long)((BTC_COVER_SERIALS + 1u + number) % 10000000u));
+    }
+#else
+    (void)u;
+    (void)number;
+#endif
+}
+
+bool btc_cover_item(btc_upper_t *u, uint32_t picture)
+{
+    btc_cover_link_t *c = &u->cv;
+    if (!btc_cover_wanted(u) || c->step < READY || c->item != 0u || picture == 0u || picture > BTC_COVER_HANDLES) {
+        return false;
+    }
+    c->item = picture;
+    if (c->step == READY) {
+        next(u);
+    }
+    return true;
 }
 
 bool btc_cover_wanted(const btc_upper_t *u)

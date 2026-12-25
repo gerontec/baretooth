@@ -3,6 +3,8 @@
 /*
  * libFuzzer target for AVRCP cover art (btc_cover.cpp) and the search for its channel in the service record
  * (btc_l2cap_avdtp.cpp): a source with a picture, and a sink that finds a source's channel and asks for pictures.
+ * fuzz_cover_items is the same with SOFTBR_WITH_BROWSING: the items of the source's library have pictures too, and the
+ * sink asks for those of items between the tracks'.
  *
  * Caller contract (from btc_l2cap_avdtp.cpp and btc_host.cpp):
  *  - Everything of the peer comes through btc_upper_on_l2cap_pdu(), whole PDUs of at most 672 bytes, each in a buffer
@@ -12,7 +14,8 @@
  *    (ertm_fuzz.h, serve), or right but for bits that the input turns over.
  *  - Checked besides the sanitizers: an OBEX packet of ours says its length and fits the peer's MTU; what a source sends
  *    of a picture is all of the one it has at that time, from the start; at the sink a picture begins, comes and ends in
- *    this order, never with more than the length told and never whole with less; the end of the link ends it.
+ *    this order, never with more than the length told and never whole with less; the end of the link ends it. An item
+ *    asked for has one last word, and never a second one waits.
  */
 #include "ertm_fuzz.h"
 #include "btc_avrcp.h"
@@ -43,13 +46,20 @@ struct Ctx : Peer {
     uint32_t    given;    /* by the source since the picture's length */
     uint8_t     shown;    /* tx_base of the last answer looked at, */
     bool        any;      /* if there was one on this channel */
+    uint32_t    lens[4];  /* the pictures of the library's items 1 to 3 */
+    uint32_t    read;     /* the one read last */
+    uint32_t    item, then; /* a sink's: the item it has asked for, and the one it asks for when that is over */
+#if SOFTBR_WITH_BROWSING
+    btc_library_t lib;
+#endif
     volatile uint8_t sink;
 };
 
 uint16_t le(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
 /* Every byte of a picture; none is text, which the properties are. */
-uint8_t shade(uint32_t serial) { return (uint8_t)(0x80u | serial); }
+uint8_t shade(uint32_t serial) { return (uint8_t)(0x80u | (serial & 0x3Fu)); }
+uint8_t item_shade(uint32_t number) { return (uint8_t)(0xC0u | number); }
 
 /* An answer of the source, from the buffer it is sent from: at its first frame, or before the picture is replaced. */
 void answer(Ctx *c)
@@ -78,11 +88,13 @@ void answer(Ctx *c)
         const uint16_t n = (uint16_t)(((uint16_t)e.tx[at + 1u] << 8 | e.tx[at + 2u]) - 3u);
         ensure(at + 3u + n <= e.tx_len);
         if (n > 0u && e.tx[at + 3u] >= 0x80u) {
+            const bool     item = e.tx[at + 3u] >= 0xC0u;
+            const uint32_t all  = item ? c->lens[c->read] : c->cover.len;
             for (uint16_t i = 0u; i < n; i++) {
-                ensure(e.tx[at + 3u + i] == shade(c->cover.serial));
+                ensure(e.tx[at + 3u + i] == (item ? item_shade(c->read) : shade(c->cover.serial)));
             }
             c->given += n;
-            ensure(id == 0x49u ? c->given == c->cover.len : c->given < c->cover.len);
+            ensure(id == 0x49u ? c->given == all : c->given < all);
         }
         at = (uint16_t)(at + 3u + n);
     }
@@ -96,8 +108,8 @@ bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
     }
     host_sent(c, b, len);
     const uint16_t cid = le(&b[2]);
-    if (cid == 1u && len >= 12u && b[4] == 0x03u) {
-        c->any = false; /* a new channel counts from 0 */
+    if (cid == 1u && len >= 12u && b[4] == 0x03u && !c->u.cv.e.open) {
+        c->any = false; /* a new channel counts from 0; for one more beside it, or a refused one, this one goes on */
     }
     if (cid == 1u && len >= 12u && (b[4] == 0x02u || b[4] == 0x04u || b[4] == 0x06u) && c->n_asks < 8u) {
         c->asks[c->n_asks++] = { b[4], b[5], le(&b[8]), le(&b[10]) };
@@ -116,9 +128,27 @@ bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
     return true;
 }
 
+void want_item(Ctx *c, uint32_t picture)
+{
+#if SOFTBR_WITH_BROWSING
+    const uint32_t before = c->item;
+    c->item = before != 0u ? before : picture; /* the answer may come at once */
+    if (!btc_cover_item(&c->u, picture)) {
+        ensure(c->item == before || before == 0u);
+        c->item = before;
+    } else {
+        ensure(before == 0u && picture >= 1u && picture <= 10000000u);
+    }
+#else
+    (void)c;
+    (void)picture;
+#endif
+}
+
 void cb_cover(void *ctx, const btc_cover_event_t *e)
 {
     Ctx *c = static_cast<Ctx *>(static_cast<Peer *>(ctx));
+    ensure(e->item == 0u || e->item == c->item);
     switch (e->id) {
     case BTC_COVER_EVT_BEGIN:
         ensure(!c->open);
@@ -137,12 +167,37 @@ void cb_cover(void *ctx, const btc_cover_event_t *e)
         c->open = false;
         break;
     case BTC_COVER_EVT_NONE:
-        ensure(!c->open);
+        ensure(!c->open && (e->item == 0u || e->status != BTC_COVER_OK));
         break;
     default:
         ensure(false);
     }
+    if (e->item != 0u && (e->id == BTC_COVER_EVT_END || e->id == BTC_COVER_EVT_NONE)) {
+        c->item = 0u;
+        const uint32_t then = c->then;
+        c->then = 0u;
+        if (then != 0u) {
+            want_item(c, then);
+        }
+    }
 }
+
+#if SOFTBR_WITH_BROWSING
+/* The picture of an item of the library, from a buffer of its size as the application's would be */
+uint32_t cb_picture(void *ctx, uint32_t number, uint32_t at, uint8_t *to, uint32_t room, btc_picture_t *info)
+{
+    Ctx *c = static_cast<Ctx *>(ctx);
+    ensure(number >= 1u && number <= BTC_COVER_ITEMS);
+    if (number > 3u || c->lens[number] == 0u) {
+        return 0u;
+    }
+    c->read = number;
+    *info   = { c->lens[number], 200u, 200u };
+    const uint32_t left = at < info->len ? info->len - at : 0u, n = left < room ? left : room;
+    std::memset(to, item_shade(number), n);
+    return n;
+}
+#endif
 
 /* The peer answers the sink's signalling. */
 void serve(Ctx *c, const Options &o)
@@ -213,8 +268,9 @@ void picture(Ctx *c, uint16_t len)
 }
 
 /* What a controller asks: bits of `how`: 0 and 1: a session, a request, the first part of one, the end of a session or of
- * a picture; 2: the handle comes before the type; 3 and 4: which of the two is there; 5 to 7: what for, and whose. */
-uint16_t request(Ctx *c, uint8_t how, uint8_t *p)
+ * a picture; 2: the handle comes before the type; 3 and 4: which of the two is there; 5 to 7: what for, and whose.
+ * item: not the track's, but that of item 0 to 7 of the library. */
+uint16_t request(Ctx *c, uint8_t how, bool item, uint8_t *p)
 {
     static const char *const types[4] = { "x-bt/img-thm", "x-bt/img-img", "x-bt/img-properties", "x-bt/img" };
     uint16_t n = 3u;
@@ -236,6 +292,7 @@ uint16_t request(Ctx *c, uint8_t how, uint8_t *p)
                     p[n + 2u] = 19u;
                     std::memset(&p[n + 3u], 0, 16u);
                     uint32_t v = c->cover.serial - ((how & 0x80u) ? 1u : 0u);
+                    v = item ? BTC_COVER_SERIALS + 1u + (how >> 5) : v;
                     for (uint8_t k = 7u; k-- > 0u; v /= 10u) {
                         p[n + 3u + 2u * k + 1u] = (uint8_t)('0' + v % 10u);
                     }
@@ -275,6 +332,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     ops.on_cover       = cb_cover;
     ops.gap_may_send   = cb_may_send;
     c.source           = !sink;
+#if SOFTBR_WITH_BROWSING
+    c.lib.ctx     = &c;
+    c.lib.count   = [](void *, uint64_t) { return (uint32_t)0; };
+    c.lib.item    = [](void *, uint64_t, uint32_t, btc_item_t *) { return false; };
+    c.lib.picture = cb_picture;
+    c.lens[1]     = 5000u;
+    c.lens[2]     = 1u;
+    ops.library   = &c.lib;
+#endif
     btc_upper_init(&c.u, &ops, 53u, true);
     btc_upper_set_role(&c.u, sink ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
     open_control(&c);
@@ -294,7 +360,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         } else if ((op & 7u) == 3u && !sink) {
             uint8_t        p[64];
             const uint16_t control = (uint16_t)(((uint16_t)c.rx << 8) | ((uint16_t)c.tx << 1));
-            const uint16_t len     = request(&c, r.u8(), p);
+            const uint16_t len     = request(&c, r.u8(), SOFTBR_WITH_BROWSING && (op & 8u), p);
             c.tx = (uint8_t)((c.tx + 1u) & 63u);
             frame(&c, control, p, len);
         } else if ((op & 7u) == 3u) { /* what a source answers: the session, or a piece of n bytes */
@@ -324,6 +390,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         } else if ((op & 7u) == 6u) {
             if (op & 8u) {
                 c.fail = !c.fail;
+            } else if ((op & 0x30u) == 0x30u && SOFTBR_WITH_BROWSING) {
+                if (sink) { /* one of the library, and what the application does after it */
+                    const uint32_t which = r.u16();
+                    c.then = (op & 0x40u) ? which + 1u : 0u;
+                    want_item(&c, (op & 0x80u) ? which * 153u : which);
+                } else {
+                    answer(&c);
+                    const uint8_t n = (uint8_t)(1u + (op >> 6) % 3u);
+                    c.lens[n]       = r.u16();
+                }
             } else if (op & 0x10u) {
                 picture(&c, r.u16());
             } else if (c.sdp != 0u) { /* the record: the right one, or what comes */
@@ -356,6 +432,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         c.n_asks = 0u;
     }
     btc_upper_reset(&c.u);
-    ensure(!c.open); /* the end of the link ends it */
+    ensure(!c.open && c.item == 0u); /* the end of the link ends it */
     return 0;
 }

@@ -15,7 +15,8 @@ B="$T/build"
 
 INC="-I$W/src -I$BTC/src -I$BTC/include -I$BR -I$OI/shim -I$OI/include"
 DEFS="-DSBC_ENC_FIXED=1 -DSOFTBR_WITH_ROLE_SWITCH=1"
-TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_lmp_sc fuzz_pair_sc fuzz_l2cap fuzz_avrcp fuzz_media fuzz_eir fuzz_pair fuzz_oob fuzz_browse fuzz_cover"
+TARGETS="fuzz_lmp fuzz_lmp_hold fuzz_lmp_sc fuzz_pair_sc fuzz_l2cap fuzz_avrcp fuzz_media fuzz_eir fuzz_pair fuzz_oob"
+TARGETS="$TARGETS fuzz_browse fuzz_browse_cover fuzz_cover fuzz_cover_items"
 
 # Build one target. $1 target, $2 output binary, $3 fuzz|replay.
 build_target() {
@@ -74,6 +75,16 @@ build_target() {
             cxx_srcs="$T/fuzz_browse.cpp $BTC/src/btc_browse.cpp $BTC/src/btc_ertm.cpp $BTC/src/btc_avrcp.cpp"
             cxx_srcs="$cxx_srcs $BTC/src/btc_l2cap_avdtp.cpp"
             extra="-DSOFTBR_WITH_BROWSING=1"
+            ;;
+        fuzz_browse_cover)
+            cxx_srcs="$T/fuzz_browse.cpp $BTC/src/btc_browse.cpp $BTC/src/btc_cover.cpp $BTC/src/btc_ertm.cpp"
+            cxx_srcs="$cxx_srcs $BTC/src/btc_avrcp.cpp $BTC/src/btc_l2cap_avdtp.cpp"
+            extra="-DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=1"
+            ;;
+        fuzz_cover_items)
+            cxx_srcs="$T/fuzz_cover.cpp $BTC/src/btc_browse.cpp $BTC/src/btc_cover.cpp $BTC/src/btc_ertm.cpp"
+            cxx_srcs="$cxx_srcs $BTC/src/btc_avrcp.cpp $BTC/src/btc_l2cap_avdtp.cpp"
+            extra="-DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=1"
             ;;
         fuzz_cover)
             cxx_srcs="$T/fuzz_cover.cpp $BTC/src/btc_cover.cpp $BTC/src/btc_ertm.cpp $BTC/src/btc_avrcp.cpp"

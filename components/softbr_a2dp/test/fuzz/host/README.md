@@ -24,11 +24,14 @@ and the library has no per-link mutable statics (only one-time constant table se
   made up, and their users say yes or no: never a key without the yes that was asked for.
   Some have data of each other that was passed another way, right or wrong: never a key against wrong data.
 - `fuzz_oob` (`fuzz_oob.cpp`): `btc_oob.cpp`, the block that such data travels in, as another device or an NFC tag gives it.
-- `fuzz_browse` (`fuzz_browse.cpp`): `btc_browse.cpp` and `btc_ertm.cpp`: a source whose library is browsed and a sink
-  that browses, over a channel in retransmission mode, frames with the right checksum and numbers or nearly so.
+- `fuzz_browse` (`fuzz_browse.cpp`): `btc_browse.cpp` and `btc_ertm.cpp`: a source whose library is browsed, searched and
+  added from, and a sink that does so, over a channel in retransmission mode, frames with the right checksum and numbers or
+  nearly so.
 - `fuzz_cover` (`fuzz_cover.cpp`): `btc_cover.cpp` over the same: a source with a picture that is replaced now and then, and
   a sink that searches a source's service record for the channel and asks for the pictures. `ertm_fuzz.h` is the peer's
   side of the channel for both.
+- `fuzz_browse_cover` and `fuzz_cover_items` (the same two files with both options): items with pictures in the lists, and
+  those pictures, asked for one at a time between the ones of the tracks.
 - `fuzz_eir` (`fuzz_eir.cpp`): `btc_eir.h`, the name and services in a device's answer to a search.
 - `fuzz_media` (`fuzz_media.cpp`): `btc_media_rx.cpp`, `src/sink_media.c`, `src/sink_jbuf.c`, `src/sbc_dec.c` and
   `third_party/oi_sbc`. RTP, SBC payload header, fragmented frames, SBC and mSBC decoding, jitter buffer.

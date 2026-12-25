@@ -262,7 +262,8 @@ esp_err_t softbr_a2dp_sink_get_track(softbr_a2dp_sink_track_t *out);
 void      softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out);
 
 /* ---- The source's folders and tracks (AVRCP browsing) ----
- * Open the player, list the folder it starts in, enter one, list that, play a track. One request at a time; its answer
+ * Open the player, list the folder it starts in, enter one, list that, play a track; or search, and list what was
+ * found. One request at a time; its answer
  * comes to the callback, where the next one may be made. Not every phone lets others browse, and some do so for a few
  * of their music apps only. Needs SOFTBR_BROWSING, which is off unless asked for. */
 typedef enum {
@@ -273,12 +274,16 @@ typedef enum {
     SOFTBR_A2DP_BROWSE_PLAYS,      /* the answer to _play */
     SOFTBR_A2DP_BROWSE_CHANGED,    /* by itself: the library (value 0: open it again) or the list that plays (1) is
                                     * another one, and the numbers of items may have changed */
+    SOFTBR_A2DP_BROWSE_FOUND,      /* the answer to _search; value: how many there are to list */
+    SOFTBR_A2DP_BROWSE_ADDED,      /* the answer to _add */
 } softbr_a2dp_browse_event_id_t;
 typedef struct {
     softbr_a2dp_browse_event_id_t id;
-    esp_err_t err;      /* ESP_OK; ESP_ERR_NOT_SUPPORTED: nothing here can be browsed, or the link went;
+    esp_err_t err;      /* ESP_OK; ESP_ERR_NOT_SUPPORTED: nothing here can be browsed, the player cannot do this, or
+                         * the link went;
                          * ESP_ERR_TIMEOUT: no answer; ESP_ERR_NOT_FOUND: no such item; ESP_ERR_INVALID_VERSION: the
-                         * library has changed, open it again; ESP_FAIL: any other */
+                         * library has changed, open it again; ESP_ERR_INVALID_STATE: what the search found counts no
+                         * longer, search again; ESP_ERR_NO_MEM: the list that plays is full; ESP_FAIL: any other */
     uint8_t   status;   /* AVRCP's error code behind it (4: none), for logs */
     uint32_t  value;
     const softbr_a2dp_item_t *item; /* _ITEM; valid during the call, texts of up to 127 bytes */
@@ -287,13 +292,29 @@ typedef struct {
 typedef void (*softbr_a2dp_sink_browse_cb_t)(const softbr_a2dp_browse_event_t *event, void *ctx);
 void softbr_a2dp_sink_set_browse_cb(softbr_a2dp_sink_browse_cb_t cb, void *ctx);
 
+/* Where the items of a request are */
+typedef enum {
+    SOFTBR_A2DP_IN_FOLDER = 0,
+    SOFTBR_A2DP_IN_PLAYING, /* the list that plays */
+    SOFTBR_A2DP_IN_RESULTS, /* what the last search has found; it counts until the player goes to another folder */
+} softbr_a2dp_browse_in_t;
+
 /* ESP_ERR_INVALID_STATE: no remote control channel, or the answer to the last request has not come yet. */
 esp_err_t softbr_a2dp_sink_browse_open(void);
-/* `count` items from number `first` on, of the folder or of the list that plays; fewer when it ends before. */
-esp_err_t softbr_a2dp_sink_browse_list(bool now_playing, uint32_t first, uint32_t count);
+/* `count` items from number `first` on; fewer when the list ends before. */
+esp_err_t softbr_a2dp_sink_browse_list(softbr_a2dp_browse_in_t in, uint32_t first, uint32_t count);
 esp_err_t softbr_a2dp_sink_browse_enter(uint64_t folder); /* one of the folder's own */
 esp_err_t softbr_a2dp_sink_browse_leave(void);            /* to the folder above */
-esp_err_t softbr_a2dp_sink_browse_play(bool now_playing, uint64_t uid);
+esp_err_t softbr_a2dp_sink_browse_play(softbr_a2dp_browse_in_t in, uint64_t uid);
+/* In the folder and all below it; UTF-8, 1 to 127 bytes. How it matches is the player's own way. */
+esp_err_t softbr_a2dp_sink_browse_search(const char *text);
+/* Puts an item into the list that plays; where, the player says. */
+esp_err_t softbr_a2dp_sink_browse_add(softbr_a2dp_browse_in_t in, uint64_t uid);
+/* The picture of an item of a list, by the number in its `picture`: it comes to the callback of softbr_a2dp_sink_set_cover_cb,
+ * with that number in the event. One at a time, and between those of the tracks: never two at once.
+ * ESP_ERR_INVALID_STATE: no remote control channel, no such callback, or the last one has not ended yet (_END, _NONE).
+ * Needs SOFTBR_COVER_ART as well. */
+esp_err_t softbr_a2dp_sink_browse_picture(uint32_t picture);
 
 /* ---- The pictures of the source's tracks (AVRCP cover art) ----
  * For every track that has one the source is asked for its thumbnail, a JPEG of 200 x 200 pixels, which comes in pieces
@@ -304,7 +325,8 @@ typedef enum {
     SOFTBR_A2DP_COVER_BEGIN = 1, /* total: its length, 0 when the source does not say */
     SOFTBR_A2DP_COVER_DATA,      /* data, len: the next piece */
     SOFTBR_A2DP_COVER_END,       /* err ESP_OK: that was all of it; any other: what came is of no use */
-    SOFTBR_A2DP_COVER_NONE,      /* the track that plays has no picture, or the source did not give it (err) */
+    SOFTBR_A2DP_COVER_NONE,      /* the track that plays has no picture, or the source did not give it (err); an item's:
+                                  * always the latter */
 } softbr_a2dp_cover_event_id_t;
 typedef struct {
     softbr_a2dp_cover_event_id_t id;
@@ -314,6 +336,7 @@ typedef struct {
     uint32_t       total;
     const uint8_t *data;   /* valid during the call */
     size_t         len;
+    uint32_t       picture; /* 0: of the track that plays; else of the item that softbr_a2dp_sink_browse_picture asked for */
 } softbr_a2dp_cover_event_t;
 /* Called from the host's task, which also runs the link: copy and return. */
 typedef void (*softbr_a2dp_sink_cover_cb_t)(const softbr_a2dp_cover_event_t *event, void *ctx);

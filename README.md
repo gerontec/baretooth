@@ -196,8 +196,8 @@ The library is a source or a sink for a boot, not both; calls go with either ([b
 - takes the volume the source sets (AVRCP absolute volume), has a cap for small speakers, reads the track, the play
   position, repeat and shuffle and the source's battery, and sends keys (play, pause, next, fast forward) to the
   source's player;
-- goes through the source's folders and tracks, and gets the picture of the track, when `SOFTBR_BROWSING` and
-  `SOFTBR_COVER_ART` are on.
+- goes through the source's folders and tracks, and gets the picture of the track and those of the lists, when
+  `SOFTBR_BROWSING` and `SOFTBR_COVER_ART` are on.
 
 It takes about as much internal RAM as a source: a 47 KB jitter buffer at the default 150 ms, in place of the source's
 PCM ring, media queue and encoder task. The full API is in

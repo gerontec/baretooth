@@ -45,6 +45,7 @@ enum : uint8_t {
     PDU_SET_ABSOLUTE_VOLUME    = 0x50u,
     PDU_SET_ADDRESSED_PLAYER   = 0x60u,
     PDU_PLAY_ITEM              = 0x74u,
+    PDU_ADD_TO_NOW_PLAYING     = 0x90u,
 
     CAP_COMPANY_ID = 0x02u,
     CAP_EVENTS     = 0x03u,
@@ -511,7 +512,7 @@ void ct_response(btc_upper_t *u, const uint8_t *p, uint16_t len)
                                 (u->ct_battery != 0xFFu ? kAskBattery : kAskNone)));
         }
 #if SOFTBR_WITH_BROWSING
-    } else if (pdu == PDU_PLAY_ITEM || pdu == PDU_SET_ADDRESSED_PLAYER) {
+    } else if (pdu == PDU_PLAY_ITEM || pdu == PDU_ADD_TO_NOW_PLAYING || pdu == PDU_SET_ADDRESSED_PLAYER) {
         btc_browse_answer(u, pdu, n < 1u || ctype == RSP_NOT_IMPLEMENTED ? (uint8_t)ERR_INVALID_COMMAND : q[0]);
 #endif
     } else if (pdu == PDU_REGISTER_NOTIFICATION) {
@@ -708,6 +709,10 @@ void tg_poll(btc_upper_t *u, const btc_player_t *p)
     if (u->ops.library && u->ops.library->serial != t.library_serial) {
         t.library_serial = u->ops.library->serial;
         due = (uint16_t)(due | bit(EVT_UIDS) | bit(EVT_NOW_PLAYING));
+    }
+    if (u->ops.library && u->ops.library->list != t.library_list) {
+        t.library_list = u->ops.library->list;
+        due = (uint16_t)(due | bit(EVT_NOW_PLAYING));
     }
 #endif
     t.status       = status;
@@ -1094,6 +1099,7 @@ void tg_command(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
 #if SOFTBR_WITH_BROWSING
     case PDU_SET_ADDRESSED_PLAYER:
     case PDU_PLAY_ITEM:
+    case PDU_ADD_TO_NOW_PLAYING:
         if (player) {
             const uint8_t st = btc_browse_command(u, pdu, q, n);
             if (st == BTC_BROWSE_OK) {
@@ -1251,13 +1257,13 @@ bool btc_avrcp_address_player(btc_upper_t *u, uint16_t player)
     return send_vendor(u, next_label(u), false, CTYPE_CONTROL, PDU_SET_ADDRESSED_PLAYER, p, sizeof(p));
 }
 
-bool btc_avrcp_play_item(btc_upper_t *u, uint8_t scope, uint64_t uid, uint16_t counter)
+bool btc_avrcp_item(btc_upper_t *u, bool add, uint8_t scope, uint64_t uid, uint16_t counter)
 {
     uint8_t p[11] = { scope };
     wr32(&p[1], (uint32_t)(uid >> 32));
     wr32(&p[5], (uint32_t)uid);
     wr16(&p[9], counter);
-    return send_vendor(u, next_label(u), false, CTYPE_CONTROL, PDU_PLAY_ITEM, p, sizeof(p));
+    return send_vendor(u, next_label(u), false, CTYPE_CONTROL, add ? PDU_ADD_TO_NOW_PLAYING : PDU_PLAY_ITEM, p, sizeof(p));
 }
 
 uint8_t btc_avrcp_play_status(btc_upper_t *u)

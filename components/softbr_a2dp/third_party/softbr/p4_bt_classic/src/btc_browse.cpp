@@ -22,6 +22,7 @@ enum : uint8_t {
     PDU_PLAY_ITEM            = 0x74u,
     PDU_GET_TOTAL_ITEMS      = 0x75u,
     PDU_SEARCH               = 0x80u,
+    PDU_ADD_TO_NOW_PLAYING   = 0x90u,
     PDU_GENERAL_REJECT       = 0xA0u,
 
     OK                    = BTC_BROWSE_OK,
@@ -35,12 +36,15 @@ enum : uint8_t {
     ERR_SCOPE             = 0x0Au,
     ERR_RANGE             = 0x0Bu,
     ERR_FOLDER            = 0x0Cu, /* it cannot be played */
-    ERR_NO_SEARCH         = 0x0Fu,
+    ERR_LIST_FULL         = BTC_BROWSE_ERR_LIST_FULL,
+    ERR_NO_SEARCH         = BTC_BROWSE_ERR_NO_SEARCH,
     ERR_PLAYER            = 0x11u,
     ERR_NOT_ADDRESSED     = 0x13u,
+    ERR_NO_RESULTS        = BTC_BROWSE_ERR_NO_RESULTS,
 
     SCOPE_PLAYERS     = 0u,
     SCOPE_FOLDER      = 1u,
+    SCOPE_RESULTS     = 2u,
     SCOPE_NOW_PLAYING = 3u,
 
     ITEM_PLAYER = 1u,
@@ -51,16 +55,21 @@ enum : uint8_t {
     ATTR_ARTIST   = 2u,
     ATTR_ALBUM    = 3u,
     ATTR_DURATION = 7u,
+    ATTR_PICTURE  = 8u, /* its image handle (btc_cover.h) */
 };
 constexpr bool     kController = SOFTBR_WITH_SINK != 0;
 constexpr uint16_t kPlayer   = 1u; /* ours */
 constexpr uint16_t kUtf8     = 0x006Au;
+constexpr uint16_t kAscii    = 0x0003u;
 constexpr uint8_t  kWait     = 20u; /* ticks for an answer: a phone may have to look at its library first */
 constexpr uint32_t kPlayers  = 8u;  /* that a sink looks at */
 constexpr uint16_t kHead     = 6u;  /* AVCTP header, PDU, length */
+#if SOFTBR_WITH_COVER_ART
+constexpr uint32_t kNoHandle = ~0u;
+#endif
 
 /* The steps of a request of the controller */
-enum : uint8_t { IDLE = 0u, FEATURES, CHANNEL, PLAYERS, PLAYER, ITEMS, PATH, PLAYING, ADDRESSING };
+enum : uint8_t { IDLE = 0u, FEATURES, CHANNEL, PLAYERS, PLAYER, ITEMS, PATH, SEARCHING, PLAYING, ADDRESSING };
 
 uint16_t rd16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 uint32_t rd32(const uint8_t *p) { return ((uint32_t)rd16(p) << 16) | rd16(&p[2]); }
@@ -137,6 +146,21 @@ bool finish(btc_upper_t *u, Out *o)
     return btc_ertm_send(&u->br.e, o->p, o->at);
 }
 
+/* A text that came, kept with an end. */
+const char *keep(char (&dst)[BTC_ITEM_TEXT], const uint8_t *p, uint16_t n)
+{
+    size_t k = n;
+    if (k >= sizeof(dst)) {
+        k = sizeof(dst) - 1u;
+        while (k > 0u && (p[k] & 0xC0u) == 0x80u) {
+            k--;
+        }
+    }
+    memcpy(dst, p, k);
+    dst[k] = '\0';
+    return dst;
+}
+
 /* ==== Target ==== */
 
 const btc_library_t *library(const btc_upper_t *u)
@@ -146,16 +170,20 @@ const btc_library_t *library(const btc_upper_t *u)
     return !sink && l && l->count && l->item ? l : nullptr;
 }
 
-/* The folder a scope means now. */
-bool folder_of(const btc_upper_t *u, uint8_t scope, uint64_t *folder)
+/* The folder a scope means now, or the error. */
+uint8_t folder_of(const btc_upper_t *u, const btc_library_t *l, uint8_t scope, uint64_t *folder)
 {
     const btc_browse_t *b = &u->br;
     if (scope == SCOPE_NOW_PLAYING) {
         *folder = BTC_FOLDER_NOW_PLAYING;
-        return true;
+        return OK;
+    }
+    if (scope == SCOPE_RESULTS && l->search) {
+        *folder = BTC_FOLDER_RESULTS;
+        return b->found && b->found_in == l->serial ? OK : ERR_NO_RESULTS;
     }
     *folder = b->depth > 0u ? b->path[b->depth - 1u] : BTC_FOLDER_ROOT;
-    return scope == SCOPE_FOLDER;
+    return scope == SCOPE_FOLDER ? OK : ERR_SCOPE;
 }
 
 bool get(const btc_library_t *l, uint64_t folder, uint32_t i, btc_item_t *it)
@@ -176,14 +204,21 @@ bool find(const btc_library_t *l, uint64_t folder, uint64_t uid, btc_item_t *it)
 }
 
 /* The attributes in `want` (bit n: attribute n) that the item has; those that find no room are left out. */
-void put_attributes(Out *o, const btc_item_t *it, uint32_t want)
+void put_attributes(const btc_upper_t *u, Out *o, const btc_item_t *it, uint32_t want)
 {
     const uint16_t count = o->at;
     uint8_t        n     = 0u;
     o->n8(0u);
-    for (const uint8_t id : { ATTR_TITLE, ATTR_ARTIST, ATTR_ALBUM, ATTR_DURATION }) {
+    char picture[8] = "";
+#if SOFTBR_WITH_COVER_ART
+    btc_cover_item_handle(u, it->picture, picture);
+#else
+    (void)u;
+#endif
+    for (const uint8_t id : { ATTR_TITLE, ATTR_ARTIST, ATTR_ALBUM, ATTR_DURATION, ATTR_PICTURE }) {
         char        ms[11] = "";
-        const char *s      = id == ATTR_TITLE ? it->name : id == ATTR_ARTIST ? it->artist : id == ATTR_ALBUM ? it->album : ms;
+        const char *s      = id == ATTR_TITLE ? it->name : id == ATTR_ARTIST ? it->artist : id == ATTR_ALBUM ? it->album
+                             : id == ATTR_PICTURE ? picture : ms;
         if (id == ATTR_DURATION && it->duration_ms != 0u) {
             snprintf(ms, sizeof(ms), "%lu", (unsigned long)it->duration_ms);
         }
@@ -223,12 +258,16 @@ bool wanted(const uint8_t *q, uint16_t n, bool none, uint32_t *want)
 void put_player(btc_upper_t *u, const btc_library_t *l, Out *o)
 {
     /* The keys we take: play, stop, pause, rewind, fast forward, forward (octet 5), backward (6); advanced control,
-     * browsing, UIDs that are unique (7); the playing list (8) */
+     * browsing, search, adding to the playing list, UIDs that are unique (7); the playing list, the number of items,
+     * cover art (8) */
     uint8_t can[16] = {};
     can[5] = 0xB7u;
     can[6] = 0x01u;
-    can[7] = 0x4Cu;
-    can[8] = l->count(l->ctx, BTC_FOLDER_NOW_PLAYING) > 0u ? 0x02u : 0x00u;
+    can[7] = (uint8_t)(0x4Cu | (l->search ? 0x10u : 0x00u) | (l->add ? 0x20u : 0x00u));
+    can[8] = l->add || l->count(l->ctx, BTC_FOLDER_NOW_PLAYING) > 0u ? 0x0Au : 0x08u; /* an empty one can be added to */
+#if SOFTBR_WITH_COVER_ART
+    can[8] |= u->ops.cover ? 0x10u : 0x00u;
+#endif
     o->n8(ITEM_PLAYER);
     const uint16_t len = o->at;
     o->n16(0u);
@@ -243,7 +282,7 @@ void put_player(btc_upper_t *u, const btc_library_t *l, Out *o)
     }
 }
 
-void put_item(Out *o, const btc_item_t *it, uint32_t want)
+void put_item(const btc_upper_t *u, Out *o, const btc_item_t *it, uint32_t want)
 {
     o->n8(it->folder ? ITEM_FOLDER : ITEM_TRACK);
     const uint16_t len = o->at;
@@ -255,7 +294,7 @@ void put_item(Out *o, const btc_item_t *it, uint32_t want)
     }
     o->text(it->name);
     if (!it->folder) {
-        put_attributes(o, it, want);
+        put_attributes(u, o, it, want);
     }
     if (!o->full) {
         o->set16(len, (uint16_t)(o->at - len - 2u));
@@ -272,8 +311,9 @@ uint8_t tg_items(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, uint1
     }
     const uint32_t first = rd32(&q[1]), last = rd32(&q[5]);
     const bool     players = q[0] == SCOPE_PLAYERS;
-    if (!players && !folder_of(u, q[0], &folder)) {
-        return ERR_SCOPE;
+    const uint8_t  st = players ? (uint8_t)OK : folder_of(u, l, q[0], &folder);
+    if (st != OK) {
+        return st;
     }
     const uint32_t have = players ? 1u : l->count(l->ctx, folder);
     if (first > last || first >= have) {
@@ -290,7 +330,7 @@ uint8_t tg_items(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, uint1
         if (players) {
             put_player(u, l, o);
         } else if (get(l, folder, i, &it)) {
-            put_item(o, &it, want);
+            put_item(u, o, &it, want);
         } else {
             break;
         }
@@ -315,7 +355,7 @@ uint8_t tg_path(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, uint16
         return ERR_UIDS_CHANGED;
     }
     uint64_t folder = 0u;
-    folder_of(u, SCOPE_FOLDER, &folder);
+    folder_of(u, l, SCOPE_FOLDER, &folder);
     if (q[2] == 0u) { /* up */
         if (b->depth == 0u) {
             return ERR_DOES_NOT_EXIST;
@@ -337,7 +377,8 @@ uint8_t tg_path(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, uint16
     } else {
         return ERR_DIRECTION;
     }
-    folder_of(u, SCOPE_FOLDER, &folder);
+    b->found = false; /* it was a search in the other folder */
+    folder_of(u, l, SCOPE_FOLDER, &folder);
     o->n8(OK);
     o->n32(l->count(l->ctx, folder));
     return OK;
@@ -351,8 +392,9 @@ uint8_t tg_attributes(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, 
     if (n < 12u || !wanted(&q[11], (uint16_t)(n - 11u), false, &want)) {
         return ERR_INVALID_PARAMETER;
     }
-    if (!folder_of(u, q[0], &folder)) {
-        return ERR_SCOPE;
+    const uint8_t st = folder_of(u, l, q[0], &folder);
+    if (st != OK) {
+        return st;
     }
     if (rd16(&q[9]) != l->serial) {
         return ERR_UIDS_CHANGED;
@@ -361,7 +403,32 @@ uint8_t tg_attributes(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, 
         return ERR_DOES_NOT_EXIST;
     }
     o->n8(OK);
-    put_attributes(o, &it, want);
+    put_attributes(u, o, &it, want);
+    return OK;
+}
+
+uint8_t tg_search(btc_upper_t *u, const btc_library_t *l, const uint8_t *q, uint16_t n, Out *o)
+{
+    btc_browse_t  *b   = &u->br;
+    const uint16_t len = n < 4u ? (uint16_t)0u : rd16(&q[2]);
+    uint64_t folder = 0u;
+    if (!l->search) {
+        return ERR_NO_SEARCH;
+    }
+    if (len == 0u || len > n - 4u || (rd16(q) != kUtf8 && rd16(q) != kAscii)) {
+        return ERR_INVALID_PARAMETER;
+    }
+    const char *what = keep(b->text[0], &q[4], len);
+    if (what[0] == '\0') {
+        return ERR_INVALID_PARAMETER; /* a zero in front, or not UTF-8: nothing is left of it */
+    }
+    folder_of(u, l, SCOPE_FOLDER, &folder);
+    const uint32_t hits = l->search(l->ctx, folder, what);
+    b->found    = true;
+    b->found_in = l->serial;
+    o->n8(OK);
+    o->n16(l->serial);
+    o->n32(hits);
     return OK;
 }
 
@@ -369,6 +436,7 @@ uint8_t tg_answer(btc_upper_t *u, const btc_library_t *l, uint8_t pdu, const uin
 {
     btc_browse_t *b = &u->br;
     uint64_t folder = 0u;
+    uint8_t  st     = OK;
     switch (pdu) {
     case PDU_SET_BROWSED_PLAYER:
         if (n < 2u) {
@@ -378,6 +446,7 @@ uint8_t tg_answer(btc_upper_t *u, const btc_library_t *l, uint8_t pdu, const uin
             return ERR_PLAYER;
         }
         b->depth = 0u; /* at the root: no folder names */
+        b->found = false;
         o->n8(OK);
         o->n16(l->serial);
         o->n32(l->count(l->ctx, BTC_FOLDER_ROOT));
@@ -394,15 +463,15 @@ uint8_t tg_answer(btc_upper_t *u, const btc_library_t *l, uint8_t pdu, const uin
         if (n < 1u) {
             return ERR_INVALID_PARAMETER;
         }
-        if (q[0] != SCOPE_PLAYERS && !folder_of(u, q[0], &folder)) {
-            return ERR_SCOPE;
+        if (q[0] != SCOPE_PLAYERS && (st = folder_of(u, l, q[0], &folder)) != OK) {
+            return st;
         }
         o->n8(OK);
         o->n16(l->serial);
         o->n32(q[0] == SCOPE_PLAYERS ? 1u : l->count(l->ctx, folder));
         return OK;
     case PDU_SEARCH:
-        return ERR_NO_SEARCH;
+        return tg_search(u, l, q, n, o);
     default:
         return ERR_INVALID_COMMAND;
     }
@@ -443,7 +512,8 @@ void tell(btc_upper_t *u, btc_browse_event_id_t id, uint8_t status, uint32_t val
 void done(btc_upper_t *u, uint8_t status, uint32_t value = 0u)
 {
     static const btc_browse_event_id_t kEvent[] = { BTC_BROWSE_EVT_OPENED, BTC_BROWSE_EVT_OPENED, BTC_BROWSE_EVT_LISTED,
-                                                    BTC_BROWSE_EVT_MOVED,  BTC_BROWSE_EVT_MOVED,  BTC_BROWSE_EVT_PLAYS };
+                                                    BTC_BROWSE_EVT_MOVED,  BTC_BROWSE_EVT_MOVED,  BTC_BROWSE_EVT_PLAYS,
+                                                    BTC_BROWSE_EVT_FOUND,  BTC_BROWSE_EVT_ADDED };
     btc_browse_t               *b  = &u->br;
     const btc_browse_event_id_t id = kEvent[b->req.op];
     value     = b->req.op == BTC_BROWSE_LIST ? b->came : value;
@@ -451,6 +521,18 @@ void done(btc_upper_t *u, uint8_t status, uint32_t value = 0u)
     b->unsent = false;
     b->req.op = BTC_BROWSE_NONE;
     tell(u, id, status, value);
+}
+
+uint8_t scope_of(btc_browse_in_t in)
+{
+    return in == BTC_IN_PLAYING ? SCOPE_NOW_PLAYING : in == BTC_IN_RESULTS ? SCOPE_RESULTS : SCOPE_FOLDER;
+}
+
+/* The command of a step on the browsing channel */
+uint8_t pdu_of(uint8_t step)
+{
+    return step == PLAYER ? PDU_SET_BROWSED_PLAYER : step == PATH ? PDU_CHANGE_PATH : step == SEARCHING ? PDU_SEARCH
+                                                                                    : PDU_GET_FOLDER_ITEMS;
 }
 
 /* The message or the question of the present step. What cannot go out now does so at a tick. */
@@ -466,15 +548,14 @@ void ask(btc_upper_t *u, uint8_t step)
     } else if (step == CHANNEL) {
         ok = btc_upper_browse_open(u);
     } else if (step == PLAYING) {
-        ok = btc_avrcp_play_item(u, b->req.now_playing ? SCOPE_NOW_PLAYING : SCOPE_FOLDER, b->req.uid, b->counter);
+        ok = btc_avrcp_item(u, b->req.op == BTC_BROWSE_ADD, scope_of(b->req.in), b->req.uid, b->counter);
     } else if (step == ADDRESSING) {
         ok = btc_avrcp_address_player(u, b->player);
     } else if (!btc_ertm_idle(&b->e)) {
         ok = false;
     } else {
         b->label = (uint8_t)((b->label + 1u) & 0x0Fu);
-        Out o = begin(u, b->label, false, step == PLAYER ? PDU_SET_BROWSED_PLAYER
-                                          : step == PATH ? PDU_CHANGE_PATH : PDU_GET_FOLDER_ITEMS);
+        Out o = begin(u, b->label, false, pdu_of(step));
         if (step == PLAYERS) {
             o.n8(SCOPE_PLAYERS);
             o.n32(0u);
@@ -486,33 +567,28 @@ void ask(btc_upper_t *u, uint8_t step)
             o.n16(b->counter);
             o.n8(b->req.op == BTC_BROWSE_ENTER ? 1u : 0u);
             o.n64(b->req.op == BTC_BROWSE_ENTER ? b->req.uid : 0u);
+        } else if (step == SEARCHING) {
+            o.text(b->text[0]);
         } else {
-            o.n8(b->req.now_playing ? SCOPE_NOW_PLAYING : SCOPE_FOLDER);
+            o.n8(scope_of(b->req.in));
             o.n32(b->req.first + b->came);
             o.n32(b->req.first + b->req.count - 1u);
-            o.n8(3u);
+#if SOFTBR_WITH_COVER_ART
+            const bool pictures = btc_cover_wanted(u);
+#else
+            const bool pictures = false;
+#endif
+            o.n8(pictures ? 4u : 3u);
             o.n32(ATTR_ARTIST);
             o.n32(ATTR_ALBUM);
             o.n32(ATTR_DURATION);
+            if (pictures) {
+                o.n32(ATTR_PICTURE);
+            }
         }
         ok = finish(u, &o);
     }
     b->unsent = !ok;
-}
-
-/* A text of an item, kept with an end. */
-const char *keep(char (&dst)[BTC_ITEM_TEXT], const uint8_t *p, uint16_t n)
-{
-    size_t k = n;
-    if (k >= sizeof(dst)) {
-        k = sizeof(dst) - 1u;
-        while (k > 0u && (p[k] & 0xC0u) == 0x80u) {
-            k--;
-        }
-    }
-    memcpy(dst, p, k);
-    dst[k] = '\0';
-    return dst;
 }
 
 /* A track's attributes, from their count on. */
@@ -535,6 +611,16 @@ void ct_attributes(btc_browse_t *b, btc_item_t *it, const uint8_t *p, uint16_t n
                 it->duration_ms = it->duration_ms * 10u + (uint32_t)(p[at + k] - '0');
             }
         }
+#if SOFTBR_WITH_COVER_ART
+        if (id == ATTR_PICTURE && len == 7u) {
+            uint32_t handle = 0u;
+            for (uint8_t k = 0u; k < 7u; k++) {
+                const uint8_t d = (uint8_t)(p[at + k] - '0');
+                handle = d > 9u || handle == kNoHandle ? kNoHandle : handle * 10u + d;
+            }
+            it->picture = handle == kNoHandle ? 0u : handle + 1u;
+        }
+#endif
         at = (uint16_t)(at + len);
     }
 }
@@ -620,11 +706,10 @@ void ct_response(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
 {
     btc_browse_t *b    = &u->br;
     const uint8_t step = b->step;
-    if (len < 3u || label != b->label || b->unsent || step < PLAYERS || step > PATH) {
+    if (len < 3u || label != b->label || b->unsent || step < PLAYERS || step > SEARCHING) {
         return;
     }
-    const uint8_t pdu = step == PLAYER ? PDU_SET_BROWSED_PLAYER : step == PATH ? PDU_CHANGE_PATH : PDU_GET_FOLDER_ITEMS;
-    if (p[0] != pdu && p[0] != PDU_GENERAL_REJECT) {
+    if (p[0] != pdu_of(step) && p[0] != PDU_GENERAL_REJECT) {
         return;
     }
     const uint8_t *q  = &p[3];
@@ -634,8 +719,8 @@ void ct_response(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
     if (st != OK) {
         /* A list that ends before the last item asked for */
         const bool end = step == ITEMS && st == ERR_RANGE;
-        if (step == PLAYER && st == ERR_NOT_ADDRESSED && !b->addressed) {
-            b->addressed = true; /* tried once: some players can be browsed only then */
+        if ((step == PLAYER || step == SEARCHING) && st == ERR_NOT_ADDRESSED && !b->addressed) {
+            b->addressed = true; /* tried once: some players can be browsed or searched only then */
             ask(u, ADDRESSING);
             return;
         }
@@ -650,6 +735,11 @@ void ct_response(btc_upper_t *u, uint8_t label, const uint8_t *p, uint16_t len)
         done(u, OK, rd32(&q[3]));
     } else if (step == PATH) {
         done(u, n >= 5u ? OK : ERR_INTERNAL, n >= 5u ? rd32(&q[1]) : 0u);
+    } else if (step == SEARCHING) {
+        if (n >= 7u) {
+            b->counter = rd16(&q[1]);
+        }
+        done(u, n >= 7u ? OK : ERR_INTERNAL, n >= 7u ? rd32(&q[3]) : 0u);
     } else {
         ct_items(u, q, n);
     }
@@ -692,6 +782,7 @@ void btc_browse_opened(btc_upper_t *u, uint16_t local_cid, uint16_t remote_cid, 
     btc_ertm_open(&b->e, &cfg, &ops);
     b->mtu   = mtu;
     b->depth = 0u;
+    b->found = false;
     if (kController && b->step == CHANNEL) {
         ask(u, PLAYERS);
     }
@@ -763,17 +854,19 @@ uint8_t btc_browse_command(btc_upper_t *u, uint8_t pdu, const uint8_t *q, uint16
     const btc_library_t *l = library(u);
     btc_item_t it;
     uint64_t   folder = 0u;
-    if (l == nullptr || (pdu != PDU_SET_ADDRESSED_PLAYER && pdu != PDU_PLAY_ITEM)) {
+    const bool add = pdu == PDU_ADD_TO_NOW_PLAYING;
+    if (l == nullptr || (add && !l->add) || (!add && pdu != PDU_SET_ADDRESSED_PLAYER && pdu != PDU_PLAY_ITEM)) {
         return ERR_INVALID_COMMAND;
     }
-    if (n < (pdu == PDU_PLAY_ITEM ? 11u : 2u)) {
+    if (n < (pdu == PDU_SET_ADDRESSED_PLAYER ? 2u : 11u)) {
         return ERR_INVALID_PARAMETER;
     }
     if (pdu == PDU_SET_ADDRESSED_PLAYER) {
         return rd16(q) == kPlayer ? OK : ERR_PLAYER;
     }
-    if (!folder_of(u, q[0], &folder)) {
-        return ERR_SCOPE;
+    const uint8_t st = folder_of(u, l, q[0], &folder);
+    if (st != OK) {
+        return st;
     }
     if (rd16(&q[9]) != l->serial) {
         return ERR_UIDS_CHANGED;
@@ -784,6 +877,9 @@ uint8_t btc_browse_command(btc_upper_t *u, uint8_t pdu, const uint8_t *q, uint16
     if (it.folder && !it.playable) {
         return ERR_FOLDER;
     }
+    if (add) {
+        return l->add(l->ctx, it.uid) ? OK : ERR_LIST_FULL;
+    }
     return l->play && l->play(l->ctx, it.uid) ? OK : ERR_INTERNAL;
 }
 
@@ -793,7 +889,7 @@ void btc_browse_answer(btc_upper_t *u, uint8_t pdu, uint8_t status)
     if (!kController || b->unsent) {
         return;
     }
-    if (b->step == PLAYING && pdu == PDU_PLAY_ITEM) {
+    if (b->step == PLAYING && pdu == (b->req.op == BTC_BROWSE_ADD ? PDU_ADD_TO_NOW_PLAYING : PDU_PLAY_ITEM)) {
         if (status == ERR_NOT_ADDRESSED && !b->addressed) {
             b->addressed = true; /* tried once */
             ask(u, ADDRESSING);
@@ -802,7 +898,7 @@ void btc_browse_answer(btc_upper_t *u, uint8_t pdu, uint8_t status)
         }
     } else if (b->step == ADDRESSING && pdu == PDU_SET_ADDRESSED_PLAYER) {
         if (status == OK) {
-            ask(u, b->req.op == BTC_BROWSE_OPEN ? PLAYER : PLAYING);
+            ask(u, b->req.op == BTC_BROWSE_OPEN ? PLAYER : b->req.op == BTC_BROWSE_SEARCH ? SEARCHING : PLAYING);
         } else {
             done(u, status);
         }
@@ -819,8 +915,10 @@ void btc_browse_changed(btc_upper_t *u, bool now_playing)
 extern "C" bool btc_upper_browse(btc_upper_t *u, const btc_browse_request_t *r)
 {
     btc_browse_t *b = u ? &u->br : nullptr;
-    if (!b || !r || r->op == BTC_BROWSE_NONE || r->op > BTC_BROWSE_PLAY || b->step != IDLE || !u->ops.on_browse ||
-        (r->op == BTC_BROWSE_LIST && (r->count == 0u || r->count - 1u > ~r->first))) {
+    if (!b || !r || r->op == BTC_BROWSE_NONE || r->op > BTC_BROWSE_ADD || b->step != IDLE || !u->ops.on_browse ||
+        (r->op == BTC_BROWSE_LIST && (r->count == 0u || r->count - 1u > ~r->first)) ||
+        (r->op == BTC_BROWSE_SEARCH &&
+         (!r->text || keep(b->text[0], reinterpret_cast<const uint8_t *>(r->text), (uint16_t)strnlen(r->text, BTC_ITEM_TEXT))[0] == '\0'))) {
         return false;
     }
     b->req       = *r;
@@ -847,7 +945,15 @@ extern "C" bool btc_upper_browse(btc_upper_t *u, const btc_browse_request_t *r)
         ask(u, ITEMS);
         break;
     case BTC_BROWSE_PLAY:
+    case BTC_BROWSE_ADD:
         ask(u, PLAYING);
+        break;
+    case BTC_BROWSE_SEARCH:
+        if (kHead + 4u + strlen(b->text[0]) > b->mtu) {
+            done(u, ERR_INTERNAL); /* the device takes only shorter packets than AVRCP asks for (335 bytes) */
+        } else {
+            ask(u, SEARCHING);
+        }
         break;
     default:
         ask(u, PATH);

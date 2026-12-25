@@ -560,7 +560,7 @@ static void on_cover(void *ctx, const btc_cover_event_t *ev)
                                                                    : ESP_FAIL;
     const softbr_a2dp_cover_event_t e = { .id = (softbr_a2dp_cover_event_id_t)ev->id, /* the same numbering */
                                           .err = err, .status = ev->status, .total = ev->total, .data = ev->data,
-                                          .len = ev->len };
+                                          .len = ev->len, .picture = ev->item };
     xSemaphoreTakeRecursive(s_sbc_cb_mtx, portMAX_DELAY);
     portENTER_CRITICAL(&s_cb_mux);
     const softbr_a2dp_sink_cover_cb_t cb = s_cb.cover;
@@ -579,7 +579,11 @@ static esp_err_t browse_err(uint8_t status)
     switch (status) {
     case BTC_BROWSE_OK: return ESP_OK;
     case BTC_BROWSE_ERR_NO_CHANNEL:
+    case BTC_BROWSE_ERR_NO_COMMAND:
+    case BTC_BROWSE_ERR_NO_SEARCH:
     case BTC_BROWSE_ERR_NOT_BROWSABLE: return ESP_ERR_NOT_SUPPORTED;
+    case BTC_BROWSE_ERR_NO_RESULTS: return ESP_ERR_INVALID_STATE;
+    case BTC_BROWSE_ERR_LIST_FULL: return ESP_ERR_NO_MEM;
     case BTC_BROWSE_ERR_NO_ANSWER: return ESP_ERR_TIMEOUT;
     case BTC_BROWSE_ERR_UIDS_CHANGED: return ESP_ERR_INVALID_VERSION;
     case BTC_BROWSE_ERR_NO_SUCH_ITEM: return ESP_ERR_NOT_FOUND;
@@ -594,7 +598,7 @@ static void on_browse(void *ctx, const btc_browse_event_t *ev)
     if (ev->item) {
         it = (softbr_a2dp_item_t){ .uid = ev->item->uid, .folder = ev->item->folder, .playable = ev->item->playable,
                                    .name = ev->item->name, .artist = ev->item->artist, .album = ev->item->album,
-                                   .duration_ms = ev->item->duration_ms };
+                                   .duration_ms = ev->item->duration_ms, .picture = ev->item->picture };
     }
     const softbr_a2dp_browse_event_t e = { .id = (softbr_a2dp_browse_event_id_t)ev->id, /* the same numbering */
                                            .err = browse_err(ev->status), .status = ev->status, .value = ev->value,
@@ -1296,9 +1300,19 @@ esp_err_t softbr_a2dp_sink_browse_open(void)
     return browse((btc_browse_request_t){ .op = BTC_BROWSE_OPEN });
 }
 
-esp_err_t softbr_a2dp_sink_browse_list(bool now_playing, uint32_t first, uint32_t count)
+/* A request about items in one of the three lists; the public numbering of `in` is the module's own. */
+static esp_err_t browse_in(softbr_a2dp_browse_in_t in, btc_browse_request_t r)
 {
-    return browse((btc_browse_request_t){ .op = BTC_BROWSE_LIST, .now_playing = now_playing, .first = first, .count = count });
+    if ((unsigned)in > (unsigned)SOFTBR_A2DP_IN_RESULTS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    r.in = (btc_browse_in_t)in;
+    return browse(r);
+}
+
+esp_err_t softbr_a2dp_sink_browse_list(softbr_a2dp_browse_in_t in, uint32_t first, uint32_t count)
+{
+    return browse_in(in, (btc_browse_request_t){ .op = BTC_BROWSE_LIST, .first = first, .count = count });
 }
 
 esp_err_t softbr_a2dp_sink_browse_enter(uint64_t folder)
@@ -1311,10 +1325,27 @@ esp_err_t softbr_a2dp_sink_browse_leave(void)
     return browse((btc_browse_request_t){ .op = BTC_BROWSE_LEAVE });
 }
 
-esp_err_t softbr_a2dp_sink_browse_play(bool now_playing, uint64_t uid)
+esp_err_t softbr_a2dp_sink_browse_play(softbr_a2dp_browse_in_t in, uint64_t uid)
 {
-    return browse((btc_browse_request_t){ .op = BTC_BROWSE_PLAY, .now_playing = now_playing, .uid = uid });
+    return browse_in(in, (btc_browse_request_t){ .op = BTC_BROWSE_PLAY, .uid = uid });
 }
+
+esp_err_t softbr_a2dp_sink_browse_search(const char *text)
+{
+    return text ? browse((btc_browse_request_t){ .op = BTC_BROWSE_SEARCH, .text = text }) : ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t softbr_a2dp_sink_browse_add(softbr_a2dp_browse_in_t in, uint64_t uid)
+{
+    return browse_in(in, (btc_browse_request_t){ .op = BTC_BROWSE_ADD, .uid = uid });
+}
+
+#if SOFTBR_WITH_COVER_ART
+esp_err_t softbr_a2dp_sink_browse_picture(uint32_t picture)
+{
+    return s_sink ? btc_host_sink_picture(picture) : ESP_ERR_INVALID_STATE;
+}
+#endif
 #endif
 
 void softbr_a2dp_sink_get_status(softbr_a2dp_sink_status_t *out)

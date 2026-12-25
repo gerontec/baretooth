@@ -86,6 +86,7 @@ static const fn_t s_used[] = {
 #if CONFIG_SOFTBR_BROWSING
     F(softbr_a2dp_set_library),
     F(softbr_a2dp_library_changed),
+    F(softbr_a2dp_playing_list_changed),
 #endif
 #endif
 #if APP_SINK && CONFIG_SOFTBR_A2DP_SINK
@@ -123,6 +124,11 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_sink_browse_enter),
     F(softbr_a2dp_sink_browse_leave),
     F(softbr_a2dp_sink_browse_play),
+    F(softbr_a2dp_sink_browse_search),
+    F(softbr_a2dp_sink_browse_add),
+#if CONFIG_SOFTBR_COVER_ART
+    F(softbr_a2dp_sink_browse_picture),
+#endif
 #endif
 #endif
 #if APP_VOICE && CONFIG_SOFTBR_VOICE

@@ -94,10 +94,11 @@ for t in test_browse test_avrcp test_sink_host; do
 done
 
 # Cover art the same way, and all of it with browsing too.
-for t in test_cover test_avrcp test_sink_host; do
+for t in test_cover test_avrcp test_sink_host test_browse; do
     player="$BTC/src/btc_player.cpp"
     [ $t = test_sink_host ] && player=
     for with in "" -DSOFTBR_WITH_BROWSING=1; do
+        [ "$t$with" = test_browse ] && continue
         $CXX $CXXFLAGS $DEFS -DSOFTBR_WITH_COVER_ART=1 $with -Wno-missing-field-initializers $INC "$T/$t.cpp" \
             "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" "$BTC/src/btc_browse.cpp" "$BTC/src/btc_cover.cpp" \
             "$BTC/src/btc_ertm.cpp" $player "$BTC/src/btc_media_rx.cpp" $OBJ -lm -o "$B/$t.cover"

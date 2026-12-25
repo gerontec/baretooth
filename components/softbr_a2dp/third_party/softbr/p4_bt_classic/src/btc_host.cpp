@@ -110,6 +110,7 @@ constexpr uint8_t kReqSinkDelay = 1u << 5;
 constexpr uint8_t kReqCodec     = 1u << 6; /* local change: AAC pass-through (BtcRuntime::codec_want) */
 constexpr uint8_t kReqPlayer    = 1u << 7; /* local change: a source's player changed; a sink's battery did */
 constexpr uint16_t kReqSinkBrowse = 1u << 8; /* local change: s_browse_req */
+constexpr uint16_t kReqSinkPicture = 1u << 9; /* local change: s_picture */
 
 struct BtcRuntime {
     /* Local change: `lmp` and `upper` are the event task's; what another task does to them (the stream task's media
@@ -1394,10 +1395,14 @@ static void cb_sink_avrcp_event(void *ctx, const btc_avrcp_event_t *ev)
 #if SOFTBR_WITH_BROWSING
 static btc_library_t        s_library    = {}; /* a source's; under proto_mtx once the host runs */
 static btc_browse_request_t s_browse_req = {}; /* a sink's, whoever has set s_browse_busy writes it */
+static char                 s_browse_text[BTC_ITEM_TEXT]; /* ... and what it searches for */
 static std::atomic<bool>    s_browse_busy{false};
 #endif
 #if SOFTBR_WITH_COVER_ART
 static btc_cover_t          s_cover = {}; /* a source's; under proto_mtx once the host runs */
+#endif
+#if SOFTBR_WITH_BROWSING && SOFTBR_WITH_COVER_ART
+static std::atomic<uint32_t> s_picture{0u}; /* the item (btc_item_t.picture) whose picture a sink has asked for; 0: none */
 #endif
 #if SOFTBR_WITH_ERTM
 static btc_gap_t            s_gap = {}; /* the event task's */
@@ -1447,6 +1452,11 @@ static void cb_sink_browse(void *ctx, const btc_browse_event_t *ev)
 static void cb_sink_cover(void *ctx, const btc_cover_event_t *ev)
 {
     (void)ctx;
+#if SOFTBR_WITH_BROWSING
+    if (ev->item != 0u && (ev->id == BTC_COVER_EVT_END || ev->id == BTC_COVER_EVT_NONE)) {
+        s_picture.store(0u, std::memory_order_release); /* the next one may be asked for in the callback */
+    }
+#endif
     s_sink.ops.on_cover(s_sink.ops.ctx, ev);
 }
 #endif
@@ -1684,6 +1694,15 @@ static void sink_work(BtcRuntime *rt, uint16_t req)
         const btc_browse_request_t r = s_browse_req;
         if (!btc_upper_browse(&rt->upper, &r)) {
             s_browse_busy.store(false, std::memory_order_release);
+        }
+    }
+#endif
+#if SOFTBR_WITH_BROWSING && SOFTBR_WITH_COVER_ART
+    if (req & kReqSinkPicture) {
+        const uint32_t item = s_picture.load(std::memory_order_acquire);
+        if (item != 0u && !btc_cover_item(&rt->upper, item)) {
+            const btc_cover_event_t ev = { BTC_COVER_EVT_NONE, BTC_COVER_ERR_NO_CHANNEL, 0u, nullptr, 0u, item };
+            cb_sink_cover(rt, &ev);
         }
     }
 #endif
@@ -4446,7 +4465,7 @@ extern "C" void btc_host_player_changed(void)
 }
 
 #if SOFTBR_WITH_BROWSING
-/* Local change: a source's library (btc_browse.h). f changes it while nobody reads it. */
+/* Local change: a source's library (btc_browse.h). f changes it while nobody reads it, and the numbers in it. */
 static std::mutex s_library_mtx; /* before the host runs; then proto_mtx keeps the readers away as well */
 
 template <typename F> static esp_err_t library_change(F f)
@@ -4454,9 +4473,7 @@ template <typename F> static esp_err_t library_change(F f)
     BtcRuntime *rt = g_rt;
     auto set = [&]() {
         std::lock_guard<std::mutex> l(s_library_mtx);
-        const uint16_t serial = (uint16_t)(s_library.serial + 1u);
         f();
-        s_library.serial = serial;
     };
     if (!rt || !rt->initialized) {
         set();
@@ -4483,13 +4500,20 @@ extern "C" esp_err_t btc_host_library(const btc_library_t *l, void (*keep)(const
         if (keep) {
             keep(arg);
         }
-        s_library = l ? *l : btc_library_t{};
+        const uint16_t serial = (uint16_t)(s_library.serial + 1u);
+        s_library        = l ? *l : btc_library_t{};
+        s_library.serial = serial;
     });
 }
 
 extern "C" esp_err_t btc_host_library_changed(void)
 {
-    return library_change([]() {});
+    return library_change([]() { s_library.serial = (uint16_t)(s_library.serial + 1u); });
+}
+
+extern "C" esp_err_t btc_host_list_changed(void)
+{
+    return library_change([]() { s_library.list = (uint16_t)(s_library.list + 1u); });
 }
 #endif
 
@@ -4836,15 +4860,35 @@ extern "C" esp_err_t btc_host_sink_get_track(void)
 #if SOFTBR_WITH_BROWSING
 extern "C" esp_err_t btc_host_sink_browse(const btc_browse_request_t *r)
 {
-    if (!r || r->op == BTC_BROWSE_NONE || r->op > BTC_BROWSE_PLAY ||
-        (r->op == BTC_BROWSE_LIST && (r->count == 0u || r->count - 1u > ~r->first))) {
+    const size_t text = r && r->op == BTC_BROWSE_SEARCH && r->text ? strnlen(r->text, BTC_ITEM_TEXT) : 0u;
+    if (!r || r->op == BTC_BROWSE_NONE || r->op > BTC_BROWSE_ADD ||
+        (r->op == BTC_BROWSE_LIST && (r->count == 0u || r->count - 1u > ~r->first)) ||
+        (r->op == BTC_BROWSE_SEARCH && (text == 0u || text == BTC_ITEM_TEXT))) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!is_sink() || !avrcp_up() || s_browse_busy.exchange(true, std::memory_order_acq_rel)) {
         return ESP_ERR_INVALID_STATE;
     }
     s_browse_req = *r;
+    if (r->op == BTC_BROWSE_SEARCH) {
+        memcpy(s_browse_text, r->text, text + 1u);
+        s_browse_req.text = s_browse_text;
+    }
     return sink_request(kReqSinkBrowse);
+}
+#endif
+
+#if SOFTBR_WITH_BROWSING && SOFTBR_WITH_COVER_ART
+extern "C" esp_err_t btc_host_sink_picture(uint32_t picture)
+{
+    if (picture == 0u || picture > BTC_COVER_HANDLES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t none = 0u;
+    if (!is_sink() || !s_sink.ops.on_cover || !avrcp_up() || !s_picture.compare_exchange_strong(none, picture)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return sink_request(kReqSinkPicture);
 }
 #endif
 

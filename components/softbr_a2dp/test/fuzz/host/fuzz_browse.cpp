@@ -3,6 +3,7 @@
 /*
  * libFuzzer target for AVRCP browsing (btc_browse.cpp) and L2CAP's enhanced retransmission mode under it
  * (btc_ertm.cpp): a source with a library and a sink that browses, over a channel opened with real signalling.
+ * fuzz_browse_cover is the same with SOFTBR_WITH_COVER_ART: items have pictures (the pictures: fuzz_cover_items).
  *
  * Caller contract (from btc_l2cap_avdtp.cpp and btc_host.cpp):
  *  - Everything of the peer comes through btc_upper_on_l2cap_pdu(), whole PDUs of at most 672 bytes, each in a buffer
@@ -24,6 +25,7 @@ struct Ctx : Peer {
     btc_library_t lib;
     uint32_t    asked, items;
     bool        open_request;
+    bool        searched;
     uint32_t    folders[4];        /* how many items each of the library's folders has */
     char        text[300];
     volatile uint8_t sink;
@@ -41,6 +43,7 @@ bool cb_send(void *ctx, const uint8_t *b, uint16_t len)
 
 uint32_t cb_count(void *ctx, uint64_t folder)
 {
+    ensure(folder != BTC_FOLDER_RESULTS || static_cast<Ctx *>(ctx)->searched);
     return static_cast<Ctx *>(ctx)->folders[folder & 3u];
 }
 
@@ -55,7 +58,18 @@ bool cb_item(void *ctx, uint64_t folder, uint32_t i, btc_item_t *o)
     o->artist      = (i & 4u) ? c->text : nullptr;
     o->album       = &c->text[sizeof(c->text) - 1u - i % 200u];
     o->duration_ms = i * 7919u;
+    o->picture     = i * 60013u;
     return i % 11u != 10u; /* one that has gone */
+}
+
+/* What a search finds is the folder with BTC_FOLDER_RESULTS & 3u. */
+uint32_t cb_search(void *ctx, uint64_t folder, const char *text)
+{
+    Ctx         *c = static_cast<Ctx *>(ctx);
+    const size_t n = strnlen(text, BTC_ITEM_TEXT);
+    ensure(folder < BTC_FOLDER_RESULTS && n < BTC_ITEM_TEXT);
+    c->searched = true;
+    return c->folders[BTC_FOLDER_RESULTS & 3u] = (uint32_t)n * 3u;
 }
 
 void cb_browse(void *ctx, const btc_browse_event_t *e)
@@ -63,6 +77,7 @@ void cb_browse(void *ctx, const btc_browse_event_t *e)
     Ctx *c = static_cast<Ctx *>(static_cast<Peer *>(ctx));
     if (e->id == BTC_BROWSE_EVT_ITEM) {
         ensure(e->item && c->open_request && ++c->items <= c->asked);
+        ensure(e->item->picture <= (SOFTBR_WITH_COVER_ART ? 10000000u : 0u));
         for (const char *s : { e->item->name, e->item->artist, e->item->album }) {
             c->sink ^= s ? (uint8_t)strnlen(s, BTC_ITEM_TEXT + 1u) : (uint8_t)0u;
             ensure(!s || strnlen(s, BTC_ITEM_TEXT) < BTC_ITEM_TEXT);
@@ -78,11 +93,12 @@ void request(Ctx *c, Reader *r)
 {
     btc_browse_request_t q = {};
     const uint8_t        w = r->u8();
-    q.op          = (btc_browse_op_t)(w % 7u);
-    q.now_playing = (w & 0x80u) != 0u;
-    q.first       = r->u8();
-    q.count       = r->u8();
-    q.uid         = r->u8();
+    q.op    = (btc_browse_op_t)(w & 7u);
+    q.in    = (btc_browse_in_t)((w >> 4) & 3u); /* one of them is none */
+    q.first = r->u8();
+    q.count = r->u8();
+    q.uid   = r->u8();
+    q.text  = (w & 0x40u) ? nullptr : &c->text[q.first];
     if (c->open_request) {
         ensure(!btc_upper_browse(&c->u, &q));
         return;
@@ -110,8 +126,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     for (size_t i = 0u; i < sizeof(c.text) - 1u; i += 3u) {
         c.text[i] = (char)r.u8();
     }
-    c.lib = { &c, (mode & 8u) ? c.text : nullptr, cb_count, cb_item, [](void *, uint64_t uid) { return (uid & 4u) == 0u; }, 1u };
+    c.lib = { &c, (mode & 8u) ? c.text : nullptr, cb_count, cb_item, [](void *, uint64_t uid) { return (uid & 4u) == 0u; },
+              (mode & 0x10u) ? nullptr : cb_search,
+              (mode & 0x20u) ? nullptr : [](void *, uint64_t uid) { return (uid & 2u) == 0u; }, nullptr, 1u, 0u };
     btc_upper_ops_t ops = {};
+#if SOFTBR_WITH_COVER_ART
+    static const btc_cover_t cover = {};
+    ops.cover     = &cover;
+    ops.on_cover  = [](void *, const btc_cover_event_t *) {};
+    c.lib.picture = [](void *, uint32_t, uint32_t, uint8_t *, uint32_t, btc_picture_t *) { return (uint32_t)0; };
+#endif
     ops.ctx            = static_cast<Peer *>(&c);
     ops.send_l2cap_pdu = cb_send;
     ops.library        = &c.lib;
@@ -120,6 +144,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     btc_upper_init(&c.u, &ops, 53u, true);
     btc_upper_set_role(&c.u, (mode & 1u) ? BTC_UPPER_SINK : BTC_UPPER_SOURCE);
     open_control(&c);
+#if SOFTBR_WITH_COVER_ART
+    c.u.cv.connected = (mode & 0x40u) != 0u; /* a session for them, without its channel */
+#endif
     const Options o = mode_options(&c, &r);
     open_channel(&c, 0x001Bu, kData, o.b, sizeof(o.b));
 
@@ -135,13 +162,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             });
         } else if ((op & 7u) == 4u) {
             supervisory(&c, &r, op);
-        } else if ((op & 7u) == 5u) { /* PlayItem, SetAddressedPlayer, events, their answers */
+        } else if ((op & 7u) == 5u) { /* PlayItem, AddToNowPlaying, SetAddressedPlayer, events, their answers */
             control_message(&c, &r, op);
         } else if ((op & 7u) == 6u) {
             if (op & 8u) {
                 c.fail = !c.fail;
             } else if (op & 0x10u) {
-                c.lib.serial = (uint16_t)(c.lib.serial + 1u);
+                volatile uint16_t &serial = (op & 0x20u) ? c.lib.list : c.lib.serial;
+                serial = (uint16_t)(serial + 1u);
                 c.folders[r.u8() & 3u] = r.u8();
             } else {
                 request(&c, &r);

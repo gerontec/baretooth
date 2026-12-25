@@ -65,6 +65,11 @@ esp_err_t btc_host_sink_battery(unsigned level);
  * next request may be made. ESP_ERR_INVALID_STATE: no remote control channel, or one is under way. */
 esp_err_t btc_host_sink_browse(const btc_browse_request_t *r);
 #endif
+#if SOFTBR_WITH_BROWSING && SOFTBR_WITH_COVER_ART
+/* The picture of an item (btc_item_t.picture), one at a time: on_cover has the answer, always. ESP_ERR_INVALID_STATE: no
+ * remote control channel, no on_cover, or one is under way. */
+esp_err_t btc_host_sink_picture(uint32_t picture);
+#endif
 /* The delay to report from now on: at once when a stream is configured with delay reporting, else with the next. */
 esp_err_t btc_host_sink_set_delay(uint16_t delay_100us);
 
