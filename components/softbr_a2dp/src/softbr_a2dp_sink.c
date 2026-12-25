@@ -848,8 +848,8 @@ bool softbr_sink_call(uint32_t rate, bool i2s)
         return false;
     }
     const bool had = in_call(s); /* only the caller's task changes it */
-    if (had != (rate != 0u)) {
-        atomic_fetch_add(&s->calls, 1u);
+    if (rate != 0u && !had) {
+        atomic_fetch_add(&s->calls, 1u); /* before the lock: the output task lets go of the channel */
     }
     i2s_lock(s);
     if (rate != 0u && i2s) {
@@ -858,6 +858,9 @@ bool softbr_sink_call(uint32_t rate, bool i2s)
         i2s_stop(s); /* the music's, or the call's that is over: the output task starts it again for its stream */
     }
     const bool runs = rate != 0u && i2s && i2s_runs(s);
+    if (rate == 0u && had) {
+        atomic_fetch_add(&s->calls, 1u); /* after the stop: the output task starts the channel once, when it sees this */
+    }
     i2s_unlock(s);
     return runs;
 }

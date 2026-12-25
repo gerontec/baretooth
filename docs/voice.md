@@ -93,7 +93,9 @@ as the central that takes about 0.65 s for each, because it gives the ACL only s
 
 `softbr_voice_init` after `softbr_a2dp_sink_init` or `softbr_a2dp_init` adds calls to the host that runs, before there is a
 link: then it serves the records of both, takes AVDTP, AVCTP and RFCOMM next to each other, and its class of device and the
-services in its answer to a search name both. After no other init the host has calls only, as before.
+services in its answer to a search name both. After no other init the host has calls only, as before. The sides go with the
+music's: a source is the gateway, a sink the hands-free unit, as phones and headphones are; anything else is refused with
+`ESP_ERR_INVALID_ARG`.
 
 - **The set-up goes one after the other**, because the two share the channel for service questions and because other stacks
   open the music first as well. On a link we opened the music begins, and the calls when the stream is configured, or
@@ -104,9 +106,17 @@ services in its answer to a search name both. After no other init the host has c
   in 3.75 ms, less than a stream needs. When audio for a call is asked for, by either side, a source sends SUSPEND for its
   stream, and START again when the audio has been gone for a second, so that a call right after another one, or a codec
   tried anew, does not start music for a moment. `softbr_a2dp_start` and `_stop` during a call set what happens after it.
+  What counts is where the stream is going, not where it is (`btc_l2cap_avdtp.cpp:stream_will_run`): a START or SUSPEND
+  that waits is withdrawn when the opposite is asked for, and one on its way is followed by the opposite. So a call in the
+  moment the music starts suspends it too, a stop just before a call is not undone after it, and a stop followed at once by
+  a start leaves the stream running. A headset that starts the stream in the middle of a call has it suspended until the
+  call is over; a sink leaves a phone that does so to it.
 - **A sink** that the source does not suspend throws the music away while the audio of a call is up. With I2S it lends its
   channel to the call: the voice task sets the rate to 8 or 16 kHz and writes, the sink's task takes the channel back
   when the audio goes. One lock goes around both uses (`softbr_a2dp_sink.c:i2s_mtx`).
+- **Voice recognition right after a call**: the audio that goes down then is still the call's. Both sides remember that
+  (`hfp.c`, `old_audio` at the unit, a wanted audio at the gateway) and do not take its end for the end of the
+  recognition, whose own audio follows.
 - **The hop map** is judged by the stream's task while there is a stream, a call's packets counting as well, else by the
   event task.
 

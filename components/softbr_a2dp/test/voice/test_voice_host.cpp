@@ -589,6 +589,84 @@ static void test_music_and_calls()
     }
 }
 
+/* START and SUSPEND of ours in any order, the answers under way: the last wish counts, whatever has come back so far, and
+ * the peer is never asked for what is so already. */
+static void test_stream_wishes()
+{
+    if (SOFTBR_WITH_SOURCE == 0 || SOFTBR_WITH_SINK == 0) {
+        return;
+    }
+    int in_flight = 0;
+    for (const bool sink_too : { false, true }) { /* the other side does the same at another moment */
+        for (unsigned wishes = 0; wishes < 32u; wishes++) {
+            for (int gaps = 0; gaps < 81; gaps++) {
+                VHost phone, headset;
+                setup_both(phone, headset, true, true);
+                btc_upper_start_initiator(&phone.up);
+                pump();
+                ticks(phone, headset, 6);
+                CHECK(phone.ready == 1 && !btc_upper_stream_wanted(&phone.up), "set up");
+                phone.streaming = headset.streaming = 0;
+                int  g  = gaps;
+                bool on = false;
+                for (unsigned i = 0; i < 5u; i++, g /= 3) {
+                    on = (wishes >> i & 1u) != 0u;
+                    CHECK(on ? btc_upper_request_start(&phone.up) : btc_upper_request_suspend(&phone.up), "asked");
+                    CHECK(btc_upper_stream_wanted(&phone.up) == on, "%u.%u: wanted", wishes, i);
+                    in_flight += phone.up.cmd_sig != 0u ? 1 : 0;
+                    CHECK(phone.up.cmd_n <= 1u, "%u waiting", phone.up.cmd_n);
+                    if (sink_too && i == 1u) {
+                        (void)btc_upper_request_start(&headset.up);
+                        (void)btc_upper_request_suspend(&headset.up);
+                    }
+                    pump(i < 4u ? g % 3 : 100000);
+                }
+                pump();
+                if (!sink_too) {
+                    CHECK(phone.streaming == (on ? 1 : 0) && headset.streaming == phone.streaming,
+                          "wishes %u, gaps %d: %d %d", wishes, gaps, phone.streaming, headset.streaming);
+                    CHECK(btc_upper_stream_wanted(&phone.up) == on, "and that is all");
+                } else {
+                    CHECK(phone.streaming == headset.streaming, "wishes %u, gaps %d: both sides agree", wishes, gaps);
+                }
+                CHECK(phone.up.cmd_sig == 0u && phone.up.cmd_n == 0u, "nothing left");
+            }
+        }
+    }
+    { /* the headset starts it: then it is wanted here too, until we suspend it */
+        VHost phone, headset;
+        setup_both(phone, headset, true, true);
+        btc_upper_start_initiator(&phone.up);
+        pump();
+        ticks(phone, headset, 6);
+        CHECK(btc_upper_request_start(&headset.up), "the headset starts");
+        pump();
+        CHECK(phone.streaming == 1 && btc_upper_stream_wanted(&phone.up), "it runs, and is to");
+        CHECK(btc_upper_request_suspend(&phone.up) && !btc_upper_stream_wanted(&phone.up), "not any more");
+        pump();
+        CHECK(phone.streaming == 0 && headset.streaming == 0, "suspended");
+    }
+    CHECK(in_flight > 1000, "%d", in_flight);
+    std::printf("start and suspend in any order, the answers under way: the last one counts\n");
+}
+
+/* The calls' SDP question while the cover art's channel is there: later. */
+static void test_question_and_cover()
+{
+#if SOFTBR_WITH_COVER_ART
+    VHost phone, headset;
+    setup_both(phone, headset, true, true);
+    btc_l2cap_chan_t &c = headset.up.chans[BTC_L2CAP_MAX_CHANS - 1u];
+    c.role  = BTC_CHAN_ROLE_SDP_COVER;
+    c.state = BTC_CHAN_OPEN;
+    CHECK(!btc_upper_sdp_query(&headset.up, VOICE_UUID_HFP_AG) && g_wire.q.empty(), "not two SDP channels at once");
+    c = {};
+    CHECK(btc_upper_sdp_query(&headset.up, VOICE_UUID_HFP_AG), "then");
+    pump();
+    CHECK(headset.sdp_answers == 1, "answered");
+#endif
+}
+
 int main()
 {
     test_records();
@@ -600,6 +678,8 @@ int main()
     test_connect(VOICE_SIDE_AG, false, true, false);
     test_connect(VOICE_SIDE_HF, false, false, true);
     test_music_and_calls();
+    test_stream_wishes();
+    test_question_and_cover();
     if (g_fail) {
         std::printf("%d FAILED\n", g_fail);
         return 1;

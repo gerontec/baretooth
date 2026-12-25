@@ -1044,7 +1044,8 @@ static void cb_on_setup_done(void *ctx, bool ok, uint8_t err_reason)
         btc_upper_start_initiator(&rt->upper);
     }
     /* local change: on a link the peer opened, the peer opens L2CAP, SDP and AVDTP and btc_upper answers */
-    if (ok && is_voice() && s_voice.on_link) { /* local change: the voice link starts from here (softbr_voice.c) */
+    if (ok && rt->lmp.goal == BTC_LMP_GOAL_CONNECT && is_voice() && s_voice.on_link) {
+        /* local change: the voice link starts from here (softbr_voice.c); not from a scan's question for a name */
         s_voice.on_link(s_voice.ctx, true, !came_in(rt));
     }
     xSemaphoreGive(rt->setup_sem);
@@ -1150,6 +1151,16 @@ static void cb_on_avdtp_ready(void *ctx, const sbc_params_t *negotiated_sbc, uin
     xSemaphoreGive(rt->setup_sem);
 }
 
+/* Local change: bt_classic_stop was called and the stream still runs, or will for a moment: a start after it has to go
+ * to the event task, whatever the state says. Under state_mtx. */
+static bool s_stopping;
+
+static bool stream_stands(BtcRuntime *rt)
+{
+    std::lock_guard<std::mutex> sl(rt->state_mtx);
+    return rt->status.state == BT_CLASSIC_STREAMING && !s_stopping;
+}
+
 static void cb_on_stream_state(void *ctx, bool streaming)
 {
     BtcRuntime *rt = static_cast<BtcRuntime *>(ctx);
@@ -1165,6 +1176,15 @@ static void cb_on_stream_state(void *ctx, bool streaming)
             rt->status.state = rt->avdtp_ready_flag ? BT_CLASSIC_READY : BT_CLASSIC_CONFIGURING;
             rt->status.phase = rt->avdtp_ready_flag ? BTC_PHASE_AVDTP_OPEN : BTC_PHASE_AVDTP_CFG;
         }
+        if ((rt->upper_req.load(std::memory_order_acquire) & kReqSuspend) == 0u) {
+            s_stopping = !btc_upper_stream_wanted(&rt->upper); /* local change */
+        }
+    }
+    if (SOFTBR_WITH_SOURCE != 0 && streaming && !is_sink() && stream_and_calls() &&
+        s_call.load(std::memory_order_acquire) && btc_upper_stream_wanted(&rt->upper)) {
+        /* local change: the headset started it in the middle of a call. A phone may: a sink leaves that to it. */
+        s_call_resume.store(true, std::memory_order_release);
+        (void)btc_upper_request_suspend(&rt->upper);
     }
     if (is_sink() && s_sink.ops.on_streaming) { /* local change */
         s_sink.ops.on_streaming(s_sink.ops.ctx, streaming);
@@ -1381,7 +1401,7 @@ static void call_begins(BtcRuntime *rt)
     if (s_call.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    if (rt->upper.start_requested || rt->upper.avdtp_streaming) {
+    if (btc_upper_stream_wanted(&rt->upper)) { /* not when it is about to stop because the application said so */
         s_call_resume.store(true, std::memory_order_release);
     }
     (void)btc_upper_request_suspend(&rt->upper);
@@ -1915,6 +1935,7 @@ static void evt_worker_task(void *arg)
                 btc_upper_player_changed(&rt->upper);
             }
             if (req & kReqSuspend) {
+                s_call_resume.store(false, std::memory_order_release); /* local change: also one noted since the stop */
                 btc_upper_request_suspend(&rt->upper);
             }
 #if SOFTBR_WITH_AAC
@@ -1927,6 +1948,11 @@ static void evt_worker_task(void *arg)
                     s_call_resume.store(true, std::memory_order_release);
                 } else {
                     btc_upper_request_start(&rt->upper);
+                    {
+                        std::lock_guard<std::mutex> sl(rt->state_mtx); /* local change: a SUSPEND that had not gone out */
+                        s_stopping = s_stopping && rt->upper.cmd_sig == BTC_AVDTP_SUSPEND;
+                    }
+                    xSemaphoreGive(rt->setup_sem);
                 }
             }
         }
@@ -3743,19 +3769,23 @@ extern "C" esp_err_t bt_classic_start(void)
     if (!rt || !rt->initialized || !rt->acl_up || !rt->avdtp_ready_flag) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (rt->status.state == BT_CLASSIC_STREAMING) {
+    if (stream_stands(rt)) {
         return ESP_OK;
     }
-    if (s_call.load(std::memory_order_acquire)) { /* local change: it starts after the call */
-        s_call_resume.store(true, std::memory_order_release);
+    if (s_call.load(std::memory_order_acquire)) { /* local change: it starts after the call. By way of the event task, */
+        rt->upper_req.fetch_or(kReqStart, std::memory_order_acq_rel); /* where a stop before it has its turn first */
+        xSemaphoreGive(rt->rx_sem);
         return ESP_OK;
+    }
+    if (on_event_task(rt)) {
+        return ESP_ERR_INVALID_STATE; /* local change: it would wait for itself */
     }
     xSemaphoreTake(rt->setup_sem, 0);
     rt->upper_req.fetch_or(kReqStart, std::memory_order_acq_rel);
     xSemaphoreGive(rt->rx_sem);
     int64_t deadline = esp_timer_get_time() + 3000000LL;
     while (esp_timer_get_time() < deadline) {
-        if (rt->status.state == BT_CLASSIC_STREAMING) {
+        if (stream_stands(rt)) {
             return ESP_OK;
         }
         if (s_call.load(std::memory_order_acquire)) { /* local change: a call came first; the event task notes our wish */
@@ -3766,7 +3796,7 @@ extern "C" esp_err_t bt_classic_start(void)
         }
         xSemaphoreTake(rt->setup_sem, pdMS_TO_TICKS(100));
     }
-    return (rt->status.state == BT_CLASSIC_STREAMING) ? ESP_OK : ESP_ERR_TIMEOUT;
+    return stream_stands(rt) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 extern "C" esp_err_t bt_classic_stop(void)
@@ -3784,8 +3814,13 @@ extern "C" esp_err_t bt_classic_stop(void)
         s_stops.fetch_add(1u, std::memory_order_relaxed);
     }
     s_call_resume.store(false, std::memory_order_release); /* local change */
-    if (rt->acl_up && rt->status.state == BT_CLASSIC_STREAMING) {
-        rt->upper_req.fetch_or(kReqSuspend, std::memory_order_acq_rel);
+    if (rt->acl_up) { /* local change: also while a start is on its way */
+        {
+            std::lock_guard<std::mutex> sl(rt->state_mtx);
+            s_stopping = true;
+            rt->upper_req.fetch_and((uint16_t)~kReqStart, std::memory_order_acq_rel);
+            rt->upper_req.fetch_or(kReqSuspend, std::memory_order_acq_rel);
+        }
         xSemaphoreGive(rt->rx_sem);
     }
     return ESP_OK;
@@ -4621,7 +4656,7 @@ extern "C" esp_err_t btc_host_voice_setup(const btc_voice_ops_t *ops, uint16_t r
         if (!pl.held()) {
             return ESP_ERR_TIMEOUT;
         }
-        if (rt->acl_up) {
+        if (rt->acl_up || s_voice_role) { /* (another task was first) */
             return ESP_ERR_INVALID_STATE;
         }
         s_voice      = *ops;

@@ -115,6 +115,11 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - With the role switch (off by default), music that waited could be sent without encryption for the moment the switch
   needs it off. In 0.2.0 as well.
 - A block of music that was being written while `softbr_a2dp_stop` was called was heard alone at the next start.
+- **`softbr_a2dp_stop` followed at once by `softbr_a2dp_start` left the stream suspended**, although start had returned
+  `ESP_OK`. In 0.2.0 as well.
+- `softbr_a2dp_start` in one of the library's callbacks waited for itself for 3 s; it now returns `ESP_ERR_INVALID_STATE`.
+- `softbr_voice_init` can be called again after it failed.
+- The audio of a call was not released when that was asked for before the calls' connection was up again. In 0.2.0 as well.
 
 ## [0.2.0] - 2026-12-23
 

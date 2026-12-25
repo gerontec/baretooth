@@ -56,3 +56,9 @@ $CC $CFLAGS -DSBC_ENC_FIXED=1 $INC -c "$BTC/src/sbc_enc.c" -o "$B/sbc_enc.o"
 $CXX $CXXFLAGS $INC "$T/test_voice_host.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" $OBJ \
     "$B/sbc_enc.o" -lm -o "$B/test_voice_host"
 "$B/test_voice_host"
+# The same with the options that share the music's channels and commands: browsing, cover art and AAC.
+V="-DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=1 -DSOFTBR_WITH_AAC=1"
+$CXX $CXXFLAGS $V $INC "$T/test_voice_host.cpp" "$BTC/src/btc_l2cap_avdtp.cpp" "$BTC/src/btc_avrcp.cpp" \
+    "$BTC/src/btc_browse.cpp" "$BTC/src/btc_cover.cpp" "$BTC/src/btc_ertm.cpp" "$BTC/src/btc_aac.cpp" $OBJ "$B/sbc_enc.o" -lm \
+    -o "$B/test_voice_host_options"
+"$B/test_voice_host_options"

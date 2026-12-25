@@ -515,6 +515,7 @@ static void h_work(void *ctx)
     voice_t *v = ctx;
     const unsigned req = atomic_exchange(&v->req, 0u);
     if (!v->link) {
+        drop_todo(v); /* what another task asked for while the link went down */
         return;
     }
     do_todo(v);
@@ -528,7 +529,7 @@ static void h_work(void *ctx)
     portEXIT_CRITICAL(&v->number_mux);
     if (req & REQ_AUDIO_OFF) {
         (void)hfp_audio_disconnect(h);
-        if (!hfp_is_ag(h) && atomic_load(&v->audio)) {
+        if (!is_ag(&v->cfg) && atomic_load(&v->audio)) { /* (h has no role yet before its channel is up) */
             (void)btc_host_voice_sync_close(0x13u); /* HF/HS: release the link ourselves */
         }
     }
@@ -868,30 +869,9 @@ static void voice_free(voice_t *v)
     free(v);
 }
 
-esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
+/* The voice side and its place in the host */
+static esp_err_t voice_new(const softbr_voice_config_t *cfg, bool music, voice_t **out)
 {
-    /* alone, or next to the source or the sink that runs */
-    const bool music = softbr_role == SOFTBR_ROLE_SOURCE || softbr_role == SOFTBR_ROLE_SINK;
-    if (s_v || softbr_role == SOFTBR_ROLE_VOICE || (music && !softbr_host_up())) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    const softbr_voice_config_t def = SOFTBR_VOICE_CONFIG_DEFAULT();
-    if (!cfg) {
-        cfg = &def;
-    }
-    if ((cfg->side == SOFTBR_VOICE_AG) != is_ag(cfg) ||
-        ((cfg->in_band_ring || cfg->assistant || cfg->assistant_status || cfg->echo_cancelling || cfg->network) &&
-         !SOFTBR_WITH_CALL_OPTIONS) ||
-        ((cfg->outputs & SOFTBR_VOICE_OUT_I2S) && !SOFTBR_WITH_I2S) ||
-        ((cfg->outputs & SOFTBR_VOICE_OUT_USB) && !SOFTBR_WITH_USB_PCM)) {
-        ESP_LOGE(TAG, "a side, an output or a call option that is not built in (softbr_features.h)");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-    bool bonds = false;
-    esp_err_t err = music ? ESP_OK : softbr_lower_start(cfg->store_bonds, &bonds);
-    if (err != ESP_OK) {
-        return err;
-    }
     voice_t *v = heap_caps_calloc(1, sizeof(voice_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!v) {
         return ESP_ERR_NO_MEM;
@@ -914,7 +894,7 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     atomic_store(&v->inds[HFP_IND_SIGNAL], 5u);
     atomic_store(&v->inds[HFP_IND_BATTERY], 5u);
 #endif
-    err = outputs_setup(v);
+    esp_err_t err = outputs_setup(v);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "outputs: %s", esp_err_to_name(err));
         voice_free(v);
@@ -972,32 +952,79 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         voice_free(v);
         return err;
     }
+    *out = v;
+    return ESP_OK;
+}
+
+esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
+{
+    static voice_t *pending; /* alone: made by an init that failed after it; the next one goes on with it */
+    static bool host_up;
+    /* alone, or next to the source or the sink that runs */
+    const bool music = softbr_role == SOFTBR_ROLE_SOURCE || softbr_role == SOFTBR_ROLE_SINK;
+    if (s_v || (softbr_role == SOFTBR_ROLE_VOICE && !pending) || (music && !softbr_host_up())) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const softbr_voice_config_t def = SOFTBR_VOICE_CONFIG_DEFAULT();
+    if (!cfg) {
+        cfg = &def;
+    }
+    if ((cfg->side == SOFTBR_VOICE_AG) != is_ag(cfg) ||
+        ((cfg->in_band_ring || cfg->assistant || cfg->assistant_status || cfg->echo_cancelling || cfg->network) &&
+         !SOFTBR_WITH_CALL_OPTIONS) ||
+        ((cfg->outputs & SOFTBR_VOICE_OUT_I2S) && !SOFTBR_WITH_I2S) ||
+        ((cfg->outputs & SOFTBR_VOICE_OUT_USB) && !SOFTBR_WITH_USB_PCM)) {
+        ESP_LOGE(TAG, "a side, an output or a call option that is not built in (softbr_features.h)");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (music && is_ag(cfg) != (softbr_role == SOFTBR_ROLE_SOURCE)) {
+        ESP_LOGE(TAG, "next to a source: SOFTBR_VOICE_AG; next to a sink: SOFTBR_VOICE_HF");
+        return ESP_ERR_INVALID_ARG;
+    }
+    bool bonds = false;
+    esp_err_t err = music ? ESP_OK : softbr_lower_start(cfg->store_bonds, &bonds);
+    if (err != ESP_OK) {
+        return err;
+    }
+    voice_t *v = pending;
+    if (!v) {
+        err = voice_new(cfg, music, &v);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+    const bool ag = is_ag(&v->cfg);
     if (music) {
         s_v = v;
         ESP_LOGI(TAG, "up next to the %s: %s%s", softbr_role == SOFTBR_ROLE_SINK ? "sink" : "source", ag ?
-                 "Audio Gateway" : "Hands-Free/Headset", cfg->hsp_only ? " (HSP only)" : "");
+                 "Audio Gateway" : "Hands-Free/Headset", v->cfg.hsp_only ? " (HSP only)" : "");
         return ESP_OK;
     }
+    pending = v;
     softbr_role = SOFTBR_ROLE_VOICE;
-    bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
-    bc.device_name = cfg->device_name ? cfg->device_name : "softbr-voice";
-    bc.legacy_pin = cfg->legacy_pin ? cfg->legacy_pin : "0000";
-    if (SOFTBR_WITH_BONDS != 0 && bonds) {
-        bc.kv = sbr_store_kv();
-    }
-    err = bt_classic_init(&bc);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Classic host did not start: %s", esp_err_to_name(err));
-        return err;
+    if (!host_up) {
+        bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
+        bc.device_name = v->cfg.device_name ? v->cfg.device_name : "softbr-voice";
+        bc.legacy_pin = v->cfg.legacy_pin ? v->cfg.legacy_pin : "0000";
+        if (SOFTBR_WITH_BONDS != 0 && bonds) {
+            bc.kv = sbr_store_kv();
+        }
+        err = bt_classic_init(&bc);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Classic host did not start: %s", esp_err_to_name(err));
+            return err;
+        }
+        host_up = true;
     }
     if (!bt_classic_c6_supported()) {
         ESP_LOGE(TAG, "Soft-BR did not answer the host's ping (port %s)", softbr_port_name());
         return ESP_ERR_NOT_SUPPORTED;
     }
+    pending = NULL;
     uint8_t a[6];
     btc_host_voice_local_addr(a);
     ESP_LOGI(TAG, "up: %s%s, port %s, address %02X:%02X:%02X:%02X:%02X:%02X", ag ? "Audio Gateway" :
-             "Hands-Free/Headset", cfg->hsp_only ? " (HSP only)" : "", softbr_port_name(), a[5], a[4], a[3], a[2], a[1],
+             "Hands-Free/Headset", v->cfg.hsp_only ? " (HSP only)" : "", softbr_port_name(), a[5], a[4], a[3], a[2], a[1],
              a[0]);
     s_v = v; /* from here the other functions work */
     softbr_role_up = true;

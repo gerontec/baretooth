@@ -563,6 +563,33 @@ static bool avdtp_cmd_waits(const btc_upper_t *u, uint8_t sig_id)
 }
 #endif
 
+/* Local change: whether the stream runs once everything that waits has been answered: our last START or SUSPEND counts,
+ * then the state it is in. */
+static bool stream_will_run(const btc_upper_t *u)
+{
+    for (uint8_t i = u->cmd_n; i != 0u; i--) {
+        const uint8_t sig = u->cmd_q[i - 1u].sig;
+        if (sig == AVDTP_START || sig == AVDTP_SUSPEND) {
+            return sig == AVDTP_START;
+        }
+    }
+    return u->cmd_sig == AVDTP_START || (u->avdtp_streaming && u->cmd_sig != AVDTP_SUSPEND);
+}
+
+/* Local change: a command that still waits for its turn is withdrawn (true); one on its way is not. */
+static bool avdtp_cmd_withdraw(btc_upper_t *u, uint8_t sig_id)
+{
+    for (uint8_t i = 0u; i < u->cmd_n; i++) {
+        if (u->cmd_q[i].sig == sig_id) {
+            u->cmd_n--;
+            u->cmd_held = u->cmd_held && u->cmd_n != 0u;
+            memmove(&u->cmd_q[i], &u->cmd_q[i + 1u], (size_t)(u->cmd_n - i) * sizeof(u->cmd_q[0]));
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Local change: the waiting command was answered (or its time ran out): the next one goes out. With encryption off
  * they wait for it (btc_upper_on_tick). */
 static void avdtp_cmd_next(btc_upper_t *u)
@@ -3703,7 +3730,14 @@ extern "C" bool btc_upper_request_start(btc_upper_t *u)
         return false;
     }
     u->start_requested = true;
-    if (u->avdtp_streaming) {
+#if SOFTBR_WITH_AAC
+    if (u->sw.step >= SW_SUSPEND && u->avdtp_streaming) {
+        return true; /* local change: the change of codec suspends it, and starts it again */
+    }
+#endif
+    /* local change: also with our SUSPEND on its way, which only `avdtp_streaming` does not tell: stop and start at once
+     * left the stream suspended */
+    if (stream_will_run(u) || avdtp_cmd_withdraw(u, AVDTP_SUSPEND)) {
         return true;
     }
     btc_l2cap_chan_t *med = find_chan_by_role(u, BTC_CHAN_ROLE_AVDTP_MEDIA);
@@ -3721,12 +3755,18 @@ extern "C" bool btc_upper_request_suspend(btc_upper_t *u)
         return false;
     }
     u->start_requested = false;
-    if (!u->avdtp_streaming) {
+    /* local change: also with our START on its way, whose answer would start it (a call that comes in just then) */
+    if (!stream_will_run(u) || avdtp_cmd_withdraw(u, AVDTP_START)) {
         return true;
     }
     uint8_t p[1] = { (uint8_t)(u->chosen_acp_seid << 2) };
     send_avdtp_cmd(u, AVDTP_SUSPEND, p, 1u);
     return true;
+}
+
+extern "C" bool btc_upper_stream_wanted(const btc_upper_t *u)
+{
+    return u && (u->start_requested || stream_will_run(u));
 }
 
 extern "C" bool btc_upper_can_send_media(const btc_upper_t *u)
@@ -4041,6 +4081,11 @@ extern "C" bool btc_upper_sdp_query(btc_upper_t *u, uint16_t uuid)
     if (!u || uuid == 0u || voice_asks(u) != 0u) {
         return false;
     }
+#if SOFTBR_WITH_COVER_ART
+    if (find_chan_by_role(u, BTC_CHAN_ROLE_SDP_COVER)) {
+        return false; /* the cover art's question first: some peers take one SDP channel only (btc_upper_cover_lookup) */
+    }
+#endif
     btc_l2cap_chan_t *c = find_chan_by_role(u, BTC_CHAN_ROLE_SDP_CLIENT);
     if (c) {
         if (c->state != BTC_CHAN_OPEN || !u->sdp_voice) { /* not yet, or the question of the music's side */

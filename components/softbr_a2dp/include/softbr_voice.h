@@ -23,8 +23,9 @@
  *     the sink's, the call comes out of the sink's I2S output, on both channels, with its amplifier enable.
  *   - softbr_a2dp_connect_addr and the like, softbr_a2dp_sink_connect_addr and softbr_voice_connect_addr are the same
  *     then: they set up the music, and return when that is there; the calls follow within some seconds
- *     (SOFTBR_VOICE_EVT_CONNECTED). With a device that has calls only they return 6 s after the link was set up, and
- *     the state stays SOFTBR_A2DP_CONFIGURING.
+ *     (SOFTBR_VOICE_EVT_CONNECTED). With a device that has calls only they return once the calls are there, at the
+ *     earliest 6 s after the link was set up, and the state stays SOFTBR_A2DP_CONFIGURING (of a sink:
+ *     SOFTBR_A2DP_SINK_CONFIGURING).
  *   - device_name, legacy_pin and store_bonds are those of the first init.
  *
  * Needs the menuconfig option SOFTBR_VOICE; "Needs SOFTBR_..." at a function names a further one (README, "Features").
@@ -134,7 +135,8 @@ typedef enum {
     SOFTBR_VOICE_TEXT_REPLACE,   /* in place of what there is with this number and kind */
     SOFTBR_VOICE_TEXT_APPEND,    /* after it */
 } softbr_voice_text_op_t;
-#define SOFTBR_VOICE_TEXT_MAX 200u /* bytes of one, UTF-8; the rest of a longer one goes with SOFTBR_VOICE_TEXT_APPEND */
+#define SOFTBR_VOICE_TEXT_MAX 200u /* bytes of one, UTF-8; the rest of a longer one goes with SOFTBR_VOICE_TEXT_APPEND.
+                                    * What a phone sends beyond that is cut off */
 /* The parts of the value of SOFTBR_VOICE_EVT_ASSISTANT_TEXT */
 #define SOFTBR_VOICE_TEXT_ID(value)   ((uint16_t)((unsigned)(value) >> 16))
 #define SOFTBR_VOICE_TEXT_KIND(value) ((softbr_voice_text_t)(((unsigned)(value) >> 8) & 0xFFu))
@@ -181,8 +183,9 @@ typedef enum {
     SOFTBR_VOICE_EVT_SAFETY,     /* AG: the headset's safety mode is on (value 1) or off (0) */
 } softbr_voice_event_t;
 
-/* From the library's tasks; keep them short. text may be NULL. Connect, disconnect and set_scan return
- * ESP_ERR_INVALID_STATE in an event callback: call them from a task of your own. */
+/* From the library's tasks; keep them short. text may be NULL. Connect, disconnect, set_scan and the start of the music
+ * (softbr_a2dp_start, softbr_a2dp_sink_start) return ESP_ERR_INVALID_STATE in an event callback: call them from a task
+ * of your own. */
 typedef void (*softbr_voice_event_cb_t)(softbr_voice_event_t ev, int value, const char *text, void *ctx);
 /* The microphone: fill n samples at rate (8000 for CVSD, 16000 for mSBC), called once per voice packet. Not set:
  * silence. */
@@ -240,8 +243,10 @@ typedef struct {
 esp_err_t softbr_voice_set_test(const softbr_voice_test_t *t);
 
 /* Starts the radio, Soft-BR and the host as a voice device, or adds calls to the source or the sink that runs (above).
- * Call once, not from a callback. ESP_ERR_INVALID_STATE: it runs already, the source or the sink did not start, or
- * there is a link. */
+ * Not from a callback. After a failure it can be called again; alone it then goes on where it failed, with the
+ * configuration of the first call once the voice side was made. ESP_ERR_INVALID_STATE: it runs already, the source or
+ * the sink did not start, or there is a link. ESP_ERR_INVALID_ARG: the side does not go with the music's (a source
+ * takes SOFTBR_VOICE_AG, a sink SOFTBR_VOICE_HF). ESP_ERR_NOT_SUPPORTED: something that is not built in. */
 esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg);
 void softbr_voice_set_event_cb(softbr_voice_event_cb_t cb, void *ctx);
 void softbr_voice_set_mic_cb(softbr_voice_mic_cb_t cb, void *ctx);

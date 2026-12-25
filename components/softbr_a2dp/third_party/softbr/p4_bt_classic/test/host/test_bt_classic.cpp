@@ -4174,6 +4174,13 @@ static int test_upper_review(void)
     const uint8_t close_req[3] = { 0x30u, 0x08u, 1u << 2 };
     feed_src(e, cid, close_req, sizeof(close_req));
     CHECK(e.src.cmd_n == 0u && !e.src.cmd_held, "and is not sent when the peer has closed the stream before");
+    g_link_encrypted = false;
+    e.src.avdtp_streaming = true;
+    (void)btc_upper_request_suspend(&e.src);
+    CHECK(e.src.cmd_n == 1u && e.src.cmd_held, "a suspend waits");
+    (void)btc_upper_request_start(&e.src);
+    CHECK(e.src.cmd_n == 0u && !e.src.cmd_held, "withdrawn by a start: nobody waits any more");
+    g_link_encrypted = true;
     e.src.avdtp_streaming = true;
     e.to_sink.clear();
 

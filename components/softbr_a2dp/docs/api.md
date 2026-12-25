@@ -259,11 +259,11 @@ Return values:
 esp_err_t softbr_a2dp_start(void);
 ```
 
-Sends AVDTP START and blocks up to 3 s until the stream enters `SOFTBR_A2DP_STREAMING`. Returns `ESP_OK` immediately if already streaming.
+Sends AVDTP START and blocks up to 3 s until the stream enters `SOFTBR_A2DP_STREAMING`. Returns `ESP_OK` immediately if already streaming, also right after a `softbr_a2dp_stop` that had not gone out yet. During a call (`softbr_voice_init` next to the source) it returns `ESP_OK` at once, and the music starts when the call is over.
 
 Return values:
 - `ESP_OK`: Streaming active.
-- `ESP_ERR_INVALID_STATE`: Library is not initialized, or no AVDTP channel is open.
+- `ESP_ERR_INVALID_STATE`: Library is not initialized, no AVDTP channel is open, or called from one of the library's event callbacks, for whose end it would wait (call it from a task of your own).
 - `ESP_FAIL`: ACL link dropped while waiting.
 - `ESP_ERR_TIMEOUT`: Peer did not start streaming within 3 s.
 
@@ -273,7 +273,7 @@ Return values:
 esp_err_t softbr_a2dp_stop(void);
 ```
 
-Clears the PCM ring buffer and resampler state immediately. If currently streaming, requests AVDTP SUSPEND while keeping the ACL and AVDTP channels open.
+Clears the PCM ring buffer and resampler state immediately. If currently streaming, requests AVDTP SUSPEND while keeping the ACL and AVDTP channels open. During a call the music then does not come back after it.
 
 Return values:
 - `ESP_OK`: Request accepted (also returned if already stopped or idle while initialized).
@@ -305,8 +305,8 @@ Parameters:
 - `sample_rate`: Input sample rate in Hz. Passing `0` uses the negotiated output rate (or `44100` before negotiation).
 - `channels`: `1` (mono, duplicated to both channels) or `2` (interleaved stereo).
 - `timeout_ms`: Pacing behavior.
-  - `timeout_ms > 0`: Waits up to `timeout_ms` until the ring buffer drops to at most 2205 frames (about 50 ms at 44.1 kHz). While no stream runs (not started, stopped, a call) it stays at that level: the write returns 0 after `timeout_ms`, and the sound goes on where it stopped when the stream starts. Use this to pace producers that can run ahead, such as file players.
-  - `timeout_ms <= 0`: Never waits. Use this for producers driven by an external clock.
+  - `timeout_ms > 0`: Waits up to `timeout_ms` until the ring buffer drops to at most 2205 frames (about 50 ms at 44.1 kHz). While no stream runs (not started, stopped, a call) it stays at that level: the write returns 0 after `timeout_ms`, and the sound goes on where it stopped when the stream starts, with nothing left out. Use this to pace producers that can run ahead, such as file players.
+  - `timeout_ms <= 0`: Never waits. Use this for producers driven by an external clock. Of what such a producer wrote while the stream was being started the newest 2205 frames stay, so that the sound is not late.
 
 Return values:
 - Number of input frames accepted (`0..frames`). Unaccepted frames are dropped and counted in the host's dropped-frame counter (reported by `softbr_a2dp_diag_text`).

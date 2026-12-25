@@ -1030,9 +1030,10 @@ static void hf_vr(hfp_t *h, bool on)
     if (on == h->vr) {
         return;
     }
-    h->vr       = on;
-    h->vr_state = 0u;
-    h->ask      = (uint16_t)(h->ask & ~(1u << ASK_READY));
+    h->vr        = on;
+    h->old_audio = h->old_audio || (h->audio_on && !on);
+    h->vr_state  = 0u;
+    h->ask       = (uint16_t)(h->ask & ~(1u << ASK_READY));
     event(h, HFP_EV_VR, on ? 1 : 0, NULL);
     (void)hf_vr_ready(h);
 }
@@ -1273,6 +1274,9 @@ static void hf_calls(hfp_t *h, bool settled)
 #endif
     if (c != h->call) {
         h->call = c;
+#if SOFTBR_WITH_CALL_OPTIONS
+        h->old_audio = h->audio_on && c == HFP_CALL_IDLE;
+#endif
         event(h, HFP_EV_CALL, c, NULL);
     }
 #if SOFTBR_WITH_CALL_OPTIONS
@@ -1362,9 +1366,9 @@ static void hf_vr_result(hfp_t *h, const char *s)
     if (id < 0 || kind < 0 || kind > 3 || op < 1 || op > 3 || t[strspn(t, " ")] != '"') {
         return;
     }
-    char text[HFP_LINE_MAX];
+    char text[HFP_VR_TEXT_MAX + 1u]; /* no more than the API says, whatever the AG sends */
     quoted(t, text, sizeof(text));
-    utf8_whole(text); /* the line may have been longer than what we keep */
+    utf8_whole(text); /* it may have been longer than that, or the line than what we keep */
     event(h, HFP_EV_VR_TEXT, (int)(((unsigned)id << 16) | ((unsigned)kind << 8) | (unsigned)op), text);
 }
 
@@ -1772,10 +1776,11 @@ void hfp_audio_state(hfp_t *h, bool on)
     if (!hfp_is_ag(h)) {
         if (on) {
             (void)hf_vr_ready(h);
-        } else {
+        } else if (!h->old_audio) {
             hf_vr(h, false); /* without audio there is nothing to recognize (4.25) */
-        }
-    } else if (!on && h->vr) {
+        } /* else that of a recognition begun meanwhile follows; the AG tells if not */
+        h->old_audio = false;
+    } else if (!on && h->vr && !(h->audio_step == AUDIO_RELEASING && h->want_audio)) { /* (the same here) */
         h->vr = false;
         ag_result(h, "+BVRA: 0");
         event(h, HFP_EV_VR, 0, NULL);

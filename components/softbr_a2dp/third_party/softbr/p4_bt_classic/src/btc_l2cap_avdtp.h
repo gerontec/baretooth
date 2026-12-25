@@ -548,6 +548,8 @@ void btc_upper_on_l2cap_pdu(btc_upper_t *u, const uint8_t *sdu, uint16_t sdu_len
 /* AVDTP stream control */
 bool btc_upper_request_start(btc_upper_t *u);
 bool btc_upper_request_suspend(btc_upper_t *u);
+/* Local change: we want the stream to run, or it will once what is on its way has been answered. */
+bool btc_upper_stream_wanted(const btc_upper_t *u);
 bool btc_upper_can_send_media(const btc_upper_t *u);
 
 /* Packs `num_frames` encoded SBC frames into an RTP + A2DP SBC Media L2CAP SDU and transmits it. False: the

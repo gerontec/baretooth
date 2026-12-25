@@ -1449,10 +1449,14 @@ static void test_vr_status(void)
     hp_pump();
     CHECK(!hf->vr && hf->vr_state == 0u && ag->vr_state == 0u && H[1].last_value[HFP_EV_VR] == 0 &&
           !hfp_ag_vr_state(ag, HFP_VR_LISTENS), "off, and nothing to tell");
-    /* by the AG while the audio is up: ready at once; with the state of the last time not told again */
+    /* by the AG while the last one's audio goes down: that is not its end; the state of the last time is not told again */
     CHECK(hfp_voice_recognition(ag, true), "on by the AG");
     hp_pump();
-    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == 3 && H[0].last_value[HFP_EV_VR] == 2, "ready");
+    audio_both(false);
+    CHECK(ag->vr && hf->vr, "its own audio follows");
+    audio_both(true);
+    CHECK(count_of(H[1].out, "AT+BVRA=2\r") >= 3 && H[0].last_value[HFP_EV_VR] == 2, "ready");
+    const int ready = count_of(H[1].out, "AT+BVRA=2\r");
     CHECK(hfp_ag_vr_state(ag, 3u), "state");
     hp_pump();
     CHECK(H[1].ev[HFP_EV_VR_STATE] == 4, "a new one, the same bits");
@@ -1466,7 +1470,7 @@ static void test_vr_status(void)
     CHECK(hf->ask != 0u, "waits");
     feed(1, "\r\n+BVRA: 0\r\n");
     hp_pump();
-    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == 3 && hf->ask == 0u, "not said any more: %x", hf->ask);
+    CHECK(count_of(H[1].out, "AT+BVRA=2\r") == ready && hf->ask == 0u, "not said any more: %x", hf->ask);
 
     /* one side without the features, or without the texts */
     static const struct { bool status; uint16_t ag, hf; } without[] = {
@@ -1535,7 +1539,7 @@ static void test_vr_status(void)
     strcat(big, "\"\r\n");
     feed(1, big);
     const size_t got = strlen(H[1].vr_text);
-    CHECK(H[1].last_value[HFP_EV_VR_STATE] == 4 && got >= HFP_LINE_MAX - 26u && got % 2u == 0u &&
+    CHECK(H[1].last_value[HFP_EV_VR_STATE] == 4 && got == HFP_VR_TEXT_MAX && got % 2u == 0u &&
           memcmp(H[1].vr_text, &big[head], got) == 0, "%u bytes of it", (unsigned)got);
     const int rings = H[1].ev[HFP_EV_CLIP];
     memcpy(&big[2], "+CLIP:", 6u);
@@ -1554,6 +1558,76 @@ static void test_vr_status(void)
     CHECK(!(ag->local_features & (HFP_AGF_VR | HFP_AGF_VR_STATE | HFP_AGF_VR_TEXT)), "no status without the thing itself");
     printf("HFP voice recognition: ready with the audio and again, its states and texts, one side without them, odd and "
            "long lines\n");
+}
+
+/* The recognition is asked for while the audio of a call that is over goes down: that is not its end. */
+static void test_vr_after_call(void)
+{
+    for (int who = 0; who < 2; who++) {        /* who asks */
+        for (int first = 0; first < 2; first++) { /* who hears first that the call's audio is gone */
+            vr_up(true, 0u, 0u);
+            hfp_t *ag = &H[0].h, *hf = &H[1].h;
+            CHECK(hfp_ag_incoming(ag, "1"), "a call");
+            hp_pump();
+            CHECK(hfp_hf_answer(hf), "answered");
+            hp_pump();
+            audio_both(true);
+            CHECK(ag->call == HFP_CALL_ACTIVE && hf->call == HFP_CALL_ACTIVE && H[0].audio_up == 1, "with audio");
+            CHECK(hfp_ag_ended(ag), "over");
+            hp_pump();
+            CHECK(H[0].audio_down == 1 && hf->call == HFP_CALL_IDLE, "its audio is being released");
+            CHECK(hfp_voice_recognition(who ? hf : ag, true), "recognition");
+            hp_pump();
+            CHECK(ag->vr && hf->vr && H[0].audio_up == 1, "on, its audio later");
+            hfp_audio_state(first ? hf : ag, false);
+            hp_pump();
+            hfp_audio_state(first ? ag : hf, false);
+            hp_pump();
+            CHECK(ag->vr && hf->vr && !strstr(H[0].out, "+BVRA: 0"), "%d %d: it runs on", who, first);
+            CHECK(H[0].audio_up == 2, "and its audio is set up");
+            audio_both(true);
+            CHECK(H[0].last_value[HFP_EV_VR] == 2 && count_of(H[1].out, "AT+BVRA=2\r") >= 1, "ready");
+            audio_both(false);
+            CHECK(!ag->vr && !hf->vr && !ag->want_audio && H[0].audio_up == 2, "ends with its own audio");
+        }
+    }
+    /* the headset alone, with an AG that does not say that the recognition is over: it ends with its own audio */
+    for (int how = 0; how < 3; how++) {
+        vr_up(true, 0u, 0u);
+        hfp_t *hf = &H[1].h;
+        if (how == 0) { /* after a call, whose audio went down first */
+            feed(1, "\r\n+CIEV: 3,1\r\n\r\n+CIEV: 2,1\r\n\r\n+CIEV: 3,0\r\n");
+            CHECK(hf->call == HFP_CALL_ACTIVE, "a call: %u", hf->call);
+            hfp_audio_state(hf, true);
+            feed(1, "\r\n+CIEV: 2,0\r\n");
+            CHECK(hf->call == HFP_CALL_IDLE, "over");
+            hfp_audio_state(hf, false);
+            feed(1, "\r\n+BVRA: 1\r\n");
+            hfp_audio_state(hf, true);
+        } else { /* over audio that was there before, or the ring tone's, which became a call's */
+            if (how == 2) {
+                feed(1, "\r\n+CIEV: 3,1\r\n");
+            }
+            hfp_audio_state(hf, true);
+            if (how == 2) {
+                feed(1, "\r\n+CIEV: 2,1\r\n\r\n+CIEV: 3,0\r\n");
+                CHECK(hf->call == HFP_CALL_ACTIVE, "a call: %u", hf->call);
+            }
+            feed(1, "\r\n+BVRA: 1\r\n");
+        }
+        CHECK(hf->vr, "%d: on", how);
+        hfp_audio_state(hf, false);
+        CHECK(!hf->vr, "%d: ends with the audio", how);
+    }
+    /* the AG releases the audio while it runs, and nothing else wants any */
+    vr_up(true, 0u, 0u);
+    CHECK(hfp_voice_recognition(&H[0].h, true), "on");
+    hp_pump();
+    audio_both(true);
+    CHECK(hfp_audio_disconnect(&H[0].h) && H[0].audio_down == 1, "released");
+    hfp_audio_state(&H[0].h, false);
+    CHECK(!H[0].h.vr && strstr(H[0].out, "+BVRA: 0"), "that is its end");
+    printf("HFP voice recognition: begun while a call's audio goes down\n");
 }
 
 /* The headset's safety mode, next to its battery */
@@ -2019,6 +2093,7 @@ int main(void)
     test_call_options();
     test_options_scripted();
     test_vr_status();
+    test_vr_after_call();
     test_safety();
     test_call_list();
     test_echo_and_network();

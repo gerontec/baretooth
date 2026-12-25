@@ -222,6 +222,7 @@ typedef struct {
     bool      ccwa;          /* AG: call waiting notices on (AT+CCWA) */
     bool      in_band;       /* the AG plays its ring tone over the audio connection (+BSIR) */
     bool      vr;            /* voice recognition runs */
+    bool      old_audio;     /* HF: what the audio connection that is up was for is over: it goes down */
     uint8_t   vr_state;      /* HFP_VR_*, as told last */
     uint8_t   slc_ticks;     /* AG: until the connection counts as up without the HF's last questions */
     uint8_t   slc_asked;     /* AG: bit 0: AT+CHLD=? came, bit 1: AT+BIND? */
