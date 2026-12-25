@@ -1118,24 +1118,40 @@ static void say_why_refused(BtcRuntime *rt, const uint8_t addr[6])
 #endif
 }
 
-/* Whether the link that begins may have Secure Connections (after lmp_take_key). central: the address of a device that
- * connects to us, null when we connect. With a MIC, packets are longer, and from one central in ten only 1-slot packets then
- * fit what our radio takes, too slow for good music. Such a device is told that we have none, unless the application insists
- * on it or the key was made with it. */
-static void lmp_offer_secure(BtcRuntime *rt, const uint8_t *central)
+#if SOFTBR_WITH_SECURE_CONNECTIONS && SOFTBR_WITH_INCOMING && defined(BTC_PERIPHERAL_SECURE_DIRECT)
+/* An ESP32-C3 or S3 as the peripheral cannot take a full packet with a MIC from a central whose address makes its answers
+ * start early (br_answers_direct). */
+static bool secure_as_peripheral(const uint8_t dev[6])
+{
+    return br_answers_direct(br_syncword_from_lap((uint32_t)dev[0] | ((uint32_t)dev[1] << 8) | ((uint32_t)dev[2] << 16)));
+}
+#else
+static inline bool secure_as_peripheral(const uint8_t *) { return true; }
+#endif
+
+/* Whether the link that begins may have Secure Connections (after lmp_take_key). With a MIC, packets are longer. From one
+ * central in sixteen only 1-slot packets then fit what our radio takes, too slow for good music: such a device is told
+ * that we have none, unless the application insists on them or the key was made with them. With a device that
+ * secure_as_peripheral rules out there are none in either role: a pairing made with them while we were the central would be
+ * of no use when the device calls. Only an application that insists has them when we call. */
+static void lmp_offer_secure(BtcRuntime *rt, const uint8_t dev[6], bool they_called, const btc_bond_t *bond)
 {
 #if SOFTBR_WITH_SECURE_CONNECTIONS && defined(BTC_PERIPHERAL_RX_BY_LAP)
-    bool offer = central == nullptr || rx_slots_by(central, true) >= rx_slots_by(central, false) || btc_lmp_key_secure(&rt->lmp);
+    bool insist = bond != nullptr && (bond->flags & BTC_BOND_P256) != 0u;
 #if BTC_LMP_LEVELS
-    offer = offer || s_level.load(std::memory_order_acquire) == BTC_LEVEL_SECURE;
+    insist = insist || s_level.load(std::memory_order_acquire) == BTC_LEVEL_SECURE;
 #endif
+    const bool offer = secure_as_peripheral(dev) ? !they_called || insist || rx_slots_by(dev, true) >= rx_slots_by(dev, false)
+                                                 : !they_called && insist;
     btc_lmp_set_secure(&rt->lmp, offer);
     if (!offer) {
-        ESP_LOGI(kTag, "Classic: no Secure Connections with this device: with its address they leave room for short packets only");
+        ESP_LOGI(kTag, "Classic: no Secure Connections with this device: with its address there is no room for them in our slots");
     }
 #else
     (void)rt;
-    (void)central;
+    (void)dev;
+    (void)they_called;
+    (void)bond;
 #endif
 }
 
@@ -2360,8 +2376,9 @@ static void evt_worker_task(void *arg)
                     btc_upper_trace_clear(&rt->upper);
                     {
                         std::lock_guard<std::mutex> sl(rt->state_mtx); /* the bonds */
-                        lmp_take_key(rt, bond_of(rt, &p[3]), false);
-                        lmp_offer_secure(rt, &p[3]);
+                        const btc_bond_t *bond = bond_of(rt, &p[3]);
+                        lmp_take_key(rt, bond, false);
+                        lmp_offer_secure(rt, &p[3], true, bond);
                     }
                     /* local change: a stranger may pair only while we can be discovered */
                     btc_lmp_set_pairable(&rt->lmp, (rt->scan_enable & 0x01u) != 0u);
@@ -3381,8 +3398,9 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
                 rt->status.tx_drops  = 0u;
                 rt->setup_ok = false;
                 rt->avdtp_ready_flag = false;
-                lmp_take_key(rt, bond_of(rt, addr), true);
-                lmp_offer_secure(rt, nullptr);
+                const btc_bond_t *bond = bond_of(rt, addr);
+                lmp_take_key(rt, bond, true);
+                lmp_offer_secure(rt, addr, false, bond);
                 rt->status.state = rt->lmp.has_link_key ? BT_CLASSIC_CONNECTING : BT_CLASSIC_PAIRING;
                 rt->status.phase = BTC_PHASE_LMP_SETUP;
             }
@@ -3391,7 +3409,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
             rt->incoming = false;
             btc_lmp_set_peripheral(&rt->lmp, false);
             /* local change: as the central we do not ask */
-            btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0, false);
+            btc_lmp_set_role_switch(&rt->lmp, BTC_ROLE_SWITCH != 0 && secure_as_peripheral(addr), false);
 #ifdef BTC_CENTRAL_RX_BY_LAP
             /* local change: the access code of the link is ours, so a radio that receives as far as a length byte of
              * the sync word says takes 3-slot packets of any peripheral when our own LAP has a long one (port.cmake,
@@ -4026,6 +4044,7 @@ extern "C" int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t d
                     asked = pl.held() && rt->acl_up && !came_in(rt);
                     if (asked) {
                         btc_lmp_set_peripheral(&rt->lmp, false); /* the link before may have been theirs */
+                        btc_lmp_set_secure(&rt->lmp, true); /* the link before may have been without */
                         btc_lmp_start(&rt->lmp, dev.addr, BTC_LMP_GOAL_NAME_ONLY);
                     }
                 }

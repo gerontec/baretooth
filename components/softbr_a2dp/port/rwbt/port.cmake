@@ -12,6 +12,7 @@ list(APPEND PORT_DEFS "BTC_CENTRAL_RX_BY_LAP=1")
 # As the peripheral (schedule_rx_reply, br_c3_radio.c) the same choice for the central's 3-slot packets: allowed when
 # the central's sync word has a long enough length byte at some offset (br_pick_offsets)
 list(APPEND PORT_DEFS "BTC_PERIPHERAL_RX_BY_LAP=1")
+list(APPEND PORT_DEFS "BTC_PERIPHERAL_SECURE_DIRECT=1")
 # voice: nothing can start in the slot after a reception (br_radio_caps_t rx_holds_next_slot): no eSCO
 # retransmission window, the peer held to 1-slot packets while a synchronous link is up (btc_lmp.cpp)
 list(APPEND PORT_DEFS "BTC_RX_HOLDS_NEXT_SLOT=1")

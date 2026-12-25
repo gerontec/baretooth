@@ -547,8 +547,22 @@ instead of 40 and a 3-slot packet needs 4 more bytes as well:
 - **Random central addresses**: 95.5 % of random central addresses allow 3-slot packets without a MIC, and 89.2 % with
   one.
 - **Offer rule** (`lmp_offer_secure` in `btc_host.cpp`): the library does not offer Secure Connections to a device that
-  connects to it when that device's address leaves room for 1-slot packets only with a MIC (about one central in ten),
-  unless the security level is `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256.
+  connects to it when 3-slot packets from that device's address fit without a MIC but not with one (95.5 % less 89.2 %,
+  about one central in sixteen), unless the security level is `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made
+  with P-256.
+- **ESP32-C3 and S3 with `SOFTBR_INCOMING`** (`secure_as_peripheral` in `btc_host.cpp`, `br_answers_direct` in `br_hop.h`,
+  `BTC_PERIPHERAL_SECURE_DIRECT`): offered only to a device whose sync word has a length byte of 40 to 66 at bits 40..47,
+  about one in ten. The rule holds in both roles: a key made with P-256 is refused on a link without Secure Connections,
+  so headphones paired that way while the board was the central could not reconnect by themselves. When the board is the
+  central and the level is `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256, they are offered to every
+  device, and a role switch is refused with those that the rule leaves out. The reason is the framing of the answers
+  while the board is the peripheral. Only with such an address do the answers have the access address on sync word bits
+  0..31. With any other central they carry the sync word in the payload and start 60 us earlier, so the window before them
+  has to end at P + 391 us (1 slot) or P + 1641 us (3 slots). Without a MIC every packet is over by then. With one, a full
+  DH1 ends at P + 398 us, a DM1 at P + 426 us and a full DH3 at P + 1654 us or later: they would be cut each time and
+  never arrive.
+  Seen on hardware before this rule, with that framing forced on a C3 (2026-12-26): the encrypted link came up three
+  times in 45 s and ended each time, 5,607 of 5,667 packets were cut, and no music was played.
 
 ### On the boards
 

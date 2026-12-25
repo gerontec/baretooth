@@ -116,6 +116,20 @@ typedef struct {
 	bool    ev3_ok;     /* len_ev3 >= BR_EV3_LEN_MIN */
 } br_offsets_t;
 void br_pick_offsets(uint64_t sync_word, br_offsets_t *out);
+/* ESP32-C3/S3 as the peripheral: whether its answers can have the access address on sync word bits 0..31, padded to the
+ * length byte (bits 40..47): there is room for a 1-slot packet, and it ends inside the slot. Otherwise they start 60 us
+ * earlier, with the sync word in the payload, and the central's packet has to be over so much sooner: a full one still is,
+ * one with a MIC is not. */
+static inline bool br_answers_direct(uint64_t sync_word)
+{
+#ifdef SOFTBR_C3_IN_PAYLOAD
+	(void)sync_word;
+	return false; /* bench: as with any other central, on a link with our own */
+#else
+	const uint8_t len0 = (uint8_t)(sync_word >> 40);
+	return len0 >= BR_SHORT_LEN_MIN && len0 <= 66u;
+#endif
+}
 /* Local change, Secure Connections: the same for packets with a MIC, 4 bytes longer */
 void br_pick_offsets_mic(uint64_t sync_word, br_offsets_t *out);
 /* Local change: what a reception's max_len says to a port (br_engine_int.h: 40 for a 1-slot packet, 42 for an EV3, 197 for a

@@ -67,9 +67,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   it. With a device that cannot pause, a call that is still on after 22.5 hours ends with the link.
 - **Secure Connections** (`SOFTBR_SECURE_CONNECTIONS`, off by default): pairing with the P-256 curve, both sides checked
   at once, and encryption with AES-CCM, with devices that have it too; `secure` in the status says so. Works in both roles
-  on the ESP32-C6, ESP32-C3 and ESP32-S3, including builds with `SOFTBR_INCOMING`. As the peripheral, it is not offered to
-  a central whose address leaves room for 1-slot packets only with a MIC (about one in ten), unless the security level is
-  `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256. It has run between our own boards only.
+  on the ESP32-C6, ESP32-C3 and ESP32-S3. A board that only connects to others has them with every device. For one that
+  others connect to (`SOFTBR_INCOMING`), the other device's address decides whether there is room for the longer packets:
+  an ESP32-C6 does without with about one device in sixteen, an ESP32-C3 or S3 has them only with about one in ten, and
+  encrypts as before with the rest. It has run between our own boards only.
 
 ### Changed
 - **Builds with `SOFTBR_SECURE_CONNECTIONS` derive a different Classic address** so that 3-slot packets with a MIC fit

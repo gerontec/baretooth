@@ -542,8 +542,7 @@ static void sl_rs_fhs_arm(br_engine_t *e)
 	x->armed       = true;
 	sl_built(e, now, false);
 	if (e->ops.schedule_rx_reply(e->ops.ctx, &rx, tx) != 0) {
-		x->armed = false;
-		r->k     = (uint8_t)(k + 1u);
+		x->armed = false; /* the same one again while there is time for it, then the next */
 		sl_timer(e, 200u);
 		return;
 	}
@@ -643,8 +642,7 @@ static void sl_fhs_arm(br_engine_t *e)
 	x->armed       = true;
 	sl_built(e, now, false);
 	if (e->ops.schedule_rx_reply(e->ops.ctx, &rx, tx) != 0) {
-		x->armed  = false;
-		s->resp_n = (uint8_t)(n + 1u);
+		x->armed = false; /* the same one again while there is time for it, then the next */
 		sl_timer(e, 200u);
 		return;
 	}

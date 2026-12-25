@@ -3678,7 +3678,6 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
         k = (br_rx_len_long(rx->max_len) && of.has_long) ? of.k_long : of.k_short;
     }
     const uint32_t aa = rx->sync_word != 0u ? (uint32_t)(rx->sync_word >> k) : rx->access_addr;
-    const uint8_t  len0 = (uint8_t)(rx->sync_word >> 40);
     uint16_t win_us = (uint16_t)(clamp_rx_win_us(rx->max_duration_us) - shift);
 
     portENTER_CRITICAL(&s_mux);
@@ -3732,14 +3731,7 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     s_rep.k        = k;
     s_rep.id_only  = rx->id_only;
     s_rep.mic      = !rx->id_only && br_rx_len_mic(rx->max_len);
-    /* answers padded to the length byte when the central's sync word has room for a 1-slot packet there and it ends
-     * inside the slot (L 40..66); otherwise 60 us earlier with the sync word in the payload */
-#ifdef SOFTBR_C3_IN_PAYLOAD
-    s_rep.direct   = false; /* bench: the framing of any other central with our own */
-    (void)len0;
-#else
-    s_rep.direct   = !rx->id_only && len0 >= BR_SHORT_LEN_MIN && len0 <= 66u;
-#endif
+    s_rep.direct   = !rx->id_only && br_answers_direct(rx->sync_word);
     s_rep.sw       = rx->sync_word;
     s_rep.rx_tag   = rx->slot_tag;
     s_rep.win_from = rx->anchor_us;
@@ -3846,7 +3838,7 @@ static void c3_cancel_all(void *ctx)
         sl->active     = false;
         sl->rx_got_pkt = false;
     }
-    if (any_running) {
+    if (any_running || rep_cancel(C3_REPLY_SLOT)) {
         s_left    = ring_waits();
         s_left_us = bb_now_us();
         force_abort_if_stuck();
