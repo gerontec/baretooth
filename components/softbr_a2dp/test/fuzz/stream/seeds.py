@@ -84,6 +84,12 @@ def seeds_hfp():
     write_seed("hfp", "10_hf_vr_text.seed", bytes([0xC0 | (2 << 3) | 1]) + chunk_at(b"\r\n+BVRA: 1,1\r\n") + bytes([4, 1]) +
                chunk_at(b'\r\n+BVRA: 1,4,1A,0,1,"what is the time"\r\n') + chunk_at(b'\r\n+BVRA: 1,2,1B,1,3,"\xe2\x82\r\n'))
 
+    # test_response_and_hold, test_voice_tag: a call that rings (3) on hold, taken and refused; the number asked for (0x40)
+    write_seed("hfp", "11_ag_on_hold.seed", bytes([0x80 | (3 << 3) | 0]) + chunk_at(b"AT+BTRH=0\r") + chunk_at(b"AT+BTRH?\r") +
+               chunk_at(b"AT+CLCC\r") + chunk_at(b"AT+BTRH=1\r") + chunk_at(b"AT+CHUP\r"))
+    write_seed("hfp", "12_hf_on_hold.seed", bytes([0x80 | (3 << 3) | 1]) + chunk_at(b"\r\n+BTRH: 0\r\n") +
+               chunk_at(b"\r\n+CIEV: 2,1\r\n\r\n+CIEV: 3,0\r\n") + chunk_at(b"\r\n+BTRH: 2\r\n\r\n+CIEV: 2,0\r\n"))
+    write_seed("hfp", "13_ag_voice_tag.seed", bytes([0xC0 | (2 << 3) | 0]) + chunk_at(b"AT+BINP=1\r") + bytes([2, 19]) + chunk_at(b"AT\r"))
 
 # ==== voice_link (fuzz_voice_link.c: mode, then opcode steps) ====
 def seeds_voice_link():

@@ -1593,7 +1593,7 @@ static constexpr SdpRecord kSdpSinkRecords[] = {
  * Hands-Free, HSP Headset). SupportedFeatures as SDP has them (HFP 1.8 5.3), not as AT+BRSF: AG three-way calling
  * (bit 0); HF three-way calling, CLI, voice recognition and remote volume (bits 1 to 4), voice recognition's status and
  * text (bits 6 and 7); and what the caller has (sdp_put_record): echo cancelling (AG bit 1, HF bit 0), the AG's voice
- * recognition, ring tone, status and text (bits 2, 3, 6 and 7), wide band speech (bit 5). The AG's Network 1: it can
+ * recognition, ring tone, voice tags, status and text (bits 2, 3, 4, 6 and 7), wide band speech (bit 5). The AG's Network 1: it can
  * reject a call. */
 #define VOICE_PROTO(ch) { 0x35, 0x0C, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35, 0x05, 0x19, 0x00, 0x03, 0x08, (ch) }
 static const uint8_t kHfpAgHandle[]   = { 0x0A, 0x00, 0x01, 0x00, 0x11 };
@@ -1894,6 +1894,7 @@ static uint16_t sdp_put_record(const btc_upper_t *u, const SdpRecord &r, const u
         if (SOFTBR_WITH_VOICE != 0 && (ag || a.value == kHfpHfFeatures)) {
             out[at + 5u] |= (uint8_t)((ag && (voice_flags & BTC_VOICE_AG_RECOGNITION) ? 0x04u : 0u) |
                                       (ag && (voice_flags & BTC_VOICE_AG_RING_TONE) ? 0x08u : 0u) |
+                                      (ag && (voice_flags & BTC_VOICE_AG_TAGS) ? 0x10u : 0u) |
                                       (ag && (voice_flags & BTC_VOICE_AG_STATUS) ? 0xC0u : 0u) |
                                       ((voice_flags & BTC_VOICE_ECHO_CANCELLING) ? (ag ? 0x02u : 0x01u) : 0u) |
                                       ((voice_flags & BTC_VOICE_WIDE_BAND) ? 0x20u : 0u));

@@ -34,6 +34,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **What the phone's assistant does**, for headsets with lights or a display, both ways: whether it listens, thinks or
   speaks, and what it heard and says as text (`assistant_status`, `SOFTBR_VOICE_EVT_ASSISTANT_STATE`, `_TEXT`). A helmet
   or a car can tell the phone that its safety mode is on (`softbr_voice_set_safety`).
+- **A call on hold instead of answered** (response and hold), both ways: `softbr_voice_hold_ringing`, and `value` 5 of
+  `SOFTBR_VOICE_EVT_CALL`. A headset with voice dialling of its own can ask the phone for the number that goes with a new
+  voice tag (`softbr_voice_ask_tag_number`, and `voice_tags` as the phone).
 - **Names and services while searching** (extended inquiry response), both ways: `softbr_a2dp_scan` knows most devices'
   names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
   search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.

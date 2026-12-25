@@ -218,12 +218,16 @@ static void test_records()
         CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
         pump();
         CHECK(with == 0x00ED, "the AG's features %04X", with);
+        btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_AG_TAGS, true);
+        CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
+        pump();
+        CHECK(with == 0x0011, "the AG's features with voice tags %04X", with);
         btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_ECHO_CANCELLING, true);
         CHECK(btc_upper_sdp_query(&hf.up, VOICE_UUID_HFP_AG), "query");
         pump();
         CHECK(with == 0x0003, "the AG's features with echo cancelling, without wide band %04X", with);
         btc_upper_set_voice(&ag.up, BTC_VOICE_REC_HFP_AG | BTC_VOICE_REC_HSP_AG, true);
-        btc_upper_set_voice(&hf.up, BTC_VOICE_REC_HFP_HF | BTC_VOICE_ECHO_CANCELLING, true);
+        btc_upper_set_voice(&hf.up, BTC_VOICE_REC_HFP_HF | BTC_VOICE_ECHO_CANCELLING | BTC_VOICE_AG_TAGS, true); /* not an HF's */
         ag.up.ops.on_sdp_result = [](void *, uint16_t, const uint8_t *l, uint16_t n) {
             with = 0;
             (void)voice_sdp_find(l, n, VOICE_UUID_HFP_HF, nullptr, nullptr, &with);

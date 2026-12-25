@@ -411,7 +411,7 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
         break;
     case SOFTBR_VOICE_EVT_CALL:
         ESP_LOGI(TAG, "call: %s", value == 0 ? "none" : value == 1 ? "incoming" : value == 2 ? "dialing" :
-                 value == 3 ? "alerting" : "active");
+                 value == 3 ? "alerting" : value == 4 ? "active" : "on hold, not answered");
         s_call_active = value == 4;
         break;
     case SOFTBR_VOICE_EVT_RING:
@@ -458,6 +458,14 @@ static void on_event(softbr_voice_event_t ev, int value, const char *text, void 
     case SOFTBR_VOICE_EVT_ASSISTANT_TEXT:
         ESP_LOGI(TAG, "text %u, kind %u, op %u: \"%s\"", (unsigned)SOFTBR_VOICE_TEXT_ID(value),
                  (unsigned)SOFTBR_VOICE_TEXT_KIND(value), (unsigned)SOFTBR_VOICE_TEXT_OP(value), text ? text : "");
+        break;
+    case SOFTBR_VOICE_EVT_VOICE_TAG:
+#ifdef VOICE_BENCH_AG
+        ESP_LOGI(TAG, "the headset wants a number for a voice tag");
+        (void)softbr_voice_tag_number("5551234");
+#else
+        ESP_LOGI(TAG, "a voice tag's number: %s", text && text[0] ? text : "none");
+#endif
         break;
     case SOFTBR_VOICE_EVT_SAFETY:
         ESP_LOGI(TAG, "the headset's safety mode %s", value ? "on" : "off");
@@ -520,7 +528,7 @@ static void help(void)
            "  other, and of joined ones: end this one, hold the other, hold this one\n"
            "  v 0|1 voice recognition, b PERCENT our battery (HF), i WHICH LEVEL the phone's indicator (AG)\n"
            "  V BITS what the assistant does (1 listens, 2 speaks, 4 thinks), T ID KIND OP TEXT what it heard or says\n"
-           "  (AG), f 0|1 our safety mode (HF)\n");
+           "  (AG), f 0|1 our safety mode (HF), q the ringing call on hold, w a number for a voice tag (HF)\n");
 #endif
 }
 
@@ -681,6 +689,12 @@ static void command(char *line)
     case 'f':
         err = softbr_voice_set_safety(atoi(arg) != 0);
         break;
+    case 'q':
+        err = softbr_voice_hold_ringing();
+        break;
+    case 'w':
+        err = softbr_voice_ask_tag_number();
+        break;
     case 'b':
         err = softbr_voice_set_battery((uint8_t)atoi(arg));
         break;
@@ -774,6 +788,7 @@ void app_main(void)
 #if CONFIG_SOFTBR_VOICE_CALL_OPTIONS
     cfg.assistant = AG;
     cfg.assistant_status = AG;
+    cfg.voice_tags = AG;
     cfg.network = AG ? "softbr" : NULL;
 #ifdef VOICE_BENCH_ECHO_CANCELLING
     cfg.echo_cancelling = true; /* says so only: the bench has none */

@@ -240,7 +240,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_VOICE_HANDS_FREE` | `SOFTBR_WITH_HANDS_FREE` | the hands-free unit and headset | 5.5 KB |
 | `SOFTBR_VOICE_GATEWAY` | `SOFTBR_WITH_GATEWAY` | the audio gateway | 4.9 KB |
 | `SOFTBR_VOICE_MSBC` | `SOFTBR_WITH_MSBC` | wideband speech; calls use CVSD | 23.5 KB |
-| `SOFTBR_VOICE_CALL_OPTIONS` | `SOFTBR_WITH_CALL_OPTIONS` | a second call, touch tones, voice recognition and what it hears and says, battery levels, the network's name | 16.8 KB |
+| `SOFTBR_VOICE_CALL_OPTIONS` | `SOFTBR_WITH_CALL_OPTIONS` | a second call, a call on hold instead of answered, touch tones, voice recognition and what it hears and says, battery levels, the network's name | 18.9 KB |
 | `SOFTBR_INCOMING` | `SOFTBR_WITH_INCOMING` | being found and connected to: headphones that connect back by themselves do not get through | 24.9 KB |
 | `SOFTBR_SCAN` | `SOFTBR_WITH_SCAN` | searching: connect by address or to the device used last | 6.6 KB |
 | `SOFTBR_EIR` | `SOFTBR_WITH_EIR` | names and services while searching: `softbr_a2dp_scan` then asks each audio device for its name, about a second each | 4.0 KB |
@@ -261,7 +261,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_COVER_ART` (off) | `SOFTBR_WITH_COVER_ART` | on: the picture of the track that plays, given by a source (`softbr_a2dp_set_cover`) or received by a sink (`softbr_a2dp_sink_set_cover_cb`); needs `SOFTBR_TRACK_INFO` | costs 11.6 KB as a source, 11.5 KB as a sink, and 1.4 KB of RAM; 7.3 and 7.2 KB on top of browsing, which uses the same kind of channel |
 | `SOFTBR_ROLE_SWITCH` (off) | `SOFTBR_WITH_ROLE_SWITCH` | on: swapping central and peripheral | costs 7.6 KB |
 
-A program that uses every feature that is on by default takes 705,280 bytes on the C3, one with the least 492,496. `test/features` is that program; it must link with any selection.
+A program that uses every feature that is on by default takes 734,096 bytes on the C3, one with the least 499,520. `test/features` is that program; it must link with any selection.
 
 ### AAC
 

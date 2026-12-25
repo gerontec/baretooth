@@ -67,6 +67,7 @@ enum {
     REQ_GAINS     = 1u << 6,
     REQ_NUMBER    = 1u << 7, /* HF: dial v->number, none: the last one again */
     REQ_STATE     = 1u << 9, /* battery and indicators */
+    REQ_TAG       = 1u << 10, /* AG: v->tag is the voice tag's number */
 };
 
 /* What waits in voice_t.todo: a tone as it is, else one of these with a value */
@@ -75,6 +76,8 @@ enum {
 #define TODO_ASSISTANT 0x90u
 #define TODO_STATE     0xA0u /* what the assistant does */
 #define TODO_TEXT      0xA8u /* voice_t.text */
+#define TODO_HOLD      0xA9u /* the call that rings */
+#define TODO_TAG       0xAAu /* HF: ask for a voice tag's number */
 
 typedef struct {
     uint8_t d[VOICE_PKT_BYTES];
@@ -94,6 +97,7 @@ typedef struct {
     char number[HFP_NUMBER_MAX];
     atomic_uchar gain_spk, gain_mic;
 #if SOFTBR_WITH_CALL_OPTIONS
+    char tag[HFP_NUMBER_MAX]; /* number_mux */
     portMUX_TYPE todo_mux;   /* todo: done in order, one AT command each */
     uint8_t todo[TODO_N];
     uint8_t todo_rd, todo_n;
@@ -316,6 +320,9 @@ static void op_event(void *ctx, hfp_event_t ev, int value, const char *text)
     case HFP_EV_ECHO:
         post(SOFTBR_VOICE_EVT_ECHO, value, NULL);
         break;
+    case HFP_EV_VOICE_TAG:
+        post(SOFTBR_VOICE_EVT_VOICE_TAG, 0, text);
+        break;
     case HFP_EV_NETWORK:
         post(SOFTBR_VOICE_EVT_NETWORK, 0, text);
         break;
@@ -345,7 +352,8 @@ static void op_prepare(void *ctx, hfp_t *h)
 {
     voice_t *v = ctx;
     const hfp_options_t o = { .voice_recognition = v->cfg.assistant, .vr_status = v->cfg.assistant_status,
-                              .in_band_ring = v->cfg.in_band_ring, .echo_cancelling = v->cfg.echo_cancelling, .network = v->cfg.network };
+                              .in_band_ring = v->cfg.in_band_ring, .echo_cancelling = v->cfg.echo_cancelling, .network = v->cfg.network,
+                              .voice_tags = v->cfg.voice_tags };
     hfp_set_options(h, &o);
     tell_state(v, h);
 }
@@ -383,6 +391,10 @@ static void do_todo(voice_t *v)
             (void)hfp_voice_recognition(h, t != TODO_ASSISTANT);
         } else if (t < TODO_TEXT) {
             (void)hfp_ag_vr_state(h, (uint8_t)(t - TODO_STATE));
+        } else if (t == TODO_HOLD) {
+            (void)hfp_hold_incoming(h);
+        } else if (t == TODO_TAG) {
+            (void)hfp_hf_voice_tag(h);
         } else {
             (void)hfp_ag_vr_text(h, v->text.id, v->text.kind, v->text.op, v->text.s);
             text_done(v);
@@ -568,6 +580,12 @@ static void h_work(void *ctx)
 #if SOFTBR_WITH_CALL_OPTIONS
     if (req & REQ_STATE) {
         tell_state(v, h);
+    }
+    if (req & REQ_TAG) {
+        portENTER_CRITICAL(&v->number_mux);
+        memcpy(number, v->tag, sizeof(number));
+        portEXIT_CRITICAL(&v->number_mux);
+        (void)hfp_ag_voice_tag(h, number);
     }
 #endif
 }
@@ -923,6 +941,7 @@ static esp_err_t voice_new(const softbr_voice_config_t *cfg, bool music, voice_t
         recs |= (ag && cfg->assistant) ? BTC_VOICE_AG_RECOGNITION : 0u;
         recs |= (ag && cfg->assistant && cfg->assistant_status) ? BTC_VOICE_AG_STATUS : 0u;
         recs |= (ag && cfg->in_band_ring) ? BTC_VOICE_AG_RING_TONE : 0u;
+        recs |= (ag && cfg->voice_tags) ? BTC_VOICE_AG_TAGS : 0u;
         recs |= cfg->echo_cancelling ? BTC_VOICE_ECHO_CANCELLING : 0u;
         recs |= wide_band(cfg) ? BTC_VOICE_WIDE_BAND : 0u;
     }
@@ -970,7 +989,8 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
         cfg = &def;
     }
     if ((cfg->side == SOFTBR_VOICE_AG) != is_ag(cfg) ||
-        ((cfg->in_band_ring || cfg->assistant || cfg->assistant_status || cfg->echo_cancelling || cfg->network) &&
+        ((cfg->in_band_ring || cfg->assistant || cfg->assistant_status || cfg->echo_cancelling || cfg->network ||
+          cfg->voice_tags) &&
          !SOFTBR_WITH_CALL_OPTIONS) ||
         ((cfg->outputs & SOFTBR_VOICE_OUT_I2S) && !SOFTBR_WITH_I2S) ||
         ((cfg->outputs & SOFTBR_VOICE_OUT_USB) && !SOFTBR_WITH_USB_PCM)) {
@@ -1237,6 +1257,38 @@ esp_err_t softbr_voice_assistant(bool on)
     }
     const uint8_t t = (uint8_t)(TODO_ASSISTANT + (on ? 1u : 0u));
     return todo(&t, 1u);
+}
+
+esp_err_t softbr_voice_hold_ringing(void)
+{
+    const uint8_t t = TODO_HOLD;
+    return todo(&t, 1u);
+}
+
+esp_err_t softbr_voice_ask_tag_number(void)
+{
+    if (s_v && is_ag(&s_v->cfg)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint8_t t = TODO_TAG;
+    return todo(&t, 1u);
+}
+
+esp_err_t softbr_voice_tag_number(const char *number)
+{
+    voice_t *v = s_v;
+    if (!v || !is_ag(&v->cfg) || !v->cfg.voice_tags) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const size_t n = number ? strlen(number) : 0u;
+    if (n >= sizeof(v->tag) || (n != 0u && strspn(number, "0123456789*#+ABCDabcd") != n)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&v->number_mux);
+    memset(v->tag, 0, sizeof(v->tag));
+    memcpy(v->tag, number ? number : "", n);
+    portEXIT_CRITICAL(&v->number_mux);
+    return request(REQ_TAG);
 }
 
 static bool tells_status(void)

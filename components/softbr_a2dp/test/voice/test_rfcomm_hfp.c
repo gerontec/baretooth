@@ -468,6 +468,7 @@ typedef struct {
     int   last_value[32];
     char  last_text[64];
     char  vr_text[HFP_LINE_MAX];
+    char  tag[64];
     int   audio_up, audio_down;
     uint8_t audio_codec;
     bool  mute; /* sends nothing (a dead peer) */
@@ -503,7 +504,9 @@ static void h_event(void *ctx, hfp_event_t e, int value, const char *text)
         const size_t n = strlen(x->states);
         snprintf(&x->states[n], sizeof(x->states) - n, "%c%d ", e == HFP_EV_CALL ? 'c' : 'o', value);
     }
-    if (e == HFP_EV_VR_TEXT) {
+    if (e == HFP_EV_VOICE_TAG) {
+        snprintf(x->tag, sizeof(x->tag), "%s", text);
+    } else if (e == HFP_EV_VR_TEXT) {
         snprintf(x->vr_text, sizeof(x->vr_text), "%s", text);
     } else if (text[0]) {
         snprintf(x->last_text, sizeof(x->last_text), "%s", text);
@@ -1012,7 +1015,7 @@ static void test_list_scripted(void)
     /* nonsense before the call; no line at all; a line with the number withheld: what we had stays */
     static const char *const lists[] = {
         ("\r\n+CLCC:\r\n\r\n+CLCC: x,0,0,0,0,\"1\",129\r\n\r\n+CLCC: 0,0,0,0,0,\"1\",129\r\n\r\n+CLCC: 10,0,0,0,0,\"1\",129"
-        "\r\n\r\n+CLCC: 1,0,6,0,0,\"1\",129\r\n\r\n+CLCC: 1,0,256,0,0,\"1\",129\r\n\r\n+CLCC: 3\r\n\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\nOK\r\n"),
+        "\r\n\r\n+CLCC: 1,0,7,0,0,\"1\",129\r\n\r\n+CLCC: 1,0,256,0,0,\"1\",129\r\n\r\n+CLCC: 3\r\n\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\nOK\r\n"),
         "\r\nOK\r\n", "\r\n+CLCC: 2,1,0,0,0\r\n\r\nOK\r\n",
         "\r\n+CLCC: 2,1,0,0,0,\"22\",129\r\n\r\n+CLCC: 3,1,5,0,0,\"33\",129\r\n\r\nOK\r\n", /* 3: no indicator had it */
         "\r\n+CLCC: 4,1,0,0,0,\"44\",129\r\n\r\nERROR\r\n",
@@ -1630,6 +1633,271 @@ static void test_vr_after_call(void)
     printf("HFP voice recognition: begun while a call's audio goes down\n");
 }
 
+/* The two ends' calls after what was just done; text: what the AG sent for it, in this order */
+static bool held_as(const char *ag, const char *hf, const char *text)
+{
+    hp_pump();
+    const bool same = both(ag, hf);
+    const char *at = since(0);
+    char want[32];
+    for (const char *p = text; *p;) { /* "a|b|c" */
+        const size_t n = strcspn(p, "|");
+        snprintf(want, sizeof(want), "%.*s", (int)n, p);
+        const char *hit = strstr(at, want);
+        if (!hit) {
+            printf("no \"%s\" in: %s\n", want, at);
+            return false;
+        }
+        at = hit + n;
+        p += n + (p[n] == '|' ? 1u : 0u);
+    }
+    return same;
+}
+
+/* A call that rings, on hold instead of answered (HFP 1.8 4.29) */
+static void test_response_and_hold(void)
+{
+    static const char kHeld[] = "+BTRH: 0\r\n|+CIEV: 2,1\r\n|+CIEV: 3,0\r\n";
+    for (int ring = 0; ring <= 1; ring++) {
+        options_up(false, ring != 0);
+        hfp_t *ag = &H[0].h, *hf = &H[1].h;
+        CHECK(!hfp_hold_incoming(ag) && !hfp_hold_incoming(hf), "no call");
+        CHECK(strstr(H[1].out, "AT+BTRH?") == NULL, "nothing to ask without a call");
+
+        /* by the HF, and taken by it: no audio before that, and none left of the ring tone's */
+        CHECK(hfp_ag_incoming(ag, "111") && both("c1 ", "c1 "), "rings");
+        if (ring) {
+            hfp_audio_state(ag, true);
+            hfp_audio_state(hf, true);
+        }
+        (void)since(0);
+        const int ups = H[0].audio_up, downs = H[0].audio_down;
+        CHECK(hfp_hold_incoming(hf) && held_as("c5 ", "c5 ", kHeld), "on hold");
+        CHECK(H[0].audio_up == ups && H[0].audio_down == downs + ring, "silent: %d %d", H[0].audio_up, H[0].audio_down);
+        hfp_audio_state(ag, false);
+        hfp_audio_state(hf, false);
+        const int rings = H[1].ev[HFP_EV_RING];
+        hp_ticks(12);
+        CHECK(H[1].ev[HFP_EV_RING] == rings, "rings no more");
+        CHECK(!hfp_hold_incoming(hf) && !hfp_hold_incoming(ag) && !hfp_ag_incoming(ag, "222") && !hfp_ag_outgoing(ag) &&
+              !hfp_hf_dtmf(hf, '1'), "nothing else goes with it");
+        CHECK(hfp_send_command(hf, "AT+CLCC") && held_as("", "", "+CLCC: 1,1,6,0,0,\"111\",129\r\n|OK"), "listed as held");
+        CHECK(hfp_send_command(hf, "AT+BTRH?") && held_as("", "", "+BTRH: 0\r\n|OK") && hf->call == HFP_CALL_ON_HOLD, "asked");
+        CHECK(hfp_send_command(hf, "ATA") && held_as("", "", "ERROR"), "ATA is for a call that rings");
+        CHECK(hfp_send_command(hf, "ATD5;") && held_as("", "", "ERROR"), "no second call");
+        CHECK(hfp_hf_answer(hf) && held_as("c4 ", "c4 ", "OK|+BTRH: 1\r\n") && H[0].ev[HFP_EV_ANSWER] == 1 &&
+              H[0].audio_up == ups + 1 && strcmp(ag->number, "111") == 0, "taken, with audio: %d", H[0].audio_up);
+        hfp_audio_state(ag, true);
+        CHECK(hfp_send_command(hf, "AT+BTRH?") && held_as("", "", "OK") && hf->call == HFP_CALL_ACTIVE, "not on hold any more");
+        CHECK(!hfp_hold_incoming(hf) && !hfp_hold_incoming(ag), "not a call that was answered");
+        CHECK(hfp_ag_incoming(ag, "222") && both("o1 ", "o1 ") && !hfp_hold_incoming(ag) && !hfp_hold_incoming(hf), "nor one that waits");
+        (void)since(0);
+        CHECK(hfp_send_command(hf, "AT+BTRH=0") && held_as("", "", "ERROR"), "refused");
+        CHECK(hfp_chld(hf, HFP_CHLD_END_OTHER) && both("o0 ", "o0 ") && hfp_hf_hangup(hf) && held_as("c0 ", "c0 ", "+CIEV: 2,0\r\n"),
+              "ended");
+        hfp_audio_state(ag, false);
+
+        /* by the AG, taken there */
+        CHECK(hfp_ag_incoming(ag, "111") && hfp_hold_incoming(ag) && held_as("c1 c5 ", "c1 c5 ", kHeld), "on hold at the AG");
+        hfp_audio_state(ag, false);
+        CHECK(hfp_ag_answered(ag) && held_as("c4 ", "c4 ", "+BTRH: 1\r\n") && H[0].ev[HFP_EV_ANSWER] == 1, "taken at the AG");
+        CHECK(hfp_ag_ended(ag) && held_as("c0 ", "c0 ", "+CIEV: 2,0\r\n") && !strstr(H[1].out, "AT+BTRH=0\rAT+BTRH=0"), "ended");
+        hfp_audio_state(ag, false);
+
+        /* refused by the HF, with the command for it and with the one for any call; the caller gives up */
+        const int hangups = H[0].ev[HFP_EV_HANGUP];
+        CHECK(hfp_ag_incoming(ag, "111") && hfp_hold_incoming(ag) && held_as("c1 c5 ", "c1 c5 ", kHeld), "again");
+        hfp_audio_state(ag, false);
+        CHECK(hfp_hf_hangup(hf) && held_as("c0 ", "c0 ", "OK|+BTRH: 2\r\n|+CIEV: 2,0\r\n") && strstr(H[1].out, "AT+BTRH=2\r"), "refused");
+        CHECK(hfp_ag_incoming(ag, "111") && hfp_hold_incoming(ag) && held_as("c1 c5 ", "c1 c5 ", kHeld), "again");
+        hfp_audio_state(ag, false);
+        CHECK(hfp_send_command(hf, "AT+CHUP") && held_as("c0 ", "c0 ", "OK|+BTRH: 2\r\n|+CIEV: 2,0\r\n"), "hung up");
+        CHECK(H[0].ev[HFP_EV_HANGUP] == hangups + 2, "both told: %d", H[0].ev[HFP_EV_HANGUP] - hangups);
+        CHECK(hfp_ag_incoming(ag, "111") && hfp_hold_incoming(ag) && held_as("c1 c5 ", "c1 c5 ", kHeld), "again");
+        hfp_audio_state(ag, false);
+        CHECK(hfp_ag_ended(ag) && held_as("c0 ", "c0 ", "+BTRH: 2\r\n|+CIEV: 2,0\r\n") && H[0].ev[HFP_EV_HANGUP] == hangups + 2,
+              "the caller gave up");
+        CHECK(hfp_ag_incoming(ag, "111") && hfp_hold_incoming(ag) && held_as("c1 c5 ", "c1 c5 ", kHeld), "again");
+        hfp_audio_state(ag, false);
+        CHECK(hfp_send_command(hf, "AT+CKPD=200") && held_as("c4 ", "c4 ", "OK|+BTRH: 1\r\n") && hfp_ag_ended(ag) &&
+              held_as("c0 ", "c0 ", "+CIEV: 2,0\r\n"), "taken with the button");
+        hfp_audio_state(ag, false);
+        CHECK(!hf->put_on_hold && hfp_ag_incoming(ag, "111") && hfp_ag_answered(ag) && held_as("c1 c4 ", "c1 c4 ", "+CIEV: 2,1\r\n"),
+              "the next one is a call as any other");
+        hfp_audio_state(ag, true);
+
+        /* a connection that comes up with a call: active, then on hold */
+        for (int on_hold = 0; on_hold <= 1; on_hold++) {
+            hfp_disconnected(hf);
+            hfp_disconnected(ag);
+            hfp_audio_state(ag, false);
+            hp_pump();
+            H[1].states[0] = '\0';
+            H[1].out_n = 0u;
+            hfp_connected(ag);
+            ag->call = on_hold ? HFP_CALL_ON_HOLD : HFP_CALL_ACTIVE;
+            hfp_connected(hf);
+            hp_pump();
+            CHECK(hf->slc && count_of(H[1].out, "AT+BTRH?\r") == 1 && states(1, on_hold ? "c4 c5 " : "c4 "), "set-up with a call %d", on_hold);
+        }
+        (void)since(0);
+        CHECK(hfp_ag_ended(ag), "ended");
+        hp_pump();
+        CHECK(states(1, "c0 "), "both free");
+        H[0].states[0] = '\0';
+
+        /* what is not a command, or not now */
+        static const struct { const char *cmd, *out; } bad[] = {
+            { "AT+BTRH=0", "+CME ERROR: 3\r\n" }, { "AT+BTRH=1", "+CME ERROR: 3\r\n" }, { "AT+BTRH=2", "+CME ERROR: 3\r\n" },
+            { "AT+BTRH=3", "+CME ERROR: 4\r\n" }, { "AT+BTRH=", "+CME ERROR: 4\r\n" }, { "AT+BTRH=1x", "+CME ERROR: 4\r\n" },
+            { "AT+BTRH=10", "+CME ERROR: 4\r\n" }, { "AT+BTRH=-1", "+CME ERROR: 4\r\n" },
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            CHECK(hfp_send_command(hf, bad[i].cmd) && held_as("", "", bad[i].out), "%s", bad[i].cmd);
+        }
+        CHECK(hfp_ag_incoming(ag, "1") && held_as("c1 ", "c1 ", "RING"), "rings");
+        CHECK(hfp_send_command(hf, "AT+BTRH=1") && held_as("", "", "ERROR") && hfp_send_command(hf, "AT+BTRH=2") &&
+              held_as("", "", "ERROR"), "neither of a call that only rings");
+    }
+    printf("HFP response and hold: by either side, taken, refused, given up, and at the set-up\n");
+}
+
+/* The same HF with an AG of another make: the result before or after the indicators, repeated, never taken back */
+static void test_hold_scripted(void)
+{
+    options_up(false, false);
+    H[1].other = -1;
+    hfp_t *hf = &H[1].h;
+    H[1].states[0] = '\0';
+    feed(1, "\r\n+CIEV: 3,1\r\n\r\n+CIEV: 2,1\r\n\r\n+CIEV: 3,0\r\n\r\n+BTRH: 0\r\n");
+    CHECK(states(1, "c1 c4 c5 ") && hf->call == HFP_CALL_ON_HOLD, "the result last");
+    feed(1, "\r\n+BTRH: 0\r\n\r\n+BTRH: 7\r\n\r\n+BTRH:\r\n\r\n+BTRH: 2\r\n");
+    CHECK(states(1, "") && hf->call == HFP_CALL_ON_HOLD, "no change");
+    feed(1, "\r\nOK\r\n\r\nOK\r\n");
+    H[1].out_n = 0u;
+    H[1].out[0] = '\0';
+    CHECK(hfp_send_command(hf, "AT+CLCC"), "asked");
+    feed(1, "\r\n+CLCC: 1,1,6,0,0,\"333\",129\r\n\r\nOK\r\n");
+    CHECK(strcmp(hf->number, "333") == 0 && strcmp(H[1].last_text, "333") == 0, "its number from the list: %s", hf->number);
+    feed(1, "\r\n+CIEV: 2,0\r\n");
+    CHECK(states(1, "c0 ") && !hf->put_on_hold, "ended without another word");
+    feed(1, "\r\n+BTRH: 0\r\n");
+    CHECK(states(1, "") && !hf->put_on_hold, "no call to hold");
+    feed(1, "\r\n+CIEV: 3,1\r\n\r\n+BTRH: 0\r\n");
+    CHECK(states(1, "c1 ") && hf->call == HFP_CALL_INCOMING, "until the indicator says so");
+    feed(1, "\r\n+CIEV: 3,0\r\n");
+    CHECK(states(1, "c0 ") && !hf->put_on_hold, "the caller was faster");
+    feed(1, "\r\n+CIEV: 2,1\r\n");
+    CHECK(states(1, "c4 "), "the next call");
+    feed(1, "\r\n+CIEV: 4,2\r\n\r\n+CIEV: 3,1\r\n");
+    hp_ticks(2);
+    CHECK(hf->call == HFP_CALL_INCOMING && hf->other == HFP_OTHER_HELD && !hfp_hold_incoming(hf), "one that rings next to a held one");
+
+    /* the headset profile, which knows no hold */
+    hp_init(HFP_ROLE_HSP_AG, HFP_ROLE_HSP_HS);
+    hfp_connected(&H[0].h);
+    hfp_connected(&H[1].h);
+    CHECK(H[0].h.slc && hfp_ag_incoming(&H[0].h, "1") && !hfp_hold_incoming(&H[0].h) && !hfp_hold_incoming(&H[1].h) &&
+          !strstr(H[0].out, "BTRH"), "not in the headset profile");
+    printf("HFP response and hold of a scripted phone\n");
+}
+
+/* A number for a voice tag (4.34.2) */
+static void test_voice_tag(void)
+{
+    for (int have = 0; have <= 1; have++) {
+        hp_init(HFP_ROLE_AG, HFP_ROLE_HF);
+        const hfp_options_t first = { .voice_tags = true }, o = { .voice_tags = have != 0 };
+        hfp_t *ag = &H[0].h, *hf = &H[1].h;
+        hfp_set_options(ag, &first);
+        hfp_set_options(ag, &o);
+        CHECK(!hfp_hf_voice_tag(hf) && !hfp_ag_voice_tag(ag, "1"), "before the connection");
+        hfp_connected(ag);
+        hfp_connected(hf);
+        hp_pump();
+        CHECK(strstr(H[0].out, have ? "+BRSF: 2033\r\n" : "+BRSF: 2017\r\n"), "the feature: %s", H[0].out);
+        (void)since(0);
+        CHECK(!hfp_ag_voice_tag(ag, "1") && !hfp_hf_voice_tag(ag) && !hfp_ag_voice_tag(hf, "1"), "nobody asked");
+        if (!have) {
+            CHECK(!hfp_hf_voice_tag(hf), "an AG without them is not asked");
+            CHECK(hfp_send_command(hf, "AT+BINP=1") && held_as("", "", "ERROR") && H[0].ev[HFP_EV_VOICE_TAG] == 0, "refused");
+            continue;
+        }
+        CHECK(hfp_hf_voice_tag(hf), "asked");
+        hp_ticks(HFP_TAG_TICKS - 1);
+        CHECK(H[0].ev[HFP_EV_VOICE_TAG] == 1 && H[1].ev[HFP_EV_VOICE_TAG] == 0 && since(0)[0] == '\0' && hf->waiting, "it has time");
+        CHECK(hfp_hf_dial(hf, "77") && H[0].ev[HFP_EV_DIAL] == 0, "the next one waits");
+        CHECK(hfp_ag_voice_tag(ag, "+65\"5550123\r") && held_as("c2 ", "c2 ", "+BINP: \"+655550123\"\r\n|OK") &&
+              strcmp(H[1].tag, "+655550123") == 0 && H[1].ev[HFP_EV_VOICE_TAG] == 1, "the number: %s", H[1].tag);
+        CHECK(!hfp_ag_voice_tag(ag, "1") && H[0].ev[HFP_EV_DIAL] == 1 && hfp_ag_ended(ag), "once");
+        hp_pump();
+        H[0].states[0] = H[1].states[0] = '\0';
+
+        /* none: said so, or nobody says anything */
+        for (int late = 0; late <= 2; late++) {
+            (void)since(0);
+            snprintf(H[1].tag, sizeof(H[1].tag), "?");
+            CHECK(hfp_hf_voice_tag(hf), "asked");
+            hp_pump();
+            CHECK(late != 0 || hfp_ag_voice_tag(ag, late == 0 ? NULL : ""), "none");
+            hp_ticks(late == 2 ? HFP_TAG_TICKS : 0);
+            CHECK(late != 1 || hfp_ag_voice_tag(ag, "\"\r\n"), "none left");
+            CHECK(held_as("", "", "+CME ERROR: 3\r\n") && H[1].ev[HFP_EV_VOICE_TAG] == 2 + late && H[1].tag[0] == '\0' &&
+                  !hf->waiting && !hfp_ag_voice_tag(ag, "1"), "none, %d", late);
+        }
+        static const char *const bad[] = { "AT+BINP=0", "AT+BINP=2", "AT+BINP=", "AT+BINP=1,1", "AT+BINP=12" };
+        const int asked = H[0].ev[HFP_EV_VOICE_TAG];
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            CHECK(hfp_send_command(hf, bad[i]) && held_as("", "", "+CME ERROR: 4\r\n") && H[0].ev[HFP_EV_VOICE_TAG] == asked, "%s", bad[i]);
+        }
+
+        /* an HF that does not wait for the answer; a connection that goes meanwhile */
+        H[0].other = -1;
+        feed(0, "AT+BINP=1\rAT\r");
+        CHECK(!hfp_ag_voice_tag(ag, "1") && strcmp(since(0), "\r\nOK\r\n") == 0, "answered with the next command");
+        feed(0, "AT+BINP=1\r");
+        hfp_disconnected(ag);
+        CHECK(!hfp_ag_voice_tag(ag, "1"), "gone");
+        hfp_connected(ag);
+        CHECK(!hfp_ag_voice_tag(ag, "1"), "not of this connection");
+
+        /* AGs of other makes: with and without quotes, long, twice, out of turn, an empty one, only OK, no answer */
+        static const struct { const char *in, *text; int events; } answers[] = {
+            { "\r\n+BINP: \"12345678901234567890123456789012\"\r\n\r\nOK\r\n", "12345678901234567890123456789012", 1 },
+            { "\r\n+BINP: 5551234\r\n\r\nOK\r\n", "5551234", 1 },   { "\r\n+BINP:5551\r\n\r\nOK\r\n", "5551", 1 },
+            { "\r\n+BINP: \"1\"\r\n\r\n+BINP: \"2\"\r\n\r\nOK\r\n", "1", 1 }, { "\r\n+BINP: \"\"\r\n\r\nOK\r\n", "", 1 },
+            { "\r\nOK\r\n", "", 1 },                                { "\r\nERROR\r\n", "", 1 },
+            { "\r\n+BINP: \"1234567890123456789012345678901234567890\"\r\n\r\nOK\r\n", "12345678901234567890123456789012345", 1 },
+        };
+        H[1].other = -1;
+        for (size_t i = 0; i <= sizeof(answers) / sizeof(answers[0]); i++) {
+            const bool none = i == sizeof(answers) / sizeof(answers[0]);
+            const int before = H[1].ev[HFP_EV_VOICE_TAG];
+            snprintf(H[1].tag, sizeof(H[1].tag), "?");
+            feed(1, "\r\n+BINP: \"9\"\r\n");
+            CHECK(H[1].ev[HFP_EV_VOICE_TAG] == before && hfp_send_command(hf, "AT+CLIP=1") && hf->waiting, "out of turn");
+            feed(1, "\r\n+BINP: \"9\"\r\n\r\nOK\r\n");
+            CHECK(H[1].ev[HFP_EV_VOICE_TAG] == before && hfp_hf_voice_tag(hf), "in another command's answer");
+            if (i == 0u) {
+                feed(1, "\r\n+BINP: \"8\"\r\n");
+                CHECK(hf->waiting && !hfp_ag_voice_tag(hf, "1") && H[1].ev[HFP_EV_VOICE_TAG] == before + 1, "only an AG has numbers");
+                feed(1, "\r\nOK\r\n");
+                CHECK(H[1].ev[HFP_EV_VOICE_TAG] == before + 1, "said once");
+                H[1].ev[HFP_EV_VOICE_TAG] = before;
+                CHECK(hfp_hf_voice_tag(hf), "again");
+            }
+            if (none) {
+                hp_ticks(HFP_TAG_HF_TICKS);
+            } else {
+                feed(1, answers[i].in);
+            }
+            CHECK(H[1].ev[HFP_EV_VOICE_TAG] == before + 1 && strcmp(H[1].tag, none ? "" : answers[i].text) == 0 && !hf->waiting,
+                  "answer %u: %d, %s", (unsigned)i, H[1].ev[HFP_EV_VOICE_TAG] - before, H[1].tag);
+        }
+    }
+    printf("HFP number for a voice tag: given, none, too late, and phones of other makes\n");
+}
+
 /* The headset's safety mode, next to its battery */
 static void test_safety(void)
 {
@@ -2095,6 +2363,9 @@ int main(void)
     test_vr_status();
     test_vr_after_call();
     test_safety();
+    test_response_and_hold();
+    test_hold_scripted();
+    test_voice_tag();
     test_call_list();
     test_echo_and_network();
     test_list_scripted();

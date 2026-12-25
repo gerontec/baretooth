@@ -328,6 +328,7 @@ typedef struct {
 #define BTC_VOICE_AG_RING_TONE    0x20u
 #define BTC_VOICE_ECHO_CANCELLING 0x40u
 #define BTC_VOICE_WIDE_BAND       0x80u /* mSBC */
+#define BTC_VOICE_AG_TAGS         0x200u /* the gateway has numbers for voice tags */
 #define BTC_VOICE_AG_STATUS       0x100u /* the gateway tells what its voice recognition does and hears */
 #define BTC_RFCOMM_CH_HFP_AG 1u
 #define BTC_RFCOMM_CH_HSP_AG 2u

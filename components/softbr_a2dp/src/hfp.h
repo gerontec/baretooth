@@ -40,6 +40,7 @@ typedef enum {
 #define HFP_AGF_ECNR        (1u << 1)
 #define HFP_AGF_VR          (1u << 2)
 #define HFP_AGF_INBAND_RING (1u << 3)
+#define HFP_AGF_VOICE_TAG   (1u << 4) /* "attach a number to a voice tag" */
 #define HFP_AGF_REJECT      (1u << 5)
 #define HFP_AGF_ECS         (1u << 6)
 #define HFP_AGF_ECC         (1u << 7)
@@ -81,6 +82,7 @@ typedef enum {
     HFP_CALL_DIALING,   /* callsetup 2 */
     HFP_CALL_ALERTING,  /* callsetup 3 */
     HFP_CALL_ACTIVE,    /* call 1 */
+    HFP_CALL_ON_HOLD,   /* call 1: it came in and was put on hold instead of answered ("response and hold", 4.29) */
 } hfp_call_t;
 
 /* The other call, next to the one above. */
@@ -133,6 +135,7 @@ typedef enum {
     HFP_EV_IND,           /* HF: value hfp_ind_t << 8 | the indicator's value */
     HFP_EV_ECHO,          /* AG: the HF wants our echo cancelling (value 1; so it is at the start) or not (0) */
     HFP_EV_NETWORK,       /* HF: the network's name (text) */
+    HFP_EV_VOICE_TAG,     /* AG: the HF wants a number for a voice tag (hfp_ag_voice_tag); HF: the AG's (text; empty: none) */
     HFP_EV_COUNT
 } hfp_event_t;
 
@@ -158,6 +161,9 @@ typedef struct {
 /* Ticks between an HF's looks at joined calls: no indicator says that one of them ended */
 #define HFP_LIST_TICKS 10u
 
+/* Ticks the caller has for hfp_ag_voice_tag, and an HF waits for it (nothing else can be asked for meanwhile) */
+#define HFP_TAG_TICKS    20u
+#define HFP_TAG_HF_TICKS 24u
 /* What voice recognition does (<vrecstate>), several at a time */
 #define HFP_VR_LISTENS 1u
 #define HFP_VR_SPEAKS  2u
@@ -222,6 +228,8 @@ typedef struct {
     bool      ccwa;          /* AG: call waiting notices on (AT+CCWA) */
     bool      in_band;       /* the AG plays its ring tone over the audio connection (+BSIR) */
     bool      vr;            /* voice recognition runs */
+    bool      put_on_hold;   /* HF: the AG said so about the call (+BTRH: 0) */
+    uint8_t   tag_ticks;     /* AG: until AT+BINP counts as refused; HF: 1: +BINP came */
     bool      old_audio;     /* HF: what the audio connection that is up was for is over: it goes down */
     uint8_t   vr_state;      /* HFP_VR_*, as told last */
     uint8_t   slc_ticks;     /* AG: until the connection counts as up without the HF's last questions */
@@ -247,6 +255,7 @@ typedef struct {
  * leave its own off). */
 typedef struct {
     bool voice_recognition, vr_status, in_band_ring, echo_cancelling;
+    bool voice_tags; /* AG: the caller has numbers for voice tags */
     const char *network;
 } hfp_options_t;
 #endif
@@ -293,6 +302,13 @@ void hfp_set_options(hfp_t *h, const hfp_options_t *o);
 /* Two calls: AG: done and told to the HF; HF: asked for. False: not possible now, or (HF) the AG has no enhanced call
  * control, which those from HFP_CHLD_END_ONE on and HFP_CHLD_END_OTHER for joined calls need. */
 bool hfp_chld(hfp_t *h, hfp_chld_t what);
+/* The call that rings, with no other one next to it: on hold instead of answered. AG: done and told to the HF; HF: asked
+ * for (an AG that cannot do it refuses). hfp_ag_answered and hfp_hf_answer take it then, _ended and _hangup end it. */
+bool hfp_hold_incoming(hfp_t *h);
+/* HF: a number for a voice tag, from an AG that has them (HFP_EV_VOICE_TAG). AG: the answer, NULL or empty: none. False:
+ * nobody waits for it (any more). */
+bool hfp_hf_voice_tag(hfp_t *h);
+bool hfp_ag_voice_tag(hfp_t *h, const char *number);
 /* HF: a tone for the active call. */
 bool hfp_hf_dtmf(hfp_t *h, char tone);
 /* Voice recognition on or off, either role. HF: on while it runs: we are ready to be heard, the AG stops talking (with

@@ -84,6 +84,9 @@ typedef struct {
      * mobile network for the headset's display, 16 characters at most; it must stay valid. NULL: "Soft-BR". */
     bool echo_cancelling;
     const char *network;
+    /* AG, with SOFTBR_VOICE_CALL_OPTIONS: a headset with voice dialling of its own may ask us for the number that goes
+     * with a new voice tag (SOFTBR_VOICE_EVT_VOICE_TAG, softbr_voice_tag_number) */
+    bool voice_tags;
 } softbr_voice_config_t;
 
 #define SOFTBR_VOICE_CONFIG_DEFAULT() { \
@@ -102,6 +105,7 @@ typedef struct {
     .assistant_status = false,          \
     .echo_cancelling = false,           \
     .network = NULL,                    \
+    .voice_tags = false,                \
 }
 
 /* Two calls at a time, as phones have them: the call of SOFTBR_VOICE_EVT_CALL and another one next to it. What to do
@@ -155,7 +159,8 @@ typedef enum {
     SOFTBR_VOICE_EVT_CONNECTED,  /* value 1: the service level connection is up (HFP or HSP), 0: it ended */
     SOFTBR_VOICE_EVT_CODEC,      /* value: 1 CVSD, 2 mSBC, agreed for the next audio connection */
     SOFTBR_VOICE_EVT_AUDIO,      /* value: the codec of the audio connection that is up (1 CVSD, 2 mSBC), 0: down */
-    SOFTBR_VOICE_EVT_CALL,       /* value: 0 none, 1 incoming, 2 dialing, 3 alerting, 4 active */
+    SOFTBR_VOICE_EVT_CALL,       /* value: 0 none, 1 incoming, 2 dialing, 3 alerting, 4 active; with
+                                  * SOFTBR_VOICE_CALL_OPTIONS also 5: on hold instead of answered (softbr_voice_hold_ringing) */
     SOFTBR_VOICE_EVT_RING,       /* HF: the AG rings; value 1: its ring tone comes over the audio connection */
     SOFTBR_VOICE_EVT_CLIP,       /* HF: the number of the current call (text): the caller's, with every ring; with
                                   * SOFTBR_VOICE_CALL_OPTIONS also of a call that is dialled or ran before we came */
@@ -181,6 +186,8 @@ typedef enum {
                                   * from phones that tell it */
     SOFTBR_VOICE_EVT_ASSISTANT_TEXT,  /* HF: text: what it heard or says; value: SOFTBR_VOICE_TEXT_ID, _KIND, _OP */
     SOFTBR_VOICE_EVT_SAFETY,     /* AG: the headset's safety mode is on (value 1) or off (0) */
+    SOFTBR_VOICE_EVT_VOICE_TAG,  /* AG with voice_tags: the headset wants a number for a voice tag: softbr_voice_tag_number
+                                  * within 10 s. HF: the phone's answer (text; empty: none) */
 } softbr_voice_event_t;
 
 /* From the library's tasks; keep them short. text may be NULL. Connect, disconnect, set_scan and the start of the music
@@ -282,6 +289,14 @@ esp_err_t softbr_voice_set_gains(uint8_t speaker, uint8_t mic);
 /* These need SOFTBR_VOICE_CALL_OPTIONS. They return before anything went out: what cannot be done now (a swap without
  * calls) or what the peer refuses brings no event. ESP_ERR_NO_MEM: too much waits to be sent, try again. */
 esp_err_t softbr_voice_calls(softbr_voice_calls_t what);
+/* The call that rings, with no other one next to it: on hold instead of answered, by either side; the caller waits
+ * ("response and hold"; few phones have it, others refuse). SOFTBR_VOICE_EVT_CALL says 5 once it is. softbr_voice_answer
+ * takes the call then, softbr_voice_hangup ends it. */
+esp_err_t softbr_voice_hold_ringing(void);
+/* A number for a voice tag. HF: asks the phone, if it has such numbers. AG: the answer to a headset that asks: 23
+ * characters of "0123456789*#+ABCD" at most, NULL: none. */
+esp_err_t softbr_voice_ask_tag_number(void);
+esp_err_t softbr_voice_tag_number(const char *number);
 /* HF: tones ("0123456789*#ABCD", up to 16 at once) for the active call, one after the other. */
 esp_err_t softbr_voice_tones(const char *tones);
 /* Voice recognition on or off. HF: asks the phone, whose audio connection comes with it; on again while it runs: the

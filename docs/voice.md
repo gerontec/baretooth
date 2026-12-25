@@ -26,7 +26,7 @@ Our SDP records, AG side or HF side (both at once would not fit one SDP answer o
 
 | Record | Classes | RFCOMM channel | Profile | Features (SDP) |
 |---|---|---|---|---|
-| HFP Audio Gateway | 0x111F, 0x1203 | 1 | 0x111E 1.8 | 0x0021 (three-way calling, wide band speech), and 0x0002, 0x0004, 0x0008 and 0x00C0 with echo cancelling, voice recognition, a ring tone and what the recognition does; Network 1 |
+| HFP Audio Gateway | 0x111F, 0x1203 | 1 | 0x111E 1.8 | 0x0021 (three-way calling, wide band speech), and 0x0002, 0x0004, 0x0008, 0x0010 and 0x00C0 with echo cancelling, voice recognition, a ring tone, voice tags and what the recognition does; Network 1 |
 | HSP Audio Gateway | 0x1112, 0x1203 | 2 | 0x1108 1.2 | none |
 | HFP Hands-Free | 0x111E, 0x1203 | 3 | 0x111E 1.8 | 0x00FE (three-way calling, CLI, voice recognition with its status and texts, volume, wide band), and 0x0001 with echo cancelling |
 | HSP Headset | 0x1108, 0x1131, 0x1203 | 4 | 0x1108 1.2 | Remote volume control true |
@@ -35,7 +35,7 @@ Wide band speech (0x0020) is in both only with `cfg.wide_band` and a build that 
 
 AT+BRSF features: AG 0x7E1 (three-way calling, reject, enhanced call status and control, extended errors, codec
 negotiation, HF indicators) and, when the application says it has them, 0x02 (echo cancelling), 0x04 (voice recognition),
-0x3000 (its status and texts) and 0x08 (in-band ring tone); HF 0xDFE (three-way calling, CLI, voice recognition with its
+0x3000 (its status and texts), 0x08 (in-band ring tone) and 0x10 (voice tags); HF 0xDFE (three-way calling, CLI, voice recognition with its
 status and texts, remote volume, enhanced call status and control, codec negotiation, HF indicators) and 0x01 with echo
 cancelling. No S4 or T2 settings (they need EDR eSCO
 packets, which these radios cannot send). Without `SOFTBR_VOICE_CALL_OPTIONS` the AG says 0x360, the HF 0xB4, and the SDP
@@ -48,6 +48,7 @@ records 0x0020 and 0x0034.
 | Part | As the gateway | As the hands-free unit |
 |---|---|---|
 | A second call | `softbr_voice_ring` or `softbr_voice_dial` during a call; `+CCWA`, `callheld`, `AT+CHLD=0` to `4` and, for one of two joined calls, `1<index>` and `2<index>`; `AT+CLCC` with both calls | `SOFTBR_VOICE_EVT_OTHER_CALL`; `softbr_voice_calls`; `softbr_voice_answer` takes a waiting call and holds the first |
+| A call on hold instead of answered | `softbr_voice_hold_ringing`, `AT+BTRH`; `SOFTBR_VOICE_EVT_CALL` 5 | the same function and event; `softbr_voice_answer` takes it, `softbr_voice_hangup` ends it |
 | Tones | `SOFTBR_VOICE_EVT_TONE` | `softbr_voice_tones` |
 | Voice recognition | `cfg.assistant`, `softbr_voice_assistant`, `SOFTBR_VOICE_EVT_ASSISTANT` | the same function and event |
 | What it does, and its texts | `cfg.assistant_status`, `softbr_voice_assistant_state`, `softbr_voice_assistant_text`; value 2 of `SOFTBR_VOICE_EVT_ASSISTANT`: the headset is ready | `SOFTBR_VOICE_EVT_ASSISTANT_STATE`, `SOFTBR_VOICE_EVT_ASSISTANT_TEXT` |
@@ -55,6 +56,7 @@ records 0x0020 and 0x0034.
 | Battery and indicators | `SOFTBR_VOICE_EVT_BATTERY`; `softbr_voice_set_indicator` | `softbr_voice_set_battery`; `SOFTBR_VOICE_EVT_INDICATOR` |
 | Safety mode (a helmet, a car) | `SOFTBR_VOICE_EVT_SAFETY` | `softbr_voice_set_safety` |
 | The network's name | `cfg.network` | `SOFTBR_VOICE_EVT_NETWORK` |
+| A number for a voice tag | `cfg.voice_tags`, `SOFTBR_VOICE_EVT_VOICE_TAG`, `softbr_voice_tag_number` within 10 s | `softbr_voice_ask_tag_number`, `SOFTBR_VOICE_EVT_VOICE_TAG` |
 | Echo cancelling | `cfg.echo_cancelling`: our callbacks do it; `SOFTBR_VOICE_EVT_ECHO` 0 when the headset asks us to leave it off | `cfg.echo_cancelling`: the phone is asked to leave its own off (`AT+NREC=0`) |
 
 The library has one current call and one other next to it (waiting, held or joined). What the gateway's indicators say
@@ -70,6 +72,8 @@ make of phone. Three of its rules are worth knowing:
 - What no indicator shows, it asks for: the phone's list of calls (`AT+CLCC`) after every change, for the numbers of
   dialled calls and of calls that ran before it came, and to learn that two calls were joined. While they are joined it
   asks again every 5 s, since nothing tells it when one of them ends. A phone needs "enhanced call status" for this.
+- For the indicators a call that was put on hold instead of answered is an active one. `+BTRH: 0` makes the difference,
+  and since it is said only once, the unit asks (`AT+BTRH?`) when it connects while a call is on.
 
 ## Audio follows the call
 
@@ -525,6 +529,17 @@ the C3 as the gateway, the same 45 with the C6, 10 with a ring tone of its own; 
 - A call answered and ended within 40 ms has no audio afterwards. One that ends with the next answered at once: its audio
   down once, the next one's up once. One codec offer for every request.
 - The gateway's network name at the unit, and `AT+NREC=0` at the gateway.
+
+## Calls on hold on the boards
+
+2026-12-25, `examples/voice_bench` with `VOICE_BENCH_MANUAL=1` and music, 54 steps each seen on the board it names, once
+with the C6 as the gateway and once with the C3; the C3 pages in both. All of them in both runs.
+
+- A call that rings goes on hold from the headset or the gateway, and both say so (response and hold). There is no call
+  audio until it is taken; then it comes up as for an answered call.
+- Taken or ended by either side, with a held call that is ended or refused never having had audio; the next call rings
+  as usual, and the music goes on after the last one.
+- The headset asks for the number of a voice tag, without a call and during one, and has it in 0.05 to 0.6 s.
 
 ## Music and calls on the boards
 
