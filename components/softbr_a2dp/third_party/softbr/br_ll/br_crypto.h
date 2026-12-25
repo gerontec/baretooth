@@ -68,6 +68,25 @@ void br_ssp_f3(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const u
 		const uint8_t r16_le[16], const uint8_t iocap3_le[3],
 		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_e16_le[16]);
 
+/* Local change, Secure Connections (P-256): the same four with public keys and a DHKey of w bytes, 24 or 32, and the
+ * three functions from the link key to the encryption key (7.7.6 to 7.7.8). addr_c and addr_p: the central's and the
+ * peripheral's; everything LSO first, aco as the IV has it. */
+#define BR_SSP_W_MAX 32u
+void br_ssp_f1_w(const uint8_t *u_le, const uint8_t *v_le, size_t w, const uint8_t x16_le[16], uint8_t z, uint8_t out_c16_le[16]);
+uint32_t br_ssp_g_w(const uint8_t *u_le, const uint8_t *v_le, size_t w, const uint8_t x16_le[16], const uint8_t y16_le[16]);
+void br_ssp_f2_btlk_w(const uint8_t *dhkey_le, size_t w, const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
+		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_lk16_le[16]);
+void br_ssp_f3_w(const uint8_t *dhkey_le, size_t w, const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
+		const uint8_t r16_le[16], const uint8_t iocap3_le[3],
+		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_e16_le[16]);
+/* h4 and h5: both sides' answers and the ACO of a secure authentication */
+void br_sc_h4_h5(const uint8_t link_key_le[16], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
+		const uint8_t rand_c_le[16], const uint8_t rand_p_le[16],
+		uint8_t out_sres_c_le[4], uint8_t out_sres_p_le[4], uint8_t out_aco_le[8]);
+/* h3, shortened to key_len octets (section 9.4): the AES key, most significant octet first */
+void br_sc_h3(const uint8_t link_key_le[16], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
+		const uint8_t aco_le[8], uint8_t key_len, uint8_t out_key_be[16]);
+
 #ifdef __cplusplus
 }
 #endif

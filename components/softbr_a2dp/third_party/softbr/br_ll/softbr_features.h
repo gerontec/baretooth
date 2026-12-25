@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * What is built in. Everything is but the role switch, AAC, browsing and cover art, unless a switch here says otherwise: with
+ * What is built in. Everything is but the role switch, Secure Connections, AAC, browsing and cover art, unless a switch here says otherwise: with
  * ESP-IDF in menuconfig ("Soft-BR A2DP" > "Features"; the component's CMakeLists.txt turns CONFIG_SOFTBR_... into these), with PlatformIO as
  * -DSOFTBR_WITH_...=0 or 1 in build_flags. A function of the public API whose feature is off does not exist: a program
  * that calls it does not link. What each switch saves is in the component's README.
@@ -44,6 +44,9 @@
 #endif
 #ifndef SOFTBR_WITH_PAIRING_CONFIRM
 #define SOFTBR_WITH_PAIRING_CONFIRM 1 /* the user's yes to a pairing, with a number to compare (softbr_a2dp_set_pairing) */
+#endif
+#ifndef SOFTBR_WITH_SECURE_CONNECTIONS
+#define SOFTBR_WITH_SECURE_CONNECTIONS 0 /* pair with P-256 and encrypt with AES-CCM, with devices that can; off by default */
 #endif
 #ifndef SOFTBR_WITH_SNIFF
 #define SOFTBR_WITH_SNIFF 1      /* sniff mode: both devices meet only now and then while nothing plays */

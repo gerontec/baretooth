@@ -762,42 +762,40 @@ static void rev_copy(uint8_t *dst_be, const uint8_t *src_le, size_t n)
  * "HMAC-SHA-256(...) / 2^128": the most significant 128 bits, bytes [0..15] of the big-endian digest, reversed
  * back to LMP LSO-first order. g is "SHA-256(...) mod 2^32": the least significant 32 bits. Checked against the
  * sample data of Vol 2 Part G section 7.2 (test_official_sample_data). */
-void br_ssp_f1(const uint8_t u24_le[24], const uint8_t v24_le[24], const uint8_t x16_le[16], uint8_t z,
-		uint8_t out_c16_le[16])
+void br_ssp_f1_w(const uint8_t *u_le, const uint8_t *v_le, size_t w, const uint8_t x16_le[16], uint8_t z, uint8_t out_c16_le[16])
 {
 	uint8_t key_be[16];
-	uint8_t msg_be[49];
+	uint8_t msg_be[2u * BR_SSP_W_MAX + 1u];
 	rev_copy(key_be, x16_le, 16u);
-	rev_copy(&msg_be[0], u24_le, 24u);
-	rev_copy(&msg_be[24], v24_le, 24u);
-	msg_be[48] = z;
+	rev_copy(&msg_be[0], u_le, w);
+	rev_copy(&msg_be[w], v_le, w);
+	msg_be[2u * w] = z;
 	uint8_t mac_be[32];
-	br_hmac_sha256(key_be, 16u, msg_be, 49u, mac_be);
+	br_hmac_sha256(key_be, 16u, msg_be, 2u * w + 1u, mac_be);
 	rev_copy(out_c16_le, &mac_be[0], 16u);
 }
 
-uint32_t br_ssp_g(const uint8_t u24_le[24], const uint8_t v24_le[24],
-		const uint8_t x16_le[16], const uint8_t y16_le[16])
+uint32_t br_ssp_g_w(const uint8_t *u_le, const uint8_t *v_le, size_t w, const uint8_t x16_le[16], const uint8_t y16_le[16])
 {
-	uint8_t msg_be[80];
-	rev_copy(&msg_be[0], u24_le, 24u);
-	rev_copy(&msg_be[24], v24_le, 24u);
-	rev_copy(&msg_be[48], x16_le, 16u);
-	rev_copy(&msg_be[64], y16_le, 16u);
+	uint8_t msg_be[2u * BR_SSP_W_MAX + 32u];
+	rev_copy(&msg_be[0], u_le, w);
+	rev_copy(&msg_be[w], v_le, w);
+	rev_copy(&msg_be[2u * w], x16_le, 16u);
+	rev_copy(&msg_be[2u * w + 16u], y16_le, 16u);
 	uint8_t digest_be[32];
-	br_sha256(msg_be, 80u, digest_be);
+	br_sha256(msg_be, 2u * w + 32u, digest_be);
 	return ((uint32_t)digest_be[28] << 24) |
 	       ((uint32_t)digest_be[29] << 16) |
 	       ((uint32_t)digest_be[30] << 8) |
 	       ((uint32_t)digest_be[31]);
 }
 
-void br_ssp_f2_btlk(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
+void br_ssp_f2_btlk_w(const uint8_t *dhkey_le, size_t w, const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
 		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_lk16_le[16])
 {
-	uint8_t key_be[24];
+	uint8_t key_be[BR_SSP_W_MAX];
 	uint8_t msg_be[48];
-	rev_copy(key_be, dhkey24_le, 24u);
+	rev_copy(key_be, dhkey_le, w);
 	rev_copy(&msg_be[0], n1_16_le, 16u);
 	rev_copy(&msg_be[16], n2_16_le, 16u);
 	/* KeyID = "btlk" = 0x62 0x74 0x6C 0x6B in MSB-first order */
@@ -808,17 +806,17 @@ void br_ssp_f2_btlk(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], co
 	rev_copy(&msg_be[36], bdaddr1_le, 6u);
 	rev_copy(&msg_be[42], bdaddr2_le, 6u);
 	uint8_t mac_be[32];
-	br_hmac_sha256(key_be, 24u, msg_be, 48u, mac_be);
+	br_hmac_sha256(key_be, w, msg_be, 48u, mac_be);
 	rev_copy(out_lk16_le, &mac_be[0], 16u);
 }
 
-void br_ssp_f3(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
+void br_ssp_f3_w(const uint8_t *dhkey_le, size_t w, const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
 		const uint8_t r16_le[16], const uint8_t iocap3_le[3],
 		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_e16_le[16])
 {
-	uint8_t key_be[24];
+	uint8_t key_be[BR_SSP_W_MAX];
 	uint8_t msg_be[63];
-	rev_copy(key_be, dhkey24_le, 24u);
+	rev_copy(key_be, dhkey_le, w);
 	rev_copy(&msg_be[0], n1_16_le, 16u);
 	rev_copy(&msg_be[16], n2_16_le, 16u);
 	rev_copy(&msg_be[32], r16_le, 16u);
@@ -826,6 +824,74 @@ void br_ssp_f3(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const u
 	rev_copy(&msg_be[51], bdaddr1_le, 6u);
 	rev_copy(&msg_be[57], bdaddr2_le, 6u);
 	uint8_t mac_be[32];
-	br_hmac_sha256(key_be, 24u, msg_be, 63u, mac_be);
+	br_hmac_sha256(key_be, w, msg_be, 63u, mac_be);
 	rev_copy(out_e16_le, &mac_be[0], 16u);
 }
+
+void br_ssp_f1(const uint8_t u24_le[24], const uint8_t v24_le[24], const uint8_t x16_le[16], uint8_t z,
+		uint8_t out_c16_le[16])
+{
+	br_ssp_f1_w(u24_le, v24_le, 24u, x16_le, z, out_c16_le);
+}
+
+uint32_t br_ssp_g(const uint8_t u24_le[24], const uint8_t v24_le[24],
+		const uint8_t x16_le[16], const uint8_t y16_le[16])
+{
+	return br_ssp_g_w(u24_le, v24_le, 24u, x16_le, y16_le);
+}
+
+void br_ssp_f2_btlk(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
+		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_lk16_le[16])
+{
+	br_ssp_f2_btlk_w(dhkey24_le, 24u, n1_16_le, n2_16_le, bdaddr1_le, bdaddr2_le, out_lk16_le);
+}
+
+void br_ssp_f3(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
+		const uint8_t r16_le[16], const uint8_t iocap3_le[3],
+		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_e16_le[16])
+{
+	br_ssp_f3_w(dhkey24_le, 24u, n1_16_le, n2_16_le, r16_le, iocap3_le, bdaddr1_le, bdaddr2_le, out_e16_le);
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* HMAC-SHA-256 with a 128-bit key over a key ID, both addresses and more; the 128 most significant bits */
+static void sc_hmac(const uint8_t key_be[16], const char id[4], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
+		const uint8_t *more_le, size_t more_len, uint8_t out_be[16])
+{
+	uint8_t msg_be[24], mac_be[32];
+	memcpy(msg_be, id, 4u);
+	rev_copy(&msg_be[4], addr_c_le, 6u);
+	rev_copy(&msg_be[10], addr_p_le, 6u);
+	if (more_len != 0u) {
+		rev_copy(&msg_be[16], more_le, more_len);
+	}
+	br_hmac_sha256(key_be, 16u, msg_be, 16u + more_len, mac_be);
+	memcpy(out_be, mac_be, 16u);
+}
+
+void br_sc_h4_h5(const uint8_t link_key_le[16], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
+		const uint8_t rand_c_le[16], const uint8_t rand_p_le[16],
+		uint8_t out_sres_c_le[4], uint8_t out_sres_p_le[4], uint8_t out_aco_le[8])
+{
+	uint8_t t[16], s[16], msg_be[32], mac_be[32];
+	rev_copy(t, link_key_le, 16u);
+	sc_hmac(t, "btdk", addr_c_le, addr_p_le, NULL, 0u, s);
+	rev_copy(&msg_be[0], rand_c_le, 16u);
+	rev_copy(&msg_be[16], rand_p_le, 16u);
+	br_hmac_sha256(s, 16u, msg_be, 32u, mac_be);
+	rev_copy(out_sres_c_le, &mac_be[0], 4u);
+	rev_copy(out_sres_p_le, &mac_be[4], 4u);
+	rev_copy(out_aco_le, &mac_be[8], 8u);
+}
+
+void br_sc_h3(const uint8_t link_key_le[16], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
+		const uint8_t aco_le[8], uint8_t key_len, uint8_t out_key_be[16])
+{
+	uint8_t t[16];
+	rev_copy(t, link_key_le, 16u);
+	sc_hmac(t, "btak", addr_c_le, addr_p_le, aco_le, 8u, out_key_be);
+	for (uint8_t i = key_len; i < 16u; i++) {
+		out_key_be[i] = 0u;
+	}
+}
+#endif
