@@ -1027,6 +1027,8 @@ static int test_controller(void)
         CHECK(last(BTC_BROWSE_EVT_FOUND, x.second, 0), "no search, half an answer");
         ln.sdus(h);
     }
+    CHECK(request(h, BTC_BROWSE_PLAY, 0, 0, 9) && control(0x09, 4) == Bytes({ 0x00, 0x74, 1 }) + be64(9) + be16(0x0110) &&
+              last(BTC_BROWSE_EVT_PLAYS, 4, 0), "nothing was read from the half one");
     s_told.clear();
     CHECK(request(h, BTC_BROWSE_SEARCH, 0, 0, 0, BTC_IN_FOLDER, what) && came() == Bytes{ 0x80 } + text("beat"), "asked");
     answer(0x80, { 0x13 });
@@ -1291,19 +1293,22 @@ static bool cb_may(void *) { return s_may; }
 
 static int test_pace(void)
 {
+    CHECK(btc_gap_idle(false, 0, 0) && btc_gap_idle(true, 0, 0) && btc_gap_idle(true, 1, 0), "the link is empty, or was");
+    CHECK(!btc_gap_idle(false, 1, 0) && !btc_gap_idle(true, 2, 0) && !btc_gap_idle(true, 12, 0), "music is on its way");
+    CHECK(!btc_gap_idle(true, 0, 1) && !btc_gap_idle(true, 1, 1) && !btc_gap_idle(false, 0, 1), "music waits");
     btc_gap_t p = {};
     CHECK(btc_gap_may_send(&p, 1000, true) && btc_gap_may_send(&p, 1001, true), "a gap in the music");
     btc_gap_sent(&p);
-    CHECK(!btc_gap_may_send(&p, 2000, false) && !btc_gap_may_send(&p, 251999, false) &&
-          btc_gap_may_send(&p, 252000, false), "none: not for ever");
-    CHECK(btc_gap_may_send(&p, 252001, false), "it found no room: nor does it wait again");
+    CHECK(!btc_gap_may_send(&p, 2000, false) && !btc_gap_may_send(&p, 1001999, false) &&
+          btc_gap_may_send(&p, 1002000, false), "none: not for ever");
+    CHECK(btc_gap_may_send(&p, 1002001, false), "it found no room: nor does it wait again");
     btc_gap_sent(&p);
-    CHECK(!btc_gap_may_send(&p, 252002, false) && !btc_gap_may_send(&p, 502001, false) &&
-          btc_gap_may_send(&p, 502002, false), "counted anew");
+    CHECK(!btc_gap_may_send(&p, 1002002, false) && !btc_gap_may_send(&p, 2002001, false) &&
+          btc_gap_may_send(&p, 2002002, false), "counted anew");
     btc_gap_sent(&p);
-    CHECK(!btc_gap_may_send(&p, 600000, false) && btc_gap_may_send(&p, 610000, true), "and after a gap");
+    CHECK(!btc_gap_may_send(&p, 2600000, false) && btc_gap_may_send(&p, 2610000, true), "and after a gap");
     btc_gap_sent(&p);
-    CHECK(!btc_gap_may_send(&p, 860000, false), "again");
+    CHECK(!btc_gap_may_send(&p, 2860000, false), "again");
 
     static Library l;
     static Host    h;

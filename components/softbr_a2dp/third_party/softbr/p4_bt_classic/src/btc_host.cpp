@@ -175,7 +175,7 @@ struct BtcRuntime {
     /* What other tasks want from the upper layer (kReq*): the event task, which runs everything else in that
      * layer, does it. */
     std::atomic<uint16_t> upper_req{0};
-    std::atomic<bool>    reset_due{false}; /* local change: see reset_if_due */
+    std::atomic<bool>    reset_due{false}; /* local change: see end_if_due */
 
     /* Protocol engines */
     btc_lmp_t            lmp              = {};
@@ -553,6 +553,7 @@ static std::atomic<uint32_t> s_link_busy_us{0};
 static std::atomic<uint32_t> s_load{0};
 #if SOFTBR_WITH_ERTM
 static std::atomic<bool>     s_gap_waits{false}; /* for the radio to have nothing to send */
+static std::atomic<bool>     s_link_emptied{false}; /* it had nothing, and no music waited, since the last frame (btc_gap_idle) */
 #endif
 
 /* The controller's counters for the link, as BR_VS_GET_DIAG returns them: what goes out, what comes back and how
@@ -1418,8 +1419,9 @@ static bool cb_gap_may_send(void *ctx)
             return true;
         }
     }
-    const bool idle = s_link_busy_since_us.load(std::memory_order_relaxed) == 0 &&
-                      s_media_waiting.load(std::memory_order_relaxed) == 0u;
+    const bool idle = btc_gap_idle(s_link_emptied.load(std::memory_order_relaxed),
+                                   kMaxFlightCreds - rt->acl_credits.load(std::memory_order_acquire),
+                                   s_media_waiting.load(std::memory_order_relaxed));
     if (!btc_gap_may_send(&s_gap, esp_timer_get_time(), idle)) {
         s_gap_waits.store(true, std::memory_order_release);
         return false;
@@ -1431,6 +1433,7 @@ static void cb_gap_sent(void *ctx)
 {
     (void)ctx;
     btc_gap_sent(&s_gap);
+    s_link_emptied.store(false, std::memory_order_relaxed);
     s_gap_sent.store(true, std::memory_order_relaxed);
 }
 
@@ -1908,6 +1911,9 @@ static bool on_hci_rx(const uint8_t *data, uint32_t len)
                     s_link_busy_us.fetch_add((uint32_t)(esp_timer_get_time() - since), std::memory_order_relaxed);
                 }
 #if SOFTBR_WITH_ERTM
+                if (s_media_waiting.load(std::memory_order_relaxed) == 0u) {
+                    s_link_emptied.store(true, std::memory_order_relaxed);
+                }
                 if (s_gap_waits.exchange(false, std::memory_order_acq_rel)) {
                     xSemaphoreGive(rt->rx_sem);
                 }

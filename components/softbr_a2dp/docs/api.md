@@ -580,7 +580,7 @@ softbr_a2dp_set_library(&library); /* before a device connects: it asks for what
 - `softbr_a2dp_library_changed()` after any change of the library. Numbers that a device still has from before are refused then, and it asks again. `softbr_a2dp_playing_list_changed()` when only the list that plays is another one: numbers stay good, and the device asks for that list alone.
 - Two more callbacks, both may be left out. `search(ctx, folder, text)` looks for a text (UTF-8, up to 127 bytes) in a folder and all below it, and returns how many items match; `count` and `item` are then asked for those with `SOFTBR_A2DP_FOLDER_RESULTS`, until the next search. The link waits for it like for the others: go through names in memory, not through files. `add(ctx, uid)` puts an item into the list that plays: note it, return `true`, and call `softbr_a2dp_playing_list_changed()` when it is there; `false` means that the list is full. Without them the device is told that this player has neither.
 - `uid` in `softbr_a2dp_track_t` tells the device which item of the library is playing.
-- While music plays, answers go in the gaps it leaves, so that browsing does not cost sound quality: about 8 items every 0.4 s, all at once when nothing plays.
+- While music plays, answers go in the gaps it leaves, so that browsing does not cost sound quality: about 20 to 30 items a second, and about 180 a second when nothing plays.
 - `SOFTBR_A2DP_FOLDER_NOW_PLAYING` is the list that is playing; `count` returns 0 for it when there is none.
 
 ### The picture of the track

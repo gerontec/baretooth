@@ -101,11 +101,23 @@ void btc_ertm_resume(btc_ertm_t *e);
 
 /* Music and such a channel on one link. The music's bitrate takes about all that the link carries (btc_rate.h), so a
  * frame goes only when the radio has nothing to send and no sound waits, or after BTC_GAP_WAIT_US at the latest. Answers
- * as fast as they are asked for took half of the link and brought the music down to the lowest bitrate (2026-12-24). */
-#define BTC_GAP_WAIT_US 250000
+ * as fast as they are asked for took half of the link and brought the music down to the lowest bitrate (2026-12-24).
+ * After a frame of 40 ms the music has a delay, which a link that is 92 % busy takes 0.5 s to make up for: with 250 ms the
+ * next frame came on top of it, and a sink that buffers 150 ms ran dry (2026-12-25). A device that waits for an answer
+ * or an acknowledgement does so for 2 s or longer. */
+#define BTC_GAP_WAIT_US 1000000
 typedef struct {
     int64_t since_us; /* a frame has waited since; 0: none does */
 } btc_gap_t;
+
+/* What btc_gap_may_send takes as `idle`. A C3 makes the next packet of music for 5 ms, about as long as its link then
+ * stands empty, and what asks here runs only after that: it found a packet on its way each time and waited BTC_GAP_WAIT_US
+ * for every frame (2026-12-25). So it is as good that the link ran empty since the last frame (`emptied`) and only one
+ * packet is on its way now. */
+static inline bool btc_gap_idle(bool emptied, int on_its_way, int waiting)
+{
+    return waiting <= 0 && (on_its_way <= 0 || (emptied && on_its_way == 1));
+}
 
 /* A frame may go now, while the stream plays. `idle`: nothing of the music is on its way or waits. */
 static inline bool btc_gap_may_send(btc_gap_t *p, int64_t now_us, bool idle)

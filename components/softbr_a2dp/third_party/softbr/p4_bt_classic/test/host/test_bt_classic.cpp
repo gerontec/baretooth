@@ -724,6 +724,7 @@ struct RateRun {
     uint32_t gaps = 0u;
     uint32_t late_ms = 0u;   /* the longest a packet took to get through */
     uint8_t  lowest = 0xFFu;
+    uint32_t answers = 0u;   /* of browsing */
 };
 
 struct RateLink {
@@ -737,6 +738,10 @@ struct RateLink {
     uint32_t dead_ms   = 0u; /* nothing gets through before: a link that has just come up */
     uint32_t still_at_ms = 0u, still_ms = 0u; /* the link stands still for a role switch, */
     bool     told = false;                    /* and btc_rate.h is told (btc_rate_stood_still) */
+    uint32_t browse_at_ms = 0u, browse_ms = 0u; /* browsing: each answer is asked for 10 ms after the one before, */
+    uint32_t browse_dh3 = 0u;                 /* takes so many 3-slot packets with its question, and goes as btc_gap_t lets it */
+    uint32_t encoder_ms = 0u;                 /* a packet of music takes so long to make, and what browses does not run then */
+    bool     emptied = true;                  /* btc_gap_idle is told that the link ran empty */
 };
 
 static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t depth, uint32_t seconds,
@@ -760,6 +765,10 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
     double   served = 0.0;
     uint32_t busy_ms = 0u, lost_seen = 0u;
     bool     stood = false;
+    std::deque<bool> music; /* link.packets: whether what is in the controller is music */
+    btc_gap_t gap = {};
+    uint32_t asked_ms = 0u; /* the next answer is there */
+    bool     answering = false, shared = false, emptied = false;
     for (uint32_t ms = 1u; ms <= seconds * 1000u; ms++) {
         const int64_t now_us = (int64_t)ms * 1000;
         const uint32_t rate = (later_dh3_per_s != 0u && ms > seconds * 500u) ? later_dh3_per_s : dh3_per_s;
@@ -774,11 +783,20 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
                 in_flight--;
                 if (!held.empty() && --held.front() == 0u) {
                     held.pop_front();
+                    const bool of_music = music.front();
+                    music.pop_front();
+                    if (!of_music) {
+                        answering = false;
+                        asked_ms  = ms + 10u;
+                        out.answers++;
+                        continue;
+                    }
                     out.late_ms = std::max(out.late_ms, ms - made.front().first);
                     buffered_ms += made.front().second / 1000.0;
                     made.pop_front();
                 }
             }
+            emptied = emptied || (in_flight == 0u && q.count == 0u);
         }
         if (plays) {
             buffered_ms -= 1.0;
@@ -798,6 +816,7 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
                 }
                 if (link.packets) {
                     held.push_back(n);
+                    music.push_back(true);
                 }
                 in_flight += n;
                 btc_rate_sent(&r, p->len);
@@ -805,13 +824,28 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
             }
         };
         hand_over();
+        if (ms > link.browse_at_ms && ms <= link.browse_at_ms + link.browse_ms && !answering && ms >= asked_ms && held.size() < 8u &&
+            (link.encoder_ms == 0u || now_us + (int64_t)link.encoder_ms * 1000 < next_pkt_us) &&
+            btc_gap_may_send(&gap, now_us, btc_gap_idle(emptied && link.emptied, (int)held.size(), q.count))) {
+            btc_gap_sent(&gap);
+            emptied = false;
+            held.push_back(link.browse_dh3);
+            music.push_back(false);
+            in_flight += link.browse_dh3;
+            answering = shared = true;
+        }
         if (stood) {
             window_us = now_us;
             busy_ms   = 0u;
             lost_seen = out.lost;
         } else if (now_us - window_us >= 2000000) {
             const uint8_t before = r.bitpool;
-            btc_rate_end_window(&r, busy_ms * 1000u / 20u / 1000u, out.lost - lost_seen);
+            if (shared) {
+                btc_rate_end_shared_window(&r, out.lost - lost_seen);
+            } else {
+                btc_rate_end_window(&r, busy_ms * 1000u / 20u / 1000u, out.lost - lost_seen);
+            }
+            shared = false;
             out.moves += r.bitpool != before;
             window_us = now_us;
             busy_ms   = 0u;
@@ -827,7 +861,7 @@ static RateRun run_rate(uint32_t dh3_per_s, uint8_t start, bool react, uint16_t 
         if (q.count == depth) { /* a queue shorter than the array: what btc_media_queue_push does when it is full */
             btc_media_queue_pop(&q);
             if (link.packets) {
-                made.erase(made.begin() + (long)held.size());
+                made.erase(made.begin() + (long)std::count(music.begin(), music.end(), true));
             }
             out.lost++;
             out.lost_after_10s += ms > 10000u;
@@ -965,6 +999,53 @@ static int test_rate_when_asked(void)
                 CHECK(btc_rate_load(&r, btc_rate_step_up(&r, now.settled)) * 345u / 1000u >= room || now.settled >= 50u,
                       "three quarters of the exchanges are used");
             }
+        }
+    }
+    return 0;
+}
+
+/* Browsing while the music takes nearly all of the link: it neither makes gaps at a receiver that buffers 150 ms nor costs
+ * bitrate, and does not stand still either. An answer of up to 18 packets stands for what one cost on the boards
+ * (2026-12-25) with its question and the acknowledgements, more than its length. At 224 packets a second bitpool 42 keeps
+ * the link 92 % busy, as there. On one that is 95 % busy an answer of 18 every second is more than what is left. */
+static int test_browsing_next_to_music(void)
+{
+    printf("  3-slot packets/s   away   each answer   gaps, longest, lowest bitpool, answers in 20 s\n");
+    for (const uint32_t away : { 0u, 60u, 90u }) {
+        for (uint32_t c = 224u; c <= 266u; c += 6u) {
+            RateLink l = { away, 300u, 668u, SBC_FREQ_44100, true };
+            l.start = true;
+            const uint8_t alone = run_rate(c, 35u, true, 32u, 60u, 0u, l).lowest;
+            for (const uint32_t n : { 5u, 9u, 13u, 18u }) {
+                l.browse_at_ms  = 12000u;
+                l.browse_ms     = 20000u;
+                l.browse_dh3    = n;
+                const RateRun r = run_rate(c, 35u, true, 32u, 60u, 0u, l);
+                if (away == 60u && c % 12u == 8u) {
+                    printf("  %16u %6u %13u   %4u, %4u ms, %14u, %7u\n", (unsigned)c, (unsigned)away, (unsigned)n,
+                           (unsigned)r.gaps, (unsigned)r.late_ms, r.lowest, (unsigned)r.answers);
+                }
+                CHECK(r.gaps == 0u && r.lost == 0u, "no gap");
+                CHECK(r.lowest == alone, "no lower bitpool than without");
+                CHECK(r.answers >= 18u, "and answers all the time");
+            }
+        }
+    }
+    /* A C3: the link is empty only while the encoder has the CPU. */
+    printf("  encoder   3-slot packets/s   answers in 20 s, told of the empty link and not\n");
+    for (const uint32_t ms : { 5u, 8u }) {
+        for (uint32_t c = 224u; c <= 254u; c += 6u) {
+            RateLink l = { 0u, 300u, 668u, SBC_FREQ_44100, true };
+            l.start        = true;
+            l.browse_at_ms = 12000u;
+            l.browse_ms    = 20000u;
+            l.browse_dh3   = 2u;
+            l.encoder_ms   = ms;
+            const RateRun r = run_rate(c, 35u, true, 32u, 60u, 0u, l);
+            l.emptied = false;
+            const RateRun was = run_rate(c, 35u, true, 32u, 60u, 0u, l);
+            printf("  %4u ms   %16u   %7u, %7u\n", (unsigned)ms, (unsigned)c, (unsigned)r.answers, (unsigned)was.answers);
+            CHECK(r.gaps == 0u && r.lost == 0u && r.answers >= 100u, "no gap, and five answers a second");
         }
     }
     return 0;
@@ -5999,6 +6080,7 @@ int main(void)
     if (test_media_queue_bridges_a_gap() != 0) return 1;
     if (test_rate_follows_the_link() != 0) return 1;
     if (test_rate_on_a_link_that_falls_behind() != 0) return 1;
+    if (test_browsing_next_to_music() != 0) return 1;
     if (test_rate_at_the_start() != 0) return 1;
     if (test_rate_when_asked() != 0) return 1;
     if (test_l2cap_avdtp_avrcp() != 0) return 1;

@@ -354,16 +354,28 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   took that for a weak link: from bitpool 34 down to 10 to 13 within a minute, and up again only 20 s after the last list.
   A fixed share for browsing (a pause of 87 ms after each answer) ended at bitpool 13 as well.
 - **What was done**: While the stream plays, an answer goes when the radio has nothing to send and no packet of music
-  waits, or after 250 ms. The last acknowledged packet wakes the task that sends it, since the gaps are about 2 ms long.
+  waits, or after 1 s. The last acknowledged packet wakes the task that sends it, since the gaps are about 2 ms long.
   A window of 2 s in which one went does not count for the bitpool, except for packets lost in it.
-- **Effect**: under constant browsing for 90 s the bitpool stays where it is with music alone, 34 from a C3 to a C6 and 20
-  from a C6 to a C3, with no packet lost and no underrun. A list of 215 items takes 11 s then and 1.1 to 1.7 s without
-  music; 20 items about 1 s. Cover art follows the same rule: a picture of 15 KB takes 0.6 to 0.8 s without music and 2.5
+- **The longest wait**: it was 250 ms at first. An answer takes about 40 ms of the link, and at 92 % busy the music needs
+  0.5 s to make up for that: the next answer came on top, 11 packets waited, and the 150 ms that a sink buffers ran out
+  (4 gaps in 14 rounds of browsing with a C6 as the source at bitpool 42). A model of the queue in the host tests shows
+  it and holds the rule to it. To take browsing's share off the bitpool instead was worse on the boards: with the room
+  it got, browsing went three times as fast and the bitpool fell from 42 to 10.
+- **A gap that nobody sees**: with the longest wait at 1 s the list of 215 took 39 s from a C3. Its link ran empty 45 to 50
+  times a second, and the acknowledgement woke the browsing task each time; but the encoder, which has the higher
+  priority, was already making the next packet, for 5 ms, and by the time browsing looked that packet was on its way: in
+  no look of about 220 every 2 s was the link idle, and every answer went by the longest wait. So the host's event notes
+  that the link ran empty, and one packet on its way after that still counts as idle (`btc_gap_idle`). The C6's encoder
+  is quicker, and there browsing found some of the gaps before as well.
+- **Effect**: with a device that browses, searches and adds all the time, the bitpool stays where it is with music alone,
+  34 from a C3 to a C6 and 42 the other way, and in 22 rounds over 11 minutes no packet was lost, no sink ran dry and
+  the sound had no gap. A list of 215 items takes 9 to 10 s from a C3 and 7 to 8 s from a C6, and 1.1 to 1.7 s without
+  music; ten items 0.3 to 0.9 s. Cover art follows the same rule: a picture of 15 KB takes 0.6 to 0.8 s without music and 2.5
   to 6.5 s under it, with no packet lost either way. A new picture is announced together with the track it belongs to,
   not on its own before: a controller that starts on the old track's picture would only have to give it up again.
-- **Evidence**: **hardware measured** (2026-12-24, both ways), host tests for the rule.
-- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_browse.h` (`btc_browse_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp`
-  (`cb_browse_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_end_shared_window`)
+- **Evidence**: **hardware measured** (2026-12-24 and 2026-12-25, both ways), host tests for the rule.
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_ertm.h` (`btc_gap_may_send`, `btc_gap_idle`, `BTC_GAP_WAIT_US`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp`
+  (`cb_gap_may_send`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_end_shared_window`)
 - **Status**: in use
 
 ### 63. The bitrate of a stream's first seconds
