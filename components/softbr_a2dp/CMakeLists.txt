@@ -18,6 +18,7 @@ set(PORT_SRCS "")
 set(PORT_DEFS "")
 set(PORT_INC "")
 set(PORT_REQ "")
+set(PORT_LDF "")
 if(IDF_TARGET STREQUAL "esp32c6")
     include("${CMAKE_CURRENT_LIST_DIR}/port/esp32c6/port.cmake")
 elseif(IDF_TARGET STREQUAL "esp32c3" OR IDF_TARGET STREQUAL "esp32s3")
@@ -70,6 +71,7 @@ idf_component_register(
     REQUIRES esp_common
     PRIV_REQUIRES bt nvs_flash esp_timer esp_hw_support esp_system esp_app_format log freertos pthread heap mbedtls
         esp_driver_i2s esp_driver_gpio esp_driver_usb_serial_jtag ${PORT_REQ}
+    LDFRAGMENTS ${PORT_LDF}
 )
 
 # BTC_SINGLE_CHIP: host runtime and task stacks in internal RAM, no core pinning. SBC_ENC_FIXED: integer SBC
@@ -109,7 +111,7 @@ softbr_features(
 if(CONFIG_SOFTBR_MEMORY_LOW)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE SOFTBR_MEMORY_LOW=1)
 elseif(CONFIG_SOFTBR_MEMORY_CUSTOM)
-    foreach(m BTC_PCM_RING_FRAMES BTC_MEDIA_QUEUE_DEPTH BTC_RX_QUEUE_DEPTH BTC_LMP_TRACE BTC_UPPER_TRACE
+    foreach(m BTC_PCM_RING_FRAMES BTC_MEDIA_QUEUE_DEPTH BTC_RX_RING_BYTES BTC_LMP_TRACE BTC_UPPER_TRACE
             BTC_MAX_SCAN_DEVICES SOFTBR_C3_EVT_Q_LEN BTC_EVT_STACK BTC_SBC_STACK SOFTBR_RW_ENG_STACK
             SOFTBR_A2DP_EVT_STACK SBR_STORE_STACK SOFTBR_A2DP_SINK_OUT_STACK SOFTBR_VOICE_STACK)
         if(DEFINED CONFIG_SOFTBR_MEM_${m})

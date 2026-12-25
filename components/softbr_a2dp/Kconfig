@@ -262,13 +262,14 @@ menu "Soft-BR A2DP"
                 516 bytes each. A smaller queue covers a shorter silence of the headphones (a turned head, a hand over
                 the antenna) before sound is lost: 32 packets hold at least 279 ms, 12 at least 105 ms.
 
-        config SOFTBR_MEM_BTC_RX_QUEUE_DEPTH
-            int "Packets from the radio waiting for the host"
-            range 8 64
-            default 24
+        config SOFTBR_MEM_BTC_RX_RING_BYTES
+            int "Packets from the radio waiting for the host, bytes"
+            range 2048 65536
+            default 16384
             help
-                680 bytes each. A source gets signalling only: 8 are enough. A sink's sound comes through it: with
-                fewer than 16, packets can be lost while the host is busy.
+                Byte ring holding variable-length HCI packets (2-byte length plus payload). A source gets signalling
+                only: 2048 bytes are enough. A sink's sound comes through it: with fewer than 10240 bytes, packets can
+                be lost while the host is busy.
 
         config SOFTBR_MEM_BTC_MAX_SCAN_DEVICES
             int "Devices one search keeps"
@@ -389,6 +390,15 @@ menu "Soft-BR A2DP"
             item that started late missed its end abort and blocked the controller's schedule ring. The end timer
             now aborts again while an item is still on air (docs/c3-baseband-re.md), but 3 pairs have not run on
             hardware since. The fourth pair's TX slot is the peripheral role's answer item, so 3 is the most.
+
+    config SOFTBR_BLE_CODE_IN_FLASH
+        bool "ESP32-C3/S3: the controller's BLE connections, advertising and scans in flash"
+        default y
+        depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+        help
+            Soft-BR never runs them, and in IRAM they take 16 to 20 KB that is heap otherwise. Off: for an application that
+            also uses BLE itself, at another time than this library (after a restart, for example), and wants it as fast
+            as before.
 
     config SOFTBR_RW_PROG_TRACE
         bool "ESP32-C3/S3: trace the radio schedule and dump it at the first controller error"

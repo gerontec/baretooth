@@ -32,11 +32,11 @@
 #ifndef BTC_MEDIA_QUEUE_DEPTH
 #define BTC_MEDIA_QUEUE_DEPTH 12u     /* 105 ms and more */
 #endif
-#ifndef BTC_RX_QUEUE_DEPTH
+#ifndef BTC_RX_RING_BYTES
 #if SOFTBR_WITH_SINK || SOFTBR_WITH_VOICE
-#define BTC_RX_QUEUE_DEPTH 16u        /* a sink's media packets come through it */
+#define BTC_RX_RING_BYTES 10240u      /* a sink's media packets come through it */
 #else
-#define BTC_RX_QUEUE_DEPTH 8u         /* a source gets signalling only */
+#define BTC_RX_RING_BYTES 2048u       /* a source gets signalling only */
 #endif
 #endif
 #ifndef BTC_LMP_TRACE

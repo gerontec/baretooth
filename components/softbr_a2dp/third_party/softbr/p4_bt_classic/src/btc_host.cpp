@@ -35,6 +35,7 @@
 #include "btc_afh.h"
 #include "btc_lowpass.h"
 #include "btc_rate.h"
+#include "btc_rx_ring.h"
 #include "sbc_enc.h"
 #include "softbr_features.h"
 
@@ -64,21 +65,17 @@ constexpr const char *kBondKey = "bt.classic_bond";
 constexpr size_t kRxItemMax = (1u + 4u + 4u + BTC_L2CAP_LOCAL_MTU) > (1u + 2u + 255u)
                                   ? (1u + 4u + 4u + BTC_L2CAP_LOCAL_MTU) : (1u + 2u + 255u);
 
-struct RxQueueItem {
-    uint16_t len;
-    uint8_t  data[kRxItemMax];
-};
-
 /* Both are the host's largest buffers (16 KB and 32 KB at these defaults); a host short of RAM can lower them
  * (softbr_memory.h): an audio source receives little (signalling only), and a writer that waits for room keeps the
  * ring near kPcmTargetFrames. */
-#ifndef BTC_RX_QUEUE_DEPTH
-#define BTC_RX_QUEUE_DEPTH 24u
+#ifndef BTC_RX_RING_BYTES
+#define BTC_RX_RING_BYTES 16384u
 #endif
 #ifndef BTC_PCM_RING_FRAMES
 #define BTC_PCM_RING_FRAMES 8192u /* ~185 ms stereo PCM @ 44.1 kHz */
 #endif
-constexpr size_t kRxQueueDepth   = BTC_RX_QUEUE_DEPTH;
+constexpr size_t kRxRingBytes    = BTC_RX_RING_BYTES;
+static_assert(kRxRingBytes >= 2u * (kRxItemMax + 2u), "the RX ring must hold two of the longest item");
 constexpr size_t kPcmRingFrames  = BTC_PCM_RING_FRAMES;
 /* What the ring holds before it is read, and what the resampler steers it back to: 50 ms at 44.1 kHz. The writer
  * brings 10 ms at a time on the codec's clock, the reader takes 15 to 23 ms at a time on the system timer's. */
@@ -188,10 +185,8 @@ struct BtcRuntime {
     sbc_params_t         sbc_cfg          = {};
 
     /* RX Queue from SDIO thread -> evt_task */
-    RxQueueItem         *rx_q = nullptr; /* kRxQueueDepth items, allocated apart from the runtime */
-    size_t               rx_head          = 0u;
-    size_t               rx_tail          = 0u;
-    size_t               rx_count         = 0u;
+    uint8_t             *rx_buf           = nullptr; /* kRxRingBytes, allocated apart from the runtime */
+    btc_rx_ring_t        rx_ring          = {};
 
     /* Stereo PCM Ring Buffer + Fractional Linear Resampler */
     int16_t             *pcm_ring = nullptr; /* kPcmRingFrames stereo frames, allocated apart */
@@ -2018,20 +2013,12 @@ static bool on_hci_rx(const uint8_t *data, uint32_t len)
         return false;
     }
 
-    if (len > sizeof(RxQueueItem::data)) {
+    if (len > kRxItemMax) {
         return true;
     }
 
-    bool queued = false;
     portENTER_CRITICAL(&rt->rx_spin);
-    if (rt->rx_count < kRxQueueDepth) {
-        RxQueueItem &slot = rt->rx_q[rt->rx_tail];
-        slot.len = (uint16_t)len;
-        memcpy(slot.data, data, len);
-        rt->rx_tail = (rt->rx_tail + 1u) % kRxQueueDepth;
-        rt->rx_count++;
-        queued = true;
-    }
+    const bool queued = btc_rx_ring_put(&rt->rx_ring, data, (uint16_t)len);
     portEXIT_CRITICAL(&rt->rx_spin);
 
     if (queued) {
@@ -2105,7 +2092,7 @@ static void note_standstill(BtcRuntime *rt)
 static void evt_worker_task(void *arg)
 {
     BtcRuntime *rt = static_cast<BtcRuntime *>(arg);
-    RxQueueItem item;
+    uint8_t rx_item[kRxItemMax];
     int64_t last_lmp_tick_us = 0;
     int64_t last_voice_diag_us = 0; /* local change */
     int64_t last_voice_chan_us = 0; /* local change, voice2: the hop map's window */
@@ -2238,43 +2225,37 @@ static void evt_worker_task(void *arg)
         xSemaphoreGiveRecursive(rt->proto_mtx);
 
         for (;;) {
-            bool got = false;
             portENTER_CRITICAL(&rt->rx_spin);
-            if (rt->rx_count > 0u) {
-                item = rt->rx_q[rt->rx_head];
-                rt->rx_head = (rt->rx_head + 1u) % kRxQueueDepth;
-                rt->rx_count--;
-                got = true;
-            }
+            const uint16_t item_len = btc_rx_ring_get(&rt->rx_ring, rx_item, (uint16_t)sizeof(rx_item));
             portEXIT_CRITICAL(&rt->rx_spin);
 
-            if (!got) {
+            if (item_len == 0u) {
                 break;
             }
             const ProtoLock pl(rt, portMAX_DELAY); /* local change: a packet at a time */
             end_if_due(rt);
 
-            if (item.data[0] == BR_H4_ACL && item.len >= 5u) {
+            if (rx_item[0] == BR_H4_ACL && item_len >= 5u) {
                 if (!rt->acl_up) {
                     continue; /* local change: of a link that has ended */
                 }
-                uint16_t dlen = (uint16_t)((uint16_t)item.data[3] | ((uint16_t)item.data[4] << 8));
-                if (5u + dlen <= item.len) {
+                uint16_t dlen = (uint16_t)((uint16_t)rx_item[3] | ((uint16_t)rx_item[4] << 8));
+                if (5u + dlen <= item_len) {
                     s_l2cap_rx.fetch_add(1u, std::memory_order_relaxed);
 #if SOFTBR_WITH_SNIFF
                     s_sniff_received.fetch_add(1u, std::memory_order_relaxed); /* local change */
 #endif
-                    btc_upper_on_l2cap_pdu(&rt->upper, &item.data[5], dlen);
+                    btc_upper_on_l2cap_pdu(&rt->upper, &rx_item[5], dlen);
                 }
                 continue;
             }
 
-            if (item.data[0] != BR_H4_EVT || item.len < 3u) {
+            if (rx_item[0] != BR_H4_EVT || item_len < 3u) {
                 continue;
             }
-            uint8_t evt = item.data[1];
-            uint8_t plen = item.data[2];
-            const uint8_t *p = &item.data[3];
+            uint8_t evt = rx_item[1];
+            uint8_t plen = rx_item[2];
+            const uint8_t *p = &rx_item[3];
 
             if (SOFTBR_WITH_SCAN != 0 && plen >= 15u &&
                 (evt == BR_HCI_EVT_INQUIRY_RESULT_RSSI || evt == BR_HCI_EVT_EXT_INQUIRY_RESULT)) {
@@ -3526,8 +3507,8 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
         g_rt = new (mem) BtcRuntime();
     }
     /* The two largest buffers live apart from the runtime: three blocks fit a fragmented heap where one would not. */
-    if (!g_rt->rx_q) {
-        g_rt->rx_q = static_cast<RxQueueItem *>(runtime_calloc(kRxQueueDepth, sizeof(RxQueueItem)));
+    if (!g_rt->rx_buf) {
+        g_rt->rx_buf = static_cast<uint8_t *>(runtime_calloc(1, kRxRingBytes));
     }
     if (!g_rt->pcm_ring && !no_stream()) { /* local change: a sink has its own buffer (btc_host_sink.h), voice none */
         g_rt->pcm_ring = static_cast<int16_t *>(runtime_calloc(kPcmRingFrames * 2u, sizeof(int16_t)));
@@ -3535,9 +3516,10 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
     if (!g_rt->media_q && !no_stream()) { /* local change: likewise */
         g_rt->media_q = static_cast<btc_media_queue_t *>(runtime_calloc(1, sizeof(btc_media_queue_t)));
     }
-    if (!g_rt->rx_q || ((!g_rt->pcm_ring || !g_rt->media_q) && !no_stream())) {
+    if (!g_rt->rx_buf || ((!g_rt->pcm_ring || !g_rt->media_q) && !no_stream())) {
         return ESP_ERR_NO_MEM;
     }
+    btc_rx_ring_init(&g_rt->rx_ring, g_rt->rx_buf, (uint32_t)kRxRingBytes);
 
     BtcRuntime *rt = g_rt;
     if (cfg) {

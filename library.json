@@ -12,7 +12,7 @@
   "frameworks": ["arduino", "espidf"],
   "platforms": ["espressif32"],
   "export": {
-    "include": ["components/softbr_a2dp", "LICENSE", "ADDITIONAL-PERMISSION.md", "NOTICE", "README.md", "library.json"],
+    "include": ["components/softbr_a2dp", "LICENSE", "ADDITIONAL-PERMISSION.md", "NOTICE", "README.md", "library.json", "tools/pio_ble_to_flash.py"],
     "exclude": [
       "components/softbr_a2dp/test/**",
       "components/softbr_a2dp/third_party/softbr/br_ll/test/**",

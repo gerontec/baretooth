@@ -169,6 +169,10 @@ esp_err_t softbr_port_start(void)
     esp_bt_controller_status_t st = esp_bt_controller_get_status();
     if (st == ESP_BT_CONTROLLER_STATUS_IDLE) {
         esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+        /* nothing here uses BLE, and the application cannot meanwhile: room for one activity (828 bytes and more each) and
+         * the smallest list of heard advertisers. 5.8 KB less than with ESP-IDF's default settings */
+        cfg.ble_max_act     = 1;
+        cfg.normal_adv_size = 10;
         esp_err_t err = esp_bt_controller_init(&cfg);
         if (err != ESP_OK) {
             return err;

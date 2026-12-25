@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * Bond store: RAM cache + NVS flush task. The host calls get/set/erase from its own tasks; NVS writes happen only
- * in the flush task (adapted from our own earlier LE Audio bond store, that part removed).
+ * Bond store: RAM cache + on-demand NVS flush task. The host calls get/set/erase from its own tasks; NVS writes
+ * happen only in a flush task started on a change and deleted once nothing is dirty (adapted from our own earlier
+ * LE Audio bond store, that part removed).
  */
 #include "sbr_store.h"
 
@@ -25,11 +26,28 @@ static const char *TAG = "softbr_a2dp";
 
 static kv_cache_t s_cache;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
-static TaskHandle_t s_task;
-static SemaphoreHandle_t s_idle;   /* given by the flush task whenever it finds nothing dirty */
+static bool s_ready;               /* sbr_store_init succeeded (s_mux) */
+static bool s_running;             /* a flush task is starting or running (s_mux) */
+static SemaphoreHandle_t s_idle;   /* given by the flush task when nothing is dirty */
+static SemaphoreHandle_t s_wake;   /* given on a change or sync to wake a retrying flush task */
 
 /* One slot copied out of the cache for writing: static, the flush task is the only user. */
 static kv_slot_t s_out;
+
+static void flush_task(void *arg);
+
+static bool start_flush_task(void)
+{
+    /* NVS writes stall the CPU while flash is erased/written (cache disabled): lowest useful priority. */
+    if (xTaskCreate(flush_task, "sbr_store", SBR_STORE_STACK, NULL, 2, NULL) != pdPASS) {
+        portENTER_CRITICAL(&s_mux);
+        s_running = false;
+        portEXIT_CRITICAL(&s_mux);
+        ESP_LOGW(TAG, "no memory for NVS flush task; change stays in RAM");
+        return false;
+    }
+    return true;
+}
 
 static int kv_get(void *ctx, const char *key, uint8_t *buf, size_t buf_size, size_t *out_len)
 {
@@ -43,11 +61,23 @@ static int kv_get(void *ctx, const char *key, uint8_t *buf, size_t buf_size, siz
 static int kv_set(void *ctx, const char *key, const uint8_t *val, size_t len)
 {
     (void)ctx;
+    bool start = false;
+    bool wake = false;
     portENTER_CRITICAL(&s_mux);
     const int rc = kv_cache_set(&s_cache, key, val, len);
+    if (rc == KV_OK && s_ready) {
+        if (!s_running) {
+            s_running = true;
+            start = true;
+        } else {
+            wake = true;
+        }
+    }
     portEXIT_CRITICAL(&s_mux);
-    if (rc == KV_OK && s_task) {
-        xTaskNotifyGive(s_task);
+    if (start) {
+        (void)start_flush_task();
+    } else if (wake) {
+        xSemaphoreGive(s_wake);
     }
     return rc;
 }
@@ -55,11 +85,23 @@ static int kv_set(void *ctx, const char *key, const uint8_t *val, size_t len)
 static int kv_erase(void *ctx, const char *key)
 {
     (void)ctx;
+    bool start = false;
+    bool wake = false;
     portENTER_CRITICAL(&s_mux);
     const int rc = kv_cache_erase(&s_cache, key);
+    if (rc == KV_OK && s_ready) {
+        if (!s_running) {
+            s_running = true;
+            start = true;
+        } else {
+            wake = true;
+        }
+    }
     portEXIT_CRITICAL(&s_mux);
-    if (rc == KV_OK && s_task) {
-        xTaskNotifyGive(s_task);
+    if (start) {
+        (void)start_flush_task();
+    } else if (wake) {
+        xSemaphoreGive(s_wake);
     }
     return rc;
 }
@@ -96,17 +138,22 @@ static void flush_task(void *arg)
 {
     (void)arg;
     for (;;) {
+        /* Drain any earlier wake before snapshotting the cache so a change made afterwards still cuts a 5 s retry. */
+        xSemaphoreTake(s_wake, 0);
+
         int i;
         portENTER_CRITICAL(&s_mux);
         i = kv_cache_next_dirty(&s_cache);
         if (i >= 0) {
             s_out = s_cache.slot[i];
+        } else {
+            s_running = false;
         }
         portEXIT_CRITICAL(&s_mux);
         if (i < 0) {
             xSemaphoreGive(s_idle);
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-            continue;
+            vTaskDelete(NULL);
+            return;
         }
         const esp_err_t err = write_one(&s_out);
         memset(s_out.val, 0, sizeof(s_out.val)); /* link keys: no copy left in the static buffer */
@@ -117,7 +164,7 @@ static void flush_task(void *arg)
             ESP_LOGI(TAG, "%s '%s' in NVS", s_out.state == KV_SLOT_DIRTY_SET ? "saved" : "erased", s_out.key);
         } else {
             ESP_LOGE(TAG, "NVS write of '%s' failed: %s (retry in 5 s)", s_out.key, esp_err_to_name(err));
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
+            xSemaphoreTake(s_wake, pdMS_TO_TICKS(5000));
         }
     }
 }
@@ -150,43 +197,84 @@ static void preload(void)
 
 esp_err_t sbr_store_init(void)
 {
-    if (s_task) {
+    portENTER_CRITICAL(&s_mux);
+    const bool already = s_ready;
+    portEXIT_CRITICAL(&s_mux);
+    if (already) {
         return ESP_OK;
+    }
+    if (!s_idle) {
+        s_idle = xSemaphoreCreateBinary();
+    }
+    if (!s_wake) {
+        s_wake = xSemaphoreCreateBinary();
+    }
+    if (!s_idle || !s_wake) {
+        if (s_idle) {
+            vSemaphoreDelete(s_idle);
+            s_idle = NULL;
+        }
+        if (s_wake) {
+            vSemaphoreDelete(s_wake);
+            s_wake = NULL;
+        }
+        return ESP_ERR_NO_MEM;
     }
     kv_cache_init(&s_cache);
     preload();
     ESP_LOGI(TAG, "%d key(s) loaded from NVS", kv_cache_count(&s_cache));
-    s_idle = xSemaphoreCreateBinary();
-    if (!s_idle) {
-        return ESP_ERR_NO_MEM;
-    }
-    /* NVS writes stall the CPU while flash is erased/written (cache disabled): lowest useful priority. */
-    if (xTaskCreate(flush_task, "sbr_store", SBR_STORE_STACK, NULL, 2, &s_task) != pdPASS) {
-        vSemaphoreDelete(s_idle);
-        s_idle = NULL;
-        return ESP_ERR_NO_MEM;
-    }
+    portENTER_CRITICAL(&s_mux);
+    s_running = false;
+    s_ready = true;
+    portEXIT_CRITICAL(&s_mux);
     return ESP_OK;
 }
 
 bool sbr_store_sync(uint32_t timeout_ms)
 {
-    if (!s_task) {
+    portENTER_CRITICAL(&s_mux);
+    const bool ready = s_ready;
+    portEXIT_CRITICAL(&s_mux);
+    if (!ready) {
         return false;
     }
     const TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+    bool took_idle = false;
     for (;;) {
+        if (xSemaphoreTake(s_idle, 0) == pdTRUE) {
+            took_idle = true;
+        }
+        bool start = false;
+        bool wake = false;
         portENTER_CRITICAL(&s_mux);
         const int dirty = kv_cache_next_dirty(&s_cache);
+        if (dirty >= 0) {
+            if (!s_running) {
+                s_running = true;
+                start = true;
+            } else {
+                wake = true;
+            }
+        }
         portEXIT_CRITICAL(&s_mux);
         if (dirty < 0) {
+            if (took_idle) {
+                xSemaphoreGive(s_idle);
+            }
             return true;
         }
-        xTaskNotifyGive(s_task);
+        if (start) {
+            if (!start_flush_task()) {
+                return false;
+            }
+        } else if (wake) {
+            xSemaphoreGive(s_wake);
+        }
         const TickType_t now = xTaskGetTickCount();
-        if ((int32_t)(end - now) <= 0) {
+        const int32_t rem = (int32_t)(end - now);
+        if (rem <= 0) {
             return false;
         }
-        xSemaphoreTake(s_idle, end - now);
+        took_idle = (xSemaphoreTake(s_idle, (TickType_t)rem) == pdTRUE);
     }
 }

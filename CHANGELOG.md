@@ -73,6 +73,12 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   encrypts as before with the rest. It has run between our own boards only.
 
 ### Changed
+- **ESP32-C3 and S3: about 22 KB more free memory.** The parts of Espressif's Bluetooth controller that only BLE needs run
+  from flash (`SOFTBR_BLE_CODE_IN_FLASH`, on by default; with PlatformIO `tools/pio_ble_to_flash.py`), and the controller
+  gets room for one BLE activity instead of six.
+- **What the radio receives waits in a ring of bytes instead of a queue of whole packets** (`BTC_RX_RING_BYTES` instead of
+  `BTC_RX_QUEUE_DEPTH`): less memory for the same packets.
+- The task that writes pairings to flash exists only while there is something to write.
 - **Builds with `SOFTBR_SECURE_CONNECTIONS` derive a different Classic address** so that 3-slot packets with a MIC fit
   the modem's length byte. Switching `SOFTBR_SECURE_CONNECTIONS` on or off changes the board's Classic address, and
   devices paired before must pair again.

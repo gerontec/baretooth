@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
+# The controller's BLE connections, advertising and scans, which Soft-BR never runs, from IRAM to flash: IRAM is heap on
+# these chips. By object of libbtdm_app.a; what schedules and what the interrupts call stays (lld.o, sch_*, rwble.o).
+[scheme:softbr_ble_in_flash]
+entries:
+    iram -> flash_text
+
+[mapping:softbr_ble]
+archive: libbtdm_app.a
+entries:
+    if SOFTBR_BLE_CODE_IN_FLASH = y:
+        lld_con (softbr_ble_in_flash)
+        lld_adv (softbr_ble_in_flash)
+        lld_scan (softbr_ble_in_flash)
+        lld_per_adv (softbr_ble_in_flash)
+        lld_sync (softbr_ble_in_flash)
+        lld_test (softbr_ble_in_flash)
+        llm_scan (softbr_ble_in_flash)
+        llc_con_upd (softbr_ble_in_flash)
+    else:
+        * (default)

@@ -55,6 +55,22 @@ variant test_bt_classic_browse -DSOFTBR_WITH_BROWSING=1 -DSOFTBR_WITH_COVER_ART=
 $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -DSOFTBR_WITH_BROWSING=1 -I"$BR" -I"$BTC/include" -I"$BTC/src" \
     "$DIR/test_ertm.cpp" "$BTC/src/btc_ertm.cpp" -o "$BUILD/test_ertm"
 "$BUILD/test_ertm" > "$BUILD/test_ertm.log" 2>&1 & E=$!
+# Local change: RX byte ring (C11 header check + C++17 host tests)
+$CC -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion -I"$BTC/src" \
+    -x c -c - -o "$BUILD/rx_ring_c11.o" <<'EOF'
+#include "btc_rx_ring.h"
+uint16_t rx_ring_c11_check(btc_rx_ring_t *r, uint8_t *buf, uint32_t sz, const uint8_t *in, uint16_t len, uint8_t *out)
+{
+    btc_rx_ring_init(r, buf, sz);
+    (void)btc_rx_ring_put(r, in, len);
+    uint16_t n = btc_rx_ring_get(r, out, len);
+    btc_rx_ring_clear(r);
+    return n;
+}
+EOF
+$CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -I"$BR" -I"$BTC/include" -I"$BTC/src" \
+    "$DIR/test_rx_ring.cpp" -o "$BUILD/test_rx_ring"
+"$BUILD/test_rx_ring" > "$BUILD/test_rx_ring.log" 2>&1 & R=$!
 # Local change: Secure Connections: built in and not used the same tests as ever; its ciphers; and the link manager with it
 variant test_bt_classic_sc -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -Wno-missing-field-initializers \
     "$BTC/src/btc_p256.cpp" > "$BUILD/test_bt_classic_sc.log" 2>&1 & S=$!
@@ -89,6 +105,7 @@ FAILED=0
 wait $A || FAILED=1
 wait $W || FAILED=1
 wait $E || FAILED=1
+wait $R || FAILED=1
 wait $S || FAILED=1
 wait $N || FAILED=1
 wait $O || FAILED=1
@@ -99,6 +116,7 @@ wait $B || FAILED=1
 wait $C || FAILED=1
 cat "$BUILD/test_bt_classic.log" "$BUILD/test_bt_classic_hold.log" "$BUILD/test_bt_classic_aac.log" \
     "$BUILD/test_bt_classic_no_msbc.log" "$BUILD/test_bt_classic_browse.log" "$BUILD/test_ertm.log" \
-    "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log" "$BUILD/test_bt_classic_oob.log" "$BUILD/test_oob0.log" "$BUILD/test_oob1.log"
+    "$BUILD/test_rx_ring.log" "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log" \
+    "$BUILD/test_bt_classic_oob.log" "$BUILD/test_oob0.log" "$BUILD/test_oob1.log"
 "$BUILD/test_aac" || FAILED=1
 exit $FAILED

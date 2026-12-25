@@ -5,6 +5,7 @@ set(RW "${CMAKE_CURRENT_LIST_DIR}")
 list(APPEND PORT_SRCS "${RW}/softbr_port_rw.c" "${RW}/br_c3_radio.c")
 list(APPEND PORT_INC "${RW}")
 list(APPEND PORT_REQ esp_rom esp_driver_gptimer)
+set(PORT_LDF "${RW}/linker.lf")
 # As the central the receiver takes 3-slot packets through a window one byte on, when our own LAP has a long enough
 # length byte at some offset of its sync word (br_pick_offsets; the access code of a link is the central's, so any
 # peripheral will do)
