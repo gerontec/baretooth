@@ -23,8 +23,7 @@ extern "C" {
 #endif
 
 /* Called by the host's event task, which also runs the link's protocols: copy and return. on_stream(NULL) and
- * on_streaming(false) also come when the link ends, then possibly from the task that ended it (and then twice). Any
- * may be NULL. */
+ * on_streaming(false) also come when the link ends, then possibly twice. Any may be NULL. */
 typedef struct {
     void *ctx;
     void (*on_stream)(void *ctx, const btc_stream_cfg_t *cfg);      /* configured, reconfigured, or none (NULL) */

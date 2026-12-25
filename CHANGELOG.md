@@ -122,6 +122,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   In 0.2.0 as well.
 - **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or
   whose user takes another music app: the reason of the refusal was read as the number of the event. In 0.2.0 as well.
+- **The end of a link is always told by the library's own task.** `softbr_a2dp_disconnect` and
+  `softbr_a2dp_sink_disconnect` called the application's callbacks from the task that called them, when the other side's
+  word came late: a callback that took a lock which that task held waited for ever. In 0.2.0 as well.
 - **Button presses, volume and track changes could be lost while music played**, as they competed with it for the same
   transmit slots. In 0.2.0 as well.
 - The bitrate answers a link that falls behind at once, from the packets that wait and the measured rate, and comes down

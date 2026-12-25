@@ -288,6 +288,8 @@ esp_err_t softbr_a2dp_disconnect(void);
 
 Synchronously disconnects the active ACL link (if up), aborts controller activity, resets upper layers, and returns the state to `SOFTBR_A2DP_IDLE`.
 
+What was under way (a list, a picture, a call) ends with an error in its callback, on the host's task as always. Do not hold a lock that such a callback takes: the call then waits for it for up to 3 s and returns before it has run.
+
 Return values:
 - `ESP_OK`: Disconnected (or already idle).
 - `ESP_ERR_INVALID_STATE`: Library is not initialized.
@@ -653,7 +655,7 @@ Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
 | `softbr_a2dp_sink_set_sbc_cb(cb, ctx)` | The SBC frames as received instead, without decoding. |
 | `softbr_a2dp_sink_set_scan(discoverable, connectable)` | Whether a phone can find and connect to the board. A new device can pair only while `discoverable` is on; `(false, true)` lets known devices back in and nobody else. See [`docs/peripheral-role.md`](../../../docs/peripheral-role.md) for per-chip support. |
 | `softbr_a2dp_sink_connect_addr(addr)`, `softbr_a2dp_sink_connect_last()` | Page a source and open its stream; block up to about 30 s. |
-| `softbr_a2dp_sink_disconnect()` | |
+| `softbr_a2dp_sink_disconnect()` | As `softbr_a2dp_disconnect()`, which also says what not to hold meanwhile. |
 | `softbr_a2dp_sink_start()`, `softbr_a2dp_sink_suspend()` | Start and pause the stream from this side. |
 | `softbr_a2dp_sink_key(key)` | A key for the source's player. Fast forward and rewind stay pressed until called again with `SOFTBR_A2DP_KEY_RELEASED` added. |
 | `softbr_a2dp_sink_set_player_mode(mode, value)` | Asks the source's player for another repeat, shuffle or the like. |

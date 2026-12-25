@@ -1979,18 +1979,12 @@ static void link_reset(BtcRuntime *rt)
     sink_link_end();
 }
 
-/* Local change: what abort_and_disconnect_sync could not do, by whoever has proto_mtx next. */
-static void reset_if_due(BtcRuntime *rt)
+/* Local change: event task, before anything of the next link: the end of the last one. */
+static void end_if_due(BtcRuntime *rt)
 {
     if (rt->reset_due.exchange(false, std::memory_order_acq_rel)) {
         link_reset(rt);
     }
-}
-
-/* Local change: event task, before anything of the next link: the end of the last one. */
-static void end_if_due(BtcRuntime *rt)
-{
-    reset_if_due(rt);
     if (is_voice() && s_voice_end.load(std::memory_order_acquire)) {
         voice_link_end();
     }
@@ -3118,6 +3112,24 @@ static bool probe_c6_soft_br(BtcRuntime *rt)
     return false;
 }
 
+/* Local change: link_reset by the event task, where the application's callbacks are called from: here they could wait for
+ * a lock that the caller holds, or call what takes api_mtx. False: a callback keeps the event task that long, and it does
+ * it after that. */
+static bool reset_by_event_task(BtcRuntime *rt)
+{
+    rt->reset_due.store(true, std::memory_order_release);
+    const int64_t until = esp_timer_get_time() + (int64_t)kProtoWaitMs * 1000;
+    while (esp_timer_get_time() < until) {
+        xSemaphoreGive(rt->rx_sem);
+        if (!rt->reset_due.load(std::memory_order_acquire)) {
+            const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* it holds this until it is through */
+            return pl.held();
+        }
+        vTaskDelay(1);
+    }
+    return false;
+}
+
 static void abort_and_disconnect_sync(BtcRuntime *rt)
 {
     /* local change: no scan until the state is reset: a device that connects as soon as the link is gone would have its
@@ -3146,17 +3158,7 @@ static void abort_and_disconnect_sync(BtcRuntime *rt)
         xSemaphoreGive(rt->rx_sem);
     }
 
-    /* local change: under proto_mtx; if a callback keeps the event task that long, the event task does it after it */
-    {
-        const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
-        if (pl.held()) {
-            rt->reset_due.store(false, std::memory_order_release);
-            link_reset(rt);
-        } else {
-            rt->reset_due.store(true, std::memory_order_release);
-            xSemaphoreGive(rt->rx_sem);
-        }
-    }
+    (void)reset_by_event_task(rt); /* local change */
     if (scan != 0u && !send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &scan, 1u, 500u) &&
         !send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_SCAN_ENABLE, &scan, 1u, 500u)) {
         ESP_LOGW(kTag, "Classic: could not turn scanning on again");
@@ -3197,10 +3199,9 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
 
     {
         const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs)); /* local change */
-        if (!pl.held()) {
-            return ESP_ERR_TIMEOUT;
+        if (!pl.held() || rt->reset_due.load(std::memory_order_acquire)) {
+            return ESP_ERR_TIMEOUT; /* a callback keeps the event task */
         }
-        reset_if_due(rt);
         if (rt->acl_up && came_in(rt)) {
             ESP_LOGI(kTag, "Classic: a device has connected to us: that link stays, no page");
             return ESP_ERR_INVALID_STATE;

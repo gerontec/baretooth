@@ -397,8 +397,7 @@ static void on_stream(void *ctx, const btc_stream_cfg_t *cfg)
 {
     sink_t *s = (sink_t *)ctx;
     if (!cfg) {
-        /* One step under the lock: a start from the event task cannot come between the stop and the end of the
-         * configuration (the link can end from the API's task, abort_and_disconnect_sync) */
+        /* One step under the lock, for the tasks that read or play */
         xSemaphoreTake(s->rx_mtx, portMAX_DELAY);
         stop_locked(s);
         s->configured = false;
