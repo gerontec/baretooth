@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include "br_aes.h"
 #include "br_air.h"
 #include "br_crypto.h"
 #include "br_engine.h"
@@ -165,6 +166,9 @@ typedef struct {
  * payload): a DH1/DM1 is 32 + 4 + 54 + 240 bits = 42 bytes, a DH3 32 + 4 + 54 + 1496 and a DM3 1500 = 199. */
 #define BR_RX_LEN_1SLOT 40u
 #define BR_RX_LEN_3SLOT 197u
+/* Local change, Secure Connections: a DM1 and a DM3 with a MIC, up to the last bit of the payload (br_fast.c) */
+#define BR_RX_LEN_1SLOT_MIC 46u
+#define BR_RX_LEN_3SLOT_MIC 203u
 /* Local change: how long the central keeps its windows for 3-slot packets after the peripheral's last multi-slot packet
  * (or after it allowed them). A radio whose reception lasts as long as the sync word's length byte says (the ESP32-C3
  * with the correlator one byte on) holds such a window to the end of a 3-slot packet whatever comes, and so loses a
@@ -414,6 +418,25 @@ typedef struct {
 } br_sniff_t;
 #endif
 
+/* Local change, Secure Connections: AES-CCM on the link (Core Spec Vol 2 Part H 9). Which key is in use and whether is with
+ * enc_rx_on and enc_tx_on, as for E0; `on` says that it is one for AES. */
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+#define BR_CCM_MIC_FAILS 3u /* "The third authentication failure shall initiate an encryption key refresh", the next ends the link */
+typedef struct {
+	bool     on;
+	bool     sealed;      /* the ACL packet in flight has been sent encrypted: its acknowledgement counts */
+	bool     day_on;
+	uint8_t  mic_fails;   /* with this key */
+	br_aes_t key;
+	uint8_t  iv[8];
+	uint64_t tx_count;    /* payloads of ours acknowledged, and of the peer accepted, since encryption is on */
+	uint64_t rx_count;
+	uint16_t day;         /* voice: how often the central's clock has come round, as of clock day_clk */
+	uint32_t day_clk;
+	uint32_t heard_us;    /* the last payload with a good MIC */
+} br_ccm_t;
+#endif
+
 struct br_engine {
 	br_platform_ops_t ops;
 	br_state_t        state;
@@ -614,6 +637,9 @@ struct br_engine {
 	bool     enc_rx_on;
 	bool     enc_tx_on;
 	uint8_t  kc_prime[16];
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	br_ccm_t ccm;              /* local change */
+#endif
 
 	/* Adaptive Frequency Hopping (AFH). Local change: the map waiting for its instant is ready in afh_next, and the
 	 * hop of a slot takes the one in force at that slot's clock (br_i_afh_at): items are not queued in time order
@@ -666,6 +692,14 @@ struct br_engine {
 #define BR_ACL_SLOT_CAP(e) 3u
 #endif
 
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+#define BR_CCM(e) ((e)->ccm.on)
+#else
+#define BR_CCM(e) false
+#endif
+/* E0's keystream can be made before its packet is known; AES-CCM has none that depends on the slot */
+#define BR_KS_AHEAD(e) ((e)->knobs.ks_ahead && !BR_CCM(e))
+
 #if SOFTBR_WITH_SNIFF
 #define BR_SNIFF_MODE(e) ((e)->sniff.mode)
 #else
@@ -706,6 +740,30 @@ static inline bool br_i_acl_open(const br_engine_t *e)
 	return !e->l2cap_paused_for_enc && !e->enc_hold && e->peer_flow_go;
 }
 void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len);
+/* Local change: the BR_SCO_KS_BYTES to put over a voice packet of len bytes and its CRC, sent in slot clk */
+#define BR_SCO_KS_BYTES 32u
+void br_i_voice_ks(br_engine_t *e, uint32_t clk, uint8_t len, uint8_t *ks);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* Local change: an ACL payload of ours (payload header and body) encrypted in place, with its MIC behind it; next: the packet
+ * after the one in flight. Returns the new length. */
+uint16_t br_i_seal(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t len, bool next);
+/* The peer's, new by its SEQN: decrypted in place, *len without the MIC. False: not from the peer (br_i_mic_failed). */
+bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len);
+void br_i_mic_failed(br_engine_t *e);
+uint16_t br_i_ccm_day(br_engine_t *e, uint32_t clk);
+#else
+static inline uint16_t br_i_seal(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t len, bool next)
+{
+	(void)e; (void)hdr; (void)body; (void)next;
+	return len;
+}
+static inline bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len)
+{
+	(void)e; (void)hdr; (void)body; (void)len;
+	return true;
+}
+static inline void br_i_mic_failed(br_engine_t *e) { (void)e; }
+#endif
 uint32_t br_i_now(const br_engine_t *e);
 
 #if SOFTBR_WITH_INCOMING

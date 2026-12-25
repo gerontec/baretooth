@@ -89,6 +89,120 @@ void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len)
 	br_crypto_e0_xor(c->kc_prime, c->master_bdaddr, c->clk, buf, len);
 }
 
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* Vol 2 Part H 9.1: how often the central's clock has come round by slot clk, counted from the first voice packet of the
+ * connection on. Slots are not queued in the order of time (br_sco.c). */
+uint16_t br_i_ccm_day(br_engine_t *e, uint32_t clk)
+{
+	br_ccm_t *c = &e->ccm;
+	clk &= 0x0FFFFFFFu;
+	const int32_t d = (int32_t)(((clk - c->day_clk) & 0x0FFFFFFFu) << 4) >> 4;
+	uint16_t day = c->day;
+	if (d > 0 && clk < c->day_clk) {
+		day = (uint16_t)((day + 1u) & 0x7FFu);
+	} else if (d < 0 && clk > c->day_clk) {
+		day = (uint16_t)((day - 1u) & 0x7FFu);
+	}
+	if (d > 0) {
+		c->day     = day;
+		c->day_clk = clk;
+	}
+	return day;
+}
+#endif
+
+void br_i_voice_ks(br_engine_t *e, uint32_t clk, uint8_t len, uint8_t *ks)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (BR_CCM(e)) {
+		br_ccm_t *c = &e->ccm;
+#if SOFTBR_WITH_VOICE
+		if (!c->day_on) {
+			/* "1 if CLK27 in the first clock format nonce is 0, and initialization procedure 2 ... is used, 0 otherwise" */
+			c->day     = (e->sco.init2 && (clk & 0x08000000u) == 0u) ? 1u : 0u;
+			c->day_clk = clk & 0x0FFFFFFFu;
+			c->day_on  = true;
+		}
+#endif
+		uint8_t nonce[BR_CCM_NONCE];
+		br_ccm_nonce_esco(nonce, clk, br_i_ccm_day(e, clk), c->iv);
+		memset(ks, 0, BR_SCO_KS_BYTES); /* the CRC goes in clear */
+		br_ccm_stream(&c->key, nonce, ks, len);
+		return;
+	}
+#endif
+	(void)len;
+	br_crypto_e0_keystream(e->kc_prime, BR_PERIPH(e) ? e->peer_bdaddr : e->local_bdaddr, clk, ks, BR_SCO_KS_BYTES);
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+static void ccm_begin(br_engine_t *e, const uint8_t key[16], const uint8_t iv[8])
+{
+	br_ccm_t *c = &e->ccm;
+	c->on        = true;
+	c->sealed    = false;
+	c->mic_fails = 0u;
+	c->tx_count  = 0u;
+	c->rx_count  = 0u;
+	br_aes_key(&c->key, key);
+	memcpy(c->iv, iv, sizeof(c->iv));
+	c->heard_us  = br_i_now(e);
+}
+
+/* The body of an ACL payload: where it begins and the LLID */
+static uint16_t ccm_body(const br_pkt_hdr_t *hdr, const uint8_t *body, uint8_t *llid)
+{
+	*llid = body[0] & 3u;
+	return br_pkt_is_multislot(hdr->type) ? 2u : 1u;
+}
+
+uint16_t br_i_seal(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t len, bool next)
+{
+	br_ccm_t *c = &e->ccm;
+	uint8_t nonce[BR_CCM_NONCE], llid = 0u;
+	const uint16_t hb = ccm_body(hdr, body, &llid);
+	if (!next) {
+		c->sealed = true;
+	}
+	br_ccm_nonce_acl(nonce, c->tx_count + (next ? 1u : 0u), len == hb && llid == BR_LLID_L2CAP_CONT, BR_PERIPH(e), c->iv);
+	br_ccm_seal(&c->key, nonce, (uint8_t)(hdr->lt_addr | (hdr->type << 3)), llid, &body[hb], (uint16_t)(len - hb));
+	return (uint16_t)(len + BR_CCM_MIC);
+}
+
+bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len)
+{
+	br_ccm_t *c = &e->ccm;
+	uint8_t nonce[BR_CCM_NONCE], llid = 0u;
+	if (*len == 0u) {
+		return false;
+	}
+	const uint16_t hb = ccm_body(hdr, body, &llid);
+	if (*len < hb + BR_CCM_MIC) {
+		return false;
+	}
+	const uint16_t n = (uint16_t)(*len - hb - BR_CCM_MIC);
+	uint8_t copy[BR_FAST_BODY_MAX];
+	if (n + BR_CCM_MIC > sizeof(copy)) {
+		return false;
+	}
+	/* A packet that the peer had in flight when encryption began, taken here in clear with our acknowledgement lost, was
+	 * sent again encrypted, and has counted there and not here: the first one may be the second. Never an earlier one: so
+	 * none is taken twice. */
+	for (uint64_t at = c->rx_count; at <= c->rx_count + (c->rx_count == 0u ? 1u : 0u); at++) {
+		memcpy(copy, &body[hb], n + BR_CCM_MIC);
+		br_ccm_nonce_acl(nonce, at, n == 0u && llid == BR_LLID_L2CAP_CONT, !BR_PERIPH(e), c->iv);
+		if (br_ccm_open(&c->key, nonce, (uint8_t)(hdr->lt_addr | (hdr->type << 3)), llid, copy, n)) {
+			memcpy(&body[hb], copy, n);
+			*len        = (uint16_t)(hb + n);
+			c->rx_count = at + 1u;
+			c->heard_us = br_i_now(e);
+			return true;
+		}
+	}
+	return false;
+}
+#endif
+
 static void sync_clk_to_now(br_engine_t *e, uint32_t now_us)
 {
 	int32_t diff = (int32_t)(now_us - e->clk_ref_us);
@@ -375,10 +489,10 @@ static void enc_hold_by(br_engine_t *e, const uint8_t *pdu, uint16_t len)
 		return;
 	}
 	const uint8_t op = (uint8_t)(pdu[0] >> 1);
-	if ((op == 15u && pdu[1] == 0u) || (op == 127u && pdu[1] == 23u)) {
-		e->enc_hold = true; /* LMP_encryption_mode_req for none, LMP_pause_encryption_req */
+	if ((op == 15u && pdu[1] == 0u) || (op == 127u && pdu[1] == 23u) || op == 66u) {
+		e->enc_hold = true; /* LMP_encryption_mode_req for none, LMP_pause_encryption_req, LMP_pause_encryption_aes_req */
 	} else if (!e->enc_stop_pending &&
-	           ((op == 4u && pdu[1] == 15u) ||
+	           ((op == 4u && (pdu[1] == 15u || pdu[1] == 66u)) ||
 	            (op == 127u && pdu[1] == 2u && len >= 4u && pdu[2] == 127u && pdu[3] == 23u))) {
 		e->enc_hold = false; /* LMP_not_accepted(_ext) */
 	}
@@ -408,6 +522,12 @@ static void enc_wipe(br_engine_t *e)
 	memset(e->ks_rx_buf, 0, sizeof(e->ks_rx_buf));
 	e->ks_valid  = false;
 	e->ks_rx_len = 0u;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	e->ccm.on     = false;
+	e->ccm.sealed = false;
+	memset(&e->ccm.key, 0, sizeof(e->ccm.key));
+	memset(e->ccm.iv, 0, sizeof(e->ccm.iv));
+#endif
 }
 
 void br_i_teardown_to_idle(br_engine_t *e, uint8_t disconn_reason, bool emit_disconn)
@@ -775,6 +895,9 @@ void br_i_commit_next(br_engine_t *e, const br_next_pkt_t *nx)
 	e->arq_naks_in_row      = 0;
 	e->arq_unanswered       = 0;
 	e->tx_seqn              = nx->seqn;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	e->ccm.sealed           = nx->encrypt; /* as it was built (br_slave.c) */
+#endif
 }
 
 void br_i_prepare_next_acl_tx(br_engine_t *e, uint32_t tx_clk,
@@ -829,6 +952,9 @@ void br_i_prepare_next_acl_tx(br_engine_t *e, uint32_t tx_clk,
 		e->arq_naks_in_row      = 0;
 		e->arq_unanswered       = 0;
 		e->pair_kind            = PAIR_ARQ;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+		e->ccm.sealed           = false; /* local change */
+#endif
 
 		e->lmp_head = (uint8_t)((e->lmp_head + 1u) % BR_LMP_TX_QUEUE);
 		e->lmp_count--;
@@ -858,6 +984,9 @@ void br_i_prepare_next_acl_tx(br_engine_t *e, uint32_t tx_clk,
 		e->arq_naks_in_row      = 0;
 		e->arq_unanswered       = 0;
 		e->pair_kind            = PAIR_ARQ;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+		e->ccm.sealed           = false; /* local change */
+#endif
 
 		e->tx_seqn ^= 1u;
 		out_hdr->type = pkt_type;
@@ -1284,6 +1413,9 @@ static void rs_link_fields(br_engine_t *e)
 	e->afh_pending      = false;
 #if SOFTBR_WITH_SNIFF
 	memset(&e->sniff, 0, sizeof(e->sniff)); /* its anchor points were slots of the old clock */
+#endif
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	e->ccm.day_on = false; /* the days are the other clock's now */
 #endif
 	e->rs.phase         = RS_NONE;
 	e->rs.diag.done++;
@@ -1957,7 +2089,7 @@ static void schedule_step(br_engine_t *e)
 		uint32_t fast_clk   = 0u;
 		bool     fast_tried = false;
 		bool     fast       = false;
-		if (has_work && e->knobs.fast_pick && e->knobs.ks_ahead && e->enc_tx_on && !BR_SCO_ON(e) &&
+		if (has_work && e->knobs.fast_pick && BR_KS_AHEAD(e) && e->enc_tx_on && !BR_SCO_ON(e) &&
 		    BR_SNIFF_MODE(e) == SNIFF_OFF) {
 			fast_tried     = true;
 			e->build_class = 2u;
@@ -2031,6 +2163,11 @@ static void schedule_step(br_engine_t *e)
 		uint16_t body_len = 0;
 		bool do_enc = false;
 		br_i_prepare_next_acl_tx(e, tx_clk, &hdr, body, &body_len, &do_enc);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+		if (e->ccm.day_on) {
+			(void)br_i_ccm_day(e, tx_clk);
+		}
+#endif
 
 		uint8_t slots = br_pkt_slot_count(hdr.type); /* 1 for POLL/DM1/DH1, 3 for DM3/DH3 */
 		uint32_t rx_clk = (tx_clk + (uint32_t)slots * 2u) & 0x0FFFFFFFu;
@@ -2050,7 +2187,7 @@ static void schedule_step(br_engine_t *e)
 			.master_bdaddr = e->local_bdaddr,
 			.clk           = tx_clk,
 		};
-		if (e->knobs.ks_ahead) {
+		if (BR_KS_AHEAD(e)) {
 			/* how far after the last pair's RX slot this packet went: the radio's report and the build decide it,
 			 * and it stays the same from pair to pair, so it predicts the next one (M3: how far it could go with its
 			 * keystream ready) */
@@ -2058,6 +2195,10 @@ static void schedule_step(br_engine_t *e)
 			if (d >= 2u && d <= 18u) {
 				e->ks_delta = (uint8_t)d;
 			}
+		}
+		if (do_enc && BR_CCM(e)) {
+			body_len = br_i_seal(e, &hdr, body, body_len, false); /* local change */
+			do_enc   = false;
 		}
 		if (do_enc && e->knobs.ks_ahead) {
 			if (e->ks_valid && e->ks_clk == tx_clk) {
@@ -2085,19 +2226,20 @@ static void schedule_step(br_engine_t *e)
 		rx.access_addr     = (uint32_t)(e->local_cac_sw & 0xFFFFFFFFULL);
 		rx.id_only         = false;
 		rx.slot_tag        = TAG_MAKE(PHASE_ACL, rx_clk);
-		rx.max_len         = BR_RX_LEN_1SLOT; /* Local change: says that an answer comes at its slot, up to this long */
+		const bool mic     = BR_CCM(e) && e->enc_rx_on;
+		rx.max_len         = mic ? BR_RX_LEN_1SLOT_MIC : BR_RX_LEN_1SLOT; /* Local change: says that an answer comes at its slot, up to this long */
 		/* Local change: long windows only while the peripheral sends long packets (BR_RX_LONG_HOLD_US); the whole sync
 		 * word for a radio that correlates other bits of it to get a length byte for them (the access code is ours,
 		 * so this works with any peripheral) */
 		if (e->rx_slots_allowed >= 3u && (uint32_t)(now - e->rx_long_us) < BR_RX_LONG_HOLD_US &&
 		    room >= (int32_t)slots * 2 + 6) {
-			rx.max_len         = BR_RX_LEN_3SLOT; /* the peripheral may answer with a 3-slot packet */
+			rx.max_len         = mic ? BR_RX_LEN_3SLOT_MIC : BR_RX_LEN_3SLOT; /* the peripheral may answer with a 3-slot packet */
 			rx.max_duration_us = 1800u;
 			rx.sync_word       = e->local_cac_sw;
 		}
 
 		e->pair_chan = ch_tx;
-		e->acl_end_clk = (rx_clk + ((rx.max_len > BR_RX_LEN_1SLOT) ? 6u : 2u)) & 0x0FFFFFFFu; /* local change, voice */
+		e->acl_end_clk = (rx_clk + ((rx.max_len > BR_RX_LEN_1SLOT_MIC) ? 6u : 2u)) & 0x0FFFFFFFu; /* local change, voice */
 		/* Clear one-shot ACK once sent in a scheduled Master TX */
 		e->peer_arqn_to_send = 0u;
 		e->last_poll_clk     = tx_clk;
@@ -2113,14 +2255,14 @@ static void schedule_step(br_engine_t *e)
 		}
 		e->ks_prev_rx_clk = rx_clk;
 		e->ks_rx_len      = 0u;
-		if (e->knobs.ks_ahead && e->enc_rx_on && e->pair_in_flight) {
+		if (BR_KS_AHEAD(e) && e->enc_rx_on && e->pair_in_flight) {
 			/* Local change: the answer's keystream first, it is needed first (see ks_rx_buf) */
 			const uint16_t n = (rx.max_len > BR_RX_LEN_1SLOT) ? BR_KS_BYTES : 32u;
 			br_crypto_e0_keystream(e->kc_prime, e->local_bdaddr, rx_clk, e->ks_rx_buf, n);
 			e->ks_rx_clk = rx_clk;
 			e->ks_rx_len = n;
 		}
-		if (e->knobs.ks_ahead && e->enc_tx_on && e->pair_in_flight) {
+		if (BR_KS_AHEAD(e) && e->enc_tx_on && e->pair_in_flight) {
 			/* Local change (M1): the E0 keystream depends on the slot only, not on what the packet will carry. The next
 			 * packet goes ks_delta after this pair's RX slot (as the last one did), so compute it now, while this pair
 			 * is on the air, instead of between the answer and that slot (~440 of ~650 us of a DH3 build on the
@@ -2325,6 +2467,12 @@ void br_i_process_acl_ack(br_engine_t *e)
 		return;
 	}
 	bool was_l2cap = e->arq_is_l2cap_frag;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (e->ccm.sealed) {
+		e->ccm.sealed = false;
+		e->ccm.tx_count++;
+	}
+#endif
 	/* Local change: our LMP_stop_encryption_req (sent encrypted) is through: both directions in clear from now on. The
 	 * peripheral turns its side off when its host has the PDU; until then its packets fail and are sent again. */
 	if (e->detach == BR_DETACH_SENT && !was_l2cap && e->arq_body_len >= 2u &&
@@ -2401,6 +2549,9 @@ void br_i_link_fields_init(br_engine_t *e)
 	e->rx_reasm_active    = false;
 	e->detach             = BR_DETACH_NONE; /* local change */
 	br_sco_reset(e);      /* local change, voice */
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	memset(&e->ccm, 0, sizeof(e->ccm));
+#endif
 #if SOFTBR_WITH_SNIFF
 	memset(&e->sniff, 0, sizeof(e->sniff));
 #endif
@@ -2436,6 +2587,29 @@ static void start_detach(br_engine_t *e, uint8_t reason)
 	e->detach_reason = 0x16u; /* Connection Terminated by Local Host */
 	e->detach_end_us = br_i_now(e) + BR_DETACH_ACK_US + sniff_extra_us(e, 4u); /* the packet in flight goes first */
 }
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* Local change: "Anytime the MIC check fails and the CRC passes on a given packet, it is considered an authentication failure"
+ * (Vol 2 Part H 9.5) */
+void br_i_mic_failed(br_engine_t *e)
+{
+	if (e->ccm.mic_fails <= BR_CCM_MIC_FAILS) {
+		e->ccm.mic_fails++;
+	}
+	if (BR_PERIPH(e)) {
+		e->ccm.rx_count++; /* acknowledged by its CRC (br_slave.c) */
+	}
+	const uint8_t p[8] = {
+		BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VSEVT_MIC_FAILED,
+		(uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), e->ccm.mic_fails,
+	};
+	br_i_send_hci_evt(e, BR_HCI_EVT_VENDOR, p, sizeof(p));
+	if (e->ccm.mic_fails > BR_CCM_MIC_FAILS && e->detach == BR_DETACH_NONE) {
+		start_detach(e, 0x0Eu); /* Connection Rejected Due to Security Reasons */
+		e->detach_reason = 0x0Eu;
+	}
+}
+#endif
 
 bool br_i_detach_step(br_engine_t *e, uint32_t now)
 {
@@ -2551,20 +2725,29 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 		e0_rx.ks_len = e->ks_rx_len;
 	}
 	br_rx_decoded_t dec;
-	bool ok = br_air_extract_rx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(rx_clk),
+	bool ok;
+	bool sealed = false; /* local change: with a MIC, and encrypted */
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (BR_CCM(e) && e->enc_rx_on) {
+		ok     = br_air_extract_rx_mic(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(rx_clk), ind, &dec);
+		sealed = true;
+	} else
+#endif
+	ok = br_air_extract_rx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(rx_clk),
 			false,
 			e->enc_rx_on ? br_i_e0_cipher : NULL,
 			e->enc_rx_on ? &e0_rx : NULL,
 			ind, &dec);
 
 	/* During encryption startup (enc_rx_on && !enc_tx_on), Slave might reject encryption unencrypted */
-	if (ok && dec.hec_ok && !dec.crc_ok && e->enc_rx_on && !e->enc_tx_on) {
+	if (((ok && dec.hec_ok && !dec.crc_ok) || (!ok && sealed)) && e->enc_rx_on && !e->enc_tx_on) {
 		br_rx_decoded_t unenc;
 		if (br_air_extract_rx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(rx_clk),
 				false, NULL, NULL, ind, &unenc) && unenc.crc_ok &&
 		    !accepts_enc_in_clear(&unenc)) {
-			dec = unenc;
-			ok  = true;
+			dec    = unenc;
+			ok     = true;
+			sealed = false;
 		}
 	}
 
@@ -2610,6 +2793,11 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 	if (!dec.crc_ok) {
 		e->stats.rx_crc_err++;
 		e->peer_arqn_to_send = 0u; /* NAK */
+		return;
+	}
+	if (sealed && dec.hdr.seqn != e->last_rx_seqn && !br_i_open(e, &dec.hdr, dec.body, &dec.body_len)) {
+		e->peer_arqn_to_send = 0u; /* local change: "A packet reception is successful if ... the MIC and CRC pass" */
+		br_i_mic_failed(e);
 		return;
 	}
 	e->stats.rx_crc_ok++;
@@ -3045,7 +3233,6 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		}
 		const uint8_t *en_rand  = &param[7];
 		const uint8_t *kc_prime = &param[23];
-		memcpy(e->kc_prime, kc_prime, 16);
 
 		uint8_t pdu[17];
 		pdu[0] = (uint8_t)((17u << 1) | 0u); /* LMP_start_encryption_req, TID=0 */
@@ -3054,6 +3241,13 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 			send_cmd_complete(e, BR_HCI_OP_VENDOR_BRC6, 0x07u, NULL, 0u);
 			break;
 		}
+		memcpy(e->kc_prime, kc_prime, 16);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+		e->ccm.on = false;
+		if (plen >= 47u) {
+			ccm_begin(e, kc_prime, &param[39]);
+		}
+#endif
 		e->l2cap_paused_for_enc = true;
 		e->enc_rx_on            = true;
 		e->enc_tx_on            = false;
@@ -3204,6 +3398,12 @@ static void handle_vendor_brc6(br_engine_t *e, const uint8_t *param, uint8_t ple
 		}
 		if (param[7] != 0u) {
 			memcpy(e->kc_prime, &param[8], 16);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+			e->ccm.on = false;
+			if (plen >= 32u) {
+				ccm_begin(e, &param[8], &param[24]);
+			}
+#endif
 		}
 		e->sl.enc_stop_tentative = e->enc_rx_on && param[7] == 0u; /* local change: see br_slave.c */
 		e->enc_hold = e->enc_hold || (param[7] == 0u && e->enc_tx_on); /* local change; until LMP_accepted: enqueue_lmp_tx */

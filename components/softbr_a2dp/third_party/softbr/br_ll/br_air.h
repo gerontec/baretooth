@@ -115,6 +115,11 @@ bool br_air_extract_rx(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t w
 		bool search_fhs_seeds, br_payload_cipher_fn decipher_fn, void *cipher_ctx,
 		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out);
 
+/* Local change, Secure Connections: as br_air_extract_rx on a link with AES-CCM, where ACL payloads have a MIC before the CRC:
+ * body has them as they came, body encrypted, and the MIC (br_ccm_open). */
+bool br_air_extract_rx_mic(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
+		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out);
+
 /* Local change, voice: as br_air_extract_rx, a type 7 packet taken as a voice packet of len bytes (1..30) with a CRC
  * if with_crc: crc_ok, body[0..len-1]; an HV3 always has crc_ok. Other types as br_air_extract_rx. */
 bool br_air_extract_sync(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,

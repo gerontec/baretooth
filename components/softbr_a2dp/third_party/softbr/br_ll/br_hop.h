@@ -8,6 +8,8 @@
  */
 #pragma once
 
+#include "softbr_features.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -113,6 +115,35 @@ typedef struct {
 	bool    ev3_ok;     /* len_ev3 >= BR_EV3_LEN_MIN */
 } br_offsets_t;
 void br_pick_offsets(uint64_t sync_word, br_offsets_t *out);
+/* Local change, Secure Connections: the same for packets with a MIC, 4 bytes longer */
+void br_pick_offsets_mic(uint64_t sync_word, br_offsets_t *out);
+/* Local change: what a reception's max_len says to a port (br_engine_int.h: 40 for a 1-slot packet, 42 for an EV3, 197 for a
+ * 3-slot one, and with a MIC 46 and 203): whether the packets have a MIC, and whether 3-slot ones may come. */
+static inline bool br_rx_len_mic(uint16_t max_len)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	return max_len == 46u || max_len > 197u;
+#else
+	(void)max_len;
+	return false;
+#endif
+}
+static inline bool br_rx_len_long(uint16_t max_len)
+{
+	return max_len > 46u;
+}
+/* br_pick_offsets for such a reception */
+static inline void br_pick_offsets_for(uint64_t sync_word, uint16_t max_len, br_offsets_t *out)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (br_rx_len_mic(max_len)) {
+		br_pick_offsets_mic(sync_word, out);
+		return;
+	}
+#endif
+	(void)max_len;
+	br_pick_offsets(sync_word, out);
+}
 /* The length byte with the access address at offset k: sync word bits k+40..k+47, and for k > 16 the 4-bit trailer
  * that follows the sync word on the air (br_trailer4: 0101 after a 1 in bit 63, 1010 after a 0, first bit first). */
 static inline uint8_t br_offset_len(uint64_t sync_word, uint8_t k)

@@ -790,7 +790,7 @@ static void sl_ks_ahead(br_engine_t *e, uint32_t clk, uint16_t pay, bool after_l
 	const uint8_t d = s->ks_d[s->last_x_heard ? 1 : 0]; /* this one goes as the last one did */
 	e->ks_valid  = false;
 	e->ks_rx_len = 0u;
-	if (!e->knobs.ks_ahead || BR_SCO_ON(e) || d == 0u) {
+	if (!BR_KS_AHEAD(e) || BR_SCO_ON(e) || d == 0u) {
 		return;
 	}
 	const uint32_t next = (clk + d) & CLK_MASK;
@@ -1009,23 +1009,32 @@ static void sl_link_arm(br_engine_t *e)
 	const uint32_t expect = sl_us_of(s, clk);
 	br_afh_state_t *afh = br_i_afh_at(e, clk);
 	const uint8_t ch = br_hop_connection(e->peer_ulap, clk, afh);
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+	if (e->ccm.day_on) {
+		(void)br_i_ccm_day(e, clk); /* local change */
+	}
+#endif
 
 	sl_clear_x(x);
 	x->after         = after && clk == want; /* local change */
 	x->after_step    = (uint8_t)(((clk - base) & CLK_MASK) >> 2);
 	x->after_soonest = (uint8_t)(((soonest - base) & CLK_MASK) >> 2);
 	x->after_retry   = retry;
-	const uint16_t pay = expect_long ? BR_FAST_BODY_MAX : 32u;
+	const bool     ccm = BR_CCM(e); /* local change: the cipher does not depend on the slot */
+	const uint16_t pay = expect_long ? BR_FAST_BODY_MAX : (ccm ? 32u + BR_MIC_BYTES : 32u);
 	uint8_t ks[BR_FAST_BODY_MAX];
 	const uint8_t *rks = NULL;
 	x->rx_enc = e->enc_rx_on;
-	if (e->enc_rx_on && e->ks_rx_len >= pay && e->ks_rx_clk == clk) {
+	if (ccm) {
+		rks = NULL;
+	} else if (e->enc_rx_on && e->ks_rx_len >= pay && e->ks_rx_clk == clk) {
 		rks = e->ks_rx_buf; /* local change: sl_ks_ahead */
 	} else if (e->enc_rx_on) {
 		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, clk, ks, pay);
 		rks = ks;
 	}
 	br_fast_rx_prepare(&x->fast, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), rks, pay);
+	x->fast.mic = ccm && e->enc_rx_on;
 	if (e->enc_rx_on && s->enc_tentative) {
 		/* The central sends LMP_start_encryption_req in clear and sends it again in clear if our acknowledgement is
 		 * lost; with only the encrypted mask that copy fails its CRC for ever (sim_duplex, 1% loss: a link stuck on
@@ -1036,8 +1045,11 @@ static void sl_link_arm(br_engine_t *e)
 		/* Local change: the other way. The central sends LMP_stop_encryption_req encrypted and sends it again encrypted
 		 * if our acknowledgement is lost, after we turned E0 off: until a clear payload of the central has been seen, a
 		 * packet that fails is tried with the old key ("plain" then means the other mask). */
-		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, clk, ks, pay);
-		br_fast_rx_prepare(&x->fast_plain, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), ks, pay);
+		if (!ccm) {
+			br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, clk, ks, pay);
+		}
+		br_fast_rx_prepare(&x->fast_plain, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), ccm ? NULL : ks, pay);
+		x->fast_plain.mic = ccm;
 		x->try_plain = true;
 	}
 
@@ -1068,6 +1080,20 @@ static void sl_link_arm(br_engine_t *e)
 		                              .seqn = x->next.seqn };
 	}
 
+	/* local change: with AES-CCM one packet for whichever slot it goes in */
+	const uint8_t *next_body = x->next.body;
+	uint16_t       next_len  = x->next.body_len;
+	x->next.encrypt = want_next && x->next.encrypt && e->enc_tx_on;
+	if (ccm) {
+		if (x->has_data && !light && enc && e->enc_tx_on) {
+			len = br_i_seal(e, &hdr, body, len, false);
+		}
+		if (x->next.encrypt) {
+			memcpy(ks, x->next.body, x->next.body_len);
+			next_len  = br_i_seal(e, &x->next_hdr, ks, x->next.body_len, true);
+			next_body = ks;
+		}
+	}
 	for (uint8_t i = 0; i < 2u; i++) {
 		if (i == 1u && !expect_long) {
 			continue;
@@ -1081,8 +1107,9 @@ static void sl_link_arm(br_engine_t *e)
 		/* one key stream for both packets that may go out in this slot (ks: br_fast_rx_prepare is done with it).
 		 * Ciphering each by itself took the build past the next central slot (ESP32-C6, 2026-12-18: 634 us, and 4 in 10
 		 * packets of the central were not heard) */
-		const uint16_t n1 = (x->has_data && !light && enc && e->enc_tx_on) ? (uint16_t)(len + 2u) : 0u;
-		const uint16_t n2 = (want_next && x->next.encrypt && e->enc_tx_on) ? (uint16_t)(x->next.body_len + 2u) : 0u;
+		const bool     e0_tx = enc && e->enc_tx_on && !ccm;
+		const uint16_t n1 = (x->has_data && !light && e0_tx) ? (uint16_t)(len + 2u) : 0u;
+		const uint16_t n2 = (x->next.encrypt && !ccm) ? (uint16_t)(x->next.body_len + 2u) : 0u;
 		const uint16_t kn = (n1 > n2) ? n1 : n2;
 		if (kn != 0u && kn <= BR_KS_BYTES && e->ks_valid && e->ks_clk == rclk) {
 			e0.ks     = e->ks_buf; /* local change: sl_ks_ahead */
@@ -1096,7 +1123,7 @@ static void sl_link_arm(br_engine_t *e)
 		}
 		if (x->has_data && !light) {
 			(void)br_air_build_packet_tx(e->peer_dac_sw, e->peer_uap, seed, &hdr, body, len,
-					(enc && e->enc_tx_on) ? br_i_e0_cipher : NULL, (enc && e->enc_tx_on) ? &e0 : NULL, rch, at,
+					e0_tx ? br_i_e0_cipher : NULL, e0_tx ? &e0 : NULL, rch, at,
 					e->knobs.tx_mode, &x->reply[i][0]);
 			x->reply[i][0].slot_tag = TAG_MAKE(PHASE_REPLY, rclk);
 		}
@@ -1106,9 +1133,9 @@ static void sl_link_arm(br_engine_t *e)
 				e->knobs.tx_mode, &x->reply[i][1]);
 		x->reply[i][1].slot_tag = TAG_MAKE(PHASE_REPLY, rclk);
 		if (want_next) {
-			const bool nenc = x->next.encrypt && e->enc_tx_on;
-			(void)br_air_build_packet_tx(e->peer_dac_sw, e->peer_uap, seed, &x->next_hdr, x->next.body,
-					x->next.body_len, nenc ? br_i_e0_cipher : NULL, nenc ? &e0 : NULL, rch, at, e->knobs.tx_mode,
+			const bool nenc = x->next.encrypt && !ccm;
+			(void)br_air_build_packet_tx(e->peer_dac_sw, e->peer_uap, seed, &x->next_hdr, next_body,
+					next_len, nenc ? br_i_e0_cipher : NULL, nenc ? &e0 : NULL, rch, at, e->knobs.tx_mode,
 					&x->reply[i][2]);
 			x->reply[i][2].slot_tag = TAG_MAKE(PHASE_REPLY, rclk);
 		}
@@ -1122,6 +1149,9 @@ static void sl_link_arm(br_engine_t *e)
 	rx.anchor_us       = expect - early;
 	rx.rx_sync_win_us  = (uint16_t)(early + m);
 	rx.max_len         = expect_long ? BR_RX_LEN_3SLOT : BR_RX_LEN_1SLOT;
+	if (ccm && (e->enc_rx_on || x->try_plain)) {
+		rx.max_len = expect_long ? BR_RX_LEN_3SLOT_MIC : BR_RX_LEN_1SLOT_MIC; /* local change */
+	}
 	rx.max_duration_us = (uint16_t)(early + m + 64u + ((uint32_t)rx.max_len + 2u) * 8u);
 	rx.chan_1mhz       = ch;
 	rx.access_addr     = (uint32_t)(e->peer_dac_sw & 0xFFFFFFFFULL);
@@ -1321,7 +1351,20 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 					s->diag.heard_3slot++;
 					s->diag.replies_3slot += x->replied ? 1u : 0u;
 				}
-				if (!x->plain && x->rx_enc && e->enc_rx_on && s->enc_tentative && sl_has_data(r, x->body)) {
+				/* Local change, AES-CCM: a MIC that is wrong although the CRC is right. The interrupt has acknowledged the
+				 * packet by its CRC: it comes no more, and has counted there. */
+				bool has_key = !x->plain && x->rx_enc;
+				if (BR_CCM(e)) {
+					has_key = false;
+					if (x->fast.mic != x->plain && r->hdr.seqn != e->last_rx_seqn) {
+						has_key = br_i_open(e, &x->res.hdr, x->body, &x->res.body_len);
+						if (!has_key) {
+							e->last_rx_seqn = r->hdr.seqn;
+							br_i_mic_failed(e);
+						}
+					}
+				}
+				if (has_key && e->enc_rx_on && s->enc_tentative && sl_has_data(r, x->body)) {
 					/* The central encrypts now, and has the key. Only now is the link reported encrypted (local change):
 					 * what still comes in clear before that is taken as before encryption was asked for, nothing after.
 					 * rx_enc: not a clear packet in the slot that was ready when encryption was turned on. */
@@ -1530,7 +1573,8 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 		break;
 	case XK_LINK: {
 		br_fast_rx_decode(&x->fast, ind, &x->res, x->body);
-		if (x->try_plain && x->res.hec_ok && !x->res.crc_ok && !x->res.cut_off && br_fast_has_crc(x->res.hdr.type)) {
+		if (x->try_plain && x->res.hec_ok && !x->res.crc_ok && (!x->res.cut_off || x->fast.mic) &&
+		    br_fast_has_crc(x->res.hdr.type)) {
 			br_fast_res_t pr;
 			br_fast_rx_decode(&x->fast_plain, ind, &pr, x->body);
 			if (pr.crc_ok) {

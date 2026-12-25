@@ -52,6 +52,7 @@ typedef struct {
 	uint8_t  mask_len;                /* payload bytes mask[] covers: a longer packet counts as cut off */
 	uint8_t  sync_len;                /* local change, voice: a type 7 packet is a voice packet of this many bytes */
 	bool     sync_crc;                /* (EV3: with a CRC), 0: such a packet's payload is not taken */
+	bool     mic;                     /* local change, Secure Connections: ACL payloads have a MIC before the CRC */
 	uint8_t  mask[BR_FAST_BODY_MAX];  /* whitening xor keystream over payload and CRC */
 } br_fast_rx_t;
 
@@ -61,7 +62,7 @@ typedef struct {
 	bool         crc_ok;    /* true for packets without a CRC */
 	bool         cut_off;   /* the header asks for more bytes than were received */
 	br_pkt_hdr_t hdr;
-	uint16_t     body_len;  /* payload header + payload, without the CRC */
+	uint16_t     body_len;  /* payload header + payload (+ MIC), without the CRC */
 } br_fast_res_t;
 
 /* ks: the E0 keystream of the slot from the first payload bit on, or NULL for a packet that is not encrypted. */

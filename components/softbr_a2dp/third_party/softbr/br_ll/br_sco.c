@@ -578,11 +578,11 @@ static bool central_queue(br_engine_t *e, uint32_t clk, bool win)
 	const uint8_t  ch_rx  = afh->enabled ? ch : br_hop_connection(e->local_ulap, rx_clk, afh);
 	const br_pkt_hdr_t hdr = { .lt_addr = s->lt_addr, .type = BR_PKT_HV3, .flow = 1u, .arqn = 0u,
 	                           .seqn = s->esco ? s->tx_seqn : 0u };
-	uint8_t ks[BR_SCO_PKT_BYTES + 2u];
+	uint8_t ks[BR_SCO_KS_BYTES];
 	e0_cb_ctx_t e0 = { .kc_prime = e->kc_prime, .master_bdaddr = e->local_bdaddr, .clk = clk, .ks = ks,
 	                   .ks_len = sizeof(ks) };
 	if (e->enc_tx_on) {
-		br_crypto_e0_keystream(e->kc_prime, e->local_bdaddr, clk, ks, sizeof(ks));
+		br_i_voice_ks(e, clk, s->len, ks);
 	}
 	br_radio_tx_req_t tx;
 	(void)br_air_build_sync_tx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(clk), &hdr, clear_or_silent(e), s->len,
@@ -639,11 +639,11 @@ static bool central_queue_tx_only(br_engine_t *e, uint32_t clk)
 	inst_payload(s, clk, true);
 	const br_pkt_hdr_t hdr = { .lt_addr = s->lt_addr, .type = BR_PKT_HV3, .flow = 1u, .arqn = 0u,
 	                           .seqn = s->esco ? s->tx_seqn : 0u };
-	uint8_t ks[BR_SCO_PKT_BYTES + 2u];
+	uint8_t ks[BR_SCO_KS_BYTES];
 	e0_cb_ctx_t e0 = { .kc_prime = e->kc_prime, .master_bdaddr = e->local_bdaddr, .clk = clk, .ks = ks,
 	                   .ks_len = sizeof(ks) };
 	if (e->enc_tx_on) {
-		br_crypto_e0_keystream(e->kc_prime, e->local_bdaddr, clk, ks, sizeof(ks));
+		br_i_voice_ks(e, clk, s->len, ks);
 	}
 	br_radio_tx_req_t tx;
 	(void)br_air_build_sync_tx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(clk), &hdr, clear_or_silent(e), s->len,
@@ -780,9 +780,9 @@ static bool periph_queue(br_engine_t *e, uint32_t clk, bool win, uint32_t early,
 	const uint32_t rclk   = (clk + 2u) & CLK_MASK;
 	const uint8_t  ch     = br_hop_connection(e->peer_ulap, clk, afh);
 	const uint8_t  rch    = afh->enabled ? ch : br_hop_connection(e->peer_ulap, rclk, afh);
-	uint8_t ks[BR_SCO_PKT_BYTES + 2u];
+	uint8_t ks[BR_SCO_KS_BYTES];
 	if (e->enc_rx_on) {
-		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, clk, ks, sizeof(ks));
+		br_i_voice_ks(e, clk, s->len, ks);
 	}
 	br_fast_rx_prepare(&it->fast, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), e->enc_rx_on ? ks : NULL,
 			sizeof(ks));
@@ -791,7 +791,7 @@ static bool periph_queue(br_engine_t *e, uint32_t clk, bool win, uint32_t early,
 	e0_cb_ctx_t e0 = { .kc_prime = e->kc_prime, .master_bdaddr = e->peer_bdaddr, .clk = rclk, .ks = ks,
 	                   .ks_len = sizeof(ks) };
 	if (e->enc_tx_on) {
-		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, rclk, ks, sizeof(ks));
+		br_i_voice_ks(e, rclk, s->len, ks);
 	}
 	const uint8_t seed = br_whiten_seed_clk(rclk);
 	const uint32_t at  = expect + BR_SLOT_US;
@@ -993,7 +993,11 @@ static void central_rx(br_engine_t *e, br_sco_item_t *it, const br_radio_rx_ind_
 	memset(&dec, 0, sizeof(dec));
 	if (!ind->skipped && ind->sync_matched) {
 		const uint32_t rx_clk = (it->clk + 2u) & CLK_MASK;
-		e0_cb_ctx_t e0 = { .kc_prime = e->kc_prime, .master_bdaddr = e->local_bdaddr, .clk = rx_clk };
+		uint8_t ks[BR_SCO_KS_BYTES];
+		e0_cb_ctx_t e0 = { .ks = ks, .ks_len = sizeof(ks) };
+		if (e->enc_rx_on) {
+			br_i_voice_ks(e, rx_clk, s->len, ks);
+		}
 		const bool ok = br_air_extract_sync(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(rx_clk),
 				e->enc_rx_on ? br_i_e0_cipher : NULL, e->enc_rx_on ? &e0 : NULL, ind, s->len, s->esco, &dec);
 		heard = ok && dec.hec_ok && dec.hdr.lt_addr == s->lt_addr;

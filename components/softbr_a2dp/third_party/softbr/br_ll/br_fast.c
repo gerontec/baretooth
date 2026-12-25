@@ -101,6 +101,7 @@ void br_fast_rx_prepare(br_fast_rx_t *ctx, uint64_t sw_air, uint8_t uap, uint8_t
 	ctx->mask_len  = (uint8_t)payload_bytes;
 	ctx->sync_len  = 0u;
 	ctx->sync_crc  = false;
+	ctx->mic       = false;
 	memset(ctx->mask, 0, payload_bytes);
 	if (ks != NULL) {
 		memcpy(ctx->mask, ks, payload_bytes);
@@ -141,8 +142,12 @@ static void BR_ISR_CODE fast_payload(const br_fast_rx_t *ctx, const uint8_t *p, 
 	const uint16_t end = (uint16_t)(first + n);
 	while (byte < end) {
 		while (nacc < 8u) {
-			const uint32_t c   = raw_bits(p, raw_len, PAY_BYTE * 8u + PAY_SHIFT + block * 15u, 15u);
-			const uint32_t syn = (c >> 10) ^ s_fec_lo[c & 0x1Fu] ^ s_fec_hi[(c >> 5) & 0x1Fu];
+			const uint32_t at  = PAY_BYTE * 8u + PAY_SHIFT + block * 15u;
+			const uint32_t c   = raw_bits(p, raw_len, at, 15u);
+			uint32_t       syn = (c >> 10) ^ s_fec_lo[c & 0x1Fu] ^ s_fec_hi[(c >> 5) & 0x1Fu];
+			if (ctx->mic && at + 15u > (uint32_t)raw_len * 8u) {
+				syn = 0u; /* local change: the last block without its end (below): nothing to correct it with */
+			}
 			acc  |= ((c & 0x3FFu) ^ s_fec_fix[syn]) << nacc;
 			nacc  = (uint8_t)(nacc + 10u);
 			block++;
@@ -266,8 +271,17 @@ void BR_ISR_CODE br_fast_rx_decode(const br_fast_rx_t *ctx, const br_radio_rx_in
 		} else {
 			total = (uint16_t)(1u + ((uint32_t)body[0] >> 3) + 2u);
 		}
+		if (ctx->mic) {
+			total = (uint16_t)(total + BR_MIC_BYTES);
+		}
 	}
-	const int32_t need = fec ? (((int32_t)total * 8 + 9) / 10) * 15 : (int32_t)total * 8;
+	const int32_t bits = (int32_t)total * 8;
+	int32_t need = fec ? ((bits + 9) / 10) * 15 : bits;
+	if (fec && ctx->mic) {
+		/* local change: of the last block only what is payload: the end of a full DM1 with a MIC is 6 bits past what
+		 * our own addresses let the modems receive */
+		need = (bits / 10) * 15 + bits % 10;
+	}
 	if (total > ctx->mask_len || need > have) {
 		out->cut_off = true;
 		return;

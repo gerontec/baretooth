@@ -142,6 +142,12 @@ extern void r_priv_sdk_config_insert_proc_time_set(uint16_t us);
 #define BR_EARLY_RAW      40u  /* its bytes after the engine's length byte (BR_RX_LEN_1SLOT) */
 #define BR_EV3_RAW        42u  /* local change, voice: an EV3's (BR_RX_LEN_EV3), 16 us longer on the air */
 #define BR_EARLY_HAVE_EV3_US (BR_EARLY_HAVE_US + 16u)
+/* Local change, Secure Connections: a DM1 and a DM3 with a MIC, up to the last bit of the payload (BR_RX_LEN_1SLOT_MIC,
+ * BR_RX_LEN_3SLOT_MIC), are over this much later */
+#define BR_MIC_RAW        46u
+#define BR_CUT_MIC_RAW    203u
+#define BR_EARLY_MIC_US   48u
+#define BR_CUT_MIC_US     47u
 #define BR_RESTART_US     62   /* ble_single_tx_rx_transition restarts the timeline at least 58 us before word 2 */
 #define BR_REPLY_LOST_US  2600u /* no END interrupt this long after the window (the length byte can ask for 2040 us) */
 #define BR_RX_LINKED_US   500u /* the controller still has the item in its queue: look again this much later */
@@ -178,6 +184,7 @@ typedef struct {
 	uint8_t  long_len;       /* RX, shifted or looked at: the length byte to expect */
 	bool     long_win;       /* RX: a window for 3-slot packets */
 	bool     ev3;            /* RX: local change, voice: a window for an EV3 (k_ev3, the early look waits for it) */
+	bool     mic;            /* RX: local change, Secure Connections: a window for packets with a MIC */
 	bool     look;           /* RX: the early look runs for it (all long windows, short ones that are too long) */
 	bool     cut;            /* RX, long: its length byte asks for more than a 3-slot packet: cut at the packet's end */
 	volatile bool cutting;   /* RX: ind for the cut (BR_CUT_RAW bytes) */
@@ -225,14 +232,18 @@ static void cut_arm(br_hw_slot_t *s);
 #endif
 
 static br_c6_radio_stats_t s_rstats;
-/* Local change 2026-12-19: the offsets for the central of the link (br_pick_offsets), worked out once per sync word */
-static const br_offsets_t *offsets_of(uint64_t sw)
+/* Local change 2026-12-19: the offsets for the central of the link (br_pick_offsets), worked out once per sync word and
+ * for packets with and without a MIC */
+static const br_offsets_t *offsets_of(uint64_t sw, uint16_t max_len)
 {
 	static uint64_t last_sw;
+	static bool last_mic;
 	static br_offsets_t last;
-	if (sw != last_sw) {
-		br_pick_offsets(sw, &last);
-		last_sw = sw;
+	const bool mic = br_rx_len_mic(max_len);
+	if (sw != last_sw || mic != last_mic) {
+		br_pick_offsets_for(sw, max_len, &last);
+		last_sw  = sw;
+		last_mic = mic;
 		s_rstats.k_long    = last.has_long ? last.k_long : 0xFFu;
 		s_rstats.len_long  = last.len_long;
 		s_rstats.k_short   = last.k_short;
@@ -545,6 +556,7 @@ static br_hw_slot_t *acquire_free_slot(void)
 			s->early     = false;
 			s->long_win  = false;
 			s->ev3       = false;
+			s->mic       = false;
 			s->look      = false;
 			s->cut       = false;
 			s->cutting   = false;
@@ -695,11 +707,11 @@ static int insert_rx_item(br_hw_slot_t *s, const br_radio_rx_req_t *req, uint32_
 	s->recipe   = recipe;
 	s->slot_tag = req->slot_tag;
 	s->chan     = req->chan_1mhz;
-	if (!SLOT_REPLY(s) && !req->id_only && req->sync_word != 0u && req->max_len > BR_EV3_RAW) {
+	if (!SLOT_REPLY(s) && !req->id_only && req->sync_word != 0u && br_rx_len_long(req->max_len)) {
 		/* Local change: a window for a packet of up to 3 slots, of the inquiry or for the peripheral's answer: the access
 		 * address at the offset whose length byte is long enough (br_pick_offsets). Nothing follows at a set time (the
 		 * engine queues the next pair when this one is reported), so the reception may last as long as that byte says. */
-		const br_offsets_t *of = offsets_of(req->sync_word);
+		const br_offsets_t *of = offsets_of(req->sync_word, req->max_len);
 		if (of->has_long) {
 			s->shift     = of->k_long;
 			s->sync_word = req->sync_word;
@@ -1412,7 +1424,8 @@ static void BR_C6_ISR_CODE reply_ind(br_hw_slot_t *s, br_radio_rx_ind_t *ind)
 	ind->sync_matched    = s->early || (stamp != 0u);
 	ind->rssi_dbm        = *(const int8_t *)(s->rx_buf + RXD_RSSI);
 	ind->rx_timestamp_us = s->early ? s->early_ts : ((stamp != 0u) ? stamp - BR_STAMP_US - s->shift : 0u);
-	const uint16_t want = s->cutting ? BR_CUT_RAW : (s->early ? (s->ev3 ? BR_EV3_RAW : BR_EARLY_RAW) : (uint16_t)b[1]);
+	const uint16_t want = s->cutting ? (s->mic ? BR_CUT_MIC_RAW : BR_CUT_RAW) :
+	                      (s->early ? (s->ev3 ? BR_EV3_RAW : (s->mic ? BR_MIC_RAW : BR_EARLY_RAW)) : (uint16_t)b[1]);
 	if (s->shift == 0u) {
 		ind->rx_hdr      = b[0];
 		ind->rx_len      = b[1];
@@ -1599,8 +1612,8 @@ static bool BR_C6_ISR_CODE early_look(gptimer_handle_t tmr, const gptimer_alarm_
 		return false;
 	}
 	s->early_ts = now - (BR_LAND_BASE_US + s->shift) - 8u * next - (BR_STAMP_US - 40u);
-	while ((int32_t)(BR_REG(BR_HW_CLOCK) - (s->early_ts + (s->ev3 ? BR_EARLY_HAVE_EV3_US : BR_EARLY_HAVE_US) -
-	                                         BR_LONG_SHIFT + s->shift)) < 0 &&
+	while ((int32_t)(BR_REG(BR_HW_CLOCK) - (s->early_ts + (s->ev3 ? BR_EARLY_HAVE_EV3_US : BR_EARLY_HAVE_US) +
+	                                         (s->mic ? BR_EARLY_MIC_US : 0u) - BR_LONG_SHIFT + s->shift)) < 0 &&
 	       BR_REG(BR_HW_CLOCK) - t < 60u) {
 	}
 	br_radio_rx_ind_t ind;
@@ -1669,7 +1682,8 @@ static void BR_C6_ISR_CODE cut_arm(br_hw_slot_t *s)
 {
 	uint64_t count = 0u;
 	(void)gptimer_get_raw_count(s_early_tmr, &count);
-	const int32_t in = (int32_t)(s->early_ts + BR_CUT_US + BR_CUT_LAND_US + s->shift - BR_REG(BR_HW_CLOCK));
+	const int32_t in = (int32_t)(s->early_ts + BR_CUT_US + (s->mic ? BR_CUT_MIC_US : 0u) + BR_CUT_LAND_US + s->shift -
+	                              BR_REG(BR_HW_CLOCK));
 	if (in < 5) {
 		return;
 	}
@@ -1777,7 +1791,8 @@ static void early_arm(const br_hw_slot_t *s)
 	uint64_t count = 0u;
 	const UBaseType_t key = portSET_INTERRUPT_MASK_FROM_ISR();
 	(void)gptimer_get_raw_count(s_early_tmr, &count);
-	const int32_t in = (int32_t)(s->expect + BR_EARLY_US - BR_LONG_SHIFT + s->shift - BR_REG(BR_HW_CLOCK));
+	const int32_t in = (int32_t)(s->expect + BR_EARLY_US + (s->mic ? BR_EARLY_MIC_US : 0u) - BR_LONG_SHIFT + s->shift -
+	                              BR_REG(BR_HW_CLOCK));
 	portCLEAR_INTERRUPT_MASK_FROM_ISR(key);
 	if (in < 20) {
 		return;
@@ -1960,10 +1975,11 @@ int br_c6_schedule_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_rad
 	if (!rx->id_only && rx->sync_word != 0u && s_early_tmr != NULL) {
 		/* Local change 2026-12-19: the access address at the offsets chosen for this central (br_pick_offsets): for
 		 * our own addresses bits 8..39 for 3-slot windows and 0..31 for 1-slot ones, as before */
-		const br_offsets_t *of = offsets_of(rx->sync_word);
+		const br_offsets_t *of = offsets_of(rx->sync_word, rx->max_len);
+		s->mic       = br_rx_len_mic(rx->max_len);
 		s->sync_word = rx->sync_word;
 		s->sw_32     = (uint8_t)(rx->sync_word >> 32);
-		if (rx->max_len > BR_EV3_RAW && of->has_long) {
+		if (br_rx_len_long(rx->max_len) && of->has_long) {
 			s->long_win = true;
 			s->look     = true;
 			s->shift    = of->k_long;
@@ -1989,7 +2005,7 @@ int br_c6_schedule_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_rad
 			s->look     = of->cut_ev3;
 			s->long_len = of->len_ev3;
 			s->expect   = hint->anchor_us - 625u;
-		} else if (rx->max_len != 0u && rx->max_len <= BR_EARLY_RAW && (of->k_short != 0u || of->cut_short)) {
+		} else if (rx->max_len != 0u && !br_rx_len_long(rx->max_len) && (of->k_short != 0u || of->cut_short)) {
 			s->shift    = of->k_short;
 			s->look     = of->cut_short; /* too long for the answer: the early look ends it */
 			s->long_len = of->len_short;

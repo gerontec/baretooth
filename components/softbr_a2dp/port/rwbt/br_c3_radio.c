@@ -143,10 +143,8 @@ _Static_assert(C3_POOL_DEFAULT_PAIRS >= 1u && C3_POOL_DEFAULT_PAIRS <= C3_POOL_M
  * the gaps are about 250 us. So a TX item ends at its last Classic bit (the 24 us BLE CRC behind it carries
  * nothing) and an RX item starts up to C3_RX_EARLY_US - C3_RX_EARLY_MIN_US later to keep C3_PREFETCH_GAP_US. */
 #define C3_TX_END_MARGIN_US    20u
-/* the engine's max_len for a 1-slot packet (BR_RX_LEN_1SLOT, BR_RX_LEN_EV3 for an EV3): more asks for a window for
- * 3-slot packets. Local change, voice: 42, an EV3; as the central the reception takes the length byte of our own
- * LAP (46), which holds an EV3 whole. */
-#define C3_RX_LEN_1SLOT        42u
+/* The engine's max_len says what may come (br_rx_len_long). As the central the reception takes the length byte of our own
+ * LAP (46) in a window for 1-slot packets, which holds an EV3 whole, and a DM1 with a MIC up to the payload's last bit. */
 #define C3_PREFETCH_GAP_US     190u
 #define C3_RX_EARLY_MIN_US     30u
 
@@ -2429,14 +2427,16 @@ static uint32_t setup_rx_slot_locked(c3_slot_t *sl, const br_radio_rx_req_t *rx,
      * code, so as the central this is our own LAP, whatever the peripheral. */
     uint32_t aa = rx->access_addr;
     sl->rx_shift = 0u;
-    if (!rx->id_only && rx->max_len > C3_RX_LEN_1SLOT && rx->sync_word != 0u) {
+    if (!rx->id_only && br_rx_len_long(rx->max_len) && rx->sync_word != 0u) {
         /* 2026-12-19: the offset whose length byte holds a 3-slot packet (br_pick_offsets): bits 8..39 for our own
          * addresses; as the central nothing has to follow at a set time, so a longer length byte is as good */
         static uint64_t last_sw;
+        static bool last_mic;
         static br_offsets_t of;
-        if (rx->sync_word != last_sw) {
-            br_pick_offsets(rx->sync_word, &of);
-            last_sw = rx->sync_word;
+        if (rx->sync_word != last_sw || br_rx_len_mic(rx->max_len) != last_mic) {
+            br_pick_offsets_for(rx->sync_word, rx->max_len, &of);
+            last_sw  = rx->sync_word;
+            last_mic = br_rx_len_mic(rx->max_len);
         }
         if (of.has_long) {
             sl->rx_shift = of.k_long;
@@ -3537,12 +3537,14 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     uint8_t k = 0u;
     if (!rx->id_only && rx->sync_word != 0u) {
         static uint64_t last_sw;
+        static bool last_mic;
         static br_offsets_t of;
-        if (rx->sync_word != last_sw) {
-            br_pick_offsets(rx->sync_word, &of);
-            last_sw = rx->sync_word;
+        if (rx->sync_word != last_sw || br_rx_len_mic(rx->max_len) != last_mic) {
+            br_pick_offsets_for(rx->sync_word, rx->max_len, &of);
+            last_sw  = rx->sync_word;
+            last_mic = br_rx_len_mic(rx->max_len);
         }
-        k = (rx->max_len > C3_RX_LEN_1SLOT && of.has_long) ? of.k_long : of.k_short;
+        k = (br_rx_len_long(rx->max_len) && of.has_long) ? of.k_long : of.k_short;
     }
     const uint32_t aa = rx->sync_word != 0u ? (uint32_t)(rx->sync_word >> k) : rx->access_addr;
     const uint8_t  len0 = (uint8_t)(rx->sync_word >> 40);

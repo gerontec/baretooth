@@ -46,6 +46,7 @@ extern "C" {
 #define BR_LLID_LMP             0x3u
 
 /* Maximum user bytes per baseband packet (excluding payload header & CRC16). */
+#define BR_MIC_BYTES     4u /* local change, Secure Connections: the MIC of an ACL payload (br_aes.h) */
 #define BR_MAX_DM1_BYTES        17u
 #define BR_MAX_DH1_BYTES        27u
 /* A 1-slot packet both peers of the 2026-11-11 data probe acknowledged at once, where 27 bytes were refused about
@@ -98,7 +99,8 @@ typedef enum {
 	BR_VS_GET_DIAG          = 0x02, /* Returns slot counters, ACK/NAK/CRC/HEC stats, crash fuse state */
 	BR_VS_SET_KNOBS         = 0x03, /* Runtime radio knobs: tx_mode, gauss_bt05, dh3_cap, poll_interval */
 	BR_VS_SEND_LMP          = 0x04, /* Queue 1..17 B LMP PDU (LLID=3) on active ACL handle */
-	BR_VS_START_ENC         = 0x05, /* Atomic E0 start: pause L2CAP, send LMP_start_encryption_req, RX E0 -> TX E0 */
+	BR_VS_START_ENC         = 0x05, /* Atomic E0 start: pause L2CAP, send LMP_start_encryption_req, RX E0 -> TX E0.
+	                                 * Local change: with 8 more bytes, the IV, the key is one for AES-CCM */
 	BR_VS_STOP_ENC          = 0x06, /* Disable E0 encryption on active link */
 	BR_VS_SET_AFH           = 0x07, /* Schedule AFH channel map + send LMP_set_afh with future instant */
 	BR_VS_SET_BD_ADDR       = 0x08, /* Override local Classic BD_ADDR (auto-adjusts LAP[13:6] if requested) */
@@ -110,7 +112,7 @@ typedef enum {
 	BR_VS_GET_CHAN_WINDOW   = 0x0D, /* Returns and clears GET_CHAN_STATS's counts since the last call (79 + 79 bytes;
 	                                 * both halve together when the first reaches 255) */
 	BR_VS_SET_RX_SLOTS      = 0x0E, /* [slots]: longest packet the peer may send us, 1 or 3 (we sent LMP_max_slot) */
-	BR_VS_SLAVE_ENC         = 0x0F, /* [handle2][on][kc_prime16]: peripheral side of encryption start and stop;
+	BR_VS_SLAVE_ENC         = 0x0F, /* [handle2][on][kc_prime16] (local change: [iv8], AES-CCM): peripheral side of encryption start and stop;
 	                                 * BR_VSEVT_ENC_STATE follows at once for off, and for on when the central has
 	                                 * sent something encrypted (local change) */
 	/* Local change, role switch (Core Spec Vol 2 Part B 8.6.5, Part C 4.4): */
@@ -159,6 +161,8 @@ enum {
 typedef enum {
 	BR_VSEVT_LMP_RX         = 0x01, /* [magic4][0x01][handle_lo][handle_hi][len][lmp_bytes...] */
 	BR_VSEVT_ENC_STATE      = 0x02, /* [magic4][0x02][handle_lo][handle_hi][status][enc_on] */
+	BR_VSEVT_MIC_FAILED     = 0x04, /* local change: [handle_lo][handle_hi][n]: the n-th packet with a wrong MIC since this key
+	                                 * is in use: at the third a new key has to be made (Vol 2 Part H 9.5) */
 	BR_VSEVT_DIAG_SNAPSHOT  = 0x03, /* Periodic/requested diagnostic telemetry */
 } br_vendor_evt_t;
 

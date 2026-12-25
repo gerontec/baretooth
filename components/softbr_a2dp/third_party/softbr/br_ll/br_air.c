@@ -658,11 +658,12 @@ bool br_air_build_sync_tx(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7,
 			chan_1mhz, anchor_us, mode, out_tx, pay, pay && with_crc);
 }
 
-/* sync_len (local change, voice): a type 7 packet is a voice packet of that many bytes, with a CRC if sync_crc. */
+/* sync_len (local change, voice): a type 7 packet is a voice packet of that many bytes, with a CRC if sync_crc. mic (local
+ * change): ACL payloads have a MIC before the CRC; body has it as well. */
 static bool try_decode_at_slip(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
 		br_payload_cipher_fn decipher_fn, void *cipher_ctx,
 		const uint8_t *stream, size_t stream_bits, int8_t slip,
-		br_rx_decoded_t *out, uint8_t sync_len, bool sync_crc)
+		br_rx_decoded_t *out, uint8_t sync_len, bool sync_crc, bool mic)
 {
 	/* In C6 Mode-0 RX, `stream` starts at bit 32 of `expected_sw_air` (rx_hdr = bits[39:32], rx_len = bits[47:40],
 	 * raw_payload[0..1] = bits[63:48], followed by 4b trailer + 54b header + payload). */
@@ -824,9 +825,11 @@ static bool try_decode_at_slip(uint64_t expected_sw_air, uint8_t expected_uap, u
 		}
 		(void)llid;
 		(void)flow;
-		size_t total_bytes = (size_t)hb + (size_t)plen + 2u; /* + 2B CRC16 */
+		size_t total_bytes = (size_t)hb + (size_t)plen + (mic ? BR_MIC_BYTES : 0u) + 2u; /* + 2B CRC16 */
 		size_t nblocks = (total_bytes * 8u + 9u) / 10u;
-		if ((int64_t)stream_bits < pay_off + (int64_t)(nblocks * 15u)) {
+		/* local change: with a MIC the last block may come without its end (br_fast.c) */
+		const size_t rest = mic ? total_bytes * 8u % 10u : 0u;
+		if ((int64_t)stream_bits < pay_off + (int64_t)(rest != 0u ? (nblocks - 1u) * 15u + rest : nblocks * 15u)) {
 			return false;
 		}
 		uint8_t fec_all[256];
@@ -834,6 +837,18 @@ static bool try_decode_at_slip(uint64_t expected_sw_air, uint8_t expected_uap, u
 		for (size_t i = 0; i < nblocks * 15u; i++) {
 			if (bitstream_read_bits(stream, stream_bits, pay_off + (int64_t)i, 1u)) {
 				fec_all[i >> 3] |= (uint8_t)(1u << (i & 7u));
+			}
+		}
+		if ((int64_t)stream_bits < pay_off + (int64_t)(nblocks * 15u)) {
+			const size_t at = (nblocks - 1u) * 15u;
+			uint16_t info = 0u;
+			for (size_t i = 0; i < rest; i++) {
+				info |= (uint16_t)(((fec_all[(at + i) >> 3] >> ((at + i) & 7u)) & 1u) << i);
+			}
+			const uint16_t code = br_fec23_encode_block10(info);
+			for (size_t i = 0; i < 15u; i++) {
+				fec_all[(at + i) >> 3] = (uint8_t)((fec_all[(at + i) >> 3] & ~(1u << ((at + i) & 7u))) |
+				                                   (((code >> i) & 1u) << ((at + i) & 7u)));
 			}
 		}
 		uint8_t dec_all[256];
@@ -888,7 +903,7 @@ static bool try_decode_at_slip(uint64_t expected_sw_air, uint8_t expected_uap, u
 			return false;
 		}
 	}
-	size_t total_bytes = hdr_sz + (size_t)plen + 2u;
+	size_t total_bytes = hdr_sz + (size_t)plen + (mic ? BR_MIC_BYTES : 0u) + 2u;
 	if ((int64_t)stream_bits < pay_off + (int64_t)(total_bytes * 8u)) {
 		return false;
 	}
@@ -914,7 +929,7 @@ static bool try_decode_at_slip(uint64_t expected_sw_air, uint8_t expected_uap, u
 
 static bool extract_any(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
 		bool search_fhs_seeds, br_payload_cipher_fn decipher_fn, void *cipher_ctx,
-		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out, uint8_t sync_len, bool sync_crc)
+		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out, uint8_t sync_len, bool sync_crc, bool mic)
 {
 	memset(out, 0, sizeof(*out));
 	if (!rx_ind || rx_ind->skipped || !rx_ind->sync_matched) {
@@ -944,7 +959,7 @@ static bool extract_any(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t 
 		for (size_t s = 0; s < 7u; s++) {
 			int8_t slip = slips[s];
 			if (try_decode_at_slip(expected_sw_air, expected_uap, whiten_seed7,
-					decipher_fn, cipher_ctx, stream, stream_bits, slip, out, sync_len, sync_crc)) {
+					decipher_fn, cipher_ctx, stream, stream_bits, slip, out, sync_len, sync_crc, mic)) {
 				if (out->crc_ok) {
 					return true;
 				}
@@ -958,7 +973,7 @@ static bool extract_any(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t 
 					}
 					br_rx_decoded_t tmp;
 					if (try_decode_at_slip(expected_sw_air, expected_uap, cand,
-							NULL, NULL, stream, stream_bits, slip, &tmp, 0u, false)) {
+							NULL, NULL, stream, stream_bits, slip, &tmp, 0u, false, false)) {
 						if (tmp.crc_ok && tmp.hdr.type == BR_PKT_FHS) {
 							*out = tmp;
 							return true;
@@ -999,8 +1014,16 @@ bool br_air_extract_rx(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t w
 		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out)
 {
 	return extract_any(expected_sw_air, expected_uap, whiten_seed7, search_fhs_seeds, decipher_fn, cipher_ctx, rx_ind,
-			out, 0u, false);
+			out, 0u, false, false);
 }
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+bool br_air_extract_rx_mic(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
+		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out)
+{
+	return extract_any(expected_sw_air, expected_uap, whiten_seed7, false, NULL, NULL, rx_ind, out, 0u, false, true);
+}
+#endif
 
 bool br_air_extract_sync(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
 		br_payload_cipher_fn decipher_fn, void *cipher_ctx, const br_radio_rx_ind_t *rx_ind,
@@ -1011,7 +1034,7 @@ bool br_air_extract_sync(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t
 		return false;
 	}
 	return extract_any(expected_sw_air, expected_uap, whiten_seed7, false, decipher_fn, cipher_ctx, rx_ind, out, len,
-			with_crc);
+			with_crc, false);
 }
 
 size_t br_air_tx_to_bitstream(const br_radio_tx_req_t *tx, uint8_t *out_air_bytes, size_t max_bytes, size_t *out_bits)

@@ -109,7 +109,10 @@ typedef struct {
 	uint8_t raw[260];
 } defer_t;
 
+static bool g_aes; /* local change: --aes, AES-CCM where the runs encrypt */
+static const uint8_t k_iv[8] = { 0x70u, 0x61u, 0x52u, 0x43u, 0x34u, 0x25u, 0x16u, 0x07u };
 #define BR_RX_LEN_1SLOT_SIM 40u /* br_engine_int.h: what the engine asks for when it waits for a 1-slot packet */
+#define BR_RX_LEN_MIC_SIM   46u /* local change: a 1-slot packet with a MIC (--aes); its 3-slot window asks for 203 */
 #define BR_RX_LEN_EV3_SIM   42u /* local change, voice: and for an EV3; more is a window for 3-slot packets */
 
 typedef struct {
@@ -930,6 +933,14 @@ static defer_t *defer_new(void)
  * 40..47 in an ordinary window; in one for 3-slot packets bits 48..55 (the correlator then sits on bits 8..39), if the
  * central's LAP has a length for that. A 1-slot packet in such a window is taken after 392 us (the early look).
  * Returns the bytes the engine gets after its length byte; *end_us: the end, after the first sync word bit. */
+/* Local change: the offsets for a window (br_pick_offsets); true: for packets with a MIC */
+static bool sim_offsets(const item_t *it, br_offsets_t *of)
+{
+	const bool mic = it->rx.max_len == BR_RX_LEN_MIC_SIM || it->rx.max_len > 197u;
+	(mic ? br_pick_offsets_mic : br_pick_offsets)(it->rx.sync_word, of);
+	return mic;
+}
+
 static uint32_t rx_len_c6(const node_t *n, const item_t *it, const xmit_t *x, size_t pos, uint32_t *end_us)
 {
 	if (it->rx.id_only) {
@@ -941,8 +952,8 @@ static uint32_t rx_len_c6(const node_t *n, const item_t *it, const xmit_t *x, si
 	 * its length byte. A window whose length runs past the answer is ended early: a 1-slot packet by the early look
 	 * (388 us), a 3-slot one when it is over (the cut). */
 	br_offsets_t of;
-	br_pick_offsets(it->rx.sync_word, &of);
-	const bool long_win = it->rx.max_len > BR_RX_LEN_EV3_SIM && it->rx.sync_word != 0u && of.has_long;
+	const bool mic = sim_offsets(it, &of);
+	const bool long_win = it->rx.max_len > BR_RX_LEN_MIC_SIM && it->rx.sync_word != 0u && of.has_long;
 	const bool ev3      = it->rx.max_len == BR_RX_LEN_EV3_SIM; /* local change, voice: its early look waits for it */
 	/* local change, voice: an EV3 window takes k_ev3 (an EV3 whole where the central's sync word has a length for it) */
 	const uint8_t k_s = ev3 ? of.k_ev3 : of.k_short, len_s = ev3 ? of.len_ev3 : of.len_short;
@@ -963,13 +974,13 @@ static uint32_t rx_len_c6(const node_t *n, const item_t *it, const xmit_t *x, si
 		br_long_window_frame(&ind, (uint8_t)(it->rx.sync_word >> 32), after, 40u);
 		const uint8_t slots = (uint8_t)(br_engine_peek(n->eng, it->rx.slot_tag, &ind) & 0x7Fu);
 		if (slots == 1u || (!long_win && slots != 3u)) {
-			*end_us = ev3 ? 404u : 388u;
-			return ev3 ? BR_RX_LEN_EV3_SIM : 40u;
+			*end_us = mic ? 436u : ev3 ? 404u : 388u;
+			return mic ? BR_RX_LEN_MIC_SIM : ev3 ? BR_RX_LEN_EV3_SIM : 40u;
 		}
 		if (cut && slots == 3u && long_win) {
-			*end_us = 1626u + 16u + k;
+			*end_us = (mic ? 1673u : 1626u) + 16u + k;
 			W.c6_cut++;
-			return 197u;
+			return mic ? 203u : 197u;
 		}
 	}
 	*end_us = 77u + k + 8u * len;
@@ -982,11 +993,11 @@ static uint32_t rx_len_c6(const node_t *n, const item_t *it, const xmit_t *x, si
  * correlator on bits 8..39, when the LAP has a length for it. No early look: the window takes the whole length. */
 static bool c3_shifted(const item_t *it)
 {
-	if (!W.c3 || it->kind != IT_RX || it->rx.id_only || it->rx.max_len <= BR_RX_LEN_EV3_SIM || it->rx.sync_word == 0u) {
+	if (!W.c3 || it->kind != IT_RX || it->rx.id_only || it->rx.max_len <= BR_RX_LEN_MIC_SIM || it->rx.sync_word == 0u) {
 		return false;
 	}
 	br_offsets_t of;
-	br_pick_offsets(it->rx.sync_word, &of);
+	(void)sim_offsets(it, &of);
 	return of.has_long;
 }
 
@@ -995,7 +1006,7 @@ static uint32_t rx_len_c3(const item_t *it, const xmit_t *x, size_t pos, uint32_
 	if (c3_shifted(it)) {
 		/* 2026-12-19: the long offset chosen for its own sync word (br_pick_offsets); nothing follows at a set time */
 		br_offsets_t of;
-		br_pick_offsets(it->rx.sync_word, &of);
+		(void)sim_offsets(it, &of);
 		*end_us = 77u + of.k_long + 8u * of.len_long;
 		const uint32_t got = ((uint32_t)of.k_long + 8u * (2u + of.len_long)) / 8u - 2u;
 		return got > 255u ? 255u : got;
@@ -1059,9 +1070,9 @@ static void rx_settle(node_t *n, item_t *it)
 		if (W.c6 && it->kind == IT_RXR) {
 			uint32_t end_us = 0;
 			cap = rx_len_c6(n, it, x, pos, &end_us);
-			if (!it->rx.id_only && it->rx.max_len > BR_RX_LEN_EV3_SIM) {
+			if (!it->rx.id_only && it->rx.max_len > BR_RX_LEN_MIC_SIM) {
 				W.c6_long++;
-				W.c6_early += (cap == 40u) ? 1u : 0u;
+				W.c6_early += (cap == 40u || cap == BR_RX_LEN_MIC_SIM) ? 1u : 0u;
 			}
 		}
 		if (W.c3 && it->kind == IT_RX && !it->rx.id_only) {
@@ -1236,11 +1247,12 @@ static bool step(void)
 			 * ready already, as it was before. */
 			const uint8_t op = (uint8_t)(W.n[k].h.enc_due >> 1), tid = (uint8_t)(W.n[k].h.enc_due & 1u);
 			W.n[k].h.enc_due = 0u;
-			uint8_t a[19] = { 0x00u, 0x0Bu, op == 17u ? 1u : 0u };
+			uint8_t a[27] = { 0x00u, 0x0Bu, op == 17u ? 1u : 0u };
 			if (op == 17u) {
 				memcpy(&a[3], W.n[k].h.kc, 16);
+				memcpy(&a[19], k_iv, 8);
 			}
-			send_vendor(&W.n[k], BR_VS_SLAVE_ENC, a, 19u);
+			send_vendor(&W.n[k], BR_VS_SLAVE_ENC, a, g_aes ? 27u : 19u);
 			const uint8_t acc[2] = { (uint8_t)((3u << 1) | tid), op };
 			send_lmp(&W.n[k], acc, 2u);
 		}
@@ -1355,6 +1367,25 @@ static bool c_lmp(void) { return W.n[C].h.lmp_rx > lmp_mark; }
 static bool enc_both(void) { return W.n[C].h.enc_on && W.n[P].h.enc_on; }
 static bool p_disc(void) { return W.n[P].h.disconn; }
 
+/* Local change, --aes: what came was encrypted that way, every MIC was right, and both sides have counted the same */
+static int aes_check(const char *what)
+{
+	const br_engine_t *c = W.n[C].eng, *p = W.n[P].eng;
+	if (!g_aes || !W.n[C].h.enc_on || !W.n[P].h.enc_on) {
+		return 0;
+	}
+	CHECK(BR_CCM(c) && BR_CCM(p) && c->ccm.rx_count != 0u && p->ccm.rx_count != 0u, "%s: not encrypted with AES-CCM", what);
+	CHECK(c->ccm.mic_fails == 0u && p->ccm.mic_fails == 0u, "%s: a wrong MIC (central %u, peripheral %u)", what,
+			c->ccm.mic_fails, p->ccm.mic_fails);
+	for (int k = 0; k < NODES; k++) {
+		/* what one side has counted as sent and the other as received: apart by the packet in flight at most */
+		const uint64_t tx = W.n[k].eng->ccm.tx_count, rx = W.n[1 - k].eng->ccm.rx_count;
+		CHECK(rx == tx || rx == tx + 1u, "%s: node %d sent %llu encrypted packets, %llu came", what, k,
+				(unsigned long long)tx, (unsigned long long)rx);
+	}
+	return 0;
+}
+
 static int stream(uint32_t c2p, uint16_t lc, uint32_t p2c, uint16_t lp, uint32_t ms, const char *what)
 {
 	const int64_t t0 = W.now;
@@ -1386,7 +1417,7 @@ static int stream(uint32_t c2p, uint16_t lc, uint32_t p2c, uint16_t lp, uint32_t
 	}
 	CHECK(ok, "%s: frames did not all arrive", what);
 	CHECK(W.n[P].h.sdu_bad == 0u && W.n[C].h.sdu_bad == 0u, "%s: a frame came wrong or out of order", what);
-	return 0;
+	return aes_check(what);
 }
 
 /* Local change, --paced RATE[xBYTES]: `rate` frames a second (of 668 B), one way, as music comes: most of the time the
@@ -1722,12 +1753,13 @@ static int run_roles(int central, int periph, uint32_t stream_n)
 	}
 	memcpy(p->h.kc, c->h.kc, 16);
 	p->h.answer_enc = true;
-	uint8_t se[34] = { 0x00u, 0x0Bu };
+	uint8_t se[42] = { 0x00u, 0x0Bu };
+	memcpy(&se[34], k_iv, 8);
 	for (int i = 0; i < 16; i++) {
 		se[2 + i] = (uint8_t)rnd();
 	}
 	memcpy(&se[18], c->h.kc, 16);
-	send_vendor(c, BR_VS_START_ENC, se, 34u);
+	send_vendor(c, BR_VS_START_ENC, se, g_aes ? 42u : 34u);
 	CHECK(run_until(enc_both, 3000u), "encryption did not start on both sides (central %d, peripheral %d)",
 			(int)c->h.enc_on, (int)p->h.enc_on);
 	if (stream(40u, 600u, 40u, 600u, 12000u, "encrypted, 3-slot, both ways")) {
@@ -2007,12 +2039,13 @@ static int start_enc(void)
 		}
 		W.n[k].h.answer_enc = true;
 	}
-	uint8_t se[34] = { 0x00u, 0x0Bu };
+	uint8_t se[42] = { 0x00u, 0x0Bu };
+	memcpy(&se[34], k_iv, 8);
 	for (int j = 0; j < 16; j++) {
 		se[2 + j] = (uint8_t)rnd();
 	}
 	memcpy(&se[18], W.n[C].h.kc, 16);
-	send_vendor(&W.n[C], BR_VS_START_ENC, se, 34u);
+	send_vendor(&W.n[C], BR_VS_START_ENC, se, g_aes ? 42u : 34u);
 	CHECK(W.n[C].h.last_status == 0u, "BR_VS_START_ENC refused");
 	if (W.n[C].h.clear_mode) {
 		const uint8_t none[2] = { (uint8_t)(15u << 1), 0u };
@@ -3505,7 +3538,7 @@ int main(int argc, char **argv)
 	bool do_switch = false;
 	uint32_t no_report = 0u;
 	W.loss_pct   = 1u;
-	W.turn_us    = 200u;
+	W.turn_us    = 0u;
 	W.lead_us    = 192u;
 	W.latency_us = 50u;
 	W.early_us   = 80u;
@@ -3523,6 +3556,8 @@ int main(int argc, char **argv)
 			W.turn_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--drift") && i + 1 < argc) {
 			drift = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--aes")) {
+			g_aes = true; /* local change: AES-CCM (Secure Connections) where the runs encrypt */
 		} else if (!strcmp(argv[i], "--no-report") && i + 1 < argc) {
 			no_report = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--paced") && i + 1 < argc) {
@@ -3634,15 +3669,18 @@ int main(int argc, char **argv)
 			do {
 				fx = fx * 1664525u + 1013904223u;
 				foreign_lap[k] = (fx >> 8) & 0xFFFFFFu;
-				br_pick_offsets(br_syncword_from_lap(foreign_lap[k]), &of);
+				br_pick_offsets_for(br_syncword_from_lap(foreign_lap[k]), g_aes ? 203u : 197u, &of);
 			/* both nodes are our engines: as the central each receives with its own access code at offset 0, which
 			 * needs a length byte there of at least a 1-slot packet (a phone's radio does not) */
 			} while (!of.has_long || br_lap_takes_3slot(foreign_lap[k]) || (foreign_lap[k] & 0xFFFFC0u) == 0x9E8B00u ||
-			         br_offset_len(br_syncword_from_lap(foreign_lap[k]), 0u) < BR_SHORT_LEN_MIN);
+			         br_offset_len(br_syncword_from_lap(foreign_lap[k]), 0u) < (g_aes ? BR_RX_LEN_MIC_SIM : BR_SHORT_LEN_MIN));
 			printf("node %d: LAP 0x%06X, offsets long %u (length %u%s) short %u (length %u%s)\n", k,
 			       (unsigned)foreign_lap[k], of.k_long, of.len_long, of.cut_long ? ", cut" : "", of.k_short,
 			       of.len_short, of.cut_short ? ", early look" : "");
 		}
+	}
+	if (W.turn_us == 0u) {
+		W.turn_us = g_aes ? 190u : 200u; /* a reception that takes a DM3 with a MIC ends 199 us before the answer */
 	}
 	g_eir_turn = seed;
 	printf("sim_duplex: loss %u%%, answer turnaround %u us, drift %d ppm, seed 0x%08X\n", (unsigned)W.loss_pct,

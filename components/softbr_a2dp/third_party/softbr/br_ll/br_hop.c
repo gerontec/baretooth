@@ -319,16 +319,24 @@ bool br_lap_takes_3slot(uint32_t lap)
 }
 
 /* Local change 2026-12-19 (br_hop.h). pass 0 takes offsets that keep the BLE access address rules, pass 1 any. */
-static bool pick_one(uint64_t sw, uint8_t first, uint8_t lo, uint8_t hi, bool any, uint8_t *k_out)
+/* `bits`: of a packet from the sync word on that have to come in. Local change 2026-12-25: that is one byte more at the first
+ * offsets, where a full DH3 lost its last two bits with a length of 196. */
+static uint8_t least_len(uint8_t lo, uint16_t bits, uint8_t k)
 {
-	if (br_offset_len(sw, first) >= lo && br_offset_len(sw, first) <= hi &&
+	const uint16_t n = (uint16_t)((bits < 48u + k ? 0u : bits - 48u - k + 7u) / 8u);
+	return n > lo ? (uint8_t)n : lo;
+}
+
+static bool pick_one(uint64_t sw, uint8_t first, uint8_t lo, uint16_t bits, uint8_t hi, bool any, uint8_t *k_out)
+{
+	if (br_offset_len(sw, first) >= least_len(lo, bits, first) && br_offset_len(sw, first) <= hi &&
 	    (any || br_access_addr_quality_ok((uint32_t)(sw >> first)))) {
 		*k_out = first;
 		return true;
 	}
 	for (uint8_t k = 0; k <= BR_OFFSET_MAX; k++) {
 		const uint8_t len = br_offset_len(sw, k);
-		if (len >= lo && len <= hi && (any || br_access_addr_quality_ok((uint32_t)(sw >> k)))) {
+		if (len >= least_len(lo, bits, k) && len <= hi && (any || br_access_addr_quality_ok((uint32_t)(sw >> k)))) {
 			*k_out = k;
 			return true;
 		}
@@ -337,12 +345,12 @@ static bool pick_one(uint64_t sw, uint8_t first, uint8_t lo, uint8_t hi, bool an
 }
 
 /* the offset with the shortest length of at least lo; false: none */
-static bool pick_shortest(uint64_t sw, uint8_t lo, bool any, uint8_t *k_out)
+static bool pick_shortest(uint64_t sw, uint8_t lo, uint16_t bits, bool any, uint8_t *k_out)
 {
 	bool found = false;
 	for (uint8_t k = 0; k <= BR_OFFSET_MAX; k++) {
 		const uint8_t len = br_offset_len(sw, k);
-		if (len >= lo && (any || br_access_addr_quality_ok((uint32_t)(sw >> k))) &&
+		if (len >= least_len(lo, bits, k) && (any || br_access_addr_quality_ok((uint32_t)(sw >> k))) &&
 		    (!found || len < br_offset_len(sw, *k_out))) {
 			*k_out = k;
 			found  = true;
@@ -351,14 +359,14 @@ static bool pick_shortest(uint64_t sw, uint8_t lo, bool any, uint8_t *k_out)
 	return found;
 }
 
-void br_pick_offsets(uint64_t sw, br_offsets_t *o)
+static void pick_offsets(uint64_t sw, br_offsets_t *o, uint16_t bits_short, uint16_t bits_long)
 {
 	memset(o, 0, sizeof(*o));
 	uint8_t k = 0u;
 	bool have = false;
 	for (int pass = 0; pass < 2 && !have; pass++) {
-		have = pick_one(sw, 8u, BR_LONG_LEN_MIN, BR_LONG_LEN_MAX, pass != 0, &k) ||
-		       pick_shortest(sw, BR_LONG_LEN_MIN, pass != 0, &k);
+		have = pick_one(sw, 8u, BR_LONG_LEN_MIN, bits_long, BR_LONG_LEN_MAX, pass != 0, &k) ||
+		       pick_shortest(sw, BR_LONG_LEN_MIN, bits_long, pass != 0, &k);
 	}
 	if (have) {
 		o->has_long = true;
@@ -368,8 +376,8 @@ void br_pick_offsets(uint64_t sw, br_offsets_t *o)
 	}
 	have = false;
 	for (int pass = 0; pass < 2 && !have; pass++) {
-		have = pick_one(sw, 0u, BR_SHORT_LEN_MIN, BR_SHORT_LEN_MAX, pass != 0, &k) ||
-		       pick_shortest(sw, BR_SHORT_LEN_MIN, pass != 0, &k);
+		have = pick_one(sw, 0u, BR_SHORT_LEN_MIN, bits_short, BR_SHORT_LEN_MAX, pass != 0, &k) ||
+		       pick_shortest(sw, BR_SHORT_LEN_MIN, bits_short, pass != 0, &k);
 	}
 	if (!have) {
 		/* nothing long enough for a DH1: the longest there is, for POLL, NULL and short packets */
@@ -383,7 +391,7 @@ void br_pick_offsets(uint64_t sw, br_offsets_t *o)
 	o->k_short   = k;
 	o->len_short = br_offset_len(sw, k);
 	o->cut_short = o->len_short > BR_SHORT_LEN_MAX;
-	o->short_ok  = o->len_short >= BR_SHORT_LEN_MIN;
+	o->short_ok  = o->len_short >= least_len(BR_SHORT_LEN_MIN, bits_short, k);
 	/* Local change, voice: an EV3 is 2 bytes longer than a DH1; the same choice with that minimum */
 	if (o->len_short >= BR_EV3_LEN_MIN) {
 		k = o->k_short;
@@ -391,8 +399,8 @@ void br_pick_offsets(uint64_t sw, br_offsets_t *o)
 	} else {
 		have = false;
 		for (int pass = 0; pass < 2 && !have; pass++) {
-			have = pick_one(sw, 0u, BR_EV3_LEN_MIN, BR_SHORT_LEN_MAX, pass != 0, &k) ||
-			       pick_shortest(sw, BR_EV3_LEN_MIN, pass != 0, &k);
+			have = pick_one(sw, 0u, BR_EV3_LEN_MIN, 0u, BR_SHORT_LEN_MAX, pass != 0, &k) ||
+			       pick_shortest(sw, BR_EV3_LEN_MIN, 0u, pass != 0, &k);
 		}
 		if (!have) {
 			k = o->k_short;
@@ -403,6 +411,21 @@ void br_pick_offsets(uint64_t sw, br_offsets_t *o)
 	o->cut_ev3 = o->len_ev3 > BR_SHORT_LEN_MAX;
 	o->ev3_ok  = o->len_ev3 >= BR_EV3_LEN_MIN;
 }
+
+/* Sync word, trailer, header; a DH1 of 30 bytes, a DM3 of 127 */
+#define PRE_BITS 122u
+void br_pick_offsets(uint64_t sw, br_offsets_t *o)
+{
+	pick_offsets(sw, o, PRE_BITS + 240u, PRE_BITS + 1500u);
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* A DM1 and a DM3 with 4 bytes of MIC, up to their last payload bit (br_fast.c) */
+void br_pick_offsets_mic(uint64_t sw, br_offsets_t *o)
+{
+	pick_offsets(sw, o, PRE_BITS + 287u, PRE_BITS + 1547u);
+}
+#endif
 
 uint16_t BR_ISR_CODE br_frame_from_offset(uint64_t sw, uint8_t k, const uint8_t *q, uint16_t qlen, uint8_t *out,
 		uint16_t outmax)

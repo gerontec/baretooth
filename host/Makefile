@@ -5,13 +5,13 @@ CC      ?= cc
 BUILD   := build
 BR      := ../components/softbr_a2dp/third_party/softbr/br_ll
 SAN     := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-BR_SRC  := $(BR)/br_proto.c $(BR)/br_hop.c $(BR)/br_air.c $(BR)/br_fast.c $(BR)/br_crypto.c $(BR)/br_engine.c $(BR)/br_slave.c $(BR)/br_sco.c
-BR_CFLAGS := -DSOFTBR_WITH_ROLE_SWITCH=1 -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion $(SAN) -I$(BR)
+BR_SRC  := $(BR)/br_proto.c $(BR)/br_hop.c $(BR)/br_air.c $(BR)/br_fast.c $(BR)/br_crypto.c $(BR)/br_aes.c $(BR)/br_engine.c $(BR)/br_slave.c $(BR)/br_sco.c
+BR_CFLAGS := -DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion $(SAN) -I$(BR)
 BR_TESTS := test_air_hop test_crypto test_engine test_fast_paths
 VA      := ../components/softbr_a2dp
 OI      := $(VA)/third_party/oi_sbc
 BTC     := $(VA)/third_party/softbr/p4_bt_classic
-VA_INC  := -DSOFTBR_WITH_ROLE_SWITCH=1 -DSBC_ENC_FIXED=1 -I$(VA)/src -I$(BR) -I$(BTC)/src -I$(BTC)/include -I$(OI)/shim -I$(OI)/include
+VA_INC  := -DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -DSBC_ENC_FIXED=1 -I$(VA)/src -I$(BR) -I$(BTC)/src -I$(BTC)/include -I$(OI)/shim -I$(OI)/include
 VA_CFLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror $(SAN) $(VA_INC)
 VA_SRC  := $(VA)/src/voice_audio.c $(VA)/src/voice_codec.c $(VA)/src/sbc_dec.c $(BTC)/src/sbc_enc.c
 OI_SRC  := $(wildcard $(OI)/srce/*.c)
@@ -49,6 +49,8 @@ duplex: $(BUILD)/sim_duplex
 	@./$(BUILD)/sim_duplex --quiet --switch --c6 --turn 61 --foreign 2 --seed 2 > $(BUILD)/duplex_switch_foreign.log 2>&1 || { tail -30 $(BUILD)/duplex_switch_foreign.log; exit 1; }; echo "ok   sim_duplex --switch, the C6's receiver, random LAPs"
 	@./$(BUILD)/sim_duplex --quiet --switch --clock-start 0xFFFC0000 > $(BUILD)/duplex_switch_wrap.log 2>&1 || { tail -30 $(BUILD)/duplex_switch_wrap.log; exit 1; }; echo "ok   sim_duplex --switch, clocks wrapping at 2^32 us"
 	@./$(BUILD)/sim_duplex --quiet --switch-no-reply --loss 3 --drift 30 > $(BUILD)/duplex_switch_noreply.log 2>&1 || { tail -30 $(BUILD)/duplex_switch_noreply.log; exit 1; }; echo "ok   sim_duplex --switch-no-reply (a central that cannot be a peripheral refuses, both fall back)"
+	@./$(BUILD)/sim_duplex --quiet --aes > $(BUILD)/duplex_aes.log 2>&1 && ./$(BUILD)/sim_duplex --quiet --aes --c6 --c3 --turn 61 --loss 5 --drift 40 --seed 5 >> $(BUILD)/duplex_aes.log 2>&1 && ./$(BUILD)/sim_duplex --quiet --aes --c6 --c3 --turn 61 --no-report 2 --foreign 3 >> $(BUILD)/duplex_aes.log 2>&1 || { tail -30 $(BUILD)/duplex_aes.log; exit 1; }; echo "ok   sim_duplex --aes (AES-CCM as with Secure Connections; the receivers of the C6 and the C3, 5% loss, random LAPs)"
+	@./$(BUILD)/sim_duplex --quiet --aes --switch --c6 --turn 61 --loss 3 --drift 40 --seed 5 > $(BUILD)/duplex_aes_switch.log 2>&1 && ./$(BUILD)/sim_duplex --quiet --aes --voice esco --c6 --turn 61 --audio msbc --loss 3 --drift 40 --seed 5 >> $(BUILD)/duplex_aes_switch.log 2>&1 && ./$(BUILD)/sim_duplex --quiet --aes --voice esco-w --pool 8 --c6 --turn 61 --foreign 3 --seed 3 >> $(BUILD)/duplex_aes_switch.log 2>&1 || { tail -30 $(BUILD)/duplex_aes_switch.log; exit 1; }; echo "ok   sim_duplex --aes, role switches and voice"
 	@./$(BUILD)/sim_duplex --quiet --voice sco --drift 30 > $(BUILD)/duplex_sco.log 2>&1 || { tail -30 $(BUILD)/duplex_sco.log; exit 1; }; echo "ok   sim_duplex --voice sco (HV3, Tsco 6, encrypted, alone and with frames both ways, removed; both roles; 1% loss, 30 ppm)"
 	@./$(BUILD)/sim_duplex --quiet --voice esco --drift 30 --seed 2 > $(BUILD)/duplex_esco.log 2>&1 || { tail -30 $(BUILD)/duplex_esco.log; exit 1; }; echo "ok   sim_duplex --voice esco (EV3, Tesco 6, no window)"
 	@./$(BUILD)/sim_duplex --quiet --voice esco --clear --drift 30 --seed 2 > $(BUILD)/duplex_esco_clear.log 2>&1 || { tail -30 $(BUILD)/duplex_esco_clear.log; exit 1; }; echo "ok   sim_duplex --voice esco --clear (a link that never was encrypted)"
@@ -80,7 +82,7 @@ $(BUILD)/sim_duplex: $(BR)/sim/sim_duplex.c $(BR_SRC) $(VA_SRC) $(OI_SRC) $(BTC)
 	@for f in $(BR_SRC); do $(CC) $(BR_CFLAGS) -c $$f -o $(BUILD)/br/$$(basename $$f .c).o || exit 1; done
 	@for f in $(OI_SRC); do $(CC) $(VA_CFLAGS) -fwrapv -fno-sanitize=shift,signed-integer-overflow -c $$f -o $(BUILD)/va/oi_$$(basename $$f .c).o || exit 1; done
 	@for f in $(VA_SRC); do $(CC) $(VA_CFLAGS) -c $$f -o $(BUILD)/va/$$(basename $$f .c).o || exit 1; done
-	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(SAN) -DSOFTBR_WITH_ROLE_SWITCH=1 -I$(BR) -I$(BTC)/src -I$(BTC)/include -c $(BTC)/src/btc_lmp.cpp -o $(BUILD)/lmp/btc_lmp.o
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror $(SAN) -DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -I$(BR) -I$(BTC)/src -I$(BTC)/include -c $(BTC)/src/btc_lmp.cpp -o $(BUILD)/lmp/btc_lmp.o
 	$(CC) $(BR_CFLAGS) -DSIM_VOICE_AUDIO=1 -DSIM_LMP=1 $(VA_INC) -c $< -o $(BUILD)/lmp/sim_duplex.o
 	$(CXX) $(SAN) -o $@ $(BUILD)/lmp/sim_duplex.o $(BUILD)/br/*.o $(BUILD)/va/*.o $(BUILD)/lmp/btc_lmp.o -lm
 
