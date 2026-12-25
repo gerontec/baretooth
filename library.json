@@ -58,8 +58,7 @@
       "-DSBC_ENC_FIXED=1",
       "-DBTC_CENTRAL_RX_BY_LAP=1",
       "-DBTC_PERIPHERAL_RX_BY_LAP=1",
-      "-DBTC_RX_HOLDS_NEXT_SLOT=1",
-      "-DBTC_SECURE_CENTRAL_ONLY=1"
+      "-DBTC_RX_HOLDS_NEXT_SLOT=1"
     ]
   }
 }

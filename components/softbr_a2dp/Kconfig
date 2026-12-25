@@ -121,13 +121,11 @@ menu "Soft-BR A2DP"
         config SOFTBR_SECURE_CONNECTIONS
             bool "Secure Connections (P-256 and AES-CCM)"
             default n
-            depends on IDF_TARGET_ESP32C6 || !SOFTBR_INCOMING
             help
                 With devices that have it too (Bluetooth 4.1 and later): pairing with a larger curve, both sides
                 authenticated at once, and encryption with AES, which also shows when a packet was changed or comes from
                 somebody else. With all others the link is as without it. Off by default: it has not run with devices of
-                other makes. On the ESP32-C3 and S3 only without "Be found and connected to": their radio has too little
-                time for it as the peripheral.
+                other makes. The board gets another Bluetooth address with it: devices have to pair again.
 
         config SOFTBR_SNIFF
             bool "Sniff mode while nothing plays"

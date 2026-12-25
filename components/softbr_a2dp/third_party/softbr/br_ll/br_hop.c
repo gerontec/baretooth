@@ -449,6 +449,10 @@ uint16_t BR_ISR_CODE br_frame_from_offset(uint64_t sw, uint8_t k, const uint8_t 
 	return n;
 }
 
+/* Local change, Secure Connections: a DM3 with a MIC takes a length of 202, which one in four of these addresses has. A build
+ * without the feature keeps the address that the board always had. */
+#define DERIVED_LONG_MIN (SOFTBR_WITH_SECURE_CONNECTIONS ? 202u : BR_LONG_LEN_MIN)
+
 void br_derive_c6_bdaddr(const uint8_t seed_mac[6], uint8_t rxd_len_target, uint8_t out_bdaddr[6])
 {
 	const uint8_t rxd = (rxd_len_target >= 40u && rxd_len_target <= 60u) ? rxd_len_target : 46u;
@@ -468,7 +472,8 @@ void br_derive_c6_bdaddr(const uint8_t seed_mac[6], uint8_t rxd_len_target, uint
 	for (uint32_t n = 0; n < 2048u; n++) {
 		const uint32_t f = (h + n * 0x2C5u) & 0x7FFu;
 		lap = (f & 0x3Fu) | ((uint32_t)rxd << 6) | ((uint32_t)(BR_LONG_LEN_MIN + ((f >> 6) & 7u)) << 14) | ((f >> 9) << 22);
-		if (br_access_addr_quality_ok((uint32_t)br_syncword_from_lap(lap)) && br_lap_takes_3slot(lap)) {
+		if ((lap >> 14 & 0xFFu) >= DERIVED_LONG_MIN && br_access_addr_quality_ok((uint32_t)br_syncword_from_lap(lap)) &&
+		    br_lap_takes_3slot(lap)) {
 			break;
 		}
 	}

@@ -24,7 +24,14 @@ static int  m_rx(void *ctx, const br_radio_rx_req_t *rx) { (void)ctx; (void)rx; 
 static br_radio_tx_req_t g_tx; /* the central's last packet */
 static int  m_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx) { (void)ctx; (void)rx; g_tx = *tx; return 0; }
 static void m_void(void *ctx) { (void)ctx; }
-static void m_caps(void *ctx, br_radio_caps_t *out) { (void)ctx; out->sched_lead_us = 200u; out->max_pipelined_slots = 4u; }
+static bool g_holds; /* a radio like the ESP32-C3's */
+static void m_caps(void *ctx, br_radio_caps_t *out)
+{
+	(void)ctx;
+	out->sched_lead_us = 200u;
+	out->max_pipelined_slots = 4u;
+	out->rx_holds_next_slot = g_holds;
+}
 static uint32_t m_now(void *ctx) { (void)ctx; return g_now; }
 static void m_rand(void *ctx, uint8_t *b, uint16_t n) { (void)ctx; memset(b, 0x42, n); }
 static void m_timer(void *ctx, uint32_t d) { (void)ctx; (void)d; }
@@ -712,6 +719,65 @@ static int offsets(void)
 		n++;
 	}
 	CHECK(longs * 100u > n * 85u, "most addresses have one");
+	/* a board's own address: full packets with a MIC come in at both windows, none of them cut */
+	uint32_t distinct = 0;
+	static uint8_t seen[1u << 11];
+	memset(seen, 0, sizeof(seen));
+	for (uint32_t i = 0; i < 4000u; i++) {
+		const uint8_t mac[6] = {0xAA, 0xBB, 0xCC, (uint8_t)(i >> 8), (uint8_t)i, (uint8_t)(i * 2u)};
+		uint8_t bd[6], uap = 0;
+		uint32_t lap = 0;
+		uint16_t nap = 0;
+		br_derive_c6_bdaddr(mac, 46u, bd);
+		br_bdaddr_to_parts(bd, &lap, &uap, &nap);
+		br_offsets_t own;
+		br_pick_offsets_mic(br_syncword_from_lap(lap), &own);
+		CHECK(own.has_long && !own.cut_long && own.k_long == 8u, "our own address takes a full DM3 with a MIC");
+		CHECK(own.short_ok && !own.cut_short, "and a full DM1");
+		const uint32_t f = (lap & 0x3Fu) | (((lap >> 14) & 7u) << 6) | ((lap >> 22) << 9);
+		distinct += seen[f] ? 0u : 1u;
+		seen[f] = 1u;
+	}
+	CHECK(distinct > 250u, "and there are enough of them");
+	return 0;
+}
+
+/* What a 3-slot packet takes of a long frame: with a MIC one byte less of a DM3 from the central; from the peripheral on a
+ * radio like the ESP32-C3's so much less that it lasts no longer than one without */
+static int sizes(void)
+{
+	for (int periph = 0; periph < 2; periph++) for (int holds = 0; holds < 2; holds++) for (int dm = 0; dm < 2; dm++) {
+		for (int ccm = 0; ccm < 2; ccm++) for (int next = 0; next < 2; next++) {
+			g_holds = holds != 0;
+			br_engine_t *e = linked(0, periph != 0);
+			e->tx_max_slots         = 3u;
+			e->knobs.prefer_fec_dm  = dm != 0;
+			e->knobs.dh3_max_bytes  = BR_MAX_DH3_BYTES;
+			e->enc_tx_on            = true;
+			e->ccm.on               = ccm != 0;
+			e->peer_flow_go         = true;
+			e->acl_q[e->acl_head].in_use = true;
+			e->acl_q[e->acl_head].len    = 600u;
+			e->acl_q[e->acl_head].offset = 0u;
+			e->acl_count            = 1u;
+			br_pkt_hdr_t hdr;
+			uint8_t body[256];
+			uint16_t len = 0u;
+			bool enc = false;
+			br_i_prepare_next_acl_tx(e, 100u, &hdr, body, &len, &enc);
+			if (next) { /* the one after it, built ahead */
+				br_next_pkt_t nx;
+				CHECK(br_i_peek_next_acl(e, &nx), "there is more of the frame");
+				hdr.type = nx.type;
+				len      = nx.body_len;
+			}
+			const uint16_t full  = dm ? BR_MAX_DM3_BYTES : BR_MAX_DH3_BYTES;
+			const uint16_t less  = !ccm ? 0u : !periph ? (dm ? 1u : 0u) : (holds ? BR_MIC_BYTES : 0u);
+			CHECK(hdr.type == (dm ? BR_PKT_DM3 : BR_PKT_DH3), "3 slots");
+			CHECK(len == 2u + full - less, "the bytes in it");
+		}
+	}
+	g_holds = false;
 	return 0;
 }
 
@@ -720,7 +786,7 @@ int main(void)
 	if (lengths() != 0 || counters() != 0 || wrong_mics(false) != 0 || wrong_mics(true) != 0 || fourth() != 0 ||
 	    wrong_mic_at_the_central() != 0 || wrong_mic_at_the_peripheral() != 0 || again_in_clear() != 0 ||
 	    clear_at_the_peripheral() != 0 || clear_with_e0() != 0 || clear_at_the_central() != 0 || clear_in_a_pause() != 0 ||
-	    forged() != 0 || damaged() != 0 || days() != 0 || off_and_other() != 0 || offsets() != 0) {
+	    forged() != 0 || damaged() != 0 || days() != 0 || off_and_other() != 0 || offsets() != 0 || sizes() != 0) {
 		return 1;
 	}
 	printf("test_ccm: OK\n");

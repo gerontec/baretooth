@@ -15,11 +15,8 @@ list(APPEND PORT_DEFS "BTC_PERIPHERAL_RX_BY_LAP=1")
 # voice: nothing can start in the slot after a reception (br_radio_caps_t rx_holds_next_slot): no eSCO
 # retransmission window, the peer held to 1-slot packets while a synchronous link is up (btc_lmp.cpp)
 list(APPEND PORT_DEFS "BTC_RX_HOLDS_NEXT_SLOT=1")
-# Secure Connections on the links the board opens only, so in builds without the peripheral role only (btc_host.cpp)
-list(APPEND PORT_DEFS "BTC_SECURE_CENTRAL_ONLY=1")
 # No role switch by default (BTC_ROLE_SWITCH stays 0: LMP_switch_req refused with 0x21, the feature bit clear): the
-# peripheral role (schedule_rx_reply) is new on this port, and the stream is slow after a switch with it
-# (docs/peripheral-role.md "Role switch", R4 to R7)
+# peripheral role (schedule_rx_reply) is new on this port (docs/peripheral-role.md "Role switch")
 # idf.py ... -DSOFTBR_C3_PROBE=1: the bench probes of the receiver (br_c3_radio.c, docs/re/c3-slave-timing.md 10)
 if(SOFTBR_C3_PROBE)
     list(APPEND PORT_DEFS "SOFTBR_C3_PROBE=${SOFTBR_C3_PROBE}")

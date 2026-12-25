@@ -2830,11 +2830,13 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
 #define C3_FETCH_US      150u  /* TIMGENCNTL pre-fetch: the item's control structure and TXDESC are read then */
 #define C3_ABORT_ANSWER  165u  /* TIMGENCNTL [25:16] (us) while an answer is queued: the instant the item before it is
                                 * told to stop. 200 after init cut the central's FHS 10 us before its end under an ID
-                                * answer (an ID starts 60 us before its slot): 27 of 27 FHS failed their CRC (run rd3) */
+                                * answer (an ID starts 60 us before its slot): 27 of 27 FHS failed their CRC (run rd3).
+                                * Not less: at 150, the pre-fetch itself, the ring stops at once (2026-12-26) */
 #define C3_FINAL_MIN_US  165u  /* a new length, channel or access address at least this long before the answer's start
                                 * (probe stage 3: all of them are read at the pre-fetch) */
-#define C3_BYTES_MIN_US  30u   /* new payload bytes at least this long before it (they are read while it is sent: 25 us
+#define C3_BYTES_MIN_US  30    /* new payload bytes at least this long before it (they are read while it is sent: 25 us
                                 * before the start still took effect) */
+#define C3_SYNC_BYTES    9u    /* with the sync word in the payload its first bytes are that, the same in every answer */
 #define C3_LAND_US       64    /* a byte after the modem's length byte lands this long after its first bit's slot time,
                                 * less 8 us a byte (P + 64 + k + 8 i); docs/re/c3-slave-timing.md 10 */
 #define C3_STAMP_US      40    /* RX descriptor time stamp less the packet's start (offset 0) */
@@ -2859,6 +2861,7 @@ typedef struct {
     uint8_t  rx_slot;
     uint8_t  k;              /* access address on sync word bits k..k+31 */
     uint8_t  slots;          /* of the central's packet (header) */
+    bool     mic;            /* the central's packets, and ours, have a MIC (Secure Connections) */
     bool     id_only;
     bool     direct;         /* answers with the access address on sync word bits 0..31 (c3_tx_direct) */
     bool     final_done;
@@ -3064,8 +3067,10 @@ IRAM_ATTR static bool rep_push(const br_radio_tx_req_t *in)
         tx = d;
     } else if (in->access_addr == 0x55555555u && !id && in->tx_len < 204u) {
         /* the sync word in the payload: the frame as long as the longest packet of its slots (a DH1, DM1 or FHS: 47
-         * bytes; a DH3 or DM3: 204), so that the packet picked later fits */
-        const uint8_t max = in->tx_len <= 47u ? 47u : 204u;
+         * bytes, with a MIC 55; a DH3 or DM3: 204, which the engine keeps to with a MIC too), so that the packet picked
+         * later fits */
+        const uint8_t one = s_rep.mic ? 55u : 47u;
+        const uint8_t max = in->tx_len <= one ? one : 204u;
         if (in != d) {
             *d = *in;
         }
@@ -3127,10 +3132,17 @@ IRAM_ATTR static void rep_unsent(const br_radio_tx_req_t *tx)
 IRAM_ATTR static void rep_break(void)
 {
     volatile uint8_t *b = (volatile uint8_t *)em_ptr(s_pool[C3_REPLY_SLOT].tx_buf_em);
-    const uint8_t n = s_rtx.len < 9u ? s_rtx.len : 9u;
+    const uint8_t n = s_rtx.len < C3_SYNC_BYTES ? s_rtx.len : C3_SYNC_BYTES;
     for (uint8_t i = 0u; i < n; i++) {
         b[i] = (uint8_t)(b[i] ^ 0x5Au);
     }
+}
+
+/* How long before the item's start the bytes in which one answer differs from another have to be there: with the sync word
+ * in the payload they go out 8 us a byte after it, which is after the start. */
+IRAM_ATTR static int32_t rep_bytes_min(void)
+{
+    return s_rtx.direct || s_rtx.len <= C3_SYNC_BYTES ? C3_BYTES_MIN_US : C3_BYTES_MIN_US - (int32_t)(8u * C3_SYNC_BYTES);
 }
 
 /* the answer the engine picked over the stand-in, or the stand-in broken when it wants none or it cannot be had in time */
@@ -3154,7 +3166,7 @@ IRAM_ATTR static void rep_final(const br_radio_tx_req_t *in)
     const bool same = tx != NULL && tx->chan_1mhz == s_rtx.chan && dt >= -1 && dt <= 1;
     if (same && tx->tx_len == s_rtx.len && tx->tx_hdr == s_rtx.hdr && tx->access_addr == s_rtx.aa) {
         /* only the bytes differ (the header with its ARQN, the payload): they are read while the packet goes out */
-        if (left >= (int32_t)C3_BYTES_MIN_US) {
+        if (left >= rep_bytes_min()) {
             memcpy(em_ptr(s_pool[C3_REPLY_SLOT].tx_buf_em), tx->tx_payload, tx->tx_len);
         } else {
             s_rst.final_late++; /* the stand-in goes out as it is (its ARQN a NAK): not what was picked */
@@ -3204,8 +3216,10 @@ IRAM_ATTR static void rep_header(uint32_t ts)
     s_rep_tx.anchor_us = ts + (uint32_t)slots * 625u;
     if (rep_push(&s_rep_tx)) {
         s_rep.st = REP_PUSHED;
-        /* the whole packet: at most a DH1/FHS (366 us) or a DH3 (1626 us) after its start */
-        s_rep.final_at = ts + (uint32_t)(slots == 1u ? 366u : 1626u) + (uint32_t)C3_LAND_US - 52u + s_rep.k + 10u;
+        /* the whole packet: at most a DH1/FHS (366 us) or a DH3 (1626 us) after its start; with a MIC a DM1 (426) or a
+         * DM3 (1686) */
+        s_rep.final_at = ts + (uint32_t)(slots == 1u ? 366u : 1626u) + (s_rep.mic ? 60u : 0u) + (uint32_t)C3_LAND_US - 52u +
+                         s_rep.k + 10u;
     }
 }
 
@@ -3672,6 +3686,7 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     s_rep.rx_slot  = sl->slot_id;
     s_rep.k        = k;
     s_rep.id_only  = rx->id_only;
+    s_rep.mic      = !rx->id_only && br_rx_len_mic(rx->max_len);
     /* answers padded to the length byte when the central's sync word has room for a 1-slot packet there and it ends
      * inside the slot (L 40..66); otherwise 60 us earlier with the sync word in the payload */
 #ifdef SOFTBR_C3_IN_PAYLOAD
@@ -3787,6 +3802,8 @@ static void c3_cancel_all(void *ctx)
         sl->rx_got_pkt = false;
     }
     if (any_running) {
+        s_left    = ring_waits();
+        s_left_us = bb_now_us();
         force_abort_if_stuck();
     }
     s_evt_head = s_evt_tail = 0u;
@@ -3802,8 +3819,6 @@ static void c3_radio_caps(void *ctx, br_radio_caps_t *out)
     out->reply_lead_us        = rep_answers() ? C3_WIN_LEAD_US : 0u;
     out->max_pipelined_slots  = (uint8_t)(pairs * 2u);
     out->supports_gauss_scale = false;
-        s_left    = ring_waits();
-        s_left_us = bb_now_us();
     /* A reception that took a packet runs to the length byte's end and some 80 us more (docs/re/c3-slave-timing.md
      * 10), and an entry the baseband pre-fetches meanwhile never starts: the ROM ring then stalls until sch_prog.c
      * 563/560 (voice, 2026-12-19: an ACL TX queued in the slot after the voice reception) */

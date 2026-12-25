@@ -515,8 +515,10 @@ timings above and the bench (`docs/peripheral-role.md` "The listening grid and t
   length byte at offset 0 is not 40..66 starts at P + 1806 (P + 1875 - 69); while it is queued the pre-fetch abort
   instant (165 us before) ends the window at P + 1641. A full DH3 ends at sync word bit 1 618; its last byte after the
   modem's length byte (offset k) lands at P + 64 + k + 8 ceil((1 562 - k) / 8), P + 1 628 to 1 632 for k = 0..20: 9 to 13 us
-  before the abort, plus the 0 to 3 us by which the landing estimate is late. A run with our own central forced to that
-  framing (`-DSOFTBR_C3_IN_PAYLOAD=1`) was queued when the bench went offline: not measured yet.
+  before the abort, plus the 0 to 3 us by which the landing estimate is late. Measured on hardware with our own central
+  forced to that framing (`-DSOFTBR_C3_IN_PAYLOAD=1`) at the 165 us abort instant: 5,070 answers pushed, 5,069 sent,
+  0 late, 0 lost. At 150 us and less the controller stops with `sch_prog.c` 563 and 560, in both framings: 150 us is
+  the baseband's own pre-fetch.
 - **Answers padded to a length byte of 64 to 66** end at T + 604 (T - 4 + 56 + 8 L + 24 for the slot T), 21 us before the
   central's next slot and on the answer's own channel; the Basic Rate packet in them ends by T + 366. Inside the slot.
 - **Interrupts.** The look timer's interrupt (gptimer, level 1 to 3) and the controller's (level 3) are allocated on the

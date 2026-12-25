@@ -52,8 +52,12 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   RFCOMM, no voice. While discoverable, pairing asks nobody unless `softbr_a2dp_set_pairing` was called. The board has one link: a stranger that connects keeps it
   busy for about 45 s, after which a link that is still unencrypted is ended, and can connect again.
 - **Link encryption (`btc_lmp.cpp`, `br_crypto.c`)**: the Classic E0 stream cipher, unless the library was built with
-  `SOFTBR_SECURE_CONNECTIONS` (off by default; on the ESP32-C3 and S3 only in builds that never act as the peripheral)
-  and the other device has it too: then AES-CCM, which also shows when a packet was changed. The library insists on it
+  `SOFTBR_SECURE_CONNECTIONS` (off by default) and the other device has it too: then AES-CCM, which also shows when a
+  packet was changed. As the peripheral, Secure Connections is not offered to a central whose address leaves room for
+  1-slot packets only with a MIC (about one central in ten), unless the security level is
+  `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256. Also as the peripheral, the MIC is checked in the
+  task after the interrupt has already acknowledged the packet by its CRC (`br_slave.c`): a packet with a right CRC and
+  a wrong MIC is dropped and counts for the key refresh, and is not sent again. The library insists on Secure Connections
   only with `softbr_a2dp_set_security(SOFTBR_A2DP_SECURITY_SECURE)`; `secure` in the status says which one a link has.
   That part is new, has only run between our own boards, and its AES is written in C with tables, without protection
   against somebody who can measure its timing on the same chip.

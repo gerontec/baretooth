@@ -496,8 +496,8 @@ bool btc_lmp_sniff_leave(btc_lmp_t *lmp);
 uint16_t btc_lmp_sniff_slots(const btc_lmp_t *lmp);
 
 /* Local change, Secure Connections (Core Spec Vol 2 Part C 4.2.1.4, 4.2.5, 4.2.7): with a peer that has it too, pairing with
- * P-256, authentication of both sides at once, and AES-CCM, which also proves where each packet comes from. can: the
- * controller has it in both roles, or never is the peripheral (the features have to be the same on every link). Off after
+ * P-256, authentication of both sides at once, and AES-CCM, which also proves where each packet comes from. can: it
+ * may be offered on the next link (btc_host.cpp lmp_offer_secure: not to every device that connects to us). Off after
  * init. All kept from one start to the next. Without SOFTBR_WITH_SECURE_CONNECTIONS none of these does anything. */
 enum { BTC_SA_IDLE = 0, BTC_SA_ASKED, BTC_SA_ANSWERED };
 void btc_lmp_set_secure(btc_lmp_t *lmp, bool can);

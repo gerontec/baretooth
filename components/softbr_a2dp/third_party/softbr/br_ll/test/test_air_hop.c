@@ -65,7 +65,8 @@ static int test_syncword_and_bdaddr(void)
 		distinct += seen[f] ? 0u : 1u;
 		seen[f] = 1u;
 	}
-	CHECK(distinct > 1000u, "LAPs spread over the usable ones");
+	/* with room for a MIC a quarter of them is left (br_derive_c6_bdaddr) */
+	CHECK(distinct > (SOFTBR_WITH_SECURE_CONNECTIONS ? 250u : 1000u), "LAPs spread over the usable ones");
 	CHECK(!br_lap_takes_3slot(BR_LAP_GIAC) && !br_lap_takes_3slot(0x954B80u), "other LAPs stay with 1-slot packets");
 	return 0;
 }

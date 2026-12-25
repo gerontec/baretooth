@@ -66,10 +66,15 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   resume): music goes on without a gap, a call loses up to 0.1 s of sound. The board also answers when a phone asks for
   it. With a device that cannot pause, a call that is still on after 22.5 hours ends with the link.
 - **Secure Connections** (`SOFTBR_SECURE_CONNECTIONS`, off by default): pairing with the P-256 curve, both sides checked
-  at once, and encryption with AES-CCM, with devices that have it too; `secure` in the status says so. On the ESP32-C6 in
-  both roles, on the ESP32-C3 and S3 only in builds without `SOFTBR_INCOMING`. It has run between our own boards only.
+  at once, and encryption with AES-CCM, with devices that have it too; `secure` in the status says so. Works in both roles
+  on the ESP32-C6, ESP32-C3 and ESP32-S3, including builds with `SOFTBR_INCOMING`. As the peripheral, it is not offered to
+  a central whose address leaves room for 1-slot packets only with a MIC (about one in ten), unless the security level is
+  `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256. It has run between our own boards only.
 
 ### Changed
+- **Builds with `SOFTBR_SECURE_CONNECTIONS` derive a different Classic address** so that 3-slot packets with a MIC fit
+  the modem's length byte. Switching `SOFTBR_SECURE_CONNECTIONS` on or off changes the board's Classic address, and
+  devices paired before must pair again.
 - **ESP32-C6 as the side that connects: it takes 3-slot packets now**, three times as much as before in that direction. An
   ESP32-C3 that a C6 connected to plays to it at bitpool 34 with nothing lost, where it was 10 with most of it lost.
 - **`softbr_a2dp_write` with a timeout waits while no stream runs too**, and then takes nothing, so a loop that only writes
@@ -118,16 +123,16 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   as well.
 - **After a call the connection could stop working**: a headset of ours that let go of the call's audio first was at times
   not heard any more by an ESP32-C3 or S3 gateway, whose side of the audio stayed up.
-- **A board that was connected to could lose packets, or send some that the other side dropped as repeated**, when a report
-  of its radio came late or a call's audio was set up just then: it had confirmed the packet already, but then forgot it.
-  Music hardly shows it; calls lost messages for good, up to a call's audio that did not end and commands that no longer
-  came through. In 0.2.0 as well.
-- **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
 - **ESP32-C3 and S3: a crash (`BLE assert sch_prog.c 563`) when a connect, search or name request began while the board was
   discoverable or connectable, or right after a call that nobody had answered.** What still waited in the controller's
   queue ran after the cancel and stalled it. The port now waits for the queue to empty first. In 0.2.0 as well.
 - **A connect failed for good when the first packets of a new link were lost**, after the device had already answered the
   call. The board now goes on calling until the page timeout, as the standard has it. In 0.2.0 as well.
+- **A board that was connected to could lose packets, or send some that the other side dropped as repeated**, when a report
+  of its radio came late or a call's audio was set up just then: it had confirmed the packet already, but then forgot it.
+  Music hardly shows it; calls lost messages for good, up to a call's audio that did not end and commands that no longer
+  came through. In 0.2.0 as well.
+- **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
   In 0.2.0 as well.
 - **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or
   whose user takes another music app: the reason of the refusal was read as the number of the event. In 0.2.0 as well.

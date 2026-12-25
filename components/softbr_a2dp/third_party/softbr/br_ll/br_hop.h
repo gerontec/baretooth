@@ -75,7 +75,8 @@ uint8_t br_hop_connection(uint32_t master_ulap, uint32_t clk, br_afh_state_t *af
  * byte after the 32 correlated bits as the packet's length, and LAP bit n is sync word bit 34 + n, so the LAP decides
  * how long a reception with this access code lasts:
  *  - correlating sync word bits 0..31 the length is LAP[13:6] == rxd_len_target (default 46: a full 1-slot packet);
- *  - correlating bits 8..39 (one byte on) it is LAP[21:14], BR_LONG_LEN_MIN..BR_LONG_LEN_MAX: a full 3-slot packet;
+ *  - correlating bits 8..39 (one byte on) it is LAP[21:14], BR_LONG_LEN_MIN..BR_LONG_LEN_MAX: a full 3-slot packet
+ *    (202 and more with SOFTBR_WITH_SECURE_CONNECTIONS, for the 4 bytes of the MIC);
  *  - both 32-bit halves satisfy the BLE access address rules (br_access_addr_quality_ok).
  * The other 11 bits of the LAP, the UAP and the NAP tell devices apart; the LAP bits are a hash of the whole seed.
  * Local change 2026-12-16: the second length and the hash (the LAP came from the vendor half of the MAC before). */

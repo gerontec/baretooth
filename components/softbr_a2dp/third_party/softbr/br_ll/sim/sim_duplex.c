@@ -438,7 +438,7 @@ static void op_caps(void *ctx, br_radio_caps_t *out)
 	out->max_pipelined_slots  = pool_of((const node_t *)ctx);
 	out->supports_gauss_scale = false;
 	out->answers_early        = W.c6;
-	out->rx_holds_next_slot   = W.c3 && ((const node_t *)ctx)->id == C;
+	out->rx_holds_next_slot   = (W.c3 && ((const node_t *)ctx)->id == C) || (W.c3p && ((const node_t *)ctx)->id == P);
 }
 
 static uint32_t op_now(void *ctx)

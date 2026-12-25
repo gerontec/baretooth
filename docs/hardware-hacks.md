@@ -114,6 +114,7 @@ Evidence tags used throughout:
   - [114. C3/S3 peripheral: windows pushed straight into the ROM ring when the scheduler wants more notice](#114-c3s3-peripheral-windows-pushed-straight-into-the-rom-ring-when-the-scheduler-wants-more-notice)
   - [115. C3/S3 central: long 1-slot packets, cut off by the baseband itself (Secure Connections)](#115-c3s3-central-long-1-slot-packets-cut-off-by-the-baseband-itself-secure-connections)
   - [116. C6 peripheral: the answer goes out while the packet is still being checked (Secure Connections)](#116-c6-peripheral-the-answer-goes-out-while-the-packet-is-still-being-checked-secure-connections)
+  - [117. C3/S3 peripheral: 3-slot packets, derived address and the 165 us abort instant (Secure Connections)](#117-c3s3-peripheral-3-slot-packets-derived-address-and-the-165-us-abort-instant-secure-connections)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -274,6 +275,9 @@ Evidence tags used throughout:
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` (`br_derive_c6_bdaddr`, `br_lap_takes_3slot`), `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_engine_init()`
 - **2026-12-19**: no longer needed for a peripheral to take 3-slot packets: entry 82 finds a length byte at some
   offset of any central's sync word; our own addresses still give offsets 8 and 0 without a cut.
+- **2026-12-26**: in builds with `SOFTBR_WITH_SECURE_CONNECTIONS`, `DERIVED_LONG_MIN` raises the lower end of
+  `LAP[21:14]` from 196 to 202 (entry 117), so switching the feature on or off changes the board's Classic address and
+  devices paired before must pair again.
 - **Status**: in use
 
 ### 13. C6 RX packet detection uses zeroed payload bytes instead of RXD_STATUS
@@ -525,10 +529,6 @@ Evidence tags used throughout:
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `BR_PAIR_GUARD_US`, `queue_pair()`, `br_engine_on_timer()`, `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `reap_expired_slots_locked()`
 - **Status**: in use
 
----
-
-## Paging and inquiry
-
 ### 118. C3/S3 cancel: wait for waiting scan windows to leave the ROM ring
 - **Chips**: C3, S3 (measured on the C3)
 - **Origin**: local change (2026-12-26; the bug is in all versions since 0.2.0)
@@ -551,6 +551,10 @@ Evidence tags used throughout:
   `find_free_slot_locked`, `C3_LEFT_MAX_US`, `end_tmr_cb`), `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c`
   (`queue_pair`)
 - **Status**: in use
+
+---
+
+## Paging and inquiry
 
 ### 38. C6 self-test aborts active inquiry on first host command
 - **Chips**: C6
@@ -1410,6 +1414,38 @@ Evidence tags used throughout:
 - **Evidence**: **hardware measured**: 0 late answers in 7,686, music without a loss (entry 115), at most 60 us in the
   interrupt.
 - **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` (`early_look`, `early_arm`)
+- **Status**: in use with `SOFTBR_SECURE_CONNECTIONS`
+
+### 117. C3/S3 peripheral: 3-slot packets, derived address and the 165 us abort instant (Secure Connections)
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-26)
+- **Problem**: Three timing and length limits apply when Secure Connections (a 4-byte MIC on ACL data) runs with the
+  peripheral role on the C3 and S3:
+  1. *Abort instant*: the baseband ends an item that is still on the air some time before the next one
+     (`TIMGENCNTL[25:16]`), set to 165 us as the peripheral (entry 94). Lowering it to make room for longer answers does
+     not work: at 150 us and less the C3's controller always stops (`sch_prog.c` 563 and 560), in both framings, because
+     150 us is the baseband's own pre-fetch.
+  2. *3-slot answer length*: on a radio that holds the next slot (`rx_holds_next_slot`, entry 112), a 3-slot answer that
+     lasts longer because of its 4-byte MIC leaves no time before the next window.
+  3. *Derived address*: a 3-slot packet with a MIC needs 4 more bytes of room in the modem's length byte, which comes
+     from the central's address (`LAP[21:14]`, entry 12). The non-Secure Connections range of 196..203 (`BR_LONG_LEN_MIN`)
+     is too short for a DM3 with a MIC.
+- **What was done**:
+  - The peripheral abort instant stays at 165 us (`C3_ABORT_ANSWER`).
+  - As the peripheral on a radio with `rx_holds_next_slot` (C3 and S3), a 3-slot packet with a MIC carries 4 bytes less
+    than without (`with_mic` in `br_engine.c`: up to 179 bytes for DH3 and 117 for DM3 instead of 183 and 121), so that
+    it lasts no longer on the air.
+  - Builds with `SOFTBR_WITH_SECURE_CONNECTIONS` derive their Classic address with `LAP[21:14]` of 202 or more
+    (`DERIVED_LONG_MIN` in `br_hop.c`, 202..203 instead of 196..203). Switching the feature on or off therefore changes
+    the board's Classic address, and devices paired before must pair again.
+  - The interrupt still acknowledges by the CRC and the task checks the MIC afterwards (`br_slave.c`,
+    `docs/peripheral-role.md` "Secure Connections").
+- **Evidence**: **hardware measured** on the C3: at 165 us, 5,070 answers pushed, 5,069 sent, 0 late, 0 lost; at 150 us
+  and less the controller always stopped with `sch_prog.c` 563 and 560, in both framings. The 4-byte cap and derived
+  addresses are also checked in host tests (`test_ccm.c`) and the simulator (`sim_duplex --aes --c3-periph`).
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`C3_ABORT_ANSWER`, `C3_FETCH_US`, `rep_push`),
+  `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` (`with_mic`, `l2cap_body`),
+  `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` (`DERIVED_LONG_MIN`, `br_derive_c6_bdaddr`)
 - **Status**: in use with `SOFTBR_SECURE_CONNECTIONS`
 
 ## Voice

@@ -1005,12 +1005,6 @@ static void cb_peripheral_encryption(void *ctx, bool on, const uint8_t kc_prime[
 }
 
 #if SOFTBR_WITH_SECURE_CONNECTIONS
-#if defined(BTC_SECURE_CENTRAL_ONLY) && SOFTBR_WITH_INCOMING
-/* Local change: as the peripheral these radios have no time for AES-CCM between a packet and the answer to it. Said on the
- * links we open alone it would be worse than not at all: a device keeps a key made with it for such links only, and
- * would refuse to connect to us itself. */
-#error "softbr_a2dp: on the ESP32-C3 and ESP32-S3 SOFTBR_WITH_SECURE_CONNECTIONS needs SOFTBR_WITH_INCOMING off"
-#endif
 /* Local change: the same two for a link with AES-CCM: the key is an AES key, and its IV comes after it. */
 static void cb_start_encryption_aes(void *ctx, const uint8_t en_rand[16], const uint8_t key[16], const uint8_t iv[8])
 {
@@ -1121,6 +1115,27 @@ static void say_why_refused(BtcRuntime *rt, const uint8_t addr[6])
 #else
     (void)rt;
     (void)addr;
+#endif
+}
+
+/* Whether the link that begins may have Secure Connections (after lmp_take_key). central: the address of a device that
+ * connects to us, null when we connect. With a MIC, packets are longer, and from one central in ten only 1-slot packets then
+ * fit what our radio takes, too slow for good music. Such a device is told that we have none, unless the application insists
+ * on it or the key was made with it. */
+static void lmp_offer_secure(BtcRuntime *rt, const uint8_t *central)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS && defined(BTC_PERIPHERAL_RX_BY_LAP)
+    bool offer = central == nullptr || rx_slots_by(central, true) >= rx_slots_by(central, false) || btc_lmp_key_secure(&rt->lmp);
+#if BTC_LMP_LEVELS
+    offer = offer || s_level.load(std::memory_order_acquire) == BTC_LEVEL_SECURE;
+#endif
+    btc_lmp_set_secure(&rt->lmp, offer);
+    if (!offer) {
+        ESP_LOGI(kTag, "Classic: no Secure Connections with this device: with its address they leave room for short packets only");
+    }
+#else
+    (void)rt;
+    (void)central;
 #endif
 }
 
@@ -2346,6 +2361,7 @@ static void evt_worker_task(void *arg)
                     {
                         std::lock_guard<std::mutex> sl(rt->state_mtx); /* the bonds */
                         lmp_take_key(rt, bond_of(rt, &p[3]), false);
+                        lmp_offer_secure(rt, &p[3]);
                     }
                     /* local change: a stranger may pair only while we can be discovered */
                     btc_lmp_set_pairable(&rt->lmp, (rt->scan_enable & 0x01u) != 0u);
@@ -3366,6 +3382,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
                 rt->setup_ok = false;
                 rt->avdtp_ready_flag = false;
                 lmp_take_key(rt, bond_of(rt, addr), true);
+                lmp_offer_secure(rt, nullptr);
                 rt->status.state = rt->lmp.has_link_key ? BT_CLASSIC_CONNECTING : BT_CLASSIC_PAIRING;
                 rt->status.phase = BTC_PHASE_LMP_SETUP;
             }

@@ -181,7 +181,8 @@ So the answer is queued from the central's header, not from its whole packet:
    real answer and its ARQN, and its bytes are written over the stand-in up to 30 us before it starts. Answers have the
    access address on sync word bits 0..31 and are padded to the length byte there (46 bytes for our addresses), so all
    1-slot answers have one length and only bytes change. A central whose byte there is not 40..66 gets answers with the
-   sync word in the payload, framed as long as the longest packet of the slot (47 or 204 bytes).
+   sync word in the payload, framed as long as the longest packet of the slot (47 bytes, or 55 with a MIC, for 1-slot
+   packets; 204 for 3-slot ones).
 4. An answer the engine does not want after all goes out with a broken access address (written before the pre-fetch),
    or after the pre-fetch with its first payload bytes broken (an FHS whose CRC failed: its ID is pre-fetched before the
    FHS is in), and is reported skipped.
@@ -319,8 +320,8 @@ changed:
 5. Centrals whose length byte at offset 0 is not 40..66 (most phones) get answers with the sync word in the payload. The
    pre-fetch abort after a 3-slot packet leaves 9 to 13 us after a full DH3's last byte (not a race, but thin), and the
    look's `+ k` is the landing offset, not a mistake; answers padded to a byte of 64 to 66 end 21 us before the next
-   slot, inside it. A run of that framing with our own central (`-DSOFTBR_C3_IN_PAYLOAD=1`) was queued but its result is
-   not in: the framing is still not run on hardware.
+   slot, inside it. Measured on hardware with our own central (`-DSOFTBR_C3_IN_PAYLOAD=1`) at the 165 us abort instant:
+   5,070 answers pushed, 5,069 sent, 0 late, 0 lost.
 6. The arbiter's start callback now takes `s_mux` (on one core the look's interrupt cannot enter it: same core, lower or
    equal level); the window's buffer is marked again when the answer item's receive phase frees its descriptor (46 391
    times in f1c1; the start callback, later, did it before); the look is armed from the start callback when the buffer
@@ -513,20 +514,41 @@ we opened is refused and our key stays.
 authentication and which curve it means only its features tell, so the board asks for them on every link, and a request for
 an authentication or a pairing that comes first waits for the answer.
 
-**What a forged packet can do.** The peripheral acknowledges a packet by its CRC, in the same few microseconds as always;
-the MIC is known only after that. A packet with a right CRC and a wrong MIC is dropped, but the central may take the
-acknowledgement as one for its own packet, which is then lost. The counters of both sides stay in step: the next good packet
-is looked for one or more numbers further on, up to three. Who can send at the right moment on the right channel can thus
-disturb the link, as with a jammer, and not get anything into it.
+**Limit of the peripheral MIC check.** The peripheral acknowledges a packet by its CRC in the radio interrupt, in the same
+few microseconds as always. The MIC is checked later in the task (`br_slave.c`). A packet with a right CRC and a wrong MIC
+is dropped and counts for the key refresh; it is not sent again. The central may take the acknowledgement as one for its
+own packet, which is then lost. The counters of both sides stay in step: the next good packet is looked for one or more
+numbers further on, up to three. Who can send at the right moment on the right channel can thus disturb the link, as with
+a jammer, and not get anything into it.
 
-**Which chip in which role.** The four bytes come off the time for the answer, and AES-CCM takes longer than E0, whose key
-stream can be made before the packet comes. The C6 does it in both roles: as the peripheral it answers while it is still
-checking (`docs/hardware-hacks.md` 116). The C3 and the S3 cannot: they have to pick their answer before the MIC is in. They
-have Secure Connections in builds that are never the peripheral (without `SOFTBR_INCOMING`), where the time does not
-matter. Their longest packets needed a change in the radio port (`docs/hardware-hacks.md` 115).
+**Which chip in which role.** Secure Connections works in both roles on the C6, C3 and S3, including builds with
+`SOFTBR_INCOMING`. The four MIC bytes come off the time for the answer, and AES-CCM takes longer than E0, whose key stream
+can be made before the packet comes:
 
-**Packet lengths.** A window takes as many bytes as the sync word's length field says (see "Receiving", above), and with the
-MIC a 1-slot packet has 46 of them instead of 40. 89 % of all addresses allow 3-slot packets with it, 95 % without.
+- **C6 as peripheral**: answers while the packet is still being checked (`docs/hardware-hacks.md` 116).
+- **C3 and S3 as peripheral**: the interrupt acknowledges by the CRC and the task checks the MIC afterwards (`br_slave.c`).
+  The baseband's abort instant (`TIMGENCNTL`) stays at 165 us (5,070 answers pushed, 5,069 sent, 0 late, 0 lost; 150 us and
+  less always stop the C3's controller with `sch_prog.c` 563 and 560, in both framings, because 150 us is the baseband's
+  own pre-fetch). Room for longer answers therefore cannot come from moving the abort instant. Instead, on a radio with
+  `rx_holds_next_slot` (C3 and S3), a 3-slot packet with a MIC carries 4 bytes less than without (`with_mic` in
+  `br_engine.c`, up to 179 bytes for DH3 and 117 for DM3), so it lasts no longer and still leaves time for the next window
+  (`docs/hardware-hacks.md` 117). Music from a C6 central into a C3 this way, two runs of 75 s: 3,447 and 4,825 packets,
+  0 lost, bitpool 42.
+- **C3 and S3 as central**: their longest 1-slot packets with a MIC needed a change in the radio port
+  (`docs/hardware-hacks.md` 115).
+
+**Address, packet lengths and offer rule.** A window takes as many bytes as the sync word's length byte says (see
+"3-slot packets into the C6" and "3-slot packets from any central", below), and with a MIC a 1-slot packet needs 46 bytes
+instead of 40 and a 3-slot packet needs 4 more bytes as well:
+
+- **Derived address**: builds with `SOFTBR_WITH_SECURE_CONNECTIONS` derive their Classic address so that the long length
+  byte (`LAP[21:14]`) is 202 or more (`DERIVED_LONG_MIN` in `br_hop.c`, 202..203 instead of 196..203). Switching the
+  feature on or off therefore changes the board's Classic address, and devices paired before must pair again.
+- **Random central addresses**: 95.5 % of random central addresses allow 3-slot packets without a MIC, and 89.2 % with
+  one.
+- **Offer rule** (`lmp_offer_secure` in `btc_host.cpp`): the library does not offer Secure Connections to a device that
+  connects to it when that device's address leaves room for 1-slot packets only with a MIC (about one central in ten),
+  unless the security level is `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256.
 
 ### On the boards
 
@@ -542,7 +564,8 @@ C3 and C6, the C3 as the central each time, a new key every 40 s instead of ever
 | Calls alone, the C3 as the gateway, then as the headset | 19 steps each | all as they should be |
 
 The curve, the key functions and AES-CCM were checked against another library (`p4_bt_classic/test/host/secure_vectors.py`)
-and FIPS 197, and the link in the simulator (`sim_duplex --aes`, 96 runs with loss and drift). What neither those tests nor
+and FIPS 197, and the link in the simulator (`sim_duplex --aes`, 96 runs with loss and drift, and `sim_duplex --aes
+--c3-periph` for the C3 as the peripheral). What neither those tests nor
 two boards with the same library can show is a mistake in how we read the specification, in the order of the bytes of the
 IV, for example. No phone and no headphones of another make have been tried.
 
@@ -681,7 +704,8 @@ is sync word bit 34 + n. So:
 - The answer after a 3-slot packet is due at P + 1875; its TX item starts (word 2) at P + 1774, and the TX-ready bit
   must be set before that. L2 = 196 to 203 ends the reception at P + 1657 to P + 1713, which leaves 61 to 117 us. 211
   would end at P + 1777, too late: so the range is 3 bits, not 4.
-- `br_derive_c6_bdaddr` now sets both: LAP[13:6] = 46 and LAP[21:14] = 196..203, with both 32-bit windows passing the
+- `br_derive_c6_bdaddr` now sets both: LAP[13:6] = 46 and LAP[21:14] = 196..203 (202..203 in builds with
+  `SOFTBR_WITH_SECURE_CONNECTIONS`), with both 32-bit windows passing the
   BLE access address rules (1295 of the 2048 choices of the other 11 LAP bits do), the inquiry LAPs left out (their
   LAP[21:14] is 122). The other LAP bits come from a hash of the whole MAC. **Every board's address changes with this,
   so bonds made before are void: pair again.** An ESP32-C3 central uses the same second length for 3-slot packets of

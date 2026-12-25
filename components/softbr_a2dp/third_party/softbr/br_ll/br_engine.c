@@ -810,6 +810,23 @@ static uint16_t lmp_body(const lmp_pdu_t *lmp, uint8_t *body)
 	return (uint16_t)(hb + lmp->len);
 }
 
+/* Local change, Secure Connections: the bytes of a 3-slot packet that has a MIC as well. As the central one less in a DM3:
+ * it has to be over 175 us before the answer's window (br_c3_radio.c). As the peripheral on the ESP32-C3 and S3 less by
+ * the MIC's four: an answer that lasts longer than one without a MIC leaves no time for the next window there. */
+static uint16_t with_mic(const br_engine_t *e, bool dm, uint16_t cap)
+{
+	if (!e->is_slave) {
+		return dm ? (uint16_t)(cap - 1u) : cap;
+	}
+	br_radio_caps_t caps;
+	memset(&caps, 0, sizeof(caps));
+	if (e->ops.radio_caps) {
+		e->ops.radio_caps(e->ops.ctx, &caps);
+	}
+	const uint16_t most = (uint16_t)((dm ? BR_MAX_DM3_BYTES : BR_MAX_DH3_BYTES) - BR_MIC_BYTES);
+	return caps.rx_holds_next_slot && cap > most ? most : cap;
+}
+
 /* The next piece of an L2CAP frame from `offset`: the packet type the link takes now and the payload (header and
  * chunk). Returns the payload length; *chunk is the number of frame bytes in it. */
 static uint16_t l2cap_body(const br_engine_t *e, const acl_sdu_slot_t *sdu, uint16_t offset, uint8_t *body,
@@ -835,8 +852,10 @@ static uint16_t l2cap_body(const br_engine_t *e, const acl_sdu_slot_t *sdu, uint
 		chunk    = cap1;
 	} else {
 		pkt_type = use_fec ? BR_PKT_DM3 : BR_PKT_DH3;
-		/* local change: with a MIC one byte less: it has to be over 175 us before the answer's window (br_c3_radio.c) */
-		const uint16_t cap3 = use_fec ? (uint16_t)(BR_MAX_DM3_BYTES - ((BR_CCM(e) && e->enc_tx_on) ? 1u : 0u)) : max_dh3;
+		uint16_t cap3 = use_fec ? BR_MAX_DM3_BYTES : max_dh3;
+		if (BR_CCM(e) && e->enc_tx_on) {
+			cap3 = with_mic(e, use_fec, cap3);
+		}
 		chunk    = (rem > cap3) ? cap3 : rem;
 	}
 	uint8_t acl_hdr[2];
