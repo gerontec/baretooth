@@ -20,7 +20,8 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
 - **Pairing (`btc_lmp.cpp`)**: unless the application asks for more, Secure Simple Pairing uses P-192 ECDH (P-256 with
   `SOFTBR_SECURE_CONNECTIONS` and a device that has it too) with `NoInputNoOutput` (Just Works, no man-in-the-middle
   check). On a board with a display
-  `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: the same six digits on both devices.
+  `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: the same six digits on both devices. On one
+  with keys and no display `SOFTBR_A2DP_PAIRING_KEYBOARD` does: the digits that the other device shows are typed here.
   It cannot help with a device that says it has no display, which an attacker's can say as well: the callback then gets
   `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the connection, no question at all, and an application that wants
   only checked pairings says no to the first and does not connect to such devices. Peers without SSP fall back to legacy

@@ -749,7 +749,9 @@ static struct {
     bt_classic_pairing_cb_t cb  = nullptr;
     void                   *ctx = nullptr;
     uint32_t                id = 0u;        /* of the last question */
-    uint8_t                 asking = 0u;    /* it wants: 0 nothing, 1 an answer, 2 only a no */
+    uint8_t                 asking = 0u;    /* it wants: 0 nothing, 1 an answer, 2 only a no, 3 keys or a no */
+    char                    keys[16] = {};  /* pressed, and not looked at yet */
+    uint8_t                 key_n = 0u;
     bool                    end_due = false; /* another task has ended the link in the middle of it */
     uint8_t                 addr[6] = {};
     std::atomic<uint8_t>    answer{BTC_ANSWER_NONE};
@@ -768,7 +770,8 @@ static void pairing_tell(uint8_t what, const uint8_t *addr, uint32_t number, boo
             s_pairing.id++;
             memcpy(s_pairing.addr, addr, sizeof(s_pairing.addr));
         }
-        s_pairing.asking  = what == BTC_PAIR_DONE ? 0u : what == BTC_PAIR_SHOW ? 2u : 1u;
+        s_pairing.asking  = what == BTC_PAIR_DONE ? 0u : what == BTC_PAIR_SHOW ? 2u : what == BTC_PAIR_TYPE ? 3u : 1u;
+        s_pairing.key_n   = 0u;
         s_pairing.end_due = false;
         s_pairing.answer.store(BTC_ANSWER_NONE, std::memory_order_release); /* one meant for the question before */
         q.what   = what;
@@ -795,6 +798,23 @@ static void pairing_end_due(void)
     if (due) {
         pairing_tell(BTC_PAIR_DONE, nullptr, 0u, false);
     }
+}
+
+/* Event task: the next key pressed for BTC_PAIR_TYPE. One at a time: each is an LMP PDU, and the controller has room for 8. */
+static void pairing_key_due(BtcRuntime *rt)
+{
+    static int64_t last_us = 0;
+    char key = 0;
+    {
+        std::lock_guard<std::mutex> l(s_pairing.mtx);
+        if (s_pairing.key_n == 0u || esp_timer_get_time() - last_us < 20000) {
+            return;
+        }
+        key = s_pairing.keys[0];
+        memmove(&s_pairing.keys[0], &s_pairing.keys[1], --s_pairing.key_n);
+    }
+    last_us = esp_timer_get_time();
+    (void)btc_lmp_pair_key(&rt->lmp, key);
 }
 
 static void cb_on_pairing(void *ctx, uint8_t what, uint32_t number, bool ok)
@@ -2018,6 +2038,9 @@ static void evt_worker_task(void *arg)
         const uint8_t answer = s_pairing.answer.exchange(BTC_ANSWER_NONE, std::memory_order_acq_rel);
         if (answer != BTC_ANSWER_NONE && rt->acl_up) {
             (void)btc_lmp_confirm(&rt->lmp, answer == BTC_ANSWER_YES);
+        }
+        if (rt->acl_up) {
+            pairing_key_due(rt);
         }
 #endif
         if (rt->acl_up) {
@@ -3610,11 +3633,29 @@ extern "C" esp_err_t bt_classic_answer_pairing(uint32_t id, bool yes)
     if (!rt || s_pairing.asking == 0u || id != s_pairing.id) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (yes && s_pairing.asking == 2u) {
-        return ESP_OK; /* the keys pressed on the other device are the answer */
+    if (yes && s_pairing.asking >= 2u) {
+        return ESP_OK; /* the keys pressed, on the other device or here, are the answer */
     }
     s_pairing.asking = 0u; /* one answer a question */
     s_pairing.answer.store(yes ? BTC_ANSWER_YES : BTC_ANSWER_NO, std::memory_order_release);
+    xSemaphoreGive(rt->rx_sem);
+    return ESP_OK;
+}
+
+extern "C" esp_err_t bt_classic_pairing_key(uint32_t id, char key)
+{
+    if ((key < '0' || key > '9') && key != '\b' && key != '\r' && key != '\n') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    BtcRuntime *rt = g_rt;
+    std::lock_guard<std::mutex> l(s_pairing.mtx);
+    if (!rt || s_pairing.asking != 3u || id != s_pairing.id) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_pairing.key_n >= sizeof(s_pairing.keys)) {
+        return ESP_ERR_NO_MEM;
+    }
+    s_pairing.keys[s_pairing.key_n++] = key;
     xSemaphoreGive(rt->rx_sem);
     return ESP_OK;
 }

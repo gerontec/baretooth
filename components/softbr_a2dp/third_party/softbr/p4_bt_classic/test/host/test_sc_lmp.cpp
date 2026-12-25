@@ -30,6 +30,9 @@ struct Node {
     uint8_t key[16] = {}, iv[8] = {}, lkey[16] = {}, err = 0;
     int     starts = 0, syncs = 0, sync_status = -1;
     bool    esco = false;
+    int     asked = -1; /* the last word to the user, and its number */
+    uint32_t number = 0u;
+    bool    agreed = false;
 };
 struct Bench {
     btc_lmp_t lmp[2] = {};
@@ -242,6 +245,42 @@ static int test_pairing(void)
         CHECK(btc_lmp_key_secure(&b.lmp[C]) && btc_lmp_key_secure(&b.lmp[P]), "the mark stays");
     }
     std::printf("PASS: pairing with P-256, secure authentication, AES-CCM\n");
+    return 0;
+}
+
+/* The number shown on one and typed on the other, with P-256's f1 */
+static int test_typed_number(void)
+{
+    for (int turn = 0; turn < 4; turn++) {
+        const int  types = turn & 1;
+        const bool right = (turn & 2) != 0;
+        Bench b(true, true, 40u + (uint32_t)turn);
+        for (int k = 0; k < 2; k++) {
+            b.lmp[k].ops.on_pairing = [](void *ctx, uint8_t what, uint32_t number, bool ok) {
+                Node *s = static_cast<Node *>(ctx);
+                s->asked  = what;
+                s->number = number;
+                s->agreed = ok;
+            };
+            btc_lmp_set_confirm(&b.lmp[k], k == types ? BTC_CONFIRM_KEYBOARD : BTC_CONFIRM_DISPLAY);
+        }
+        b.start();
+        CHECK(b.n[types].asked == BTC_PAIR_TYPE && b.n[1 - types].asked == BTC_PAIR_SHOW && !b.n[C].done, "one shows, one types");
+        CHECK(b.sent(types, 63) == 0, "no commitment before Enter");
+        const uint32_t shown = b.n[1 - types].number;
+        char keys[8];
+        std::snprintf(keys, sizeof(keys), "%06u\r", (unsigned)(right ? shown : (shown + 1u) % 1000000u));
+        for (const char *d = keys; *d != 0; d++) {
+            CHECK(btc_lmp_pair_key(&b.lmp[types], *d), "a key");
+        }
+        b.pump();
+        for (const Node &k : b.n) {
+            CHECK(k.asked == BTC_PAIR_DONE && k.agreed == right, "both hear of it");
+        }
+        CHECK(right ? b.secure() && b.sent(C, 63) == 20 && b.sent(P, 64) == 20 && key_is_right(b, b.n[C].lkey, true)
+                    : !b.n[C].lk && !b.n[P].lk && b.sent(C, 65) == 0, "20 rounds and AES-CCM, or no key");
+    }
+    std::printf("PASS: pairing with P-256 and a number typed on one side\n");
     return 0;
 }
 
@@ -907,7 +946,7 @@ int test_after_the_end(void)
 
 int main(void)
 {
-    int (*const tests[])(void) = { test_after_the_end, test_pairing, test_features, test_downgrade, test_authentication, test_encryption,
+    int (*const tests[])(void) = { test_after_the_end, test_pairing, test_typed_number, test_features, test_downgrade, test_authentication, test_encryption,
                                    test_wrong_mic_and_silence, test_public_keys, test_voice, test_slots };
     int bad = 0;
     for (auto t : tests) {

@@ -5379,7 +5379,8 @@ static int test_pairing_with_the_user(void)
     return 0;
 }
 
-/* A peer with keys and no display, by the text of Vol 2 Part C 4.2.7 and Part H 7.7. `typed`: the number its user enters. */
+/* A peer with keys and no display, by the text of Vol 2 Part C 4.2.7 and Part H 7.7. `typed`: the number its user enters.
+ * Or, with `shows`, one with a display: `typed` is on it. */
 struct KeyboardPeer {
     btc_lmp_t *l;
     std::deque<LmpPkt> *wire;
@@ -5390,6 +5391,9 @@ struct KeyboardPeer {
     unsigned got_pk = 0u, sent_pk = 0u, round = 0u, seq = 1u;
     bool     key = false, refused = false, waiting = false, bad = false;
     bool     cheats = false; /* takes whatever we commit to, to get as far as it can without the number */
+    bool     shows  = false;
+    unsigned commits = 0u;   /* of ours */
+    std::vector<uint8_t> keys; /* LMP_keypress_notification */
     uint8_t  lk[16] = {};
     const uint8_t *me() const { return central ? kPairA : kPairB; }
     const uint8_t *them() const { return central ? kPairB : kPairA; }
@@ -5427,6 +5431,7 @@ struct KeyboardPeer {
         tx16(65u, e);
     }
     void chunk() { tx16(62u, &pk[16u * sent_pk++]); }
+    void wait() { if (shows) { commit(); } else { waiting = true; } }
     void enter(uint32_t number) /* the user has typed it */
     {
         typed = number;
@@ -5448,6 +5453,7 @@ struct KeyboardPeer {
         if (op == 127u && p[1] == 25u) { std::memcpy(their_cap, &p[2], 3u); tx({ 127u, 26u, cap[0], cap[1], cap[2] }); return; }
         if (op == 127u && p[1] == 26u) { std::memcpy(their_cap, &p[2], 3u); tx({ 61u, 1u, 1u, 48u }); return; }
         if (op == 127u && p[1] == 28u) { refused = true; return; }
+        if (op == 127u && p[1] == 30u) { keys.push_back(p[2]); return; }
         if (op == 61u) { got_pk = 0u; tx({ 3u, 61u }); return; }
         if (op == 62u) {
             std::memcpy(&their_pk[16u * got_pk++], &p[1], 16u);
@@ -5455,11 +5461,12 @@ struct KeyboardPeer {
             if (all) { bad |= !btc_p192_compute_dhkey(d, their_pk, dh); }
             tx({ 3u, 62u });
             if (all && !initiator) { tx({ 61u, 1u, 1u, 48u }); }
-            if (all && initiator) { waiting = true; }
+            if (all && initiator) { wait(); }
             return;
         }
-        if (op == 63u) { std::memcpy(their_c, &p[1], 16u);
-            if (initiator) { tx16(64u, n); } else if (round == 0u) { waiting = true; } else { commit(); }
+        if (op == 63u) { std::memcpy(their_c, &p[1], 16u); commits++;
+            bad |= (p[0] & 1u) != (initiator == central ? 0u : 1u); /* both belong to the initiator's transaction */
+            if (initiator) { tx16(64u, n); } else if (round == 0u) { wait(); } else { commit(); }
             return; }
         if (op == 64u) {
             uint8_t c[16];
@@ -5545,6 +5552,177 @@ static int test_pairing_with_a_keyboard(void)
         }
     }
     std::printf("PASS: pairing with a number typed on the other device\n");
+    return 0;
+}
+
+static bool type(btc_lmp_t *l, const char *keys)
+{
+    bool all = true;
+    for (; *keys != 0; keys++) { all = btc_lmp_pair_key(l, *keys) && all; }
+    return all;
+}
+
+/* The number typed here: the peer shows it. */
+static int test_typing_the_number(void)
+{
+    enum { RIGHT, ZEROS, MENDED, WRONG, NO, SLOW, RUSH, CASES };
+    for (int turn = 0; turn < 2 * CASES; turn++) {
+        const bool we_start = (turn & 1) != 0;
+        const int  what     = turn / 2;
+        std::deque<LmpPkt> wire;
+        btc_lmp_t l = {};
+        PairSideCtx c{ &wire, &l, we_start, {}, 700u + (uint32_t)turn };
+        btc_lmp_ops_t o = {};
+        o.ctx = &c;
+        o.send_lmp = ps_send;
+        o.random_bytes = ps_rand;
+        o.on_link_key = ps_key;
+        o.on_setup_done = ps_done;
+        o.on_pairing = ps_pairing;
+        btc_lmp_init(&l, &o, we_start ? kPairA : kPairB, "K", "0000");
+        btc_lmp_set_confirm(&l, BTC_CONFIRM_KEYBOARD);
+        KeyboardPeer k(&l, &wire, !we_start, !we_start);
+        k.shows  = true;
+        k.cap[0] = 0x01u;
+        k.typed  = what == ZEROS ? 407u : what == RUSH ? 0u : 583016u;
+        CHECK(!btc_lmp_pair_key(&l, '1'), "nothing was asked");
+        if (we_start) {
+            btc_lmp_start(&l, kPairB, BTC_LMP_GOAL_CONNECT);
+            wire.clear();
+            l.peer_ssp_ctrl = l.peer_ssp_host = true;
+            k.tx({ 4u, 51u, 6u });
+        } else {
+            btc_lmp_start_peripheral(&l, kPairA);
+            wire.clear();
+            k.tx({ 127u, 25u, k.cap[0], k.cap[1], k.cap[2] });
+        }
+        k.run();
+        CHECK(k.their_cap[0] == 0x02u && k.their_cap[2] == 0x05u, "keys only, against a man in the middle");
+        CHECK(last_is(c.u, 1u, BTC_PAIR_TYPE, 0u), "the number is to be typed");
+        CHECK(k.commits == 0u && !k.refused && k.round == 0u && btc_lmp_pairing_waits(&l), "and we say nothing until it is");
+        CHECK(k.keys == std::vector<uint8_t>{ 0u }, "but that we are at it");
+        CHECK(btc_lmp_confirm(&l, true) && k.commits == 0u && l.pair_prompt != 0u, "a yes is no number");
+        switch (what) {
+        case RIGHT:
+            CHECK(!btc_lmp_pair_key(&l, 'x') && !btc_lmp_pair_key(&l, '/') && !btc_lmp_pair_key(&l, ':'), "digits only");
+            for (const char *d = "583016"; *d != 0; d++) { /* 6 s for each */
+                for (int t = 0; t < 12; t++) { btc_lmp_on_tick(&l); }
+                CHECK(btc_lmp_pair_key(&l, *d) && !btc_lmp_link_useless(&l), "a digit");
+            }
+            CHECK(!btc_lmp_pair_key(&l, '1'), "six of them");
+            k.run();
+            CHECK(k.commits == 0u && !c.u.done, "nothing goes out before Enter");
+            CHECK(btc_lmp_pair_key(&l, '\r') && !btc_lmp_pair_key(&l, '\r') && !btc_lmp_pair_key(&l, '1'), "Enter, once");
+            break;
+        case ZEROS:
+            CHECK(!btc_lmp_pair_key(&l, '\r') && l.passkey_round == 0u, "Enter needs a number");
+            CHECK(type(&l, "407\n"), "the zeros before it may be left out");
+            break;
+        case MENDED:
+            CHECK(!btc_lmp_pair_key(&l, '\b'), "nothing to take back");
+            CHECK(type(&l, "584\b3917\b\b") && type(&l, "\b0") && type(&l, "16\r"), "mended on the way");
+            CHECK(k.keys == std::vector<uint8_t>{ 0u }, "not delivered yet");
+            break;
+        case WRONG: CHECK(type(&l, "583017\r"), "one digit wrong"); break;
+        case NO: CHECK(type(&l, "583") && btc_lmp_confirm(&l, false) && !btc_lmp_pair_key(&l, '0'), "called off"); break;
+        case SLOW:
+            CHECK(type(&l, "583016"), "all of it, but no Enter");
+            for (unsigned t = 0; t < BTC_LMP_PAIR_TICKS; t++) {
+                CHECK(!c.u.done && l.pair_prompt != 0u, "time to type");
+                btc_lmp_on_tick(&l);
+            }
+            break;
+        default: {
+            /* a peer that goes on as if it had been typed: with what it would be if nothing counted as 000000 */
+            wire.clear();
+            if (we_start) { /* its commitment before ours */
+                k.commit();
+                CHECK(wire.size() == 1u && wire[0].bytes == (std::vector<uint8_t>{ 4u << 1 | 1u, 63u, 0x24u }), "not its turn");
+            } else {        /* its number before our commitment */
+                k.tx16(64u, k.n);
+                CHECK(wire.size() == 1u && wire[0].bytes == (std::vector<uint8_t>{ 4u << 1, 64u, 0x24u }), "not its turn");
+                wire.clear();
+                k.commit();
+                CHECK(wire.size() == 1u && wire[0].bytes == (std::vector<uint8_t>{ 4u << 1, 63u, 0x24u }), "nor a second one");
+            }
+            wire.clear();
+            CHECK(l.passkey_round == 0u && l.pair_prompt != 0u && !c.u.lk, "nothing has happened");
+            continue;
+        }
+        }
+        k.run();
+        if (what <= MENDED) {
+            CHECK(k.key && c.u.lk && std::memcmp(k.lk, c.u.key, 16) == 0 && !k.bad && k.round == 20u, "the right number: the same key");
+            CHECK(last_is(c.u, 2u, BTC_PAIR_DONE, 1u) && l.passkey == 0u, "over, and forgotten");
+        } else {
+            CHECK(!k.key && !c.u.lk && k.refused && c.u.done && !c.u.ok && c.u.err == 0x05u, "no key");
+            CHECK(last_is(c.u, 2u, BTC_PAIR_DONE, 0u) && l.passkey == 0u, "over");
+            CHECK(k.commits == (what == WRONG ? 1u : 0u), "at the first bit, or with nothing said");
+        }
+        const std::vector<uint8_t> six{ 0u, 1u, 1u, 1u, 1u, 1u, 1u }, mended{ 0u, 1u, 1u, 1u, 2u, 1u, 1u, 1u, 1u, 2u, 2u, 2u, 1u, 1u, 1u, 4u };
+        std::vector<uint8_t> want = six;
+        if (what == RIGHT || what == WRONG) { want.push_back(4u); }
+        if (what == ZEROS) { want = { 0u, 1u, 1u, 1u, 4u }; }
+        if (what == MENDED) { want = mended; }
+        if (what == NO) { want = { 0u, 1u, 1u, 1u }; }
+        CHECK(k.keys == want, "each key was told, not which");
+        if (what == RIGHT && !we_start) { /* once more on the same link: nothing is left of the first */
+            KeyboardPeer m(&l, &wire, true, true);
+            m.shows  = true;
+            m.cap[0] = 0x01u;
+            m.typed  = 31415u;
+            c.u.lk   = false;
+            m.tx({ 127u, 25u, m.cap[0], m.cap[1], m.cap[2] });
+            m.run();
+            CHECK(last_is(c.u, 3u, BTC_PAIR_TYPE, 0u) && type(&l, "031415\r"), "typed once more");
+            m.run();
+            CHECK(m.key && c.u.lk && std::memcmp(m.lk, c.u.key, 16) == 0 && !m.bad && last_is(c.u, 4u, BTC_PAIR_DONE, 1u), "paired again");
+        }
+    }
+
+    /* two of these modules, by what each has; with keys on both the same number is typed on both */
+    static const struct { uint8_t a, b; } kWho[] = {
+        { BTC_CONFIRM_KEYBOARD, BTC_CONFIRM_DISPLAY },  { BTC_CONFIRM_DISPLAY, BTC_CONFIRM_KEYBOARD },
+        { BTC_CONFIRM_KEYBOARD, BTC_CONFIRM_KEYBOARD }, { BTC_CONFIRM_KEYBOARD, BTC_CONFIRM_NONE },
+        { BTC_CONFIRM_KEYBOARD, BTC_CONFIRM_ASK },      { BTC_CONFIRM_NONE, BTC_CONFIRM_KEYBOARD },
+        { BTC_CONFIRM_ASK, BTC_CONFIRM_KEYBOARD },
+    };
+    for (const auto &w : kWho) {
+        for (int right = 0; right < 2; right++) {
+            PairBench h(w.a, w.b, 600u + (uint32_t)right);
+            h.start();
+            const bool passkey = w.a >= BTC_CONFIRM_DISPLAY && w.b >= BTC_CONFIRM_DISPLAY;
+            if (!passkey) { /* a peer without either: as with a button */
+                CHECK(h.ca.u.asked.empty(), "one we connect to was picked already");
+                if (w.b != BTC_CONFIRM_NONE) {
+                    CHECK(last_is(h.cb.u, 1u, BTC_PAIR_ASK, 0u) && !btc_lmp_pair_key(&h.b, '1'), "a plain question");
+                    btc_lmp_confirm(&h.b, right != 0);
+                    h.pump();
+                }
+                CHECK(right || w.b == BTC_CONFIRM_NONE ? h.paired() : h.failed(), "as the user said");
+                continue;
+            }
+            uint32_t number = 271828u;
+            for (const PairSideCtx *s : { &h.ca, &h.cb }) {
+                const bool types = (s == &h.ca ? w.a : w.b) == BTC_CONFIRM_KEYBOARD;
+                CHECK(last_is(s->u, 1u, types ? BTC_PAIR_TYPE : BTC_PAIR_SHOW, 0u), "one shows, or both type");
+                number = types ? number : s->u.asked[0][1];
+            }
+            CHECK(h.failed(), "nothing before it is typed");
+            for (btc_lmp_t *l : { &h.b, &h.a }) {
+                char keys[8];
+                std::snprintf(keys, sizeof(keys), "%06u\r", (unsigned)(right || l == &h.b ? number : number ^ 0x40u));
+                if ((l == &h.a ? w.a : w.b) == BTC_CONFIRM_KEYBOARD) {
+                    CHECK(type(l, keys), "typed");
+                    h.pump();
+                }
+            }
+            const bool same = right || w.a != BTC_CONFIRM_KEYBOARD; /* the wrong one goes in at the central */
+            CHECK(same ? h.paired() : h.failed(), "the same number, or no key");
+            CHECK(last_is(h.ca.u, 2u, BTC_PAIR_DONE, same) && last_is(h.cb.u, 2u, BTC_PAIR_DONE, same), "both hear of it");
+        }
+    }
+    std::printf("PASS: pairing with a number typed on this device\n");
     return 0;
 }
 
@@ -5678,6 +5856,7 @@ int main(void)
     if (test_lmp_encryption_key_size() != 0) return 1; /* local change */
     if (test_pairing_with_the_user() != 0) return 1; /* local change */
     if (test_pairing_with_a_keyboard() != 0) return 1; /* local change */
+    if (test_typing_the_number() != 0) return 1; /* local change */
     if (test_pairing_keeps_the_order() != 0) return 1; /* local change */
     if (test_strangers_get_nothing() != 0) return 1; /* local change */
     if (test_lmp_encrypted_means_proven() != 0) return 1; /* local change */

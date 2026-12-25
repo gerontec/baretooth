@@ -697,6 +697,7 @@ void softbr_a2dp_get_status(softbr_a2dp_status_t *out)
 
 #if SOFTBR_WITH_PAIRING_CONFIRM
 _Static_assert((int)SOFTBR_A2DP_PAIRING_BUTTON == BTC_CONFIRM_ASK && (int)SOFTBR_A2DP_PAIRING_DISPLAY == BTC_CONFIRM_DISPLAY &&
+                   (int)SOFTBR_A2DP_PAIRING_KEYBOARD == BTC_CONFIRM_KEYBOARD && (int)SOFTBR_A2DP_PAIRING_TYPE == BTC_PAIR_TYPE &&
                    (int)SOFTBR_A2DP_PAIRING_COMPARE == BTC_PAIR_COMPARE && (int)SOFTBR_A2DP_PAIRING_ASK == BTC_PAIR_ASK &&
                    (int)SOFTBR_A2DP_PAIRING_SHOW == BTC_PAIR_SHOW && (int)SOFTBR_A2DP_PAIRING_DONE == BTC_PAIR_DONE,
                "softbr_a2dp.h and btc_lmp.h");
@@ -723,7 +724,7 @@ static void pairing_event(void *ctx, const bt_classic_pairing_t *q)
 
 esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_pairing_cb_t cb, void *ctx)
 {
-    if ((unsigned)mode > SOFTBR_A2DP_PAIRING_DISPLAY || (mode != SOFTBR_A2DP_PAIRING_AUTO && !cb)) {
+    if ((unsigned)mode > SOFTBR_A2DP_PAIRING_KEYBOARD || (mode != SOFTBR_A2DP_PAIRING_AUTO && !cb)) {
         return ESP_ERR_INVALID_ARG;
     }
     portENTER_CRITICAL(&s_pairing_mux);
@@ -737,6 +738,11 @@ esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_p
 esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes)
 {
     return bt_classic_answer_pairing(id, yes);
+}
+
+esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key)
+{
+    return bt_classic_pairing_key(id, key);
 }
 #endif
 

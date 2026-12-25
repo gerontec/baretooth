@@ -244,7 +244,7 @@ The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settin
 | `SOFTBR_INCOMING` | `SOFTBR_WITH_INCOMING` | being found and connected to: headphones that connect back by themselves do not get through | 24.9 KB |
 | `SOFTBR_SCAN` | `SOFTBR_WITH_SCAN` | searching: connect by address or to the device used last | 6.6 KB |
 | `SOFTBR_EIR` | `SOFTBR_WITH_EIR` | names and services while searching: `softbr_a2dp_scan` then asks each audio device for its name, about a second each | 4.0 KB |
-| `SOFTBR_PAIRING_CONFIRM` | `SOFTBR_WITH_PAIRING_CONFIRM` | asking a person before a new device pairs (`softbr_a2dp_set_pairing`) | 7.7 KB |
+| `SOFTBR_PAIRING_CONFIRM` | `SOFTBR_WITH_PAIRING_CONFIRM` | asking a person before a new device pairs (`softbr_a2dp_set_pairing`) | 4.8 KB |
 | `SOFTBR_SNIFF` | `SOFTBR_WITH_SNIFF` | Sniff mode, in which an idle link rests between short meetings (`softbr_a2dp_set_sniff`): a device that asks for it is refused | 11.5 KB |
 | `SOFTBR_BONDS` | `SOFTBR_WITH_BONDS` | pairings kept over a restart | 4.5 KB, and 2.5 KB of RAM |
 | `SOFTBR_PIN` | `SOFTBR_WITH_PIN` | devices from before Bluetooth 2.1 | 1.1 KB |

@@ -362,12 +362,16 @@ typedef enum {
     SOFTBR_A2DP_PAIRING_AUTO = 0, /* no questions; the default */
     SOFTBR_A2DP_PAIRING_BUTTON,   /* the board has a button: a device that comes to us pairs after a yes */
     SOFTBR_A2DP_PAIRING_DISPLAY,  /* ... and a display: both devices show a number, which tells that nobody sits between */
+    SOFTBR_A2DP_PAIRING_KEYBOARD, /* it has keys for digits and no display: the number that the other device shows is typed
+                                   * here, which tells the same */
 } softbr_a2dp_pairing_mode_t;
 typedef enum {
     SOFTBR_A2DP_PAIRING_COMPARE = 0, /* does the other device show `number` too? Wants an answer */
     SOFTBR_A2DP_PAIRING_ASK,         /* may this device pair? One of the two has no display, so nothing shows who is at
                                       * the other end. Wants an answer */
     SOFTBR_A2DP_PAIRING_SHOW,        /* show `number`, to be typed on the other device; only a no is an answer */
+    SOFTBR_A2DP_PAIRING_TYPE,        /* the other device shows a number, to be typed here: softbr_a2dp_pairing_key. If it
+                                      * has keys only as well, the same number of your own on both. Or a no */
     SOFTBR_A2DP_PAIRING_DONE,        /* over, `ok`: paired. Comes once for every question: clear the display */
 } softbr_a2dp_pairing_event_t;
 typedef struct {
@@ -386,6 +390,11 @@ esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_p
 /* The answer to the question with this `id`, once; none within 25 s is a no. ESP_ERR_INVALID_STATE: that question is
  * over, so a yes that comes late never counts for the next one. */
 esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes);
+/* A key pressed for SOFTBR_A2DP_PAIRING_TYPE: '0' to '9' (six at most; a further one is ignored), '\b' takes the last one
+ * back, '\r' or '\n' is Enter. The other device is told of each key, not which. Each gives 25 s for the next one; 40 s are
+ * the limit for them all. ESP_ERR_INVALID_ARG: another key. ESP_ERR_INVALID_STATE: that question is over.
+ * ESP_ERR_NO_MEM: 16 keys are waiting (each takes 20 to 100 ms). */
+esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key);
 
 /* ---- Sniff mode, for sources, sinks and calls alike ----
  * While nothing plays the two devices can agree to meet only every so often: both radios are off in between, and what is

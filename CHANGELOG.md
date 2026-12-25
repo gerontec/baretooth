@@ -40,8 +40,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Names and services while searching** (extended inquiry response), both ways: `softbr_a2dp_scan` knows most devices'
   names without connecting to each, `softbr_a2dp_device_t` says in `services` what a device can do, and phones that
   search see the board's name at once. On by default, `SOFTBR_EIR` leaves it out.
-- **Pairing with a person's yes** (`softbr_a2dp_set_pairing`): a button on the board, or a display on which the same six
-  digits appear as on the phone. For sources, sinks and calls; without a call to it a device pairs by itself, as before.
+- **Pairing with a person's yes** (`softbr_a2dp_set_pairing`): a button on the board, a display on which the same six
+  digits appear as on the phone, or keys to type what the phone shows (`softbr_a2dp_pairing_key`). For sources, sinks and
+  calls; without a call to it a device pairs by itself, as before.
 - **Folders and tracks** (AVRCP browsing), both ways: a source shows its library to a car radio, which picks what plays
   (`softbr_a2dp_set_library`), and a sink with a display goes through the phone's (`softbr_a2dp_sink_browse_open`). The
   music goes first: browsing uses the gaps it leaves. Off by default, `SOFTBR_BROWSING` (16 KB).

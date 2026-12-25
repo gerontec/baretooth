@@ -408,11 +408,12 @@ Return values:
 - `ESP_ERR_INVALID_STATE`: Library is not initialized.
 - `ESP_FAIL`: Controller rejected the HCI command.
 
-### `softbr_a2dp_set_pairing`, `softbr_a2dp_answer_pairing`
+### `softbr_a2dp_set_pairing`, `softbr_a2dp_answer_pairing`, `softbr_a2dp_pairing_key`
 
 ```c
 esp_err_t softbr_a2dp_set_pairing(softbr_a2dp_pairing_mode_t mode, softbr_a2dp_pairing_cb_t cb, void *ctx);
 esp_err_t softbr_a2dp_answer_pairing(uint32_t id, bool yes);
+esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key);
 ```
 
 Asks a person before a new device pairs, for sources, sinks and calls alike. Needs `SOFTBR_PAIRING_CONFIRM`. Without a call to it, a device that is allowed to pair at all (`softbr_a2dp_set_scan`) does so by itself. May be called before the init functions. Devices already paired are not asked about again, and neither are headphones that we connect to: they were picked already.
@@ -422,13 +423,15 @@ Asks a person before a new device pairs, for sources, sinks and calls alike. Nee
 | `SOFTBR_A2DP_PAIRING_AUTO` | the default | nothing |
 | `SOFTBR_A2DP_PAIRING_BUTTON` | a board with a button | `ASK`: may this device pair? |
 | `SOFTBR_A2DP_PAIRING_DISPLAY` | a board with a button and a display | `COMPARE`: does the other device show `number` too? `SHOW`: `number` is to be typed on the other device. `ASK` when that one has no display |
+| `SOFTBR_A2DP_PAIRING_KEYBOARD` | a board with keys for digits and no display | `TYPE`: the other device shows a number, to be typed here. `ASK` when that one has neither a display nor keys |
 
 - `number` always has six digits: print it with `%06u`.
-- Answer with the `id` of the question, from the callback or later from any task. `COMPARE` and `ASK` want an answer, and none within 25 s is a no; for `SHOW` only a no counts.
+- Answer with the `id` of the question, from the callback or later from any task. `COMPARE` and `ASK` want an answer, and none within 25 s is a no; for `SHOW` and `TYPE` only a no counts.
+- For `TYPE` pass each key to `softbr_a2dp_pairing_key` as it is pressed: `'0'` to `'9'` (six at most, zeros in front may be left out), `'\b'` to take the last one back, `'\r'` or `'\n'` for Enter, without which nothing happens. Each gives 25 s for the next one, and 40 s are the limit for them all. When the other device has keys only as well, it is asked for a number too: type the same one on both.
 - `DONE` comes once for every question, with `ok` when the device is paired: clear the display.
 - `softbr_a2dp_answer_pairing` returns `ESP_ERR_INVALID_STATE` when that question is over, so a yes that comes late never counts for the next one. `softbr_a2dp_set_pairing` returns `ESP_ERR_INVALID_ARG` for a mode other than `AUTO` without a callback.
 
-Only comparing the numbers shows that nobody sits between the two devices; see [SECURITY.md](../../../SECURITY.md).
+Only a number, compared or typed, shows that nobody sits between the two devices; see [SECURITY.md](../../../SECURITY.md).
 
 ### `softbr_a2dp_set_sniff`, `softbr_a2dp_sniff_interval`
 

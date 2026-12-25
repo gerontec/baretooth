@@ -277,7 +277,10 @@ typedef struct btc_lmp {
     uint8_t dhkey_tid;
     bool    pin_held;             /* the peer's LMP_in_rand waits for it */
     uint8_t pin_tid;
-    uint32_t passkey;             /* the number typed on the peer */
+    bool    confirm_held;         /* the peer's commitment waits until the number is typed here */
+    uint8_t confirm_tid;
+    uint8_t passkey_digits;       /* typed so far */
+    uint32_t passkey;             /* the number typed on the peer, or here */
     uint8_t passkey_round;        /* of its 20 */
     bool    lsto_told;            /* local change: the central has said its supervision timeout */
     bool    peer_opened;          /* local change: the peer opened this link, whichever role it has now */
@@ -372,17 +375,23 @@ void btc_lmp_set_pairable(btc_lmp_t *lmp, bool on);
  * no, a device that may pair does (Just Works), as upstream. BTC_CONFIRM_ASK: we have a button but no display: a device
  * that opened the link pairs only after a yes; one we connect to was picked by the user already. BTC_CONFIRM_DISPLAY: both
  * devices show a six-digit number to compare (numeric comparison), or we show it and it is typed on the peer (passkey
- * entry, a peer with keys only); with a peer that has neither, as BTC_CONFIRM_ASK. Kept from one start to the next, for
- * pairings that start from now on; BTC_CONFIRM_NONE after init. */
-enum { BTC_CONFIRM_NONE = 0, BTC_CONFIRM_ASK, BTC_CONFIRM_DISPLAY };
-enum { BTC_PAIR_COMPARE = 0, BTC_PAIR_ASK, BTC_PAIR_SHOW, BTC_PAIR_DONE };
+ * entry, a peer with keys only); with a peer that has neither, as BTC_CONFIRM_ASK. BTC_CONFIRM_KEYBOARD: we have keys and
+ * no display: the number that the peer shows is typed here (btc_lmp_pair_key), or the same one on both; with a peer that
+ * has neither, as BTC_CONFIRM_ASK. Kept from one start to the next, for pairings that start from now on; BTC_CONFIRM_NONE
+ * after init. */
+enum { BTC_CONFIRM_NONE = 0, BTC_CONFIRM_ASK, BTC_CONFIRM_DISPLAY, BTC_CONFIRM_KEYBOARD };
+enum { BTC_PAIR_COMPARE = 0, BTC_PAIR_ASK, BTC_PAIR_SHOW, BTC_PAIR_TYPE, BTC_PAIR_DONE };
 enum { BTC_ANSWER_NONE = 0, BTC_ANSWER_WAIT, BTC_ANSWER_YES, BTC_ANSWER_NO };
 void btc_lmp_set_confirm(btc_lmp_t *lmp, uint8_t confirm);
-/* The user's answer to the last question. A no to BTC_PAIR_SHOW calls the pairing off, a yes says nothing. No answer in
+/* The user's answer to the last question. A no to BTC_PAIR_SHOW or _TYPE calls the pairing off, a yes says nothing. No answer in
  * BTC_LMP_PAIR_TICKS ticks (25 to 30 s; the peer waits 30 s for our next message) is a no. After a no BTC_PAIR_DONE
  * comes at once, whenever the peer hears of it. False: nothing was asked. */
 #define BTC_LMP_PAIR_TICKS 50u
 bool btc_lmp_confirm(btc_lmp_t *lmp, bool yes);
+/* A key pressed for BTC_PAIR_TYPE: '0' to '9', up to six; '\b' takes the last one back; '\r' or '\n' is Enter, after at
+ * least one digit. Each gives the user BTC_LMP_PAIR_TICKS more, and the peer hears of it (not which digit it is). False: not
+ * asked, or not a key that counts now. */
+bool btc_lmp_pair_key(btc_lmp_t *lmp, char key);
 /* A pairing is at the point where one of the two users may be thinking it over. */
 bool btc_lmp_pairing_waits(const btc_lmp_t *lmp);
 void btc_lmp_set_peripheral_rx_slots(btc_lmp_t *lmp, uint8_t slots);

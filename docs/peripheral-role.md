@@ -389,8 +389,10 @@ By default a device that may pair does (Just Works): while the board is discover
 |---|---|---|
 | `SOFTBR_A2DP_PAIRING_DISPLAY` | display and yes/no (a phone) | both show the same six digits; paired when both users have said yes |
 | `SOFTBR_A2DP_PAIRING_DISPLAY` | keys only (a keyboard) | the board shows six digits, they are typed there |
-| either | neither (headphones, a speaker) | paired at once when the board connects; when the device connects, one question without a number |
-| either | from before Bluetooth 2.1 (a PIN) | the same as the line above |
+| `SOFTBR_A2DP_PAIRING_KEYBOARD` | a display (a phone) | it shows six digits, they are typed on the board |
+| `SOFTBR_A2DP_PAIRING_KEYBOARD` | keys only | a number of the user's own, the same one on both |
+| any of them | neither (headphones, a speaker) | paired at once when the board connects; when the device connects, one question without a number |
+| any of them | from before Bluetooth 2.1 (a PIN) | the same as the line above |
 
 Only the numbers prove that nobody sits between the two. They do because of the order of the messages: the side that
 answers commits to its random number before it sees the other's, so a third device cannot pick one that makes the digits
@@ -404,10 +406,22 @@ never counts for the next device.
 The link stays up while the users think: 25 s for ours, after which it counts as a no, and `softbr_a2dp_connect` waits as
 long. A device that is paired already is not asked about again.
 
+A number typed on one of the two is proved bit by bit, in 20 rounds: each side first commits to a bit and then shows it, so
+one that guesses has one try and learns nothing but the first wrong bit. On the typing side nothing that depends on the
+number goes out before Enter, and a device that goes on without waiting for it is refused with 0x24 (otherwise it could
+get through the rounds with the number that nobody has typed yet, 0). The application passes single keys
+(`softbr_a2dp_pairing_key`), and the other device is told of each one (`LMP_keypress_notification`), not which it was.
+
 Between the C3 and the C6, with yes, no, late and missing answers on either side and every fifth round without a display:
 24 of 24 rounds as they should be with the C6 as the source and 24 of 24 with the C3, the same six digits on both boards
 each time. A pairing with both answers at once takes 1.3 to 1.7 s, one with an answer after 14 s goes through as well, and
 one that nobody answers ends after 29 s. A phone's display has not been tried.
+
+The typed number, C6 as the source and C3 as the sink and the other way round, 27 cases twice each: 54 of 54 as they should be
+in both directions. Keys against a display on either side, keys against keys, and keys against a button or nothing; the
+number typed slowly, sent all at once, mended with Back, one digit wrong, given up in the middle, refused on the side that
+shows it, and never typed. A right one takes 2.4 to 6.7 s with the typing, a wrong one ends the pairing. When the side
+that shows the number says no, the one that types hears of it with its next message, or after 25 s.
 
 `SOFTBR_PAIRING_CONFIRM` off leaves the questions out.
 
