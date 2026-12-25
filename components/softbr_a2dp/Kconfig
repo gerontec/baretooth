@@ -107,8 +107,9 @@ menu "Soft-BR A2DP"
             default y
             help
                 softbr_a2dp_set_pairing: the application is asked before a new device pairs, with a number to compare
-                when both have a display, or to type when one has keys only. Off: every pairing goes through by itself, as it does with this on until the
-                application calls that function.
+                when both have a display, or to type when one has keys only. softbr_a2dp_set_security: only pairings that
+                were checked this way. Off: every pairing goes through by itself, as it does with this on until the
+                application calls these functions.
 
         config SOFTBR_OOB
             bool "Pairing with data passed another way (NFC and such)"

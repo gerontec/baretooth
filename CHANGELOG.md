@@ -46,6 +46,10 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Pairing with a block of data** that the devices hand each other over NFC, a cable or another radio (Out of Band):
   `softbr_a2dp_oob_create` and `softbr_a2dp_oob_accept`. Each then knows that it pairs with the right one, without a display
   or a question. Off by default, `SOFTBR_OOB` (3.0 KB).
+- **What a device has to prove** (`softbr_a2dp_set_security`): the application can insist on a pairing that was checked, or on
+  Secure Connections, and devices that cannot do it are refused. `softbr_a2dp_bonds` says of each device what its pairing
+  was worth. And without any setting: when the board connects to a device that was checked once and that says it has lost the key,
+  only another checked pairing will do, so that somebody else with the same address gets no further.
 - **Folders and tracks** (AVRCP browsing), both ways: a source shows its library to a car radio, which picks what plays
   (`softbr_a2dp_set_library`), and a sink with a display goes through the phone's (`softbr_a2dp_sink_browse_open`), looks
   for a name in it and puts tracks into the list that plays. The music goes first: browsing uses the gaps it leaves. Off by
@@ -149,6 +153,12 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   they could be anyone's: another key size, a second start, a stop nobody asked for. None of them sent anything in clear
   that was not already so, but they could leave a link that carried nothing any more, or one with a shorter key than
   agreed on. In 0.2.0 as well, without the pause.
+- **A device that connected and left again while the board was calling another one** left its key behind: the board used it
+  for the one it had called, and paired anew. In 0.2.0 as well.
+- A device that answers an authentication with "not now" is asked again a little later; before, the board threw the key away
+  and paired anew. In 0.2.0 as well.
+- A request to swap the roles is refused while the two pair or authenticate, whose messages go by the roles, and the board as
+  the peripheral takes no encryption before an authentication. In 0.2.0 as well.
 
 ## [0.2.0] - 2026-12-23
 

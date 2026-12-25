@@ -160,6 +160,11 @@ int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t duration_ms,
 esp_err_t bt_classic_connect_device(const bt_classic_device_t *dev);
 esp_err_t bt_classic_connect_addr(const uint8_t addr[6], uint16_t clock_offset, uint8_t page_scan_rep);
 
+/* Local change: what a device has to prove (BTC_LEVEL_*, btc_lmp_set_level), for links that begin from now on; a bond that
+ * does not is as none for them. May be called before bt_classic_init. Needs SOFTBR_WITH_PAIRING_CONFIRM or _OOB, and
+ * BTC_LEVEL_SECURE SOFTBR_WITH_SECURE_CONNECTIONS too: ESP_ERR_NOT_SUPPORTED. */
+esp_err_t bt_classic_set_level(uint8_t level);
+
 /* Local change: the user's say in a pairing (btc_lmp_set_confirm, whose values these are). cb runs on the event task. May
  * be set before bt_classic_init. Needs SOFTBR_WITH_PAIRING_CONFIRM. */
 typedef struct {
@@ -202,6 +207,8 @@ esp_err_t bt_classic_connect_bonded(void);
 typedef struct {
     uint8_t addr[6];
     char    name[64];
+    bool    checked; /* local change: paired with a check (btc_lmp_key_checked) */
+    bool    secure;  /* ... with P-256 (btc_lmp_key_secure) */
 } bt_classic_saved_t;
 int bt_classic_saved(bt_classic_saved_t *out, int max_out);
 

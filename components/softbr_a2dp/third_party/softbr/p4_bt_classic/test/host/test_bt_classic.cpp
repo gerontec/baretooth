@@ -4306,6 +4306,12 @@ static int test_lmp_encrypted_means_proven(void)
     h.wire.clear();
     const uint8_t start[17] = { (uint8_t)(17u << 1), 9u };
     btc_lmp_on_pdu(&h.slave, start, sizeof(start));
+    CHECK(g_review_enc == -1 && review_has(h, 4u, 17u), "no encryption before an authentication");
+    const uint8_t rand[17] = { (uint8_t)(11u << 1), 7u };
+    btc_lmp_on_pdu(&h.slave, rand, sizeof(rand));
+    CHECK(review_has(h, 12u, 0xFFu), "our answer, which it need not even look at");
+    h.wire.clear();
+    btc_lmp_on_pdu(&h.slave, start, sizeof(start));
     CHECK(g_review_enc == 1 && review_has(h, 3u, 17u), "encryption is turned on and accepted");
     CHECK(!h.slave.encrypted && !g_per.done, "but the link counts as encrypted only when the central has shown the key");
     CHECK(h.wire.size() == 2u && (h.wire[1].bytes[0] >> 1) == 1u, "which our LMP_name_req asks it to do");
@@ -4345,6 +4351,7 @@ static int test_lmp_encrypted_means_proven(void)
     btc_lmp_set_link_key(&h.slave, key);
     btc_lmp_start_peripheral(&h.slave, central_bd);
     h.slave.remote_name_done = true;
+    btc_lmp_on_pdu(&h.slave, rand, sizeof(rand));
     h.wire.clear();
     btc_lmp_on_pdu(&h.slave, start, sizeof(start));
     CHECK(review_has(h, 1u, 0u) && !review_has(h, 37u, 0xFFu), "LMP_name_req again");
@@ -5192,6 +5199,8 @@ struct PairBench {
     btc_lmp_t          a = {}, b = {}; /* a: the central, connects; b: the peripheral */
     PairSideCtx        ca, cb;
     bool               b_has_ssp = true;
+    bool               meet = false; /* the peripheral asks for a pairing just as the central does */
+    std::vector<uint8_t> met;        /* the central's answer to that */
     PairBench(uint8_t confirm_a, uint8_t confirm_b, uint32_t seed)
         : ca{ &wire, &a, true, {}, seed }, cb{ &wire, &b, false, {}, seed ^ 0xA5A5A5A5u }
     {
@@ -5228,6 +5237,12 @@ struct PairBench {
             }
             if (!p.from_master && p.bytes.size() >= 2u && (p.bytes[0] >> 1) == 3u && p.bytes[1] == 17u) {
                 btc_lmp_on_encryption_state(&a, 0x00u, true);
+            }
+            if (meet && p.from_master && p.bytes.size() == 5u && (p.bytes[0] >> 1) == 127u && p.bytes[1] == 25u) {
+                const uint8_t its[5] = { (uint8_t)(127u << 1 | 1u), 25u, 1u, 0u, 0x05u };
+                meet = false;
+                btc_lmp_on_pdu(&a, its, 5u);
+                met = wire.empty() ? std::vector<uint8_t>{} : wire.back().bytes;
             }
             btc_lmp_on_pdu(p.from_master ? &b : &a, p.bytes.data(), (uint8_t)p.bytes.size());
         }
@@ -5354,7 +5369,7 @@ static int test_pairing_with_the_user(void)
             h.wire.clear();
             return r.size() == 5u && r[1] == 2u && r[2] == 127u && r[3] == 25u ? r[4] : (uint8_t)0u;
         };
-        CHECK(ask(h.b, 0u, 3u) == 0x24u && ask(h.a, 1u, 3u) == 0x23u, "not in the middle of one");
+        CHECK(ask(h.b, 0u, 3u) == 0x24u && ask(h.a, 1u, 3u) == 0x24u, "not in the middle of one");
         CHECK(h.cb.u.asked.size() == 1u && h.b.passkey == number && h.b.pair_prompt != 0u, "the question stands");
         btc_lmp_set_pairable(&h.b, false);
         CHECK(ask(h.b, 0u, 3u) == 0x18u, "nor when it may not pair any more");
@@ -5369,6 +5384,15 @@ static int test_pairing_with_the_user(void)
         h.pump();
         CHECK(h.failed() && h.cb.u.done && last_is(h.cb.u, 2u, BTC_PAIR_DONE, 0u), "no more than that");
         CHECK(ask(h.b, 0u, 3u) == 0x18u && h.cb.u.asked.size() == 2u, "one that failed is not tried again");
+
+        PairBench c(DISPLAY, DISPLAY, 452u);
+        c.meet = true;
+        c.start();
+        CHECK(c.met == std::vector<uint8_t>({ 127u << 1 | 1u, 2u, 127u, 25u, 0x23u }), "both at once: the central's goes on");
+        CHECK(c.ca.u.asked.size() == 1u && c.cb.u.asked.size() == 1u && c.a.passkey == c.b.passkey, "and is the only one");
+        CHECK(btc_lmp_confirm(&c.a, true) && btc_lmp_confirm(&c.b, true), "both say yes");
+        c.pump();
+        CHECK(c.paired(), "paired");
 
         PairBench g(DISPLAY, DISPLAY, 451u);
         btc_lmp_start_peripheral(&g.b, kPairA);

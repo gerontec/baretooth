@@ -15,7 +15,9 @@
  *  - each question is settled (BTC_PAIR_DONE) once, before the next one, and none is left when the link is gone;
  *  - with data passed another way (btc_oob.h; the third byte says who has what of the other, right or not): no question,
  *    no key against data that is not the other side's, none without it while it is there (a pairing uses it up), and
- *    none without a question when neither has the other's data.
+ *    none without a question when neither has the other's data;
+ *  - with a security level (btc_lmp_set_level; bits 4 to 7 of the first byte, one level for each side): no key that is
+ *    worth less than the level, and a key counts as checked only when a person or the data has checked it.
  * With Secure Connections (fuzz_pair_sc; the second byte says which side has it) also:
  *  - a link where both have it is encrypted with AES-CCM, after an authentication, or not at all, and off only for a pause;
  *  - each start has another IV than the one before it.
@@ -175,6 +177,12 @@ void on_key(void *ctx, const uint8_t bd[6], const uint8_t key[16])
         s->used = s->used || s->lmp->local_iocap[1] != 0u;
     }
     MUST(!s->needs_yes || s->open || by_data); /* a device that came to us: never without a question */
+#if BTC_LMP_LEVELS
+    /* what is asked for is there, and what is called checked was: by data, or by a number and a yes to it */
+    MUST(!btc_lmp_key_checked(s->lmp) || by_data || (s->open && s->what != BTC_PAIR_ASK));
+    MUST(s->lmp->level == BTC_LEVEL_ANY || btc_lmp_key_checked(s->lmp));
+    MUST(s->lmp->level != BTC_LEVEL_SECURE || btc_lmp_key_secure(s->lmp));
+#endif
     MUST(!s->open || s->yes || s->what == BTC_PAIR_SHOW);
     MUST(!s->open || (s->what != BTC_PAIR_SHOW && s->what != BTC_PAIR_TYPE) || s->lmp->passkey_round == 20u);
     if (s->open && s->what == BTC_PAIR_TYPE) {
@@ -237,6 +245,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         const uint8_t confirm = static_cast<uint8_t>((setup >> (2 * i)) & 3u);
         btc_lmp_set_confirm(&lmp[i], confirm);
         side[i].needs_yes = i == 1 && confirm != BTC_CONFIRM_NONE;
+        btc_lmp_set_level(&lmp[i], static_cast<uint8_t>(((setup >> (4 + 2 * i)) & 3u) % 3u));
         side[i].has       = static_cast<uint8_t>((data[2] >> (2 * i)) & 3u);
         if (side[i].has != kNone) {
             btc_oob_data_t d   = made.data[1 - i];
@@ -354,7 +363,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             for (int n = 0; n <= (op >> 6) && !q.empty(); n++) {
                 std::vector<uint8_t> p = q.front();
                 q.pop_front();
-                if ((setup & 0x10u) && who == ((setup >> 5) & 1) && p.size() >= 5u && (p[0] >> 1) == 127u &&
+                if ((data[2] & 0x10u) && who == (data[1] >> 7) && p.size() >= 5u && (p[0] >> 1) == 127u &&
                     (p[1] == 25u || p[1] == 26u)) {
                     p[2] = 0x02u; /* a peer that says it has keys only: the number is to be typed there */
                 }

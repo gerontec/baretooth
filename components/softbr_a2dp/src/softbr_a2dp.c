@@ -780,6 +780,17 @@ esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key)
 }
 #endif
 
+#if BTC_LMP_LEVELS
+_Static_assert((int)SOFTBR_A2DP_SECURITY_ENCRYPTED == BTC_LEVEL_ANY && (int)SOFTBR_A2DP_SECURITY_CHECKED == BTC_LEVEL_CHECKED &&
+                   (int)SOFTBR_A2DP_SECURITY_SECURE == BTC_LEVEL_SECURE,
+               "softbr_a2dp.h and btc_lmp.h");
+
+esp_err_t softbr_a2dp_set_security(softbr_a2dp_security_t level)
+{
+    return (unsigned)level > SOFTBR_A2DP_SECURITY_SECURE ? ESP_ERR_INVALID_ARG : bt_classic_set_level((uint8_t)level);
+}
+#endif
+
 #if SOFTBR_WITH_OOB
 _Static_assert(SOFTBR_A2DP_OOB_BLOCK >= BTC_OOB_BLOCK_MAX, "the longest block fits");
 
@@ -821,6 +832,8 @@ int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out)
         memcpy(out[i].addr, saved[i].addr, sizeof(out[i].addr));
         memcpy(out[i].name, saved[i].name, sizeof(out[i].name));
         out[i].name[sizeof(out[i].name) - 1] = '\0';
+        out[i].checked = saved[i].checked;
+        out[i].secure  = saved[i].secure;
     }
     return n;
 }

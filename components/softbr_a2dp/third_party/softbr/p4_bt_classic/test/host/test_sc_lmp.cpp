@@ -432,6 +432,14 @@ static int test_downgrade(void)
         btc_lmp_set_key_secure(&b.lmp[P], true);
         btc_lmp_clear_link_key(&b.lmp[C]);
         b.start();
+        CHECK(!b.n[P].lk && !b.lmp[P].encrypted && b.sent(P, 4, 8, nullptr) != 0 && b.lmp[P].has_link_key,
+              "no PIN of a device that has Secure Simple Pairing");
+        b.end();
+        b.filter = [](int, Pdu &p) {
+            if (((p[0] >> 1) == 39 || (p[0] >> 1) == 40) && p.size() >= 9u) p[7] = p[8] = 0u; /* it has not */
+            return true;
+        };
+        b.start();
         CHECK(b.plain() && b.n[P].lk && !btc_lmp_key_secure(&b.lmp[P]), "no mark on a PIN's key");
     }
     std::printf("PASS: a key of P-256 is used with Secure Connections only\n");
@@ -778,17 +786,15 @@ static int test_out_of_order(void)
         CHECK(op == 15u || (b.sent(P, 12) == 1 && b.sent(P, 3, 16) == 1 && b.sent(P, 4, 17) == 1), "refused at the start");
     }
     /* pages that come when E0 is on do not make it a link with Secure Connections */
-    {
+    for (const bool tells : { true, false }) {
         Bench b(false, true);
         b.start();
         b.end();
-        b.filter = [](int from, Pdu &p) { return !(from == C && ((p[0] >> 1) == 11 || (p[0] >> 1) == 127)); };
+        b.filter = [tells](int from, Pdu &p) {
+            if (from == C && !tells && (p[0] >> 1) == 127 && p[1] == 4u) p = { p[0], 2u, 127u, 3u, 0x1Au }; /* refuses to say */
+            return true;
+        };
         b.start();
-        Pdu s(17u, 7u);
-        s[0] = 17u << 1;
-        b.say(C, { 15u << 1, 1u });
-        b.say(C, { 16u << 1, 16u });
-        b.say(C, s);
         b.filter = nullptr;
         CHECK(b.n[P].e0 && b.lmp[P].encrypted && b.sent(P, 11) == 0, "E0, as with any device that has a key of P-192");
         for (uint8_t page = 1; page < 3; page++) {
@@ -823,17 +829,16 @@ static int test_out_of_order(void)
         CHECK(sent && b.sent(P, 4, 15, &no) == 1 && no[2] == 0x25u && b.sent(P, 12) == 1 && b.sent(P, 4, 11) == 0, "refused, and answered");
         CHECK(b.n[P].aes && b.lmp[P].encrypted, "on after it");
     }
-    /* the peripheral does both too early: it is refused, and the central goes on as it always does */
-    for (const uint8_t op : { 15u, 11u }) {
+    /* the peripheral asks for encryption too early: it is refused, and the central goes on as it always does (an early
+     * LMP_au_rand waits for the features: test_oob.cpp) */
+    {
         Bench b(true, true);
         CHECK(bonded(b), "bonded");
         bool sent = false;
         b.filter = [&](int from, Pdu &p) {
             if (from == P && !sent && (p[0] >> 1) == 40) {
                 sent = true;
-                Pdu q(op == 15u ? 2u : 17u, 1u);
-                q[0] = (uint8_t)((op << 1) | 1u);
-                b.wire.push_front({ P, q });
+                b.wire.push_front({ P, { 15u << 1 | 1u, 1u } });
                 b.wire.push_front({ P, p });
                 return false;
             }
@@ -841,7 +846,7 @@ static int test_out_of_order(void)
         };
         b.start();
         Pdu no;
-        CHECK(sent && b.sent(C, 4, op, &no) == 1 && no[2] == (op == 15u ? 0x25u : 0x05u) && b.secure() && !b.n[C].lk, "too early (%u)", op);
+        CHECK(sent && b.sent(C, 4, 15, &no) == 1 && no[2] == 0x25u && b.secure() && !b.n[C].lk, "too early");
     }
     /* EN_RAND of a pause is the next IV: not one that this key has had */
     for (int from = 0; from < 2; from++) {
@@ -937,27 +942,27 @@ static int test_out_of_order(void)
             return true;
         };
         b.start();
-        CHECK(asked == 1 && !late.empty() && b.sent(P, 11) == 0 && b.sent(P, 4, 11) == 0, "no answer yet");
+        CHECK(asked == 2 && !late.empty() && b.sent(P, 11) == 0 && b.sent(P, 4, 11) == 0, "no answer yet"); /* pages 1 and 2 */
         if (k == 1) {
             Pdu again;
             CHECK(b.sent(C, 11, -1, &again) == 1, "asked");
             b.say(C, again);
         }
         b.say(C, late);
-        CHECK(asked == 1 && b.sent(P, 11) == 1 && b.sent(P, 12) == 1 && b.secure(), "one question, one answer (%d)", k);
+        CHECK(asked == 2 && b.sent(P, 11) == 1 && b.sent(P, 12) == 1 && b.secure(), "one question, one answer (%d)", k);
     }
-    /* with a key of P-192 nothing waits */
+    /* a central that asks for no page, and has not Secure Connections: one question, and no wait after its answer */
     {
         Bench b(false, true);
         b.start();
         b.end();
-        b.filter = [](int from, Pdu &p) { return !(from == C && (p[0] >> 1) == 127); };
+        b.filter = [](int from, Pdu &p) { return !(from == C && (p[0] >> 1) == 127 && p[1] == 3u); };
         b.start();
         Pdu q(17u, 0x21u);
         q[0] = 11u << 1;
         const int before = b.sent(P, 12);
         b.say(C, q);
-        CHECK(b.sent(P, 12) == before + 1 && b.sent(P, 127, 3) == 0, "answered at once");
+        CHECK(b.sent(P, 12) == before + 1 && b.sent(P, 11) == 0 && b.sent(P, 127, 3) == 1, "answered at once");
     }
     /* a refusal of an answer that is not under way, or of another transaction */
     {

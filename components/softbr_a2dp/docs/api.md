@@ -130,6 +130,8 @@ Entry returned by `softbr_a2dp_bonds`.
 |---|---|---|
 | `addr` | `uint8_t[6]` | Paired device BD_ADDR (little-endian). |
 | `name` | `char[64]` | NUL-terminated stored device name. |
+| `checked` | `bool` | The pairing showed who is at the other end (`softbr_a2dp_set_security`). |
+| `secure` | `bool` | The pairing was one with Secure Connections. |
 
 ## Functions
 
@@ -456,7 +458,32 @@ if (softbr_a2dp_oob_accept(block, len, addr) == ESP_OK) {   /* on the other */
 ```
 
 - A block from `softbr_a2dp_oob_create` is good for one pairing, until a newer one is made or the board restarts. Whoever has it may pair while the board is connectable, also when it is not discoverable and whatever `softbr_a2dp_set_pairing` says. The call computes for about 30 ms, or 200 ms with `SOFTBR_SECURE_CONNECTIONS`, on the task that makes it, which needs 3 KB of free stack. `ESP_ERR_INVALID_SIZE`: `size` is too small. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing uses the last block right now.
-- After `softbr_a2dp_oob_accept` that device pairs as the block says or not at all, whichever side connects. When the pairing fails the block is used up, and the device is refused until you pass a new block, or `NULL`, which takes the demand back: it then pairs without a check, as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of this is known. `addr` may be `NULL`. `ESP_ERR_NOT_FOUND`: the block has an address and nothing to check, as on the tag of many headphones; `addr` has it, and the device pairs as ever. `ESP_ERR_NOT_SUPPORTED`: the block is for Secure Connections only, and the build has none. `ESP_ERR_INVALID_ARG`: no such block. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing is under way right now.
+- After `softbr_a2dp_oob_accept` that device pairs as the block says or not at all, whichever side connects. When the pairing fails the block is used up, and the device is refused until you pass a new block, or `NULL`, which takes the demand back: it then pairs without a check, as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of this is known. `addr` may be `NULL`. `ESP_ERR_NOT_FOUND`: the block has an address and nothing to check, as on the tag of many headphones; `addr` has it, and the device pairs as ever. `ESP_ERR_NOT_SUPPORTED`: the block is for Secure Connections only, and the build has none. `ESP_ERR_INVALID_ARG`: no such block. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing with that device, or with an earlier block, is under way right now: it would not go by this one.
+
+### `softbr_a2dp_set_security`
+
+```c
+typedef enum {
+    SOFTBR_A2DP_SECURITY_ENCRYPTED = 0,
+    SOFTBR_A2DP_SECURITY_CHECKED,
+    SOFTBR_A2DP_SECURITY_SECURE,
+} softbr_a2dp_security_t;
+esp_err_t softbr_a2dp_set_security(softbr_a2dp_security_t level);
+```
+
+What a device has to prove, for sources, sinks and calls alike. Needs `SOFTBR_PAIRING_CONFIRM` or `SOFTBR_OOB`.
+
+| Level | A link needs |
+|---|---|
+| `ENCRYPTED` (the default) | encryption, after any kind of pairing |
+| `CHECKED` | encryption, and a pairing that showed that nobody sits between: a number compared on both devices or typed on one (`softbr_a2dp_set_pairing` with `_DISPLAY` or `_KEYBOARD`), or data passed another way (`softbr_a2dp_oob_create`, `softbr_a2dp_oob_accept`) |
+| `SECURE` | the same with Secure Connections, so P-256 and AES-CCM (`SOFTBR_SECURE_CONNECTIONS`) |
+
+- A device that cannot do what the level asks for is refused before anybody is asked anything, and the link ends; when the board made the connection, that call returns `ESP_FAIL`. That goes for most headphones, which have neither a display nor keys, unless they come with a block of data; and for everything from before Bluetooth 2.1.
+- The level counts for links that begin from now on: call it before the init functions, or while nothing is connected. It is not stored.
+- A device that paired with less before is a new one for a higher level: it has to pair again, and the board has to be discoverable for that or make the connection. The old bond stays until then, for the day the level is lower again. `checked` and `secure` in `softbr_a2dp_bonds` say what each bond is worth. Bonds from version 0.2 count as not checked.
+- At every level, the default too: when the board connects to a device whose pairing was checked, and that device says it has lost the key, the two pair again only with a check, because it could be another one with the same address. If it cannot do that any more, `softbr_a2dp_forget` comes first. A device that makes the connection itself pairs as any other while the board is discoverable. After a pairing that was checked, a second one on the same link has to be checked too.
+- `ESP_ERR_NOT_SUPPORTED`: `SECURE` in a build without `SOFTBR_SECURE_CONNECTIONS`. `ESP_ERR_INVALID_ARG`: no such level.
 
 ### `softbr_a2dp_set_sniff`, `softbr_a2dp_sniff_interval`
 
@@ -475,7 +502,7 @@ Sniff mode: while nothing plays, the two devices meet only every so often and bo
 int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out);
 ```
 
-Lists remembered (paired) devices, ordered most recently used first. Up to 4 bonds are kept; pairing a fifth device evicts the least recently used one.
+Lists remembered (paired) devices, ordered most recently used first. Up to 4 bonds are kept; pairing a fifth device evicts the least recently used one. `checked` says that the pairing showed who is at the other end, `secure` that it was one with Secure Connections (`softbr_a2dp_set_security`).
 
 Parameters:
 - `out`: Destination array.

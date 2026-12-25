@@ -24,6 +24,9 @@ static const fn_t s_used[] = {
     F(softbr_a2dp_answer_pairing),
     F(softbr_a2dp_pairing_key),
 #endif
+#if CONFIG_SOFTBR_PAIRING_CONFIRM || CONFIG_SOFTBR_OOB
+    F(softbr_a2dp_set_security),
+#endif
 #if CONFIG_SOFTBR_OOB
     F(softbr_a2dp_oob_create),
     F(softbr_a2dp_oob_accept),

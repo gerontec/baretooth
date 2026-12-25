@@ -1074,11 +1074,54 @@ static void lmp_rx_slots(BtcRuntime *rt, bool central, const uint8_t bdaddr[6])
 #endif
 
 /* Local change: the key of a remembered device, and what it was made with */
-#define BTC_BOND_P256 0x0001u /* btc_bond_t flags */
-static void lmp_take_key(BtcRuntime *rt, const btc_bond_t *bond)
+#define BTC_BOND_P256    0x0001u /* btc_bond_t flags */
+#define BTC_BOND_CHECKED 0x0002u /* btc_lmp_key_checked */
+#if BTC_LMP_LEVELS
+static std::atomic<uint8_t> s_level{BTC_LEVEL_ANY}; /* bt_classic_set_level */
+#endif
+
+/* For the link that begins, right before it does (a device that connects meanwhile has a key of its own): the key, when
+ * there is one and it proves as much as the application asks for; else the two devices pair anew. And what that has to
+ * prove: when we connect to a device that was checked, and what answers says that it has lost the key, no less than another
+ * check will do: it may be somebody else with its address. A device that connects to us can pair only while we are
+ * discoverable, and then as any other. */
+static void lmp_take_key(BtcRuntime *rt, const btc_bond_t *bond, bool we_connect)
 {
+    bool use = bond != nullptr;
+#if BTC_LMP_LEVELS
+    const uint8_t level   = s_level.load(std::memory_order_acquire);
+    const bool    checked = use && (bond->flags & BTC_BOND_CHECKED) != 0u;
+    use = use && (level == BTC_LEVEL_ANY || (checked && (level != BTC_LEVEL_SECURE || (bond->flags & BTC_BOND_P256) != 0u)));
+    btc_lmp_set_level(&rt->lmp, level == BTC_LEVEL_ANY && checked && we_connect ? (uint8_t)BTC_LEVEL_CHECKED : level);
+#else
+    (void)we_connect;
+#endif
+    if (!use) {
+        btc_lmp_clear_link_key(&rt->lmp);
+        return;
+    }
     btc_lmp_set_link_key(&rt->lmp, bond->link_key);
     btc_lmp_set_key_secure(&rt->lmp, (bond->flags & BTC_BOND_P256) != 0u);
+}
+
+/* Local change: 0x05 from a device that was checked when it paired is no matter of trying again */
+static void say_why_refused(BtcRuntime *rt, const uint8_t addr[6])
+{
+#if BTC_LMP_LEVELS
+    bool checked = false;
+    {
+        std::lock_guard<std::mutex> sl(rt->state_mtx);
+        const btc_bond_t *bond = bond_of(rt, addr);
+        checked = bond != nullptr && (bond->flags & BTC_BOND_CHECKED) != 0u;
+    }
+    if (checked && rt->setup_err == 0x05u) {
+        ESP_LOGW(kTag, "Classic: this device was checked when it paired, and pairs again only with a check "
+                       "(softbr_a2dp_set_pairing), or after softbr_a2dp_forget");
+    }
+#else
+    (void)rt;
+    (void)addr;
+#endif
 }
 
 static void cb_random_bytes(void *ctx, uint8_t *out, size_t len)
@@ -1122,7 +1165,9 @@ static void cb_on_link_key(void *ctx, const uint8_t peer_bdaddr[6], const uint8_
     /* A new device goes to the front of the list; with the list full the one used longest ago is forgotten. */
     btc_bond_t *bond = btc_bonds_touch(&rt->bonds, peer_bdaddr);
     memcpy(bond->link_key, link_key, 16u);
-    bond->flags = (uint16_t)((bond->flags & ~BTC_BOND_P256) | (btc_lmp_key_secure(&rt->lmp) ? BTC_BOND_P256 : 0u));
+    bond->flags = (uint16_t)((bond->flags & ~(BTC_BOND_P256 | BTC_BOND_CHECKED)) |
+                             (btc_lmp_key_secure(&rt->lmp) ? BTC_BOND_P256 : 0u) |
+                             (btc_lmp_key_checked(&rt->lmp) ? BTC_BOND_CHECKED : 0u));
     if (rt->status.peer_name[0] != '\0') {
         copy_name(bond->name, sizeof(bond->name), rt->status.peer_name);
     } else if (bond->name[0] == '\0') {
@@ -2298,10 +2343,9 @@ static void evt_worker_task(void *arg)
                              p[8], p[7], p[6], p[5], p[4], p[3]);
                     upper_reset(rt);
                     btc_upper_trace_clear(&rt->upper);
-                    if (btc_bond_t *bond = bond_of(rt, &p[3])) {
-                        lmp_take_key(rt, bond);
-                    } else {
-                        btc_lmp_clear_link_key(&rt->lmp);
+                    {
+                        std::lock_guard<std::mutex> sl(rt->state_mtx); /* the bonds */
+                        lmp_take_key(rt, bond_of(rt, &p[3]), false);
                     }
                     /* local change: a stranger may pair only while we can be discovered */
                     btc_lmp_set_pairable(&rt->lmp, (rt->scan_enable & 0x01u) != 0u);
@@ -3225,7 +3269,6 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
         }
 
         if (btc_bond_t *bond = bond_of(rt, addr)) {
-            lmp_take_key(rt, bond);
             if (clk_off == 0u) {
                 /* Called by address alone (a remembered device picked from the list): what the last page of it
                  * needed is the best guess for this one. */
@@ -3235,8 +3278,6 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
                 bond->clock_offset  = clk_off;
                 bond->page_scan_rep = sr;
             }
-        } else {
-            btc_lmp_clear_link_key(&rt->lmp);
         }
     }
 
@@ -3324,6 +3365,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
                 rt->status.tx_drops  = 0u;
                 rt->setup_ok = false;
                 rt->avdtp_ready_flag = false;
+                lmp_take_key(rt, bond_of(rt, addr), true);
                 rt->status.state = rt->lmp.has_link_key ? BT_CLASSIC_CONNECTING : BT_CLASSIC_PAIRING;
                 rt->status.phase = BTC_PHASE_LMP_SETUP;
             }
@@ -3404,6 +3446,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
         }
         if (failed) {
             ESP_LOGW(kTag, "Classic: pairing or authentication failed (code 0x%02X)", rt->setup_err);
+            say_why_refused(rt, addr); /* local change */
             abort_and_disconnect_sync(rt);
             return ESP_FAIL;
         }
@@ -3650,6 +3693,20 @@ extern "C" esp_err_t bt_classic_init(const bt_classic_config_t *cfg)
     return ESP_OK;
 }
 
+#if BTC_LMP_LEVELS
+extern "C" esp_err_t bt_classic_set_level(uint8_t level)
+{
+    if (level > BTC_LEVEL_SECURE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (level == BTC_LEVEL_SECURE && SOFTBR_WITH_SECURE_CONNECTIONS == 0) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    s_level.store(level, std::memory_order_release);
+    return ESP_OK;
+}
+#endif
+
 #if SOFTBR_WITH_PAIRING_CONFIRM
 extern "C" void bt_classic_set_pairing(uint8_t confirm, bt_classic_pairing_cb_t cb, void *ctx)
 {
@@ -3736,7 +3793,7 @@ extern "C" esp_err_t bt_classic_oob_accept(const uint8_t *block, size_t len, uin
         return ESP_ERR_INVALID_ARG;
     }
     const ProtoLock pl(rt, pdMS_TO_TICKS(kProtoWaitMs));
-    if (!pl.held() || btc_lmp_oob_busy(&rt->lmp)) {
+    if (!pl.held() || btc_lmp_oob_busy(&rt->lmp) || (block && btc_lmp_pairs_with(&rt->lmp, d.addr))) {
         return ESP_ERR_INVALID_STATE;
     }
     if (SOFTBR_WITH_SECURE_CONNECTIONS == 0 && d.p256.set && !d.p192.set) {
@@ -4141,6 +4198,8 @@ extern "C" int bt_classic_saved(bt_classic_saved_t *out, int max_out)
     for (; n < (int)rt->bonds.count && n < max_out; n++) {
         memcpy(out[n].addr, rt->bonds.items[n].addr, 6u);
         std::snprintf(out[n].name, sizeof(out[n].name), "%s", rt->bonds.items[n].name);
+        out[n].checked = (rt->bonds.items[n].flags & BTC_BOND_CHECKED) != 0u;
+        out[n].secure  = (rt->bonds.items[n].flags & BTC_BOND_P256) != 0u;
     }
     return n;
 }

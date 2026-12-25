@@ -435,10 +435,30 @@ esp_err_t softbr_a2dp_pairing_key(uint32_t id, char key);
  * check, as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of
  * this is known. ESP_ERR_NOT_FOUND: an address alone, as on the tag of many headphones (`addr` has it): nothing to check,
  * it pairs as ever. ESP_ERR_NOT_SUPPORTED: the block is for Secure Connections only, which this build does not have.
- * ESP_ERR_INVALID_ARG: no such block. ESP_ERR_INVALID_STATE: no init yet, or a pairing is under way right now. */
+ * ESP_ERR_INVALID_ARG: no such block. ESP_ERR_INVALID_STATE: no init yet, or a pairing with that device, or with an
+ * earlier block, is under way right now: it would not go by this one. */
 #define SOFTBR_A2DP_OOB_BLOCK 120 /* room for any block that softbr_a2dp_oob_create makes */
 esp_err_t softbr_a2dp_oob_create(uint8_t *block, size_t size, size_t *len);
 esp_err_t softbr_a2dp_oob_accept(const uint8_t *block, size_t len, uint8_t addr[6]);
+
+/* ---- What a device has to prove, for sources, sinks and calls alike ----
+ * Every link is encrypted. By default any pairing will do, also one that shows nobody who is at the other end. With
+ * _CHECKED only one that does counts: a number compared on both devices or typed on one (softbr_a2dp_set_pairing with
+ * _DISPLAY or _KEYBOARD), or data passed another way (softbr_a2dp_oob_create, _accept). A device that has neither a
+ * display nor keys, like most headphones, cannot do the first two, one from before Bluetooth 2.1 none of them: they are
+ * refused. _SECURE asks for Secure Connections on top (SOFTBR_SECURE_CONNECTIONS), which many devices lack.
+ *
+ * For links that begin from now on: call it before the init functions or while nothing is connected. A device that paired
+ * with less before has to pair again, as a new one does. And whatever is set here: when the board connects to a device that
+ * was checked once, and that says it has lost the key, only another check will do, until softbr_a2dp_forget. The level is not
+ * stored. Needs SOFTBR_PAIRING_CONFIRM or SOFTBR_OOB.
+ * ESP_ERR_NOT_SUPPORTED: _SECURE in a build without SOFTBR_SECURE_CONNECTIONS. ESP_ERR_INVALID_ARG: no such level. */
+typedef enum {
+    SOFTBR_A2DP_SECURITY_ENCRYPTED = 0, /* the default */
+    SOFTBR_A2DP_SECURITY_CHECKED,       /* ... with a device that was checked when it paired */
+    SOFTBR_A2DP_SECURITY_SECURE,        /* ... and with P-256 and AES-CCM ("Secure Connections Only") */
+} softbr_a2dp_security_t;
+esp_err_t softbr_a2dp_set_security(softbr_a2dp_security_t level);
 
 /* ---- Sniff mode, for sources, sinks and calls alike ----
  * While nothing plays the two devices can agree to meet only every so often: both radios are off in between, and what is
@@ -454,6 +474,8 @@ uint16_t softbr_a2dp_sniff_interval(void);
 typedef struct {
     uint8_t addr[6];
     char name[64];
+    bool checked; /* the pairing showed who is at the other end (softbr_a2dp_set_security) */
+    bool secure;  /* it was one with Secure Connections */
 } softbr_a2dp_bond_t;
 int softbr_a2dp_bonds(softbr_a2dp_bond_t *out, int max_out);
 esp_err_t softbr_a2dp_forget(const uint8_t addr[6]);

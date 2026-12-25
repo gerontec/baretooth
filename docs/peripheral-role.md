@@ -458,6 +458,36 @@ third run was with Secure Connections, and every link that paired was encrypted 
 P-192 and 1.2 to 1.6 s with P-256; making a block 24 to 31 ms, and 184 to 196 ms where it is for both curves. Not yet tried:
 an NFC tag, a phone.
 
+## What a device has to prove (2026-12-25)
+
+By default a link needs encryption and nothing else, so two devices of which one has no display and no keys pair without
+anybody looking. `softbr_a2dp_set_security` asks for more: a pairing that was checked (level 3 of the specification), or
+the same with Secure Connections (level 4). Which devices can do it shows early. The messages in which the two tell each
+other what they have (display, keys, a block of data) are the first of a pairing, so a device that cannot is refused there,
+before a key is made or anybody is asked: with `0x18` when it began the pairing, with `0x05` when this board did. A PIN is
+never enough, as nobody knows how it was come by.
+
+A stored key says nothing about how it was made, so each bond now remembers it: checked or not, and with which curve. A bond
+that is worth less than the level counts as none, and the two pair again. The other way round, a key that is gone needs a
+second look: a device that says it has lost the key may be another one with the same address. When this board makes the
+connection to a device that was checked before, only another checked pairing replaces the bond, at any level.
+
+The moment after a pairing needs care too: the key is there and the link is not encrypted yet, so anybody can speak up in
+the name of the other device, to say that the key is lost or to ask for a new pairing. After a pairing that was checked no
+other goes on that link without a check, and none at all while the key is being shown or encryption is starting. What
+counts is how the two did pair: a block of data that the application passes on in the middle of a pairing without it does
+not make that one a checked one (`softbr_a2dp_oob_accept` says that it has to wait).
+
+**On the boards** (2026-12-26): a C3 and a C6 connected 300 times, 100 times each with the C3 connecting, the C6 connecting,
+and the C3 connecting with Secure Connections on both. For every round each board was given at random what it is (no
+display or keys, a question without a number, a display, a keyboard) and the level it asks for, and one time in five it
+forgot its key. A model of the rules, written apart from the library, said what had to come of it. All 300 came out so: 43
+paired with a check, 40 without one, 125 were refused, 92 went on with the stored key.
+
+Such a refusal looks like a fault to whoever does not know of it: a board that once paired with a check and then runs a
+program without display or keys does not get back in once the other has lost the key. The log therefore says what helps
+(another pairing with a check, or `softbr_a2dp_forget`).
+
 ## Secure Connections (2026-12-25)
 
 `SOFTBR_SECURE_CONNECTIONS`, off by default (Core Spec Vol 2 Part C 4.2.2, 4.2.5 and 4.2.7, Part H 7.7 and 9). With a
@@ -477,8 +507,11 @@ With all others everything stays as it was. The status says which one a link has
 
 **A device that was paired with P-256** has to go on with it. Its key is not used for E0, neither when it says that it has
 the old methods only nor when it starts encryption without any authentication; a pairing that it asks for on a link that
-we opened is refused and our key stays. A central may remember our features from an earlier link and ask for none; before
-it gets an answer to its authentication it is then asked for its own.
+we opened is refused and our key stays.
+
+**A central that remembers our features** from an earlier link asks for none, and shows none of its own. Which
+authentication and which curve it means only its features tell, so the board asks for them on every link, and a request for
+an authentication or a pairing that comes first waits for the answer.
 
 **What a forged packet can do.** The peripheral acknowledges a packet by its CRC, in the same few microseconds as always;
 the MIC is known only after that. A packet with a right CRC and a wrong MIC is dropped, but the central may take the

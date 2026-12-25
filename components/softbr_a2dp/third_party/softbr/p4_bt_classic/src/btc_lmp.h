@@ -116,6 +116,9 @@ typedef struct {
 #endif
 } btc_lmp_ops_t;
 
+/* Local change: a pairing can be checked in this build (btc_lmp_set_level). */
+#define BTC_LMP_LEVELS (SOFTBR_WITH_PAIRING_CONFIRM || SOFTBR_WITH_OOB)
+
 /* The last PDUs of the link, both ways. With a device nobody has tried the setup can stop with silence on both
  * sides (Sony WH-1000XM3, 2026-11-15: after about eleven PDUs each way) and the counters do not say at which. */
 #if !SOFTBR_WITH_DIAG
@@ -229,6 +232,7 @@ typedef struct btc_lmp {
     /* Our LMP_io_capability_req was refused with "LMP PDU not allowed": it goes out again when this reaches zero
      * (btc_lmp_on_tick), BTC_LMP_IOCAP_RETRIES times at most. */
     uint8_t iocap_retry_in;
+    uint8_t au_retries, au_retry_in; /* local change: the same for LMP_au_rand (au_refused) */
     uint8_t iocap_retries;
     /* Local change: our LMP_encryption_mode_req refused (a headset, 2026-11-27: 0x25 while it was still
      * authenticating us): sent again after BTC_LMP_ENC_RETRY_TICKS, BTC_LMP_ENC_RETRIES times at most. */
@@ -289,6 +293,11 @@ typedef struct btc_lmp {
     uint8_t passkey_digits;       /* typed so far */
     uint32_t passkey;             /* the number typed on the peer, or here */
     uint8_t passkey_round;        /* of its 20 */
+#if BTC_LMP_LEVELS
+    uint8_t level;                /* btc_lmp_set_level; kept from one start to the next */
+    bool    key_checked;          /* the key made on this link: btc_lmp_key_checked */
+    bool    checked_here;         /* a pairing on this link was checked: no other without a check */
+#endif
     bool    lsto_told;            /* local change: the central has said its supervision timeout */
     bool    peer_opened;          /* local change: the peer opened this link, whichever role it has now */
     uint8_t clear_ticks;          /* local change: btc_lmp_on_tick calls in a row without encryption */
@@ -339,11 +348,13 @@ typedef struct btc_lmp {
     bool     peer_sc_ctrl;        /* ... and page 2 */
     bool     peer_ping;
     bool     sc_settled;          /* the peer's features have been acted on: they do not change any more */
-    bool     sc_asked;            /* our request for page 2 is out */
+    bool     sc_asked;            /* page 2 was asked for */
+    uint8_t  sc_pages;            /* asked for and not answered yet: bit 0 page 1, bit 1 page 2 */
+    bool     sc_page_1;           /* page 1 of the peer is known */
     bool     sc_known;            /* our questions about the pages have their answers */
-    bool     au_held;             /* LMP_au_rand, until then: see au_wait */
-    uint8_t  au_rand[16];
-    uint8_t  au_tid;
+    bool     au_held, iocap_held; /* LMP_au_rand and LMP_IO_capability_req, until then: see pages_wait */
+    uint8_t  au_rand[16], iocap_req[3];
+    uint8_t  au_tid, iocap_tid;
     bool     ssp_p256;            /* the pairing under way */
     uint8_t  sa_state;            /* BTC_SA_*: a secure authentication (4.2.1.4) */
     uint8_t  sa_tid;
@@ -401,6 +412,8 @@ void btc_lmp_set_confirm(btc_lmp_t *lmp, uint8_t confirm);
 void btc_lmp_set_oob(btc_lmp_t *lmp, btc_oob_t *oob);
 /* A pairing goes by it right now: what it holds must stay as it is. */
 bool btc_lmp_oob_busy(const btc_lmp_t *lmp);
+/* A pairing with that device is under way, by it or not: what comes for it now is too late, and has to wait. */
+bool btc_lmp_pairs_with(const btc_lmp_t *lmp, const uint8_t addr[6]);
 #endif
 /* The user's answer to the last question. A no to BTC_PAIR_SHOW or _TYPE calls the pairing off, a yes says nothing. No answer in
  * BTC_LMP_PAIR_TICKS ticks (25 to 30 s; the peer waits 30 s for our next message) is a no. After a no BTC_PAIR_DONE
@@ -411,6 +424,16 @@ bool btc_lmp_confirm(btc_lmp_t *lmp, bool yes);
  * least one digit. Each gives the user BTC_LMP_PAIR_TICKS more, and the peer hears of it (not which digit it is). False: not
  * asked, or not a key that counts now. */
 bool btc_lmp_pair_key(btc_lmp_t *lmp, char key);
+/* Local change: what a pairing has to prove (Core Spec Vol 3 Part C 5.2.2.8). BTC_LEVEL_CHECKED: that nobody sits between
+ * the two devices ("authenticated": a number compared on both or typed on one, or data passed another way). The other
+ * device has to have what that takes, and so have we (btc_lmp_set_confirm, btc_lmp_set_oob); else there is no pairing, and
+ * no PIN instead. BTC_LEVEL_SECURE: that with Secure Connections on top, so P-256 ("Secure Connections Only"). For pairings
+ * from now on: a key that is there already is the caller's to judge, before btc_lmp_set_link_key. Kept from one start to
+ * the next; BTC_LEVEL_ANY after init, and always in a build that has none of the checks. */
+enum { BTC_LEVEL_ANY = 0, BTC_LEVEL_CHECKED, BTC_LEVEL_SECURE };
+void btc_lmp_set_level(btc_lmp_t *lmp, uint8_t level);
+/* The link key was made on this link, in a pairing that was checked like that, whatever the level. */
+bool btc_lmp_key_checked(const btc_lmp_t *lmp);
 /* A pairing is at the point where one of the two users may be thinking it over. */
 bool btc_lmp_pairing_waits(const btc_lmp_t *lmp);
 void btc_lmp_set_peripheral_rx_slots(btc_lmp_t *lmp, uint8_t slots);

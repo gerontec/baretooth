@@ -4,7 +4,9 @@
  * Pairing with data passed another way (Out of Band, Core Spec Vol 2 Part H 7.2.2, Part C 4.2.7.3.5): two link managers
  * and a wire between them; what goes over it is checked against the formulas with the secrets of both sides.
  */
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -695,16 +697,596 @@ static int test_block(void)
 
 #endif
 
-int main(void)
+/* ---- btc_lmp_set_level: what a pairing has to prove ---- */
+enum { DISPLAY_ONLY = 4 }; /* beside BTC_CONFIRM_*: it shows a number and has no buttons, which we never are */
+
+struct User { /* who answers every question with yes, and types what is to be typed */
+    Bench &b;
+    uint32_t number[2] = {};
+    explicit User(Bench &bench) : b(bench) {}
+    void go()
+    {
+        static User *me;
+        me = this;
+        for (int k = 0; k < 2; k++) {
+            b.lmp[k].ops.on_pairing = [](void *ctx, uint8_t what, uint32_t number, bool) {
+                Node *s = static_cast<Node *>(ctx);
+                s->asked.push_back(what);
+                if (what != BTC_PAIR_DONE) me->number[s->id] = number;
+            };
+        }
+        b.start();
+        size_t seen[2] = {};
+        for (int guard = 0; guard < 8; guard++) {
+            for (int k = 0; k < 2; k++) {
+                if (b.n[k].asked.size() == seen[k]) continue;
+                seen[k] = b.n[k].asked.size();
+                const int what = b.n[k].asked.back();
+                if (what == BTC_PAIR_TYPE) {
+                    char d[8];
+                    const bool shown = !b.n[1 - k].asked.empty() && b.n[1 - k].asked.back() == BTC_PAIR_SHOW;
+                    std::snprintf(d, sizeof(d), "%06u\r", shown ? (unsigned)number[1 - k] : 123456u);
+                    for (const char *p = d; *p; p++) btc_lmp_pair_key(&b.lmp[k], *p);
+                } else if (what != BTC_PAIR_DONE) {
+                    btc_lmp_confirm(&b.lmp[k], true);
+                }
+            }
+            b.pump();
+        }
+    }
+    bool compared() const { return b.n[C].asked.size() == 2u && b.n[C].asked[0] == BTC_PAIR_COMPARE && number[C] == number[P]; }
+};
+
+/* Core Spec Vol 3 Part C Table 5.7, by what each side is; both ask for a check when they can do one */
+static bool table_says_checked(int a, int b)
 {
-    int bad = 0;
-    for (int sc = 0; sc < 1 + SOFTBR_WITH_SECURE_CONNECTIONS; sc++) {
-        bad += test_directions(sc != 0) + test_wrong_data(sc != 0) + test_not_for_this_one(sc != 0) + test_order(sc != 0) +
-               test_from_data_to_pin(sc != 0) + test_no_change_on_the_way(sc != 0);
+    if (a > b) std::swap(a, b);
+    if (a <= BTC_CONFIRM_ASK) return false;                                     /* no input and no output on one side */
+    if (a == BTC_CONFIRM_DISPLAY && b == DISPLAY_ONLY) return false;            /* a comparison that one side skips */
+    return true;                                                                /* compared, or typed */
+}
+
+/* Every kind of device against every other, with data passed or without, both levels, on either side */
+static int test_levels(bool sc_c, bool sc_p)
+{
+    int paired = 0, refused = 0;
+    const bool sc = sc_c && sc_p;
+    for (int mc = 0; mc < 4; mc++) for (int mp = 0; mp < 5; mp++) for (int data = 0; data < 4; data++)
+    for (uint8_t lc = 0; lc < 3; lc++) for (uint8_t lp = 0; lp < 3; lp++) {
+        Bench b(sc_c, sc_p, 200u + (uint32_t)(mc * 64 + mp * 8 + data));
+        if (data & 1) b.pass(C, true);
+        if (data & 2) b.pass(P, true);
+        btc_lmp_set_confirm(&b.lmp[C], (uint8_t)mc);
+        btc_lmp_set_confirm(&b.lmp[P], (uint8_t)(mp == DISPLAY_ONLY ? BTC_CONFIRM_DISPLAY : mp));
+        btc_lmp_set_pairable(&b.lmp[P], true);
+        btc_lmp_set_level(&b.lmp[C], lc);
+        btc_lmp_set_level(&b.lmp[P], lp);
+        if (mp == DISPLAY_ONLY) {
+            b.filter = [&](int from, Pdu &p) {
+                if (from == P && p.size() == 5u && (p[0] >> 1) == 127u && p[1] == 26u) p[2] = b.lmp[P].local_iocap[0] = 0u;
+                return true;
+            };
+        }
+        User u(b);
+        u.go();
+        /* data is no data when it is for the other curve; block and all, what was handed over has both here */
+        const bool checked = data != 0 || table_says_checked(mc, mp);
+        const uint8_t top = std::max(lc, lp);
+        const bool good = top == BTC_LEVEL_ANY || (checked && (top != BTC_LEVEL_SECURE || sc));
+        if (mp == DISPLAY_ONLY && (lp != BTC_LEVEL_ANY || (mc == BTC_CONFIRM_KEYBOARD && data == 0))) {
+            continue; /* what our own link manager does not know how to be */
+        }
+        CHECK(good ? b.paired() : !b.n[C].lk && !b.n[P].lk && !b.lmp[C].encrypted && !b.lmp[P].encrypted,
+              "modes %d %d data %d levels %u %u: %s", mc, mp, data, lc, lp, good ? "pairs" : "does not pair");
+        if (!good) {
+            CHECK((b.n[C].done && !b.n[C].ok) || (b.n[P].done && !b.n[P].ok), "and says so");
+            CHECK(b.n[C].asked.empty() && b.n[P].asked.empty(), "before anybody is asked, modes %d %d levels %u %u", mc, mp, lc, lp);
+            CHECK(b.sent(C, 8) + b.sent(P, 8) == 0, "no PIN instead");
+            CHECK(lc != BTC_LEVEL_SECURE || sc || b.sent(C, 127, 25) == 0, "without Secure Connections it does not even begin");
+            for (int k = 0; k < 2; k++) CHECK((k ? lp : lc) == 0 || pin_refused(b, k), "nor one the other asks for");
+            CHECK(!btc_lmp_key_checked(&b.lmp[C]) && !btc_lmp_key_checked(&b.lmp[P]), "no key");
+            refused++;
+            continue;
+        }
+        CHECK(btc_lmp_key_checked(&b.lmp[C]) == checked && (mp == DISPLAY_ONLY || btc_lmp_key_checked(&b.lmp[P]) == checked),
+              "modes %d %d data %d levels %u %u: checked %d", mc, mp, data, lc, lp, checked);
+        CHECK(btc_lmp_key_secure(&b.lmp[C]) == sc && btc_lmp_key_secure(&b.lmp[P]) == sc, "the curve");
+        CHECK(mc != BTC_CONFIRM_DISPLAY || mp != BTC_CONFIRM_DISPLAY || data != 0 || u.compared(), "both were asked for one number");
+        /* the level stays for the next link, and the key made here is told once */
+        b.end();
+        btc_lmp_clear_link_key(&b.lmp[C]);
+        btc_lmp_clear_link_key(&b.lmp[P]);
+        CHECK(!btc_lmp_key_checked(&b.lmp[C]) && !btc_lmp_key_checked(&b.lmp[P]), "gone with the key");
+        paired++;
+        if (data != 0 && !(mp == DISPLAY_ONLY && mc == BTC_CONFIRM_KEYBOARD)) { /* used up: the next pairing goes by what the two are */
+            u.go();
+            const bool c2 = table_says_checked(mc, mp), g2 = top == BTC_LEVEL_ANY || (c2 && (top != BTC_LEVEL_SECURE || sc));
+            CHECK(b.paired() == g2 && (!g2 || btc_lmp_key_checked(&b.lmp[C]) == c2), "modes %d %d levels %u %u: the next one", mc, mp, lc, lp);
+        }
+    }
+    std::printf("PASS: levels, Secure Connections %d %d: %d pairings, %d refused\n", sc_c, sc_p, paired, refused);
+    return paired > 100 && refused > 100 ? 0 : 1;
+}
+
+/* A device from before 2.1, which has the PIN alone: only where any pairing will do; and a stored key is used at any level */
+static int test_level_pin()
+{
+    for (uint8_t lc = 0; lc < 3; lc++) for (uint8_t lp = 0; lp < 3; lp++) {
+        Bench b(false, false, 300u);
+        btc_lmp_set_level(&b.lmp[C], lc);
+        btc_lmp_set_level(&b.lmp[P], lp);
+        btc_lmp_set_pairable(&b.lmp[P], true);
+        b.filter = [](int, Pdu &p) {
+            if (((p[0] >> 1) == 39u || (p[0] >> 1) == 40u) && p.size() == 9u) p[1 + 6] &= (uint8_t)~0x08u; /* no simple pairing */
+            if ((p[0] >> 1) == 127u && (p[1] == 3u || p[1] == 4u) && p[2] == 1u) p[4] &= (uint8_t)~0x01u;
+            return true;
+        };
+        b.start();
+        const bool good = lc == 0 && lp == 0;
+        CHECK(b.paired() == good && (b.sent(C, 8) != 0) == (lc == 0), "PIN, levels %u %u", lc, lp);
+        CHECK(!btc_lmp_key_checked(&b.lmp[C]) && !btc_lmp_key_checked(&b.lmp[P]), "it checks nothing");
+        if (!good) CHECK(!b.n[C].lk && !b.n[P].lk && (b.n[C].done || b.n[P].done) && !b.n[C].ok, "refused");
+        /* which key is good enough is the caller's to say: one that is there is used */
+        b.end();
+        const uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        for (btc_lmp_t &l : b.lmp) btc_lmp_set_link_key(&l, key);
+        b.start();
+        CHECK(b.lmp[C].encrypted && b.lmp[P].encrypted && b.sent(C, 8) == 0 && !btc_lmp_key_checked(&b.lmp[C]), "a stored key, levels %u %u", lc, lp);
+        /* and one that the other has lost is not made up for by less */
+        b.end();
+        btc_lmp_clear_link_key(&b.lmp[P]);
+        b.start();
+        CHECK(b.paired() == good, "a lost key, levels %u %u", lc, lp);
+    }
+    std::printf("PASS: levels and a PIN\n");
+    return 0;
+}
+
+/* ---- Between the lines of a pairing: what comes at the wrong moment, or from somebody else ---- */
+static Pdu ext(uint8_t tid, std::initializer_list<uint8_t> rest)
+{
+    Pdu p{ (uint8_t)(127u << 1 | tid) };
+    p.insert(p.end(), rest);
+    return p;
+}
+static void hear(Bench &b, int to, const Pdu &p) { btc_lmp_on_pdu(&b.lmp[to], p.data(), (uint8_t)p.size()); }
+static bool on_wire(const Bench &b, int from, const Pdu &p)
+{
+    return std::find(b.wire.begin(), b.wire.end(), std::make_pair(from, p)) != b.wire.end();
+}
+
+/* The data arrives while the two pair without it: that key is not one that was checked, and accepting it is put off */
+static int test_data_comes_late(bool sc)
+{
+    for (int who = 0; who < 2; who++) for (uint8_t mode : { BTC_CONFIRM_NONE, BTC_CONFIRM_ASK }) for (int stop : { 61, 63, 64, 65 }) {
+        Bench b(sc, sc, 400u + (uint32_t)stop);
+        btc_lmp_set_confirm(&b.lmp[P], mode);
+        int kept_from = -1;
+        Pdu kept;
+        b.filter = [&](int from, Pdu &p) {
+            if (kept_from < 0 && (p[0] >> 1) == stop) { kept_from = from; kept = p; return false; }
+            return true;
+        };
+        User u(b);
+        u.go();
+        CHECK(kept_from >= 0 && b.lmp[who].ssp_active, "in the middle, at %d", stop);
+        CHECK(btc_lmp_pairs_with(&b.lmp[who], kAddr[1 - who]) && !btc_lmp_pairs_with(&b.lmp[who], kAddr[who]), "with that one");
+        b.pass(1 - who); /* the host would have waited */
+        b.filter = nullptr;
+        b.wire.push_back({ kept_from, kept });
+        b.pump();
+        for (int k = 0; k < 2; k++) if (b.n[k].asked.size() && b.n[k].asked.back() == BTC_PAIR_ASK) btc_lmp_confirm(&b.lmp[k], true);
+        b.pump();
+        CHECK(b.paired(), "paired as they began, at %d mode %d", stop, mode);
+        CHECK(!btc_lmp_key_checked(&b.lmp[C]) && !btc_lmp_key_checked(&b.lmp[P]), "nothing was checked, at %d mode %d", stop, mode);
+        CHECK(!btc_lmp_pairs_with(&b.lmp[who], kAddr[1 - who]), "over");
+    }
+    std::printf("PASS: data that comes during a pairing, P-%d\n", sc ? 256 : 192);
+    return 0;
+}
+
+/* The pairing was checked, the link is not encrypted yet, and somebody else speaks up: nothing less on this link */
+static int test_no_less_after_a_check(bool sc)
+{
+    for (int data = 0; data < 2; data++) for (int me = 0; me < 2; me++) for (int how = 0; how < 3; how++) {
+        Bench b(sc, sc, 500u + (uint32_t)how);
+        if (data) b.pass(1 - me);
+        for (btc_lmp_t &l : b.lmp) btc_lmp_set_confirm(&l, data ? BTC_CONFIRM_NONE : BTC_CONFIRM_DISPLAY);
+        b.filter = [&](int, Pdu &p) { return (p[0] >> 1) != 11u; }; /* no LMP_au_rand arrives */
+        User u(b);
+        u.go();
+        CHECK(b.n[me].lk && btc_lmp_key_checked(&b.lmp[me]) && !b.lmp[me].encrypted, "a checked key, no encryption yet");
+        const size_t asked = b.n[me].asked.size();
+        const uint8_t tid = me == C ? 1u : 0u;
+        b.n[me].lk = false;
+        b.wire.clear();
+        if (how == 0) {
+            if (me == P) continue; /* it has asked nothing */
+            hear(b, me, { (uint8_t)(4u << 1), 11u, 0x06u });
+        } else if (how == 1) {
+            if (me == P) continue;
+            Pdu wrong(sc ? 17 : 5, 0x55);
+            wrong[0] = (uint8_t)((sc ? 11u : 12u) << 1);
+            hear(b, me, wrong);
+            if (sc) hear(b, me, { (uint8_t)(12u << 1), 1, 2, 3, 4 });
+        } else {
+            hear(b, me, ext(tid, { 25u, 3u, 0u, 4u }));
+            CHECK(!b.lmp[me].ssp_active, "no second pairing without a check, me %d data %d", me, data);
+        }
+        if (b.lmp[me].ssp_active) hear(b, me, ext(0u, { 26u, 3u, 0u, 4u })); /* it pairs anew: with "neither keys nor a display" */
+        CHECK(!b.lmp[me].ssp_active && !b.n[me].lk && b.n[me].asked.size() == asked, "me %d data %d how %d: refused, and nobody is asked", me, data, how);
+        /* the next link is another one */
+        b.end();
+        btc_lmp_clear_link_key(&b.lmp[C]);
+        btc_lmp_clear_link_key(&b.lmp[P]);
+        for (btc_lmp_t &l : b.lmp) btc_lmp_set_confirm(&l, BTC_CONFIRM_NONE);
+        for (btc_oob_t &o : b.oob) o = {};
+        b.filter = nullptr;
+        b.start();
+        CHECK(b.paired(), "any pairing will do there");
+    }
+    std::printf("PASS: nothing less after a check, P-%d\n", sc ? 256 : 192);
+    return 0;
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* A central that remembers our features asks for none, and shows none of its own: we ask. Or it does not wait for us. */
+static int test_features_from_memory(void)
+{
+    for (int how = 0; how < 3; how++) for (int key = 0; key < 3; key++) for (uint8_t lvl = 0; lvl < 3; lvl++) for (int sc_c = 0; sc_c < 2; sc_c++) {
+        if (lvl == BTC_LEVEL_SECURE && !sc_c) continue;
+        Bench b(sc_c != 0, true, 600u + (uint32_t)how);
+        for (btc_lmp_t &l : b.lmp) {
+            btc_lmp_set_confirm(&l, BTC_CONFIRM_DISPLAY);
+            btc_lmp_set_level(&l, lvl);
+        }
+        static const uint8_t k[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+        if (key == 2 && !sc_c) continue;
+        if (key) for (btc_lmp_t &l : b.lmp) { btc_lmp_set_link_key(&l, k); btc_lmp_set_key_secure(&l, key == 2); }
+        std::vector<std::pair<int, Pdu>> late;
+        b.filter = [&](int from, Pdu &p) {
+            const bool x = (p[0] >> 1) == 127u;
+            if (how != 1 && from == C && x && p[1] == 3u) { /* out of its memory */
+                Pdu r = ext(0u, { 4u, p[2], 2u, 0, 0, 0, 0, 0, 0, 0, 0 });
+                if (p[2] == 1u) r[4] = 0x09u;
+                if (p[2] == 2u) r[5] = 0x03u;
+                b.wire.push_front({ P, r });
+                return false;
+            }
+            if (how == 2 && from == C && x && p[1] == 4u) { late.push_back({ from, p }); return false; } /* its answers take their time */
+            return true;
+        };
+        User u(b);
+        u.go();
+        for (int guard = 0; guard < 6 && !late.empty(); guard++) {
+            CHECK(!b.lmp[P].encrypted && b.sent(P, 127, 26) == 0 && b.sent(P, 12) == 0, "waits, how %d key %d level %d", how, key, lvl);
+            auto now = std::move(late);
+            late.clear();
+            const auto f = b.filter;
+            b.filter = nullptr;
+            for (auto &m : now) hear(b, P, m.second);
+            b.filter = f;
+            b.pump();
+        }
+        if (how == 2 && key == 0) { /* the questions came after that */
+            for (btc_lmp_t &l : b.lmp) if (l.pair_prompt) btc_lmp_confirm(&l, true);
+            b.pump();
+        }
+        CHECK(b.lmp[C].encrypted && b.lmp[P].encrypted, "how %d key %d level %d, theirs %d: up", how, key, lvl, sc_c);
+        CHECK(btc_lmp_link_secure(&b.lmp[P]) == (sc_c != 0) && btc_lmp_link_secure(&b.lmp[C]) == (sc_c != 0), "with what both have");
+        CHECK(key ? b.sent(C, 127, 25) == 0 : b.paired(), "how %d key %d: no pairing but the one that is needed", how, key);
+        CHECK(b.sent(P, 127, 2) == 0 && b.sent(P, 4) == 0, "nothing refused");
+        for (uint8_t page = 1; page < 3; page++) {
+            int n = 0;
+            for (const auto &x : b.log) n += x.first == P && (x.second[0] >> 1) == 127u && x.second[1] == 3u && x.second[2] == page;
+            CHECK(n <= 1, "page %d asked for %d times", page, n);
+        }
+    }
+    std::printf("PASS: a central that knows our features already\n");
+    return 0;
+}
+
+/* The peripheral authenticates of its own accord, before it takes the connection */
+static int test_peripheral_authenticates_first(void)
+{
+    static const uint8_t k[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1 }, rp[16] = { 1, 1, 2, 3, 5, 8, 13, 21 };
+    for (int early = 0; early < 2; early++) {
+        Bench b(true, true, 700u);
+        for (btc_lmp_t &l : b.lmp) { btc_lmp_set_link_key(&l, k); btc_lmp_set_key_secure(&l, true); }
+        std::vector<std::pair<int, Pdu>> held;
+        b.filter = [&](int from, Pdu &p) {
+            const bool hold = from == P && ((p[0] >> 1) == 3u && p[1] == 51u);
+            const bool page2 = early && from == P && (p[0] >> 1) == 127u && p[1] == 4u && p[2] == 2u;
+            if (hold || page2) held.push_back({ from, p });
+            return !hold && !page2;
+        };
+        b.start();
+        CHECK(held.size() == 1u && !b.lmp[C].encrypted, "up to there");
+        Pdu ask(17);
+        ask[0] = (uint8_t)(11u << 1 | 1u);
+        std::memcpy(&ask[1], rp, 16);
+        hear(b, C, ask);
+        if (early) { /* page 2 says that it is to be the secure one: no answer before that */
+            CHECK(b.wire.empty(), "waits for page 2");
+            hear(b, C, held[0].second);
+            held.clear();
+        }
+        Pdu rc;
+        for (const auto &x : b.wire) if (x.first == C && (x.second[0] >> 1) == 11u) rc = x.second;
+        CHECK(rc.size() == 17u && (rc[0] & 1u) == 1u, "its number, in the peripheral's transaction");
+        if (early) { /* the rest of the setup goes on meanwhile */
+            b.wire.erase(std::remove_if(b.wire.begin(), b.wire.end(), [](const std::pair<int, Pdu> &x) { return (x.second[0] >> 1) == 11u; }), b.wire.end());
+            b.pump();
+        }
+        b.wire.clear();
+        uint8_t sc4[4], sp4[4], aco[8];
+        br_sc_h4_h5(k, kAddr[C], kAddr[P], &rc[1], rp, sc4, sp4, aco);
+        if (early) { /* LMP_accepted for the connection may come right in the middle too */
+            hear(b, C, { (uint8_t)(3u << 1), 51u });
+            CHECK(b.wire.empty(), "not a second one in the middle of it");
+        }
+        hear(b, C, { (uint8_t)(12u << 1 | 1u), sp4[0], sp4[1], sp4[2], sp4[3] });
+        CHECK(on_wire(b, C, { (uint8_t)(12u << 1 | 1u), sc4[0], sc4[1], sc4[2], sc4[3] }) && on_wire(b, C, { (uint8_t)(15u << 1), 1u }),
+              "answered, and on to encryption");
+        b.wire.clear();
+        hear(b, C, { (uint8_t)(3u << 1), 51u });
+        CHECK(b.wire.empty(), "no second authentication");
+        CHECK(btc_lmp_key_secure(&b.lmp[C]) && !b.lmp[C].setup_finished, "the key stays");
+    }
+    std::printf("PASS: the peripheral authenticates first\n");
+    return 0;
+}
+#endif
+
+/* Refused for another reason than a lost key: the key is as good as before */
+static int test_refused_is_not_lost(bool sc)
+{
+    static const uint8_t k[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    for (uint8_t err : { 0x06, 0x05, 0x23, 0x24, 0x2A }) for (int again = 0; again < 2; again++) {
+        Bench b(sc, sc, 800u);
+        for (btc_lmp_t &l : b.lmp) { btc_lmp_set_link_key(&l, k); btc_lmp_set_key_secure(&l, sc); }
+        int left = again ? 1 : 100;
+        b.filter = [&](int from, Pdu &p) {
+            if (from != C || (p[0] >> 1) != 11u || left == 0) return true;
+            left--;
+            b.wire.push_front({ P, { (uint8_t)(4u << 1), 11u, err } });
+            return false;
+        };
+        b.start();
+        for (int t = 0; t < 40; t++) { btc_lmp_on_tick(&b.lmp[C]); b.pump(); }
+        const bool lost = err == 0x06u || err == 0x05u;
+        CHECK((b.sent(C, 127, 25) != 0) == lost, "0x%02X: pairs anew %d", err, lost);
+        if (!lost) {
+            CHECK(b.lmp[C].has_link_key && std::memcmp(b.lmp[C].link_key, k, 16) == 0, "0x%02X: kept", err);
+            const bool up = again && err == 0x24u;
+            CHECK(b.lmp[C].encrypted == up && b.n[C].done && b.n[C].ok == up, "0x%02X: asked again %d", err, again);
+        }
+    }
+    std::printf("PASS: a refusal that says nothing about the key, P-%d\n", sc ? 256 : 192);
+    return 0;
+}
+
+/* Encryption is for two that have shown each other the key (4.2.5) */
+static int test_encryption_needs_authentication(bool sc)
+{
+    static const uint8_t k[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    for (int skip = 0; skip < 2; skip++) {
+        Bench b(sc, sc, 900u);
+        btc_lmp_set_link_key(&b.lmp[P], k);
+        btc_lmp_set_key_secure(&b.lmp[P], sc);
+        b.filter = [&](int from, Pdu &p) { return !(from == C && ((p[0] >> 1) == 11u || ((p[0] >> 1) == 127u && p[1] == 25u))); };
+        b.start(); /* the central has no key and does not say so */
+        b.wire.clear();
+        if (!skip) {
+            hear(b, P, { (uint8_t)(15u << 1), 1u });
+            CHECK(on_wire(b, P, { (uint8_t)(4u << 1), 15u, 0x25u }), "not yet");
+        }
+        hear(b, P, { (uint8_t)(16u << 1), 16u });
+        Pdu go(17, 0x77);
+        go[0] = (uint8_t)(17u << 1);
+        hear(b, P, go);
+        CHECK(!b.lmp[P].encrypted && !b.lmp[P].enc_settled && on_wire(b, P, { (uint8_t)(4u << 1), 17u, 0x24u }), "nor so");
+    }
+    std::printf("PASS: no encryption before an authentication, P-%d\n", sc ? 256 : 192);
+    return 0;
+}
+
+/* A request for a new pairing while the key is being shown or put to use: later. Only the central may ask in the middle of
+ * its own authentication: our answer was wrong for it */
+static int test_no_pairing_with_the_key_in_use(bool sc)
+{
+    static const uint8_t k[16] = { 9, 8, 7, 6, 5, 4, 3, 2, 1 };
+    for (int me = 0; me < 2; me++) for (int stop : { 11, 12, 15, 16, 17, 3 }) {
+        Bench b(sc, sc, 1200u + (uint32_t)stop);
+        for (btc_lmp_t &l : b.lmp) { btc_lmp_set_link_key(&l, k); btc_lmp_set_key_secure(&l, sc); }
+        /* as the controller does it: nothing has come through the cipher yet */
+        b.lmp[P].ops.peripheral_encryption = [](void *, bool, const uint8_t *) {};
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+        b.lmp[P].ops.peripheral_encryption_aes = [](void *, const uint8_t *, const uint8_t *) {};
+#endif
+        b.filter = [&](int, Pdu &p) { return stop == 3 ? (p[0] >> 1) != 3 || p[1] != 17u : (p[0] >> 1) != stop; };
+        b.start();
+        CHECK(!b.lmp[C].encrypted && !b.lmp[P].encrypted && b.lmp[me].has_link_key, "stopped at %d", stop);
+        b.wire.clear();
+        const uint8_t tid = me == C ? 1u : 0u;
+        const bool may = me == P && stop != 3; /* the peripheral hears of the encryption with 17 */
+        hear(b, me, ext(tid, { 25u, 3u, 0u, 4u }));
+        CHECK(b.lmp[me].ssp_active == may, "me %d, stopped at %d", me, stop);
+        CHECK(may ? on_wire(b, me, ext(tid, { 26u, 3u, 0u, b.lmp[me].local_iocap[2] })) : on_wire(b, me, ext(tid, { 2u, 127u, 25u, 0x24u })),
+              "me %d, stopped at %d: the answer", me, stop);
+        CHECK(b.lmp[me].has_link_key && std::memcmp(b.lmp[me].link_key, k, 16) == 0, "the key stays until there is another");
+    }
+    std::printf("PASS: no pairing while the key is in use, P-%d\n", sc ? 256 : 192);
+    return 0;
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* A request for a pairing waits for the central's pages: no PIN meanwhile, and none of it when the central calls it off */
+static int test_request_waits()
+{
+    for (int how = 0; how < 4; how++) {
+        Bench b(true, true, 1300u + (uint32_t)how);
+        std::vector<Pdu> late;
+        b.filter = [&](int from, Pdu &p) {
+            if (from != C) return true;
+            if ((p[0] >> 1) == 127u && p[1] == 4u) { late.push_back(p); return false; }
+            return (p[0] >> 1) != 127u || p[1] != 3u; /* it asks for nothing */
+        };
+        b.start();
+        CHECK(late.size() == 1u, "asked for page 1");
+        b.wire.clear();
+        hear(b, P, ext(0u, { 25u, 3u, 0u, 4u }));
+        CHECK(b.wire.empty() && !b.lmp[P].ssp_active, "it waits");
+        if (how == 1) {
+            Pdu pin(17, 0x33);
+            pin[0] = (uint8_t)(8u << 1);
+            hear(b, P, pin);
+            CHECK(on_wire(b, P, { (uint8_t)(4u << 1), 8u, 0x24u }), "no PIN instead");
+        } else if (how == 2) {
+            hear(b, P, ext(0u, { 27u }));
+        }
+        b.wire.clear();
+        b.filter = nullptr;
+        if (how == 3) {
+            hear(b, P, ext(0u, { 2u, 127u, 3u, 0x1Fu })); /* it has no such page after all */
+        } else {
+            hear(b, P, late[0]);
+        }
+        for (int n = 0; n < 4 && !b.wire.empty(); n++) { /* page 2 */
+            auto x = b.wire.front();
+            b.wire.pop_front();
+            if (x.first == P && (x.second[0] >> 1) == 127u && x.second[1] == 3u) {
+                CHECK(x.second[2] == 2u, "then for page 2");
+                hear(b, P, ext(1u, { 4u, 2u, 2u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 0u }));
+            } else {
+                b.wire.push_front(x);
+                break;
+            }
+        }
+        CHECK(on_wire(b, P, ext(0u, { 26u, 3u, 0u, b.lmp[P].local_iocap[2] })) == (how != 2), "answered then, unless it is over (%d)", how);
+        CHECK(b.lmp[P].ssp_active == (how != 2), "how %d", how);
+        for (const auto &x : b.wire) {
+            CHECK(how != 2 || (x.second[0] >> 1) != 127u || x.second[1] != 2u, "nor refused: nobody asks any more");
+        }
+    }
+    std::printf("PASS: a request that waits for the pages\n");
+    return 0;
+}
+
+/* The central asks for our page 1 before it has answered about its features: that shows its own, and is not asked for again */
+static int test_shown_with_a_question()
+{
+    for (int sc_c = 0; sc_c < 2; sc_c++) {
+        Bench b(sc_c != 0, true, 1400u);
+        std::vector<Pdu> held;
+        bool asked = false;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == C && (p[0] >> 1) == 40u && !asked) { held.push_back(p); return false; }
+            if (from == C && (p[0] >> 1) == 127u && p[1] == 3u && !asked) {
+                asked = true;
+                if (!held.empty()) b.wire.push_front({ C, held[0] }); /* right after this one */
+            }
+            return true;
+        };
+        b.start();
+        CHECK(asked && held.size() == 1u, "in that order");
+        CHECK(b.paired() && btc_lmp_link_secure(&b.lmp[P]) == (sc_c != 0), "paired with what both have");
+        CHECK(b.sent(P, 127, 3) == sc_c, "only page 2 is asked for, if at all: %d", b.sent(P, 127, 3));
+    }
+    std::printf("PASS: pages shown with a question\n");
+    return 0;
+}
+#endif
+
+#if SOFTBR_WITH_ROLE_SWITCH
+/* The two change places: not in the middle of a pairing, an authentication or the setup */
+static int test_no_switch_in_the_middle(bool sc)
+{
+    static int switched;
+    for (int me = 0; me < 2; me++) for (int stop : { 40, 51, 127, 61, 63, 65, 11, 12, 15, 16, 0 }) {
+        Bench b(sc, sc, 1000u + (uint32_t)stop);
+        for (btc_lmp_t &l : b.lmp) {
+            l.ops.role_switch = [](void *, uint32_t, uint16_t) { switched++; };
+            l.ops.request_switch = [](void *, uint8_t) {};
+            l.ops.stop_encryption = [](void *) {};
+            btc_lmp_set_role_switch(&l, true, false);
+        }
+        switched = 0;
+        b.filter = [&](int, Pdu &p) { return stop == 0 || (p[0] >> 1) != stop; };
+        b.start();
+        CHECK(b.lmp[me].setup_finished == (stop == 0), "stopped at %d", stop);
+        b.wire.clear();
+        const uint8_t tid = me == C ? 1u : 0u;
+        if (stop == 0) btc_lmp_on_encryption_state(&b.lmp[me], 0u, false);
+        hear(b, me, { (uint8_t)(19u << 1 | tid), 0, 1, 0, 0 });
+        CHECK(switched == (stop == 0), "me %d, stopped at %d: %d", me, stop, switched);
+        if (stop != 0) {
+            CHECK(on_wire(b, me, { (uint8_t)(4u << 1 | tid), 19u, 0x21u }), "refused");
+            CHECK(!btc_lmp_request_switch(&b.lmp[me]), "nor do we ask");
+        }
+    }
+    { /* a new pairing on a link that is up */
+        Bench b(sc, sc, 1050u);
+        b.lmp[C].ops.role_switch = [](void *, uint32_t, uint16_t) { switched++; };
+        btc_lmp_set_role_switch(&b.lmp[C], true, false);
+        b.start();
+        btc_lmp_on_encryption_state(&b.lmp[C], 0u, false);
+        hear(b, C, ext(1u, { 25u, 3u, 0u, 4u }));
+        CHECK(b.lmp[C].ssp_active, "it pairs again");
+        b.wire.clear();
+        switched = 0;
+        hear(b, C, { (uint8_t)(19u << 1 | 1u), 0, 1, 0, 0 });
+        CHECK(switched == 0 && on_wire(b, C, { (uint8_t)(4u << 1 | 1u), 19u, 0x2Au }), "one thing at a time");
+    }
+    std::printf("PASS: no change of places in the middle, P-%d\n", sc ? 256 : 192);
+    return 0;
+}
+#endif
+
+/* The rest of what the review had: a new key is not a checked one, and the reason for a request that comes too late */
+static int test_small_things()
+{
+    Bench b(false, false, 1100u);
+    b.pass(P);
+    b.start();
+    CHECK(b.paired() && btc_lmp_key_checked(&b.lmp[C]), "checked");
+    const uint8_t k[16] = { 4, 4, 4 };
+    btc_lmp_set_link_key(&b.lmp[C], k);
+    CHECK(!btc_lmp_key_checked(&b.lmp[C]), "another key");
+    Bench c(false, false, 1101u);
+    c.filter = [&](int from, Pdu &p) { return !(from == P && (p[0] >> 1) == 63u); };
+    c.start();
+    CHECK(c.lmp[C].ssp_active && c.lmp[C].ssp_we_initiated && c.lmp[C].tx_encap_hdr_sent, "in the middle");
+    c.wire.clear();
+    hear(c, C, ext(1u, { 25u, 3u, 0u, 4u }));
+    CHECK(c.wire.size() == 1u && c.wire[0].second == ext(1u, { 2u, 127u, 25u, 0x24u }), "not allowed now, and no collision");
+    std::printf("PASS: small things\n");
+    return 0;
+}
+
+/* One in N of them with "K N" after the name: they run side by side. */
+int main(int argc, char **argv)
+{
+    const bool Sc = SOFTBR_WITH_SECURE_CONNECTIONS != 0;
+    std::vector<std::function<int()>> all{ test_level_pin, test_small_things };
+    for (int sc = 0; sc < 1 + Sc; sc++) {
+        for (int (*t)(bool) : { test_directions, test_wrong_data, test_not_for_this_one, test_order, test_from_data_to_pin, test_no_change_on_the_way,
+                                test_data_comes_late, test_no_less_after_a_check, test_refused_is_not_lost, test_encryption_needs_authentication,
+                                test_no_pairing_with_the_key_in_use }) {
+            all.push_back([t, sc] { return t(sc != 0); });
+        }
+#if SOFTBR_WITH_ROLE_SWITCH
+        all.push_back([sc] { return test_no_switch_in_the_middle(sc != 0); });
+#endif
+        all.push_back([sc] { return test_levels(sc != 0, sc != 0); });
     }
 #if SOFTBR_WITH_SECURE_CONNECTIONS
-    bad += test_other_curve() + test_block();
+    all.insert(all.end(), { test_features_from_memory, test_peripheral_authenticates_first, test_request_waits, test_shown_with_a_question, test_other_curve, test_block,
+                            [] { return test_levels(true, false); }, [] { return test_levels(false, true); } });
 #endif
+    const size_t k = argc > 2 ? (size_t)atoi(argv[1]) : 0u, n = argc > 2 ? (size_t)atoi(argv[2]) : 1u;
+    int bad = 0;
+    for (size_t i = k; i < all.size(); i += n) bad += all[i]();
     std::printf(bad ? "out of band: %d FAILED\n" : "out of band: all passed\n", bad);
     return bad ? 1 : 0;
 }
