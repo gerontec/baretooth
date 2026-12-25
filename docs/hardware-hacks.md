@@ -54,6 +54,7 @@ Evidence tags used throughout:
   - [35. C3/S3 28-bit baseband half-slot wrap-safe arithmetic](#35-c3s3-28-bit-baseband-half-slot-wrap-safe-arithmetic)
   - [36. C3/S3 shared ROM dispatch table, EM offsets, and HCI_Reset buffer invalidation](#36-c3s3-shared-rom-dispatch-table-em-offsets-and-hci_reset-buffer-invalidation)
   - [37. Engine pair guard timeout and C3/S3 slot reaper for lost radio reports](#37-engine-pair-guard-timeout-and-c3s3-slot-reaper-for-lost-radio-reports)
+  - [118. C3/S3 cancel: wait for waiting scan windows to leave the ROM ring](#118-c3s3-cancel-wait-for-waiting-scan-windows-to-leave-the-rom-ring)
 - [Paging and inquiry](#paging-and-inquiry)
   - [38. C6 self-test aborts active inquiry on first host command](#38-c6-self-test-aborts-active-inquiry-on-first-host-command)
   - [108. The order of the inquiry frequencies](#108-the-order-of-the-inquiry-frequencies)
@@ -527,6 +528,29 @@ Evidence tags used throughout:
 ---
 
 ## Paging and inquiry
+
+### 118. C3/S3 cancel: wait for waiting scan windows to leave the ROM ring
+- **Chips**: C3, S3 (measured on the C3)
+- **Origin**: local change (2026-12-26; the bug is in all versions since 0.2.0)
+- **Problem**: A C3 or S3 that is discoverable or connectable and calls a device (connect, search or name request)
+  stopped with `BLE assert sch_prog.c 563` and restarted when the call began in the 0.3 ms between the queueing of a
+  scan window and its start. A board that only calls had the same stop when its second call began right after a first
+  one that nobody had answered. An abort (`RFTEST_ABORT`) ends only what is on the air, so the waiting window still ran
+  afterwards for up to 2.9 ms. The baseband read the first packet of the call 150 us before its start while that window
+  was on the air, so the new entry never started, the controller's ring stood still and overflowed.
+- **What was done**: `c3_cancel_all` checks whether an entry in the ROM ring still waits to start (`ring_waits`, ET
+  status below 2). `find_free_slot_locked` then refuses new items until the ring is empty (`left_in_ring_locked`,
+  `sch_prog_env[258] == 0`, 10 ms at most via `C3_LEFT_MAX_US`), and the engine asks again 1.25 ms later (`queue_pair`).
+  Under `CONFIG_SOFTBR_RW_PROG_TRACE`, `end_tmr_cb` now also dumps the ring trace when an item has had to be aborted
+  6 times.
+- **Evidence**: **hardware measured** on the C3, with calls started and cancelled at random moments while scanning:
+  before, a stop after 200 to 400 calls every time, with the ring trace of `CONFIG_SOFTBR_RW_PROG_TRACE` showing this
+  order in 4 of 4; after, 4,800 calls without one. A C3 that only calls,
+  with its headphones switched off: before, a stop when the second call began; after, none.
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_cancel_all`, `ring_waits`, `left_in_ring_locked`,
+  `find_free_slot_locked`, `C3_LEFT_MAX_US`, `end_tmr_cb`), `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c`
+  (`queue_pair`)
+- **Status**: in use
 
 ### 38. C6 self-test aborts active inquiry on first host command
 - **Chips**: C6
@@ -1779,7 +1803,7 @@ Evidence tags used throughout:
 - **Chips**: C3, S3
 - **Origin**: local change
 - **Problem**: When debugging `sch_prog.c` 555/560/563 asserts on C3/S3, the ROM assert handler aborts before task code can inspect the ET ring. The platform function table `r_plf_funcs_p` lives in flash/ROM and cannot be patched in place.
-- **What was done**: Under `CONFIG_SOFTBR_RW_PROG_TRACE`, `br_c3_radio.c` copies the platform function table to RAM (`s_plf_copy`), replaces its assert callbacks (`assert_err`, `assert_param`, `assert_warn`) to dump a 64-entry schedule ring buffer and every ET status before forwarding to the ROM assert, and points `r_plf_funcs_p` at the RAM copy.
+- **What was done**: Under `CONFIG_SOFTBR_RW_PROG_TRACE`, `br_c3_radio.c` copies the platform function table to RAM (`s_plf_copy`), replaces its assert callbacks (`assert_err`, `assert_param`, `assert_warn`) to dump a 64-entry schedule ring buffer and every ET status before forwarding to the ROM assert, and points `r_plf_funcs_p` at the RAM copy. Since 2026-12-26 `end_tmr_cb` also dumps the trace when an item has had to be aborted 6 times (entry 118).
 - **Evidence**: **hardware measured**; built and used on C3 (2026-12-05 to 2026-12-09) to diagnose `sch_prog.c` 560/563 asserts.
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `CONFIG_SOFTBR_RW_PROG_TRACE`, `tr()`, `s_plf_copy`, `br_c3_radio_dump_prog()`, `hook_controller_asserts()`, `hook_assert_err()`, `hook_assert_param()`, `components/softbr_a2dp/Kconfig`
 - **Status**: off by default (`CONFIG_SOFTBR_RW_PROG_TRACE=n`)

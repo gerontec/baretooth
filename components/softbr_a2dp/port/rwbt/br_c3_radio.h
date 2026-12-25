@@ -28,6 +28,7 @@ typedef struct {
     uint32_t arb_refused;   /* arbiter mode: inserts refused */
     uint32_t arb_stale_removed; /* arbiter mode: elements still in the list when their item was queued again */
     uint32_t pool_full;     /* schedule refused because no free pool slot was available */
+    uint32_t ring_left;     /* schedule refused because an entry of before a cancel still waited in the ROM ring */
     uint32_t pool_max_in_flight; /* high-water mark of concurrent active slots in the pool */
     uint32_t rx_long;       /* RX windows for 3-slot packets (access address on sync word bits 8..39) */
     uint32_t rx_long_sync;  /* of them, with a packet */

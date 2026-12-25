@@ -2004,11 +2004,10 @@ static void schedule_step(br_engine_t *e)
 			return;
 		}
 		if (e->new_conn_retries >= 32u) {
-			uint8_t peer[6];
-			memcpy(peer, e->peer_bdaddr, 6);
-			br_i_teardown_to_idle(e, 0u, false);
-			memcpy(e->peer_bdaddr, peer, 6);
-			br_i_send_conn_complete(e, 0x3Eu); /* Connection Failed to be Established */
+			/* Local change: newconnectionTO sends both back, the peripheral to its page scan and the central to paging
+			 * (Core Spec Vol 2 Part B 8.5), until the page timeout. The link ended with 0x3E here before. */
+			e->state = BR_STATE_PAGE;
+			br_i_schedule_next_step(e);
 			return;
 		}
 		uint32_t tx_clk = pick_next_master_clk(e, e->next_sched_clk);

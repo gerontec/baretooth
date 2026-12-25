@@ -123,6 +123,11 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   Music hardly shows it; calls lost messages for good, up to a call's audio that did not end and commands that no longer
   came through. In 0.2.0 as well.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
+- **ESP32-C3 and S3: a crash (`BLE assert sch_prog.c 563`) when a connect, search or name request began while the board was
+  discoverable or connectable, or right after a call that nobody had answered.** What still waited in the controller's
+  queue ran after the cancel and stalled it. The port now waits for the queue to empty first. In 0.2.0 as well.
+- **A connect failed for good when the first packets of a new link were lost**, after the device had already answered the
+  call. The board now goes on calling until the page timeout, as the standard has it. In 0.2.0 as well.
   In 0.2.0 as well.
 - **A sink lost the play status or the track of a phone that refuses one of its requests**, for example the battery, or
   whose user takes another music app: the reason of the refusal was read as the number of the event. In 0.2.0 as well.

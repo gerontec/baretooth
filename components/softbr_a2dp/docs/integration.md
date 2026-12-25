@@ -64,7 +64,7 @@ Component Kconfig options (`components/softbr_a2dp/Kconfig`, menu "Soft-BR A2DP"
 - `CONFIG_SOFTBR_VOICE` (default `y`): include HFP/HSP voice (`softbr_voice.h`).
 - `CONFIG_SOFTBR_RW_POOL_PAIRS` (C3/S3, range `1..3`, default `2`): radio TX/RX pairs held in flight.
 - `CONFIG_SOFTBR_RW_PROG_TRACE` (C3/S3, default `n`): ring trace of the last 64 schedule events, dumped on the first
-  controller assert.
+  controller assert, baseband error or when an item has had to be aborted 6 times.
 - `CONFIG_ESP_DEFAULT_TASK_PRIO` (C6, range `1..24`, default `22`): priority of the C6 `br_host` task.
 
 For low-RAM builds, compile-time macros size queues, rings, task stacks and flash-resident tables (`BR_CONST_TABLES=1`);

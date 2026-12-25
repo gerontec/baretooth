@@ -393,13 +393,13 @@ menu "Soft-BR A2DP"
             hardware since. The fourth pair's TX slot is the peripheral role's answer item, so 3 is the most.
 
     config SOFTBR_RW_PROG_TRACE
-        bool "ESP32-C3/S3: trace the radio schedule and dump it at the first controller assert"
+        bool "ESP32-C3/S3: trace the radio schedule and dump it at the first controller error"
         default n
         depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
         help
             Records the last 64 schedule events (pushes, frame callbacks, aborts, reaps, arbiter inserts and
             cancels) with the controller's ring state, and prints them, the ring and every exchange-table status
-            when the controller first asserts. For debugging the radio pool; costs a little time in every radio
-            interrupt.
+            when the controller first asserts, at the baseband's first error, or when one item had to be ended 6 times.
+            For debugging the radio pool; costs a little time in every radio interrupt.
 
 endmenu

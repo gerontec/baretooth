@@ -1222,6 +1222,9 @@ typedef struct {
     uint64_t due_us; /* s_end_tmr counter value when this item must be aborted (then: next check) */
     uint32_t dummy;  /* the item's dummy word, to find its entry in the ROM ring */
     uint16_t waits;
+#if CONFIG_SOFTBR_RW_PROG_TRACE
+    uint16_t again;  /* aborts for this item so far */
+#endif
 } end_pend_t;
 
 static gptimer_handle_t  s_end_tmr;
@@ -1361,8 +1364,8 @@ IRAM_ATTR static bool end_tmr_cb(gptimer_handle_t t, const gptimer_alarm_event_d
             /* 2: still on air. 1: past its deadline and not started, so whatever is on air is overrunning it */
             const bool on_air = (st == 1u || st == 2u || st == 7u);
 #if CONFIG_SOFTBR_RW_PROG_TRACE
-            if (st == 1u && pe->waits >= 3u) {
-                dump_at_first_error(0xA0000000u | i); /* overdue and never started */
+            if (on_air && ++pe->again >= 6u) {
+                dump_at_first_error(0xA0000000u | i); /* overdue: it never started, or does not end */
             }
 #endif
             if (on_air && !aborted) {
@@ -1416,6 +1419,9 @@ IRAM_ATTR static void end_tmr_arm(uint8_t slot_id, uint32_t dummy, uint32_t hs, 
         s_end_pend[slot_id].due_us = now + (uint64_t)delay;
         s_end_pend[slot_id].dummy = dummy;
         s_end_pend[slot_id].waits = 0u;
+#if CONFIG_SOFTBR_RW_PROG_TRACE
+        s_end_pend[slot_id].again = 0u;
+#endif
         end_tmr_program_locked(now);
     }
     portEXIT_CRITICAL_ISR(&s_end_mux);
@@ -2326,10 +2332,44 @@ static void reap_expired_slots_locked(uint32_t now_hs, uint16_t now_hus)
     }
 }
 
+/* What c3_cancel_all leaves behind: an abort ends only what is on air, so an entry that waits for its start in the ROM
+ * ring still runs then, a scan window for up to 2.9 ms. The baseband reads the next entry 150 us before its start; one it
+ * reads while such a window is on air never starts, the ring stands still and the controller asserts (sch_prog.c 563).
+ * Two cases ran into it: a call that began in the 0.3 ms between the queueing of a scan window and its start, and a
+ * second call right after one that nobody had answered (2026-12-26, docs/hardware-hacks.md 118). So nothing is queued
+ * until the ring is empty. */
+#define C3_LEFT_MAX_US 10000u
+static bool     s_left;
+static uint32_t s_left_us;
+
+static bool ring_waits(void)
+{
+    const uint8_t next = sch_prog_env[257] & 15u;
+    volatile uint16_t *et = (volatile uint16_t *)em_ptr(EM_ET_OFF);
+    for (uint8_t i = sch_prog_env[256] & 15u, n = 0u; i != next && n < 16u; i = (uint8_t)((i + 1u) & 15u), n++) {
+        if (sch_prog_env[(uint32_t)i * 16u + 12u] != 0u && ((et[(uint32_t)i * 8u] >> 3) & 7u) < 2u) {
+            return true; /* 0 not read yet, 1 programmed (et_status_of) */
+        }
+    }
+    return false;
+}
+
+static bool left_in_ring_locked(void)
+{
+    if (s_left && (sch_prog_env[258] == 0u || bb_now_us() - s_left_us > C3_LEFT_MAX_US)) {
+        s_left = false;
+    }
+    return s_left;
+}
+
 /* Find a free pool slot in the requested direction (round-robin over 0..s_pool_pairs-1).
  * Caller holds s_mux. Does not advance the cursor until the caller commits the slot. */
 static c3_slot_t *find_free_slot_locked(bool is_tx, uint8_t *out_pair_idx)
 {
+    if (left_in_ring_locked()) {
+        s_stats.ring_left++;
+        return NULL;
+    }
     const uint8_t pairs = s_pool_pairs < s_alloc_pairs ? s_pool_pairs : s_alloc_pairs;
     const uint8_t start = is_tx ? s_next_tx : s_next_rx;
     for (uint8_t n = 0u; n < pairs; n++) {
@@ -3762,6 +3802,8 @@ static void c3_radio_caps(void *ctx, br_radio_caps_t *out)
     out->reply_lead_us        = rep_answers() ? C3_WIN_LEAD_US : 0u;
     out->max_pipelined_slots  = (uint8_t)(pairs * 2u);
     out->supports_gauss_scale = false;
+        s_left    = ring_waits();
+        s_left_us = bb_now_us();
     /* A reception that took a packet runs to the length byte's end and some 80 us more (docs/re/c3-slave-timing.md
      * 10), and an entry the baseband pre-fetches meanwhile never starts: the ROM ring then stalls until sch_prog.c
      * 563/560 (voice, 2026-12-19: an ACL TX queued in the slot after the voice reception) */
