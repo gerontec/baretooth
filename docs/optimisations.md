@@ -218,6 +218,13 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Cost before**: A central window configured for 3-slot answers holds the C3 receiver open to the end of a 3-slot length byte even when the peripheral replies with a 1-slot packet or NULL, costing a slot pair (~1.2 ms per POLL on an idle link).
 - **What was done**: `br_engine.c` requests `max_len = BR_RX_LEN_3SLOT` (and passes `sync_word` for shifted correlation) only while `rx_slots_allowed >= 3` and the peripheral sent a multi-slot packet within the last `BR_RX_LONG_HOLD_US` (100 ms); otherwise it reverts to 1-slot windows. See hardware-hacks.md #79.
 - **Effect**: Avoids the 1.2 ms-per-POLL penalty on idle links and 1-slot-only peripherals while maintaining full 3-slot throughput during streaming (C6-to-C3 5-minute run: 59,258 3-slot packets, 0 dropped/lost).
+- **Sooner back to short ones (2026-12-25)**: 100 ms of long windows after a single long packet were too much for a
+  central that plays music. A headset asks for the new track's title in one packet of 3 slots; the windows after it took
+  the time of the music, 18 packets waited, and the 150 ms that a sink buffers ran out at every change of the track. A
+  central with packets of its own waiting now goes back to short windows after one short answer
+  (`BR_RX_LONG_CAME`), or after eight if the long packet's CRC was wrong and it is still owed (`BR_RX_LONG_OWED`). One
+  that has nothing to send keeps the 100 ms, so music from the peripheral is as fast as before. Simulator, a C6 with music
+  at 92 % and questions of 40 bytes: 17 % of the music's packets more than 100 ms late before, 1 % after.
 - **Evidence**: **hardware measured** (C6-to-C3) and **simulator only** (`sim_duplex --c3`); `docs/peripheral-role.md` ("3-slot packets into the C3").
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine_int.h` `BR_RX_LONG_HOLD_US`, `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_i_schedule_next_step()`
 - **Status**: in use

@@ -2246,6 +2246,7 @@ static void schedule_step(br_engine_t *e)
 		 * word for a radio that correlates other bits of it to get a length byte for them (the access code is ours,
 		 * so this works with any peripheral) */
 		if (e->rx_slots_allowed >= 3u && (uint32_t)(now - e->rx_long_us) < BR_RX_LONG_HOLD_US &&
+		    (e->rx_long_left > 0u || e->acl_count == 0u) &&
 		    room >= (int32_t)slots * 2 + 6) {
 			rx.max_len         = mic ? BR_RX_LEN_3SLOT_MIC : BR_RX_LEN_3SLOT; /* the peripheral may answer with a 3-slot packet */
 			rx.max_duration_us = 1800u;
@@ -2798,6 +2799,9 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 	e->peer_flow_go    = (dec.hdr.flow != 0u);
 	if (br_pkt_is_multislot(dec.hdr.type)) {
 		e->rx_long_us = e->last_peer_rx_us; /* Local change: keep (or go back to) long windows */
+		e->rx_long_left = dec.crc_ok ? BR_RX_LONG_CAME : BR_RX_LONG_OWED;
+	} else if (e->rx_long_left > 0u) {
+		e->rx_long_left--;
 	}
 
 	/* Process Slave's ARQN feedback on our previous Master packet (valid whenever HEC passed!). The answer to a POLL

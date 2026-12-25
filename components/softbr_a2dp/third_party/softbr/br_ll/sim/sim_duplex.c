@@ -1428,16 +1428,18 @@ static int stream(uint32_t c2p, uint16_t lc, uint32_t p2c, uint16_t lp, uint32_t
 }
 
 /* Local change, --paced RATE[xBYTES]: `rate` frames a second (of 668 B), one way, as music comes: most of the time the
- * sender has nothing to send. Twice a second the other side has something small. How long each takes from when it was
- * due. */
-static uint32_t g_paced, g_paced_len = 668u;
+ * sender has nothing to send. Twice a second the other side has something small (--back BYTES, else 20). How long each
+ * takes from when it was due. */
+static uint32_t g_paced, g_paced_len = 668u, g_back_len = 20u;
 static int paced(int from, uint32_t s, const char *what)
 {
 	node_t *n = &W.n[from], *to = &W.n[1 - from];
 	const int64_t  t0    = W.now, every = 1000000000LL / g_paced;
 	const uint32_t first = to->h.sdu_rx, count = s * g_paced;
 	uint32_t sent = 0u, came = 0u, late = 0u, back = 0u;
-	int64_t  sum = 0, most = 0;
+	int64_t  sum = 0, most = 0, back_sum = 0, back_most = 0;
+	const uint32_t back0 = n->h.sdu_rx;
+	uint32_t back_came = 0u;
 	br_slave_diag_t d;
 	br_engine_get_slave_diag(W.n[P].eng, &d);
 	const uint32_t answers = d.replies, with_data = d.replies_data;
@@ -1450,13 +1452,18 @@ static int paced(int from, uint32_t s, const char *what)
 		}
 		if (W.now >= t0 + 500000000LL * back + 200000000LL) {
 			back++;
-			(void)send_sdu(to, 20u);
+			(void)send_sdu(to, (uint16_t)g_back_len);
 		}
 		for (; came < to->h.sdu_rx - first; came++) {
 			const int64_t took = W.now - t0 - every * came;
 			sum += took;
 			most = took > most ? took : most;
 			late += took > 100000000LL;
+		}
+		for (; back_came < n->h.sdu_rx - back0; back_came++) {
+			const int64_t took = W.now - t0 - 500000000LL * back_came - 200000000LL;
+			back_sum += took;
+			back_most = took > back_most ? took : back_most;
 		}
 	}
 	br_engine_get_slave_diag(W.n[P].eng, &d);
@@ -1476,9 +1483,16 @@ static int paced(int from, uint32_t s, const char *what)
 	printf("  %-24s mean delay %.1f ms, most %.1f ms, over 100 ms %.1f %%; slot moved %u and %u times\n", what,
 			came ? (double)sum / 1e6 / came : 0.0, (double)most / 1e6, came ? 100.0 * late / came : 0.0,
 			(unsigned)d.slot_steps[0], (unsigned)d.slot_steps[1]);
+	printf("  %-24s the other way: %u of %u, mean delay %.1f ms, most %.1f ms\n", what, (unsigned)back_came, (unsigned)back,
+			back_came ? (double)back_sum / 1e6 / back_came : 0.0, (double)back_most / 1e6);
+	CHECK(back_came + 1u >= back && back_most < 500000000LL, "%s: the other way %u of %u came, the last after up to %.0f ms", what,
+			(unsigned)back_came, (unsigned)back, (double)back_most / 1e6);
 	CHECK(came == count, "%s: %u of %u frames came", what, (unsigned)came, (unsigned)count);
 	CHECK(to->h.sdu_bad == 0u, "%s: a frame came wrong or out of order", what);
 	CHECK(late * 20u <= count, "%s: %u of %u frames came late", what, (unsigned)late, (unsigned)count);
+	/* found once and kept: an answer that came too late to be sent is no miss of the slot it was meant for */
+	CHECK(W.loss_pct > 0 || d.slot_steps[1] <= 3u, "%s: the slot after our 3-slot packets moved %u times", what,
+			(unsigned)d.slot_steps[1]);
 	return 0;
 }
 
@@ -3571,6 +3585,8 @@ int main(int argc, char **argv)
 			g_paced = (uint32_t)atoi(argv[++i]);
 			const char *x = strchr(argv[i], 'x');
 			g_paced_len = x ? (uint32_t)atoi(x + 1) : g_paced_len;
+		} else if (!strcmp(argv[i], "--back") && i + 1 < argc) {
+			g_back_len = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--stream") && i + 1 < argc) {
 			stream_n = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--seed") && i + 1 < argc) {

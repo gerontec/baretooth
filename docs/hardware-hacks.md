@@ -946,7 +946,8 @@ Evidence tags used throughout:
 - **What was done**: For an answer that may be 3 slots long (`max_len`, `sync_word`) the receive item correlates sync
   word bits 8..39; the length byte is then `LAP[21:14]`, 196..203 for our addresses. The bytes go back into the framing
   of bits 0..31 and the stamp is 8 us earlier. The engine asks for such windows only while the peripheral sends
-  multi-slot packets (100 ms after the last one, `BR_RX_LONG_HOLD_US`): they cost a slot pair after every short answer.
+  multi-slot packets (100 ms after the last one, `BR_RX_LONG_HOLD_US`, but only until the next short answer while it has
+  packets of its own to send): they cost a slot pair after every short answer.
   The host tells the controller first (`BR_VS_SET_RX_SLOTS`) and then the peripheral (`LMP_max_slot` 3), and accepts its
   `LMP_max_slot_req`.
 - **Any peripheral**: in a connection both directions use the central's access code, which is our own address. Nothing

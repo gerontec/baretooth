@@ -174,6 +174,11 @@ typedef struct {
  * with the correlator one byte on) holds such a window to the end of a 3-slot packet whatever comes, and so loses a
  * slot after every 1-slot answer: a link whose peripheral sends nothing long goes back to short windows. */
 #define BR_RX_LONG_HOLD_US 100000u
+/* Local change: a central that has a queue of its own (music) waits less long, as every such window costs it time: until
+ * this many 1-slot answers after a long packet that came, or after one that is still owed (the first of them finds a
+ * short window: only its header is heard). One request of a headset longer than 27 bytes stopped the music for 0.1 s. */
+#define BR_RX_LONG_CAME 1u
+#define BR_RX_LONG_OWED 8u
 /* Local change: how long the central goes on asking a peripheral that has sent data, at once instead of once in a POLL
  * interval. A peripheral that streams audio has a media packet every 17 to 41 ms (bitpool 35 to 10). With 10 ms here
  * each of them waited in it for the next POLL; its rate control took the wait for a full link and went down to bitpool
@@ -445,6 +450,7 @@ struct br_engine {
 	uint32_t          cod;              /* class of device in our FHS packets */
 	uint8_t           rx_slots_allowed; /* longest packet a peripheral may send us, in slots (we told it with LMP_max_slot) */
 	uint32_t          rx_long_us;       /* Local change: the peripheral's last multi-slot packet (BR_RX_LONG_HOLD_US) */
+	uint8_t           rx_long_left;     /* Local change: 1-slot answers until the windows are short again (BR_RX_LONG_CAME) */
 
 	/* Local Master identity */
 	uint8_t  local_bdaddr[6];

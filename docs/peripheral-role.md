@@ -725,7 +725,8 @@ address. (The C3 as peripheral, which would receive with the central's access co
 - A window for an answer that may be 3 slots long correlates sync word bits 8..39 of our own sync word; the length
   byte is then `LAP[21:14]`, 196..203 (`docs/hardware-hacks.md` 79). The engine asks for such windows only while the
   peripheral sends multi-slot packets (`BR_RX_LONG_HOLD_US`, 100 ms after the last one), as they hold the receiver to
-  the end of a 3-slot packet whatever comes.
+  the end of a 3-slot packet whatever comes. While the central has packets of its own waiting, one short answer ends that
+  (`docs/optimisations.md` 14).
 - The host lets the peripheral send 3 slots when the C3's own LAP has such a length (`BTC_CENTRAL_RX_BY_LAP` in the
   rwbt port): the controller first (`BR_VS_SET_RX_SLOTS`), then `LMP_max_slot 3`; the peripheral's
   `LMP_max_slot_req` for 3 is accepted.
