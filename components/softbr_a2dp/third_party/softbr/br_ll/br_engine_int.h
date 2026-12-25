@@ -427,6 +427,7 @@ typedef struct {
 	bool     sealed;      /* the ACL packet in flight has been sent encrypted: its acknowledgement counts */
 	bool     day_on;
 	uint8_t  mic_fails;   /* with this key */
+	uint8_t  missed;      /* the peripheral: packets acknowledged by their CRC whose MIC was wrong, since the last good one */
 	br_aes_t key;
 	uint8_t  iv[8];
 	uint64_t tx_count;    /* payloads of ours acknowledged, and of the peer accepted, since encryption is on */
@@ -630,6 +631,7 @@ struct br_engine {
 	/* Local change: encryption is about to pause or stop, or has: no ACL-U data goes out before it is on again (Core Spec
 	 * Vol 2 Part C 4.2.5.1, 4.2.5.5), so what was sent encrypted once never goes in clear; voice is silent in clear. */
 	bool     enc_hold;
+	uint8_t  enc_asks;         /* whose requests for that are open: bit 0 the central's, bit 1 the peripheral's */
 	/* Longest ACL packet the peer allows us, in slots. "After a new connection ... the value shall be 1 slot"
 	 * (Core Spec Vol 2 Part C 4.1.10); the host raises it with BR_VS_SET_TX_SLOTS when the peer has sent
 	 * LMP_max_slot or accepted LMP_max_slot_req. */
@@ -747,8 +749,12 @@ void br_i_voice_ks(br_engine_t *e, uint32_t clk, uint8_t len, uint8_t *ks);
 /* Local change: an ACL payload of ours (payload header and body) encrypted in place, with its MIC behind it; next: the packet
  * after the one in flight. Returns the new length. */
 uint16_t br_i_seal(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t len, bool next);
-/* The peer's, new by its SEQN: decrypted in place, *len without the MIC. False: not from the peer (br_i_mic_failed). */
-bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len);
+/* On a link that has begun to use AES-CCM the user's frames come encrypted or not at all: also while it pauses "ACL-U data
+ * traffic" waits (Vol 2 Part C 4.2.5.5), and what comes in clear is from somebody else. */
+#define BR_CLEAR_DATA(e, body, len) (BR_CCM(e) && (len) > 0u && ((body)[0] & 3u) != BR_LLID_LMP)
+/* The peer's: decrypted in place, *len without the MIC. False: not from the peer (br_i_mic_failed), or, with `again` for
+ * the SEQN of the last one, only a repetition. */
+bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len, bool again);
 void br_i_mic_failed(br_engine_t *e);
 uint16_t br_i_ccm_day(br_engine_t *e, uint32_t clk);
 #else
@@ -757,12 +763,13 @@ static inline uint16_t br_i_seal(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_
 	(void)e; (void)hdr; (void)body; (void)next;
 	return len;
 }
-static inline bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len)
+static inline bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len, bool again)
 {
 	(void)e; (void)hdr; (void)body; (void)len;
-	return true;
+	return !again;
 }
 static inline void br_i_mic_failed(br_engine_t *e) { (void)e; }
+#define BR_CLEAR_DATA(e, body, len) false
 #endif
 uint32_t br_i_now(const br_engine_t *e);
 

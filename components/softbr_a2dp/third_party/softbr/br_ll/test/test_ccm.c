@@ -186,7 +186,7 @@ static int lengths(void)
 			memcpy(got, body, len);
 			m = len;
 			from->ccm.tx_count++;
-			CHECK(br_i_open(to, &hdr, got, &m) && m == hb + n && memcmp(got, plain, hb + n) == 0, "opened");
+			CHECK(br_i_open(to, &hdr, got, &m, false) && m == hb + n && memcmp(got, plain, hb + n) == 0, "opened");
 			packets++;
 		}
 	}
@@ -213,7 +213,7 @@ static bool opens(br_engine_t *to, const uint8_t *body, uint16_t len, uint8_t ma
 	const br_pkt_hdr_t hdr = { .lt_addr = 1u, .type = BR_PKT_DH1 };
 	uint8_t b[64];
 	memcpy(b, body, sizeof(b));
-	return br_i_open(to, &hdr, b, &len) && len == 11u && b[1] == 6u && b[3] == mark && b[10] == mark;
+	return br_i_open(to, &hdr, b, &len, false) && len == 11u && b[1] == 6u && b[3] == mark && b[10] == mark;
 }
 
 static int counters(void)
@@ -276,9 +276,9 @@ static int counters(void)
 	const br_pkt_hdr_t hdr = { .lt_addr = 1u, .type = BR_PKT_DM3 };
 	uint8_t b[8] = { 0u };
 	uint16_t m = 5u;
-	CHECK(!br_i_open(q, &hdr, b, &m), "two header bytes and three of a MIC");
+	CHECK(!br_i_open(q, &hdr, b, &m, false), "two header bytes and three of a MIC");
 	m = 0u;
-	CHECK(!br_i_open(q, &hdr, b, &m), "nothing");
+	CHECK(!br_i_open(q, &hdr, b, &m, false), "nothing");
 	return 0;
 }
 
@@ -292,11 +292,12 @@ static int wrong_mics(bool periph)
 		br_i_mic_failed(e);
 		CHECK(g_mic == i && g_mic_n == i && e->detach == BR_DETACH_NONE, "reported, and the link goes on");
 	}
-	CHECK(e->ccm.rx_count == (periph ? 3u : 0u), "a peripheral has acknowledged them, a central has not");
+	CHECK(e->ccm.rx_count == 0u, "none of them counts");
+	e->ccm.missed = 3u;
 	/* a new key: counted from the start */
 	e->l2cap_paused_for_enc = o->l2cap_paused_for_enc = false;
 	start(periph ? o : e, periph ? e : o, true);
-	CHECK(BR_CCM(e) && e->ccm.mic_fails == 0u && e->ccm.rx_count == 0u, "a new key");
+	CHECK(BR_CCM(e) && e->ccm.mic_fails == 0u && e->ccm.missed == 0u && e->ccm.rx_count == 0u, "a new key");
 	return 0;
 }
 
@@ -381,14 +382,15 @@ static int wrong_mic_at_the_peripheral(void)
 	uint16_t n = sealed(c, 0x21u, false);
 	br_radio_rx_ind_t ind;
 	g_body[4] ^= 0x10u;
-	/* our acknowledgement is lost and it comes again: one failure, one packet */
+	/* our acknowledgement is lost and it comes again: another failure, as with a central that asks for it again */
 	for (unsigned i = 0u; i < 2u; i++) {
 		packet_at(SW, UAP, BR_PKT_DH1, seqn, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
 		window(p, false);
 		(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
 		CHECK(p->sl.x.res.crc_ok && p->sl.arqn == 1u, "acknowledged by its CRC");
 		br_slave_give_up(p);
-		CHECK(g_mic == 1u && g_acl == 0u && p->last_rx_seqn == seqn && p->ccm.rx_count == 1u, "a wrong MIC, once, and the host gets nothing of it");
+		CHECK(p->sl.arqn == 0u, "but not a second time");
+		CHECK(g_mic == i + 1u && g_acl == 0u && p->last_rx_seqn != seqn && p->ccm.rx_count == 0u, "a wrong MIC, and the host gets nothing of it");
 	}
 	c->ccm.tx_count = 1u;
 	n = sealed(c, 0x22u, false);
@@ -396,7 +398,7 @@ static int wrong_mic_at_the_peripheral(void)
 	window(p, false);
 	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
 	br_slave_give_up(p);
-	CHECK(g_mic == 1u && g_acl == 1u && p->ccm.rx_count == 2u, "the next one is right again");
+	CHECK(g_mic == 2u && g_acl == 1u && p->ccm.rx_count == 2u, "the next one is right again");
 	/* one for the link manager, which would take anything */
 	c->ccm.tx_count = 2u;
 	g_llid = BR_LLID_LMP;
@@ -407,7 +409,7 @@ static int wrong_mic_at_the_peripheral(void)
 	window(p, false);
 	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
 	br_slave_give_up(p);
-	CHECK(g_mic == 2u && p->stats.lmp_rx_cnt == 0u && p->ccm.rx_count == 3u, "nor does the link manager");
+	CHECK(g_mic == 3u && p->stats.lmp_rx_cnt == 0u && p->ccm.rx_count == 2u, "nor does the link manager");
 	return 0;
 }
 
@@ -417,6 +419,7 @@ static int again_in_clear(void)
 	br_engine_t *c = linked(0, false), *p = linked(1, true);
 	start(c, p, true);
 	uint8_t body[18] = { 0u };
+	p->last_rx_seqn = 1u;
 	(void)br_acl_hdr_pack(false, BR_LLID_LMP, 1u, 17u, body);
 	body[1] = (uint8_t)(17u << 1);
 	br_radio_rx_ind_t ind;
@@ -424,6 +427,200 @@ static int again_in_clear(void)
 	window(p, true);
 	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
 	CHECK(p->sl.x.plain && p->sl.x.res.crc_ok && p->sl.x.res.body_len == 18u && p->sl.arqn == 1u, "taken, and acknowledged");
+	return 0;
+}
+
+/* One exchange of the peripheral; whether it has acknowledged the packet */
+static bool exchange(br_engine_t *p, uint8_t seqn, uint16_t len, bool try_plain)
+{
+	br_radio_rx_ind_t ind;
+	packet_at(SW, UAP, BR_PKT_DH1, seqn, g_body, len, BR_RX_LEN_1SLOT_MIC, &ind);
+	window(p, try_plain);
+	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+	const bool ack = p->sl.arqn == 1u;
+	br_slave_give_up(p);
+	return ack;
+}
+
+#define BR_LMP(op) (uint8_t)((uint32_t)(op) << 1)
+/* What a packet in clear holds: a whole L2CAP frame, or the LMP PDU [op][a] */
+static uint16_t in_clear(bool lmp, uint8_t op, uint8_t a)
+{
+	const uint16_t hb = br_acl_hdr_pack(false, lmp ? BR_LLID_LMP : BR_LLID_L2CAP_START, 1u, 10u, g_body);
+	memset(&g_body[hb], 0, 10u);
+	g_body[hb]      = lmp ? BR_LMP(op) : 6u;
+	g_body[hb + 1u] = lmp ? a : 0u;
+	return (uint16_t)(hb + 10u);
+}
+
+/* "Peripheral is configured to transmit and receive encrypted packets" (4.2.5.3): a new packet in clear is not the central's,
+ * or comes again encrypted. */
+static int clear_at_the_peripheral(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	p->last_rx_seqn = 0u;
+	g_acl = g_mic = 0u;
+	CHECK(p->sl.enc_tentative, "the central has shown nothing yet");
+	CHECK(!exchange(p, 1u, in_clear(false, 0u, 0u), true) && g_acl == 0u, "a frame of the user's");
+	CHECK(!exchange(p, 1u, in_clear(true, 60u, 0u), true) && p->stats.lmp_rx_cnt == 0u, "a PDU"); /* LMP_set_AFH */
+	CHECK(p->last_rx_seqn == 0u && g_mic == 0u && p->sl.enc_tentative, "as if nothing had come");
+	CHECK(exchange(p, 1u, sealed(c, 0x31u, false), true) && g_acl == 1u && !p->sl.enc_tentative, "the same one encrypted");
+	return 0;
+}
+
+/* With E0 there is no MIC to tell: what comes in clear until the central has shown its key is taken, as it always was. */
+static int clear_with_e0(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, false);
+	p->last_rx_seqn = 0u;
+	br_radio_rx_ind_t ind;
+	packet_at(SW, UAP, BR_PKT_DH1, 1u, g_body, in_clear(true, 60u, 0u), 40u, &ind);
+	window(p, true);
+	p->sl.x.fast.mic = false;
+	static const uint8_t ks[32] = { 0u, 0x5Au, 0xC3u, 0x77u }; /* a key stream that leaves the length as it is */
+	br_fast_rx_prepare(&p->sl.x.fast, SW, UAP, br_whiten_seed_clk(CLK), ks, 32u);
+	(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+	CHECK(p->sl.x.plain && p->sl.x.res.crc_ok && p->sl.arqn == 1u, "a new packet in clear");
+	return 0;
+}
+
+/* "Central is configured to transmit unencrypted packets and to receive encrypted packets" */
+static int clear_at_the_central(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	CHECK(c->enc_rx_on && !c->enc_tx_on, "our LMP_start_encryption_req is out");
+	c->local_cac_sw = SW;
+	c->local_uap    = UAP;
+	c->last_rx_seqn = 0u;
+	g_acl = g_mic = 0u;
+	br_radio_rx_ind_t ind;
+	uint16_t n = in_clear(false, 0u, 0u);
+	packet_at(SW, UAP, BR_PKT_DH1, 1u, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	c->peer_arqn_to_send = 1u;
+	CHECK(report(c, &ind) == 0u && g_acl == 0u && c->last_rx_seqn == 0u, "a frame of the user's");
+	n = in_clear(true, 60u, 0u);
+	packet_at(SW, UAP, BR_PKT_DH1, 1u, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	c->peer_arqn_to_send = 1u;
+	CHECK(report(c, &ind) == 0u && c->stats.lmp_rx_cnt == 0u && g_mic == 0u, "a PDU");
+	packet_at(SW, UAP, BR_PKT_DH1, 0u, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	CHECK(report(c, &ind) == 1u && c->stats.lmp_rx_cnt == 0u, "the last one again: our acknowledgement was lost");
+	CHECK(c->enc_rx_on && !c->enc_tx_on && c->ccm.rx_count == 0u, "still waiting");
+	n = in_clear(true, 4u, 17u);
+	packet_at(SW, UAP, BR_PKT_DH1, 1u, g_body, n, BR_RX_LEN_1SLOT_MIC, &ind);
+	CHECK(report(c, &ind) == 1u && c->stats.lmp_rx_cnt == 1u && !c->enc_rx_on, "LMP_not_accepted: the peripheral stays in clear");
+	return 0;
+}
+
+/* A pause: the link manager's messages are in clear, and nobody sends anything of the user's */
+static int clear_in_a_pause(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	c->local_cac_sw = SW;
+	c->local_uap    = UAP;
+	for (unsigned i = 0u; i < 4u; i++) {
+		br_engine_t *e = (i & 1u) ? p : c;
+		const bool lmp = (i & 2u) != 0u;
+		e->enc_rx_on = e->enc_tx_on = false;
+		e->last_rx_seqn = 0u;
+		g_acl = 0u;
+		br_radio_rx_ind_t ind;
+		packet_at(SW, UAP, BR_PKT_DH1, 1u, g_body, in_clear(lmp, 60u, 0u), 40u, &ind);
+		if (e == c) {
+			c->pair_in_flight = true;
+			c->pair_rx_tag    = TAG_MAKE(PHASE_ACL, CLK);
+			br_engine_on_rx_done(c, c->pair_rx_tag, &ind);
+		} else {
+			window(p, false);
+			p->sl.x.fast.mic = p->sl.x.rx_enc = false;
+			(void)br_engine_pick_reply(p, p->sl.x.rx_tag, &ind);
+			br_slave_give_up(p);
+		}
+		CHECK(e->last_rx_seqn == 1u && g_acl == 0u && e->stats.lmp_rx_cnt == (lmp ? 1u : 0u), "PDUs, and no frames");
+	}
+	return 0;
+}
+
+/* A device in between, with the right CRC and no key. Our interrupt acknowledges what it sends, but the central has not sent
+ * that: its own next one comes with the same SEQN and the same count. */
+static int forged(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	p->sl.enc_tentative = false;
+	p->last_rx_seqn     = 0u;
+	g_acl = g_mic = 0u;
+	CHECK(exchange(p, 1u, sealed(c, 0x41u, false), false) && g_acl == 1u, "the first of the central");
+	c->ccm.tx_count = 1u;
+	uint16_t n = sealed(c, 0x42u, false);
+	uint8_t was[64];
+	memcpy(was, g_body, sizeof(was));
+	g_body[5] ^= 1u;
+	(void)exchange(p, 0u, n, false);
+	CHECK(g_mic == 1u && g_acl == 1u, "a forged one");
+	/* the central's first once more: its acknowledgement was lost. Neither a wrong MIC nor a new packet */
+	c->ccm.tx_count = 0u;
+	CHECK(exchange(p, 1u, sealed(c, 0x41u, false), false) && g_mic == 1u && g_acl == 1u, "the one before, again");
+	memcpy(g_body, was, sizeof(was));
+	CHECK(exchange(p, 0u, n, false) && g_mic == 1u && g_acl == 2u, "the central's own is not lost");
+	/* two in a row, with either SEQN: the counts of the two sides stay the same */
+	c->ccm.tx_count = 2u;
+	n = sealed(c, 0x43u, false);
+	memcpy(was, g_body, sizeof(was));
+	g_body[5] ^= 1u;
+	(void)exchange(p, 1u, n, false);
+	(void)exchange(p, 0u, n, false);
+	CHECK(g_acl == 2u && p->detach == BR_DETACH_NONE, "two forged ones");
+	memcpy(g_body, was, sizeof(was));
+	CHECK(exchange(p, 1u, n, false) && g_acl == 3u && p->ccm.rx_count == 3u && p->ccm.missed == 0u, "in step after them");
+	CHECK(exchange(p, 1u, n, false) && g_acl == 3u && p->ccm.missed == 0u, "a repetition is no forged one");
+	/* two that the central has taken our acknowledgement of for its own: it goes on at the third */
+	for (unsigned i = 0u; i < 2u; i++) {
+		c->ccm.tx_count = 3u + i;
+		n = sealed(c, 0x44u, false);
+		g_body[5] ^= 1u;
+		(void)exchange(p, (uint8_t)(i & 1u), n, false);
+	}
+	c->ccm.tx_count = 5u;
+	CHECK(exchange(p, 0u, sealed(c, 0x46u, false), false) && g_acl == 4u && p->ccm.rx_count == 6u, "in step after two lost ones");
+	return 0;
+}
+
+/* The central's own, damaged where the CRC does not show it: our acknowledgement of it counts, and the next one has the other
+ * SEQN and the next count. */
+static int damaged(void)
+{
+	br_engine_t *c = linked(0, false), *p = linked(1, true);
+	start(c, p, true);
+	p->sl.enc_tentative = false;
+	p->last_rx_seqn     = 0u;
+	g_acl = g_mic = 0u;
+	uint16_t n = sealed(c, 0x51u, false);
+	g_body[5] ^= 1u;
+	CHECK(exchange(p, 1u, n, false) && g_mic == 1u && g_acl == 0u, "damaged");
+	c->ccm.tx_count = 1u;
+	CHECK(exchange(p, 0u, sealed(c, 0x52u, false), false) && g_mic == 1u && g_acl == 1u && p->ccm.rx_count == 2u, "the next one");
+	c->ccm.tx_count = 2u;
+	CHECK(exchange(p, 1u, sealed(c, 0x53u, false), false) && g_mic == 1u && g_acl == 2u, "and the one after it");
+	c->ccm.tx_count = 3u;
+	CHECK(exchange(p, 1u, sealed(c, 0x54u, false), false) && g_mic == 1u && g_acl == 2u, "a repetition is one again");
+	/* the first two of a key */
+	c = linked(0, false), p = linked(1, true);
+	start(c, p, true);
+	p->sl.enc_tentative = false;
+	p->last_rx_seqn     = 0u;
+	g_acl = 0u;
+	for (unsigned i = 0u; i < 2u; i++) {
+		c->ccm.tx_count = i;
+		n = sealed(c, 0x55u, false);
+		g_body[5] ^= 1u;
+		(void)exchange(p, (uint8_t)(~i & 1u), n, false);
+	}
+	c->ccm.tx_count = 2u;
+	CHECK(exchange(p, 1u, sealed(c, 0x57u, false), false) && g_acl == 1u && p->ccm.rx_count == 3u, "the third");
 	return 0;
 }
 
@@ -522,7 +719,8 @@ int main(void)
 {
 	if (lengths() != 0 || counters() != 0 || wrong_mics(false) != 0 || wrong_mics(true) != 0 || fourth() != 0 ||
 	    wrong_mic_at_the_central() != 0 || wrong_mic_at_the_peripheral() != 0 || again_in_clear() != 0 ||
-	    days() != 0 || off_and_other() != 0 || offsets() != 0) {
+	    clear_at_the_peripheral() != 0 || clear_with_e0() != 0 || clear_at_the_central() != 0 || clear_in_a_pause() != 0 ||
+	    forged() != 0 || damaged() != 0 || days() != 0 || off_and_other() != 0 || offsets() != 0) {
 		return 1;
 	}
 	printf("test_ccm: OK\n");

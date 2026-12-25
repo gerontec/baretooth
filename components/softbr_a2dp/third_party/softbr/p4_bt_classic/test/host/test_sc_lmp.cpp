@@ -729,6 +729,277 @@ static int test_encryption(void)
     return 0;
 }
 
+/* A peer with the address of a bonded device, or one that takes the steps in another order */
+static int test_out_of_order(void)
+{
+    const auto bonded = [](Bench &b) {
+        b.start();
+        const bool ok = b.secure();
+        b.end();
+        return ok;
+    };
+    /* a central that says it has no Secure Connections and goes straight to encryption: nothing is made of the key */
+    for (const uint8_t size : { 7u, 16u }) {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        btc_lmp_set_secure(&b.lmp[C], false);
+        btc_lmp_set_pairable(&b.lmp[P], false);
+        b.filter = [](int from, Pdu &p) { return !(from == C && ((p[0] >> 1) == 11 || (p[0] >> 1) == 7)); };
+        b.start();
+        b.lmp[P].ops.peripheral_encryption = [](void *ctx, bool, const uint8_t *) { static_cast<Node *>(ctx)->e0 = true; };
+        Pdu s(17u, 7u), no;
+        s[0] = 17u << 1;
+        b.say(C, { 15u << 1, 1u });
+        b.say(C, { 16u << 1, size });
+        b.say(C, s);
+        CHECK(b.sent(P, 4, 17, &no) == 1 && no[2] == 0x05u && b.sent(P, 3, 17) == 0 && !b.n[P].e0, "a key of P-256 and E0");
+        CHECK(b.sent(P, 4, 15, &no) == 1 && no[2] == 0x25u, "not agreed to either");
+    }
+    /* a size of 7 bytes, agreed on before the peripheral knew that the link has Secure Connections */
+    for (const uint8_t op : { 16u, 15u }) {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        bool sent = false;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == C && !sent && (p[0] >> 1) == 127) {
+                sent = true;
+                b.wire.push_front({ C, p });
+                if (op == 15u) b.wire.push_front({ C, { 15u << 1, 1u } });
+                b.wire.push_front({ C, { 16u << 1, 7u } });
+                return false;
+            }
+            return !(from == C && (p[0] >> 1) == 16 && p[1] == 16u);
+        };
+        b.start();
+        Pdu st(17u, 7u);
+        st[0] = 17u << 1;
+        b.say(C, st);
+        CHECK(sent && !b.n[P].aes && !b.n[P].e0 && !b.lmp[P].encrypted, "no short key for AES");
+        CHECK(op == 15u || (b.sent(P, 12) == 1 && b.sent(P, 3, 16) == 1 && b.sent(P, 4, 17) == 1), "refused at the start");
+    }
+    /* pages that come when E0 is on do not make it a link with Secure Connections */
+    {
+        Bench b(false, true);
+        b.start();
+        b.end();
+        b.filter = [](int from, Pdu &p) { return !(from == C && ((p[0] >> 1) == 11 || (p[0] >> 1) == 127)); };
+        b.start();
+        Pdu s(17u, 7u);
+        s[0] = 17u << 1;
+        b.say(C, { 15u << 1, 1u });
+        b.say(C, { 16u << 1, 16u });
+        b.say(C, s);
+        b.filter = nullptr;
+        CHECK(b.n[P].e0 && b.lmp[P].encrypted && b.sent(P, 11) == 0, "E0, as with any device that has a key of P-192");
+        for (uint8_t page = 1; page < 3; page++) {
+            Pdu q(12u, 0u);
+            q[0] = 127u << 1;
+            q[1] = 3u;
+            q[2] = page;
+            q[3] = 2u;
+            if (page == 1u) q[4] = 0x09u; else q[5] = 0x03u;
+            b.say(C, q);
+        }
+        CHECK(!btc_lmp_link_secure(&b.lmp[P]) && !b.n[P].aes, "too late");
+    }
+    /* the encryption mode before the authentication: refused, and the authentication can still come (4.2.5.1) */
+    {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        bool sent = false;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == C && !sent && (p[0] >> 1) == 11) {
+                sent = true;
+                b.wire.push_front({ C, p });
+                b.wire.push_front({ C, { 15u << 1, 1u } });
+                return false;
+            }
+            return true;
+        };
+        /* (the module that plays the central does not expect the refusal) */
+        b.lmp[C].ops.on_setup_done = nullptr;
+        b.start();
+        Pdu no;
+        CHECK(sent && b.sent(P, 4, 15, &no) == 1 && no[2] == 0x25u && b.sent(P, 12) == 1 && b.sent(P, 4, 11) == 0, "refused, and answered");
+        CHECK(b.n[P].aes && b.lmp[P].encrypted, "on after it");
+    }
+    /* the peripheral does both too early: it is refused, and the central goes on as it always does */
+    for (const uint8_t op : { 15u, 11u }) {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        bool sent = false;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == P && !sent && (p[0] >> 1) == 40) {
+                sent = true;
+                Pdu q(op == 15u ? 2u : 17u, 1u);
+                q[0] = (uint8_t)((op << 1) | 1u);
+                b.wire.push_front({ P, q });
+                b.wire.push_front({ P, p });
+                return false;
+            }
+            return true;
+        };
+        b.start();
+        Pdu no;
+        CHECK(sent && b.sent(C, 4, op, &no) == 1 && no[2] == (op == 15u ? 0x25u : 0x05u) && b.secure() && !b.n[C].lk, "too early (%u)", op);
+    }
+    /* EN_RAND of a pause is the next IV: not one that this key has had */
+    for (int from = 0; from < 2; from++) {
+        for (int k = 0; k < 3; k++) { /* the one of the start, the same after a pause, the one of that pause */
+            Bench b(true, true);
+            b.start();
+            if (k != 0) {
+                b.lmp[C].key_ticks = BTC_LMP_KEY_PERIPH - 1u;
+                btc_lmp_on_tick(&b.lmp[C]);
+                b.pump();
+            }
+            const int starts = k ? 2 : 1;
+            CHECK(b.secure() && b.n[C].starts == starts, "encrypted");
+            Pdu q(17u, 0x5Au), no;
+            q[0] = (uint8_t)((66u << 1) | (from == P ? 1u : 0u));
+            std::memcpy(&q[1], k == 1 ? b.lmp[C].sc_aco : b.n[C].iv, 8u);
+            b.log.clear();
+            b.say(from, q);
+            CHECK(b.sent(1 - from, 4, 66, &no) == 1 && no[2] == 0x1Eu && b.n[C].starts == starts && b.secure(), "an IV once more (%d, %d)", from, k);
+        }
+    }
+    /* on a link we opened: a peer that asks for a pairing before it has said what it is. The key we have for it stays */
+    for (int pin = 0; pin < 2; pin++) {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        bool sent = false;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == P && !sent && (p[0] >> 1) == 40) {
+                sent = true;
+                Pdu q(17u, 0x11u);
+                q[0] = (uint8_t)((8u << 1) | 1u);
+                if (pin) p[7] = p[8] = 0u; /* a device from before 2.1 */
+                b.wire.push_front({ P, pin ? q : Pdu{ (uint8_t)((127u << 1) | 1u), 25u, 1u, 0u, 3u } });
+                b.wire.push_front({ P, p });
+                return false;
+            }
+            return true;
+        };
+        b.start();
+        CHECK(sent && b.lmp[C].has_link_key && btc_lmp_key_secure(&b.lmp[C]) && !b.n[C].lk, "the key stays (%d)", pin);
+        CHECK(pin ? b.sent(C, 4, 8) == 1 : b.sent(C, 127, 2) == 1, "refused");
+        CHECK(pin ? !b.up() : b.secure(), "%s", pin ? "no link" : "and the link comes up with it");
+    }
+    /* a central that remembers our features asks for nothing: the peripheral finds out before it answers */
+    for (int k = 0; k < 3; k++) {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        btc_lmp_set_pairable(&b.lmp[P], false);
+        int asked = 0;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == C && (p[0] >> 1) == 127 && p[1] == 3u) {
+                Pdu r(12u, 0u);
+                r[0] = 127u << 1;
+                r[1] = 4u;
+                r[2] = p[2];
+                r[3] = 2u;
+                if (p[2] == 1u) r[4] = 0x09u; else r[5] = 0x03u;
+                b.wire.push_front({ P, r });
+                return false;
+            }
+            if (from == P && (p[0] >> 1) == 127 && p[1] == 3u) asked++;
+            if (from == C && (p[0] >> 1) == 127 && p[1] == 4u) {
+                if (k == 1 && p[2] == 1u) p[4] &= 0xF7u;                               /* it has lost it */
+                if (k == 2 && p[2] == 2u) p = { (uint8_t)((127u << 1) | 1u), 2u, 127u, 3u, 0x1Au }; /* or has no page 2 */
+            }
+            return true;
+        };
+        b.start();
+        Pdu no;
+        if (k == 0) {
+            CHECK(b.secure() && asked == 2 && b.sent(P, 4, 11) == 0 && !b.n[P].lk, "answered once it knows");
+            b.say(C, { 127u << 1, 4u, 2u, 2u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 0u });
+            CHECK(b.sent(P, 11) == 1 && b.sent(P, 12) == 1, "and only once");
+        }
+        else CHECK(b.sent(P, 4, 11, &no) == 1 && no[2] == 0x05u && b.sent(P, 12) == 0 && !b.n[P].enc_on && b.lmp[P].has_link_key, "refused once it knows (%d)", k);
+    }
+    /* one that asks for the authentication while our own question is under way, and once more */
+    for (int k = 0; k < 2; k++) {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        int asked = 0;
+        Pdu late;
+        b.filter = [&](int from, Pdu &p) {
+            if (from == P && (p[0] >> 1) == 127 && p[1] == 3u) asked++;
+            if (from == C && (p[0] >> 1) == 127 && p[1] == 3u && p[2] == 2u) { /* it remembers our page 2, and so shows none */
+                b.wire.push_front({ P, { 127u << 1, 4u, 2u, 2u, 0u, 3u, 0u, 0u, 0u, 0u, 0u, 0u } });
+                return false;
+            }
+            if (from == C && (p[0] >> 1) == 127 && p[1] == 4u && p[2] == 2u && late.empty()) {
+                late = p; /* the answer to it waits */
+                return false;
+            }
+            return true;
+        };
+        b.start();
+        CHECK(asked == 1 && !late.empty() && b.sent(P, 11) == 0 && b.sent(P, 4, 11) == 0, "no answer yet");
+        if (k == 1) {
+            Pdu again;
+            CHECK(b.sent(C, 11, -1, &again) == 1, "asked");
+            b.say(C, again);
+        }
+        b.say(C, late);
+        CHECK(asked == 1 && b.sent(P, 11) == 1 && b.sent(P, 12) == 1 && b.secure(), "one question, one answer (%d)", k);
+    }
+    /* with a key of P-192 nothing waits */
+    {
+        Bench b(false, true);
+        b.start();
+        b.end();
+        b.filter = [](int from, Pdu &p) { return !(from == C && (p[0] >> 1) == 127); };
+        b.start();
+        Pdu q(17u, 0x21u);
+        q[0] = 11u << 1;
+        const int before = b.sent(P, 12);
+        b.say(C, q);
+        CHECK(b.sent(P, 12) == before + 1 && b.sent(P, 127, 3) == 0, "answered at once");
+    }
+    /* a refusal of an answer that is not under way, or of another transaction */
+    {
+        Bench b(true, true);
+        b.start();
+        b.say(C, { 4u << 1, 12u, 0x05u });
+        b.say(P, { (uint8_t)((4u << 1) | 1u), 12u, 0x05u });
+        CHECK(b.secure() && !btc_lmp_link_useless(&b.lmp[P]) && !btc_lmp_link_useless(&b.lmp[C]), "no answer of ours is out");
+        for (int who = 0; who < 2; who++) {
+            Pdu q(17u, 0x42u);
+            q[0] = (uint8_t)((11u << 1) | (who == P ? 1u : 0u));
+            const int o = 1 - who;
+            b.filter = [who](int from, Pdu &) { return from == who; };
+            b.say(who, q);
+            CHECK(b.lmp[o].sa_state == BTC_SA_ANSWERED, "ours is out (%d)", who);
+            b.say(who, { (uint8_t)((4u << 1) | (~q[0] & 1u)), 12u, 0x05u });
+            CHECK(!btc_lmp_link_useless(&b.lmp[o]), "another transaction (%d)", who);
+            if (who == P) {
+                b.say(who, { (uint8_t)((4u << 1) | 1u), 12u, 0x05u });
+                CHECK(!btc_lmp_link_useless(&b.lmp[o]), "the central's goes last: there is none to refuse yet");
+            }
+            b.lmp[o].sa_state = BTC_SA_IDLE;
+        }
+    }
+    /* the central does not take the peripheral's answer */
+    {
+        Bench b(true, true);
+        CHECK(bonded(b), "bonded");
+        b.filter = [&](int from, Pdu &p) {
+            if (from == P && (p[0] >> 1) == 12) {
+                b.wire.push_front({ C, { (uint8_t)((4u << 1) | (p[0] & 1u)), 12u, 0x05u } });
+                return false;
+            }
+            return true;
+        };
+        b.start();
+        CHECK(btc_lmp_link_useless(&b.lmp[P]) && b.n[P].done && !b.n[P].ok && b.n[P].err == 0x05u && b.lmp[P].has_link_key, "over at once, the key stays");
+    }
+    std::printf("PASS: steps in another order, and none of them a way round Secure Connections\n");
+    return 0;
+}
+
 static int test_wrong_mic_and_silence(void)
 {
     Bench b(true, true);
@@ -946,7 +1217,7 @@ int test_after_the_end(void)
 
 int main(void)
 {
-    int (*const tests[])(void) = { test_after_the_end, test_pairing, test_typed_number, test_features, test_downgrade, test_authentication, test_encryption,
+    int (*const tests[])(void) = { test_after_the_end, test_pairing, test_typed_number, test_features, test_downgrade, test_authentication, test_encryption, test_out_of_order,
                                    test_wrong_mic_and_silence, test_public_keys, test_voice, test_slots };
     int bad = 0;
     for (auto t : tests) {

@@ -340,6 +340,10 @@ typedef struct btc_lmp {
     bool     peer_ping;
     bool     sc_settled;          /* the peer's features have been acted on: they do not change any more */
     bool     sc_asked;            /* our request for page 2 is out */
+    bool     sc_known;            /* our questions about the pages have their answers */
+    bool     au_held;             /* LMP_au_rand, until then: see au_wait */
+    uint8_t  au_rand[16];
+    uint8_t  au_tid;
     bool     ssp_p256;            /* the pairing under way */
     uint8_t  sa_state;            /* BTC_SA_*: a secure authentication (4.2.1.4) */
     uint8_t  sa_tid;

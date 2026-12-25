@@ -1380,7 +1380,8 @@ Evidence tags used throughout:
 - **What was done**: The look comes 24 us sooner and takes from the header which answer it will be
   (`br_engine_reply_guess`, made for the C3's answers). When the packet is in, the timeline is restarted at that one at
   once; then the packet is checked and the real answer, of the same length and channel, is written over it. Its bytes have
-  until after the frame's start. The answer that waits says NAK until then.
+  until after the frame's start. The answer that waits says NAK until then. The answer acknowledges by the CRC; what the
+  peripheral does when the MIC turns out wrong after that is in `docs/peripheral-role.md`, "Secure Connections".
 - **Evidence**: **hardware measured**: 0 late answers in 7,686, music without a loss (entry 115), at most 60 us in the
   interrupt.
 - **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` (`early_look`, `early_arm`)

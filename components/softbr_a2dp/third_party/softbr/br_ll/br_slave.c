@@ -1352,18 +1352,26 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 					s->diag.replies_3slot += x->replied ? 1u : 0u;
 				}
 				/* Local change, AES-CCM: a MIC that is wrong although the CRC is right. The interrupt has acknowledged the
-				 * packet by its CRC: it comes no more, and has counted there. */
-				bool has_key = !x->plain && x->rx_enc;
+				 * packet by its CRC, and whether that was for the central's own it cannot know: see br_i_open. */
+				bool has_key = !x->plain && x->rx_enc, again = r->hdr.seqn == e->last_rx_seqn, take = true;
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+				const bool sealed = BR_CCM(e) && x->fast.mic != x->plain;
 				if (BR_CCM(e)) {
 					has_key = false;
-					if (x->fast.mic != x->plain && r->hdr.seqn != e->last_rx_seqn) {
-						has_key = br_i_open(e, &x->res.hdr, x->body, &x->res.body_len);
-						if (!has_key) {
-							e->last_rx_seqn = r->hdr.seqn;
-							br_i_mic_failed(e);
-						}
-					}
+					take    = sealed || !BR_CLEAR_DATA(e, x->body, r->body_len);
 				}
+				if (sealed && (!again || e->ccm.missed != 0u)) {
+					has_key = br_i_open(e, &x->res.hdr, x->body, &x->res.body_len, again);
+					if (!has_key && e->ccm.missed < BR_CCM_MIC_FAILS) {
+						e->ccm.missed++;
+					}
+					if (!has_key && !again) {
+						s->arqn = 0u; /* in answers to what has no CRC itself, if the central has not had the first */
+						br_i_mic_failed(e);
+					}
+					again = !has_key;
+				}
+#endif
 				if (has_key && e->enc_rx_on && s->enc_tentative && sl_has_data(r, x->body)) {
 					/* The central encrypts now, and has the key. Only now is the link reported encrypted (local change):
 					 * what still comes in clear before that is taken as before encryption was asked for, nothing after.
@@ -1374,8 +1382,10 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 				if (!x->plain && !x->rx_enc && !e->enc_rx_on && r->body_len > 0u) {
 					s->enc_stop_tentative = false; /* local change: the central sends in clear now */
 				}
-				if (r->hdr.seqn != e->last_rx_seqn) {
+				if (!again) {
 					e->last_rx_seqn = r->hdr.seqn;
+				}
+				if (!again && take) {
 					const bool ms = br_pkt_is_multislot(r->hdr.type);
 					sl_sniff_lmp(e, ms, x->body, r->body_len);
 					br_i_accept_payload(e, ms, x->body, r->body_len);
@@ -1577,7 +1587,9 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 		    br_fast_has_crc(x->res.hdr.type)) {
 			br_fast_res_t pr;
 			br_fast_rx_decode(&x->fast_plain, ind, &pr, x->body);
-			if (pr.crc_ok) {
+			/* Local change, AES-CCM: "Peripheral is configured to transmit and receive encrypted packets" (Vol 2 Part C
+			 * 4.2.5.3), but for a repetition. A new packet in clear comes again encrypted, or was not the central's. */
+			if (pr.crc_ok && (!x->fast.mic || pr.hdr.seqn == e->last_rx_seqn)) {
 				x->res   = pr;
 				x->plain = true;
 			}

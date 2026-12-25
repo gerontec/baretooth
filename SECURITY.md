@@ -38,8 +38,9 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   that fakes the address of known headphones can use this to take their place, get the audio (in a call, the
   microphone) and replace the stored bond. When the other side makes the connection, the same happens only while the
   board is discoverable; otherwise the link ends and the stored bond stays as it was. Secure Connections does not change
-  this: a bond made with P-256 is not used with a device that now says it has only the old methods, but one that says it
-  has the new ones and then fails the check is paired again all the same.
+  this: a bond made with P-256 is not used with a device that now says it has only the old methods, and on a link that this
+  board opened it does not give way to a pairing that such a device asks for; but one that says it has the new ones and then
+  fails the check is paired again all the same.
 - **Links opened by others (`btc_lmp.cpp`, `btc_l2cap_avdtp.cpp`)**: a device without a bond can pair only while the
   board is discoverable, and an unencrypted link gets the service records (SDP) and nothing else: no audio, no AVRCP, no
   RFCOMM, no voice. While discoverable, pairing asks nobody unless `softbr_a2dp_set_pairing` was called. The board has one link: a stranger that connects keeps it

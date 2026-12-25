@@ -142,6 +142,7 @@ static void ccm_begin(br_engine_t *e, const uint8_t key[16], const uint8_t iv[8]
 	c->on        = true;
 	c->sealed    = false;
 	c->mic_fails = 0u;
+	c->missed    = 0u;
 	c->tx_count  = 0u;
 	c->rx_count  = 0u;
 	br_aes_key(&c->key, key);
@@ -169,7 +170,7 @@ uint16_t br_i_seal(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint1
 	return (uint16_t)(len + BR_CCM_MIC);
 }
 
-bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len)
+bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t *len, bool again)
 {
 	br_ccm_t *c = &e->ccm;
 	uint8_t nonce[BR_CCM_NONCE], llid = 0u;
@@ -186,15 +187,22 @@ bool br_i_open(br_engine_t *e, const br_pkt_hdr_t *hdr, uint8_t *body, uint16_t 
 		return false;
 	}
 	/* A packet that the peer had in flight when encryption began, taken here in clear with our acknowledgement lost, was
-	 * sent again encrypted, and has counted there and not here: the first one may be the second. Never an earlier one: so
-	 * none is taken twice. */
-	for (uint64_t at = c->rx_count; at <= c->rx_count + (c->rx_count == 0u ? 1u : 0u); at++) {
+	 * sent again encrypted, and has counted there and not here: the first one may be the second.
+	 * After a packet with a wrong MIC that our interrupt has acknowledged (`missed`, br_slave.c) there are two ways to go on.
+	 * It was the peer's own, damaged: its next one has the other SEQN and the next count. Or somebody else sent it: the
+	 * peer's comes with the same SEQN and the same count. So each SEQN has its counts, every other one from here on.
+	 * Never an earlier one: none is taken twice. */
+	const uint64_t from = c->rx_count + (again ? 1u : 0u);
+	const uint8_t  more = (c->rx_count == 0u && c->missed == 0u && !again) ? 1u : c->missed;
+	const uint8_t  step = c->rx_count == 0u ? 1u : 2u;
+	for (uint64_t at = from; at <= c->rx_count + more; at += step) {
 		memcpy(copy, &body[hb], n + BR_CCM_MIC);
 		br_ccm_nonce_acl(nonce, at, n == 0u && llid == BR_LLID_L2CAP_CONT, !BR_PERIPH(e), c->iv);
 		if (br_ccm_open(&c->key, nonce, (uint8_t)(hdr->lt_addr | (hdr->type << 3)), llid, copy, n)) {
 			memcpy(&body[hb], copy, n);
 			*len        = (uint16_t)(hb + n);
 			c->rx_count = at + 1u;
+			c->missed   = 0u;
 			c->heard_us = br_i_now(e);
 			return true;
 		}
@@ -488,13 +496,18 @@ static void enc_hold_by(br_engine_t *e, const uint8_t *pdu, uint16_t len)
 	if (!e->enc_tx_on || len < 2u) {
 		return;
 	}
-	const uint8_t op = (uint8_t)(pdu[0] >> 1);
+	const uint8_t op  = (uint8_t)(pdu[0] >> 1);
+	const uint8_t bit = (uint8_t)(1u << (pdu[0] & 1u)); /* the transaction ID: who has asked */
 	if ((op == 15u && pdu[1] == 0u) || (op == 127u && pdu[1] == 23u) || op == 66u) {
-		e->enc_hold = true; /* LMP_encryption_mode_req for none, LMP_pause_encryption_req, LMP_pause_encryption_aes_req */
+		/* LMP_encryption_mode_req for none, LMP_pause_encryption_req, LMP_pause_encryption_aes_req */
+		e->enc_asks = (uint8_t)((e->enc_hold ? e->enc_asks : 0u) | bit);
+		e->enc_hold = true;
 	} else if (!e->enc_stop_pending &&
 	           ((op == 4u && (pdu[1] == 15u || pdu[1] == 66u)) ||
 	            (op == 127u && pdu[1] == 2u && len >= 4u && pdu[2] == 127u && pdu[3] == 23u))) {
-		e->enc_hold = false; /* LMP_not_accepted(_ext) */
+		/* LMP_not_accepted(_ext). When both have asked the central refuses the peripheral's, and its own goes on (2.5.1) */
+		e->enc_hold = e->enc_asks == 3u;
+		e->enc_asks = (uint8_t)(e->enc_asks & ~bit);
 	}
 }
 
@@ -2597,9 +2610,6 @@ void br_i_mic_failed(br_engine_t *e)
 	if (e->ccm.mic_fails <= BR_CCM_MIC_FAILS) {
 		e->ccm.mic_fails++;
 	}
-	if (BR_PERIPH(e)) {
-		e->ccm.rx_count++; /* acknowledged by its CRC (br_slave.c) */
-	}
 	const uint8_t p[8] = {
 		BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3, BR_VSEVT_MIC_FAILED,
 		(uint8_t)(BR_ACL_HANDLE_BASE & 0xFFu), (uint8_t)((BR_ACL_HANDLE_BASE >> 8) & 0xFFu), e->ccm.mic_fails,
@@ -2714,6 +2724,26 @@ static bool accepts_enc_in_clear(const br_rx_decoded_t *d)
 	       llid == BR_LLID_LMP && plen >= 2u && (d->body[hb] >> 1) == 3u && d->body[hb + 1u] == 17u;
 }
 
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* Local change, AES-CCM, after our LMP_start_encryption_req: "Central is configured to transmit unencrypted packets and to
+ * receive encrypted packets" (4.2.5.3). What may still come in clear is the last packet again, because our acknowledgement
+ * was lost, and the refusal. Another new one the peripheral sends once more, encrypted, or it was not its own. */
+static bool clear_and_ours(const br_engine_t *e, const br_rx_decoded_t *d)
+{
+	uint8_t llid = 0, flow = 0, hb = 0;
+	uint16_t plen = 0;
+	return d->hdr.seqn == e->last_rx_seqn ||
+	       (br_acl_hdr_unpack(br_pkt_is_multislot(d->hdr.type), d->body, d->body_len, &llid, &flow, &plen, &hb) &&
+	        llid == BR_LLID_LMP && plen >= 2u && (d->body[hb] >> 1) == 4u && d->body[hb + 1u] == 17u);
+}
+#else
+static bool clear_and_ours(const br_engine_t *e, const br_rx_decoded_t *d)
+{
+	(void)e; (void)d;
+	return true;
+}
+#endif
+
 static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_rx_ind_t *ind)
 {
 	e0_cb_ctx_t e0_rx = {
@@ -2745,7 +2775,7 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 		br_rx_decoded_t unenc;
 		if (br_air_extract_rx(e->local_cac_sw, e->local_uap, br_whiten_seed_clk(rx_clk),
 				false, NULL, NULL, ind, &unenc) && unenc.crc_ok &&
-		    !accepts_enc_in_clear(&unenc)) {
+		    !accepts_enc_in_clear(&unenc) && (!sealed || clear_and_ours(e, &unenc))) {
 			dec    = unenc;
 			ok     = true;
 			sealed = false;
@@ -2796,7 +2826,7 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 		e->peer_arqn_to_send = 0u; /* NAK */
 		return;
 	}
-	if (sealed && dec.hdr.seqn != e->last_rx_seqn && !br_i_open(e, &dec.hdr, dec.body, &dec.body_len)) {
+	if (sealed && dec.hdr.seqn != e->last_rx_seqn && !br_i_open(e, &dec.hdr, dec.body, &dec.body_len, false)) {
 		e->peer_arqn_to_send = 0u; /* local change: "A packet reception is successful if ... the MIC and CRC pass" */
 		br_i_mic_failed(e);
 		return;
@@ -2812,7 +2842,9 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 	}
 	e->last_rx_seqn = dec.hdr.seqn;
 
-	br_i_accept_payload(e, br_pkt_is_multislot(dec.hdr.type), dec.body, dec.body_len);
+	if (sealed || !BR_CLEAR_DATA(e, dec.body, dec.body_len)) {
+		br_i_accept_payload(e, br_pkt_is_multislot(dec.hdr.type), dec.body, dec.body_len);
+	}
 }
 
 /* The end of a pair on the connection: the peer's packet, if one came, and what the pair says about the link. */

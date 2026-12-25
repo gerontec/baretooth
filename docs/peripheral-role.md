@@ -468,10 +468,23 @@ device that has it too, which both see from the features of pages 1 and 2:
 - encryption is AES-CCM instead of E0. Every ACL packet with data carries four more bytes, a message integrity code (MIC),
   which shows when a packet was changed or comes from somebody else. After three packets with a wrong one the key is
   renewed, after a fourth with the same key the link ends;
-- such a link is never without encryption: it cannot be switched off, only paused for a new key, and calls use eSCO only;
+- such a link is never without encryption: it cannot be switched off, only paused for a new key, and calls use eSCO only.
+  From the moment one side starts encryption or pauses it, data without a MIC is dropped; only the link manager's messages
+  that belong to the start are taken in clear;
 - a link on which nothing with a MIC has come for 20 s is asked for a sign of life (`LMP_ping_req`) and ends after 30.
 
 With all others everything stays as it was. The status says which one a link has (`secure`).
+
+**A device that was paired with P-256** has to go on with it. Its key is not used for E0, neither when it says that it has
+the old methods only nor when it starts encryption without any authentication; a pairing that it asks for on a link that
+we opened is refused and our key stays. A central may remember our features from an earlier link and ask for none; before
+it gets an answer to its authentication it is then asked for its own.
+
+**What a forged packet can do.** The peripheral acknowledges a packet by its CRC, in the same few microseconds as always;
+the MIC is known only after that. A packet with a right CRC and a wrong MIC is dropped, but the central may take the
+acknowledgement as one for its own packet, which is then lost. The counters of both sides stay in step: the next good packet
+is looked for one or more numbers further on, up to three. Who can send at the right moment on the right channel can thus
+disturb the link, as with a jammer, and not get anything into it.
 
 **Which chip in which role.** The four bytes come off the time for the answer, and AES-CCM takes longer than E0, whose key
 stream can be made before the packet comes. The C6 does it in both roles: as the peripheral it answers while it is still

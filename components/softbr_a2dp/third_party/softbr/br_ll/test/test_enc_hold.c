@@ -224,6 +224,65 @@ static int asked_and_refused(void)
 	return 0;
 }
 
+/* Both have asked, and the central has refused the peripheral's request: its own goes on (2.5.1). The transaction ID in the
+ * refusal says whose it was. */
+static int both_asked(void)
+{
+	static const uint8_t k_aes = (uint8_t)(66u << 1), k_pau = (uint8_t)(127u << 1), k_mod = (uint8_t)(15u << 1);
+	for (unsigned i = 0u; i < 6u; i++) {
+		const bool periph = i >= 3u;
+		br_engine_t *e = linked(periph);
+		queue_frame(e, 20u);
+		uint8_t central[18] = { 0u }, own[18] = { 0u }, no[6] = { 0u };
+		uint8_t n = 2u, m = 3u;
+		if (i % 3u == 0u) {
+			n = 17u;
+			central[1] = k_aes;
+			no[1] = (uint8_t)((4u << 1) | 1u); no[2] = 66u; no[3] = 0x23u;
+		} else if (i % 3u == 1u) {
+			central[1] = k_pau; central[2] = 23u;
+			m = 5u;
+			no[1] = (uint8_t)((127u << 1) | 1u); no[2] = 2u; no[3] = 127u; no[4] = 23u; no[5] = 0x23u;
+		} else {
+			central[1] = k_mod;
+			no[1] = (uint8_t)((4u << 1) | 1u); no[2] = 15u; no[3] = 0x23u;
+		}
+		memcpy(own, central, sizeof(own));
+		own[1] |= 1u; /* the peripheral's */
+		central[0] = own[0] = n;
+		no[0] = m;
+		vendor(e, BR_VS_SEND_LMP, periph ? own : central, (uint8_t)(1u + n));
+		heard(e, periph ? &central[1] : &own[1], n);
+		if (periph) {
+			heard(e, &no[1], m);
+		} else {
+			vendor(e, BR_VS_SEND_LMP, no, (uint8_t)(1u + m));
+		}
+		CHECK(e->enc_hold && !br_i_acl_open(e), "one of the two goes on");
+		/* and that one is refused too */
+		no[1] &= 0xFEu;
+		if (periph) {
+			vendor(e, BR_VS_SEND_LMP, no, (uint8_t)(1u + m));
+		} else {
+			heard(e, &no[1], m);
+		}
+		CHECK(!e->enc_hold, "none is left");
+	}
+	/* a peer that gets the ID wrong, in the refusal of the only one: the frames do not wait for ever */
+	br_engine_t *e = linked(true);
+	send_lmp(e, (uint8_t)((127u << 1) | 1u), 23u);
+	CHECK(e->enc_hold, "asked");
+	static const uint8_t k_no[5] = { (uint8_t)(127u << 1), 2u, 127u, 23u, 0x23u };
+	heard(e, k_no, 5u);
+	CHECK(!e->enc_hold, "refused");
+	/* a pause that the central asked for and that is over leaves nothing behind for the peripheral's */
+	e->enc_asks = 1u;
+	send_lmp(e, (uint8_t)((127u << 1) | 1u), 23u);
+	heard(e, k_no, 5u);
+	CHECK(!e->enc_hold, "refused again");
+	return 0;
+}
+
 /* Voice while one side may be in cipher and the other not: an HV3 would be noise, an EV3 fails its CRC. */
 static int voice_meanwhile(void)
 {
@@ -251,7 +310,7 @@ static int voice_meanwhile(void)
 int main(void)
 {
 	if (stop_and_stray(k_no_pause, 5u) != 0 || stop_and_stray(k_no_mode, 3u) != 0 || stop_and_stray(k_started, 2u) != 0 ||
-	    stop_with_a_piece_in_flight() != 0 || asked_and_refused() != 0 || voice_meanwhile() != 0) {
+	    stop_with_a_piece_in_flight() != 0 || asked_and_refused() != 0 || both_asked() != 0 || voice_meanwhile() != 0) {
 		return 1;
 	}
 	printf("test_enc_hold: OK\n");

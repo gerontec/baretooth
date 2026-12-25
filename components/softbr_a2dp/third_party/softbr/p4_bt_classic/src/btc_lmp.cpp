@@ -776,8 +776,17 @@ static void ask_name(btc_lmp_t *lmp, uint8_t offset)
 }
 
 /* The central's setup goes on once it knows what the peer can do. */
+static void on_au_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid);
+
 static void features_known(btc_lmp_t *lmp)
 {
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sc_known = true;
+    if (lmp->au_held) {
+        lmp->au_held = false;
+        on_au_rand(lmp, lmp->au_rand, lmp->au_tid);
+    }
+#endif
     if (!is_periph(lmp) && lmp->goal == BTC_LMP_GOAL_CONNECT && !lmp->host_conn_sent) {
         lmp->host_conn_sent = true;
         ask_name(lmp, 0u);
@@ -907,6 +916,13 @@ static void sa_on_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
     }
 }
 
+static void sa_wrong(btc_lmp_t *lmp)
+{
+    lmp->sa_state = BTC_SA_IDLE;
+    finish_setup(lmp, false, 0x05u /* Authentication Failure */);
+    lmp->setup_ok = false; /* also after the setup: see btc_lmp_link_useless */
+}
+
 static void sa_on_sres(btc_lmp_t *lmp, const uint8_t sres[4], uint8_t tid)
 {
     if (lmp->sa_state != BTC_SA_ANSWERED || tid != lmp->sa_tid) {
@@ -918,8 +934,7 @@ static void sa_on_sres(btc_lmp_t *lmp, const uint8_t sres[4], uint8_t tid)
         if (central && !lmp->encrypted) {
             key_is_stale(lmp);
         } else {
-            finish_setup(lmp, false, 0x05u /* Authentication Failure */);
-            lmp->setup_ok = false; /* also after the setup: see btc_lmp_link_useless */
+            sa_wrong(lmp);
         }
         return;
     }
@@ -1648,6 +1663,63 @@ static bool key_usable(const btc_lmp_t *lmp)
     return !sc_ours(lmp) || sc_link(lmp) || !btc_lmp_key_secure(lmp);
 }
 
+/* On a link we opened, a peer that asks for a pairing itself, with a key of P-256 here that cannot be used with what it has
+ * said so far: that key does not give way to one with less (see key_usable). */
+static bool key_kept(const btc_lmp_t *lmp)
+{
+    return !lmp->peer_opened && lmp->has_link_key && !key_usable(lmp);
+}
+
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+/* A central may remember our features from an earlier link and authenticate without asking for them, and so without showing
+ * its own. With a key of P-256 it had Secure Connections once: it is asked first, and has its answer after that. */
+static bool au_wait(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
+{
+    if (!is_periph(lmp) || lmp->sc_known || key_usable(lmp)) {
+        return false;
+    }
+    if (!lmp->au_held && !lmp->sc_asked) {
+        tx_features_ext(lmp, LMP_EXT_FEATURES_REQ, 1u, my_init_tid(lmp));
+    }
+    lmp->au_held = true;
+    memcpy(lmp->au_rand, rand, 16u);
+    lmp->au_tid = tid;
+    return true;
+}
+#endif
+
+/* The peer wants to know whether we have the link key. */
+static void on_au_rand(btc_lmp_t *lmp, const uint8_t rand[16], uint8_t tid)
+{
+    if (!lmp->has_link_key) {
+        tx_not_accepted(lmp, LMP_AU_RAND, 0x06u /* PIN or Key Missing */, tid);
+        return;
+    }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (au_wait(lmp, rand, tid)) {
+        return;
+    }
+#endif
+    if (!key_usable(lmp)) { /* local change */
+        tx_not_accepted(lmp, LMP_AU_RAND, 0x05u /* Authentication Failure */, tid);
+        return;
+    }
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    lmp->sc_settled = true;
+    if (sc_link(lmp)) {
+        sa_on_rand(lmp, rand, tid);
+        return;
+    }
+#endif
+    uint8_t sres[4];
+    br_crypto_e1(lmp->link_key, rand, lmp->local_bdaddr, sres, lmp->latest_aco);
+    lmp->has_aco = true;
+    uint8_t res[5];
+    res[0] = (uint8_t)((LMP_SRES << 1) | tid);
+    memcpy(&res[1], sres, 4u);
+    tx_pdu(lmp, res, 5u);
+}
+
 static void start_auth_or_pairing_if_ready(btc_lmp_t *lmp)
 {
     if (is_periph(lmp) || lmp->goal == BTC_LMP_GOAL_NAME_ONLY || lmp->auth_started) {
@@ -2242,7 +2314,9 @@ static void ep_on_pause(btc_lmp_t *lmp, uint8_t tid)
 }
 
 #if SOFTBR_WITH_SECURE_CONNECTIONS
-/* LMP_pause_encryption_aes_req, always the peer's own request. When both have asked, the central's goes on (2.5.1). */
+/* LMP_pause_encryption_aes_req, always the peer's own request. When both have asked, the central's goes on (2.5.1). Its
+ * EN_RAND is the next IV, and the packets are counted from the start again: with an IV that the key has had, everything that
+ * was sent with it would be good a second time. The two that a peer in a loop would send are the last one and the first. */
 static void ep_on_pause_aes(btc_lmp_t *lmp, const uint8_t en_rand[16], uint8_t tid)
 {
     const bool periph = is_periph(lmp);
@@ -2256,6 +2330,10 @@ static void ep_on_pause_aes(btc_lmp_t *lmp, const uint8_t en_rand[16], uint8_t t
     }
     if (lmp->ep_state == BTC_EP_ASKED) {
         ep_refused(lmp, 0x23u);
+    }
+    if (memcmp(en_rand, lmp->sc_iv, 8u) == 0 || memcmp(en_rand, lmp->sc_aco, 8u) == 0) {
+        tx_not_accepted(lmp, LMP_PAUSE_ENCRYPTION_AES_REQ, 0x1Eu /* Invalid LMP Parameters */, tid);
+        return;
     }
     memcpy(lmp->sc_pause_rand, en_rand, 8u);
     lmp->ep_ours   = false;
@@ -3202,6 +3280,18 @@ extern "C" uint8_t btc_lmp_trace_read(const btc_lmp_t *lmp, btc_lmp_rec_t *out, 
     return n;
 }
 
+/* Local change. "If at least one authentication has been performed encryption may be used" (4.2.5). Agreed to before it,
+ * encryption with AES could not begin, and neither side was allowed to authenticate any more (4.2.5.1). */
+static bool enc_too_early(const btc_lmp_t *lmp)
+{
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+    if (sc_link(lmp) && !lmp->sc_aco_ok) {
+        return true;
+    }
+#endif
+    return lmp->has_link_key && !key_usable(lmp);
+}
+
 /* Local change: the opcodes that the Core Specification assigns (Vol 2 Part C, 5.1) */
 static bool op_known(uint8_t op)
 {
@@ -3289,6 +3379,8 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
                 err = 0x24u; /* LMP PDU Not Allowed */
             } else if (pdu[2] > 0x03u) {
                 err = 0x1Eu; /* Invalid LMP Parameters */
+            } else if (key_kept(lmp)) {
+                err = 0x24u;
             } else if (oob_of_peer(lmp) && !oob_got(lmp)) {
                 err = 0x05u; /* its data is for the other curve, or did not fit: no pairing without it instead */
             }
@@ -3750,28 +3842,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
     /* ---- Authentication & Legacy PIN ---- */
     case LMP_AU_RAND: {
         if (len < 17u) break;
-        if (!lmp->has_link_key) {
-            tx_not_accepted(lmp, LMP_AU_RAND, 0x06u /* PIN or Key Missing */, tid);
-            break;
-        }
-        if (!key_usable(lmp)) { /* local change */
-            tx_not_accepted(lmp, LMP_AU_RAND, 0x05u /* Authentication Failure */, tid);
-            break;
-        }
-#if SOFTBR_WITH_SECURE_CONNECTIONS
-        lmp->sc_settled = true;
-        if (sc_link(lmp)) {
-            sa_on_rand(lmp, &pdu[1], tid);
-            break;
-        }
-#endif
-        uint8_t sres[4];
-        br_crypto_e1(lmp->link_key, &pdu[1], lmp->local_bdaddr, sres, lmp->latest_aco);
-        lmp->has_aco = true;
-        uint8_t res[5];
-        res[0] = (uint8_t)((LMP_SRES << 1) | tid);
-        memcpy(&res[1], sres, 4u);
-        tx_pdu(lmp, res, 5u);
+        on_au_rand(lmp, &pdu[1], tid);
         break;
     }
 
@@ -3806,7 +3877,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
          * one: a PIN is for a device from before 2.1. On a link we opened nobody is asked about it, so there it also waits
          * until the peer has said what it is: before that anybody could have the easy way. */
         const bool told = lmp->peer_feat_rcvd && (!lmp->peer_ssp_ctrl || lmp->peer_ext_feat_rcvd);
-        if (lmp->ssp_active || (lmp->peer_ssp_ctrl && lmp->peer_ssp_host) || (!lmp->peer_opened && !told)) {
+        if (lmp->ssp_active || (lmp->peer_ssp_ctrl && lmp->peer_ssp_host) || (!lmp->peer_opened && !told) || key_kept(lmp)) {
             tx_not_accepted(lmp, LMP_IN_RAND, 0x24u /* LMP PDU not allowed */, tid);
             break;
         }
@@ -3867,6 +3938,8 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid);
         } else if (mode == 0u && sc_link(lmp)) {
             tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid); /* local change: "shall not be allowed" */
+        } else if (mode != 0u && mode <= 2u && enc_too_early(lmp)) {
+            tx_not_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, 0x25u, tid);
         } else if (mode <= 2u) {
             tx_accepted(lmp, LMP_ENCRYPTION_MODE_REQ, tid);
 #if SOFTBR_WITH_SECURE_CONNECTIONS
@@ -3933,10 +4006,16 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x24u, tid); /* local change: one at a time */
             break;
         }
+        if (!key_usable(lmp)) {
+            tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x05u, tid); /* local change: no key for E0 is made of this one */
+            break;
+        }
 #if SOFTBR_WITH_SECURE_CONNECTIONS
+        lmp->sc_settled = true; /* pages that come later do not change the cipher any more */
         if (sc_link(lmp)) {
-            if (!lmp->sc_aco_ok || !lmp->ops.peripheral_encryption_aes) {
-                tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x24u, tid); /* nobody has shown that they have the key */
+            /* nobody has shown that they have the key, or its size was settled before we knew that it is for AES */
+            if (!lmp->sc_aco_ok || lmp->enc_key_size != 16u || !lmp->ops.peripheral_encryption_aes) {
+                tx_not_accepted(lmp, LMP_START_ENCRYPTION_REQ, 0x24u, tid);
                 break;
             }
             uint8_t key[16], iv[8];
@@ -4365,6 +4444,12 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
             break;
         case LMP_IN_RAND:
         case LMP_SRES:
+#if SOFTBR_WITH_SECURE_CONNECTIONS
+            if (pdu[1] == LMP_SRES && lmp->sa_state == BTC_SA_ANSWERED && is_periph(lmp) && tid == lmp->sa_tid) {
+                sa_wrong(lmp); /* local change: our answer was not the right one, for the central */
+                break;
+            }
+#endif
             if (!pin_active(lmp) || !lmp->legacy_we_initiated) {
                 break; /* local change: we asked nothing */
             }
