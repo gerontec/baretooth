@@ -38,6 +38,11 @@
  * leaves room for: a careful start (17 to 28 on an ESP32-C3) took 30 s for it. A stream that goes on
  * after a pause keeps what it had found (btc_rate_resume).
  *
+ * Local change: a full queue in the middle of a stream says as little about the link as a start does: five bad seconds took
+ * the bitpool from 42 to 13, and it was at 17 when the run ended 25 s later (2026-12-26). So the way up from there is also as
+ * far as the measured load leaves room for, and without the hold. When the queue fills up again within
+ * BTC_RATE_AGAIN_WINDOWS it is no accident: held, and one step at a time.
+ *
  * Local change: while the link stands still for a role switch or a new key nothing gets through, 0.1 to 0.7 s long, and that
  * says nothing about how fast it is (2026-12-22, a switch 0.2 s after the start of a stream: bitpool 35 to 10, and 35 s
  * at that). The caller says so (btc_rate_stood_still): the measurements start again after it, and what has piled up only
@@ -67,6 +72,7 @@ extern "C" {
 #define BTC_RATE_MEASURE_US     400000u  /* the shortest time the link is measured over */
 #define BTC_RATE_METER_US       2000000u /* and the longest: older packets say little about the link now */
 #define BTC_RATE_CARRY_PCT      90u      /* of what the link carried, what the stream may take: the rest empties the queue */
+#define BTC_RATE_AGAIN_WINDOWS  30u      /* a queue that fills up again within so many windows was no accident */
 /* Local change (btc_rate_start_watch) */
 #define BTC_RATE_START_US       5000000u /* how long a stream is starting */
 #define BTC_RATE_LOOK_US        100000u  /* what waits is looked at in pieces of this length: */
@@ -126,6 +132,7 @@ typedef struct {
     uint32_t meter_dh3;    /* 3-slot packets handed over since */
     uint16_t drain_mark;   /* packets that waited when the bitpool went down; 0: not emptying the queue */
     bool     drain_window; /* a whole window has gone by since */
+    uint8_t  since_full;   /* windows since the queue last filled up, up to BTC_RATE_AGAIN_WINDOWS */
     /* Local change (btc_rate_start_watch) */
     int64_t  start_us;     /* when the stream started; 0: no packet yet */
     int64_t  look_us;      /* the first look's start: the stream's, or the last step down */
@@ -133,7 +140,8 @@ typedef struct {
     uint32_t looks;        /* since look_us */
     uint32_t rest0_us;     /* what was left at the last step down; 0: none yet */
     bool     starting;
-    bool     glimpse;      /* the bitpool is a guess, from the start or such a step: the way up is one step however far it is */
+    bool     glimpse;      /* the bitpool is a guess, from the start or such a step or a full queue: the way up is one step
+                            * however far it is */
     uint8_t  up_busy;      /* the highest load of the windows in up_windows */
 } btc_rate_t;
 
@@ -219,6 +227,7 @@ static inline void btc_rate_init(btc_rate_t *r, uint8_t start_bitpool, uint8_t m
     r->meter_dh3    = 0u;
     r->drain_mark   = 0u;
     r->drain_window = false;
+    r->since_full   = BTC_RATE_AGAIN_WINDOWS;
     r->bitpool      = (start_bitpool < r->min_bitpool) ? r->min_bitpool
                     : (start_bitpool > r->max_bitpool) ? r->max_bitpool : start_bitpool;
     r->bitpool      = btc_rate_top_of_step(r, r->bitpool);
@@ -299,8 +308,11 @@ static inline uint8_t btc_rate_queue(btc_rate_t *r, int64_t now_us, uint16_t que
     const uint32_t limit   = carried * BTC_RATE_CARRY_PCT / 100u;
     r->bitpool      = btc_rate_step_down_to(r, limit);
     r->up_windows   = 0u;
-    r->hold_windows = r->starting ? 0u : BTC_RATE_HOLD_WINDOWS;
-    r->glimpse      = r->starting; /* at a start as little to go by as btc_rate_start_watch has */
+    if (r->drain_mark == 0u) { /* not the same moment again */
+        r->glimpse    = r->starting || r->since_full >= BTC_RATE_AGAIN_WINDOWS;
+        r->since_full = 0u;
+    }
+    r->hold_windows = r->glimpse ? 0u : BTC_RATE_HOLD_WINDOWS;
     r->drain_mark   = queued;
     r->drain_window = false;
     btc_rate_meter_restart(r, now_us);
@@ -406,6 +418,11 @@ static inline uint32_t btc_rate_busy(uint32_t held_pct, uint16_t answers, uint16
  * data was waiting in the controller; `lost`: media packets given up in it. */
 static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint32_t lost)
 {
+    const bool full = r->since_full == 0u;
+    r->since_full += r->since_full < BTC_RATE_AGAIN_WINDOWS ? 1u : 0u;
+    if (full && r->drain_mark == 0u) {
+        return r->bitpool; /* local change: the queue filled up in this window and is empty again: that has been dealt with */
+    }
     if (r->drain_mark != 0u) {
         /* Local change: the backlog keeps the link busy; btc_rate_queue watches it. What was lost by the end of this
          * window may have been lost before the bitpool went down. Packets lost in a whole window after that say it did

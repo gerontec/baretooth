@@ -1086,7 +1086,9 @@ static int test_rate_at_the_start(void)
                 }
                 CHECK(now.gaps <= was.gaps && now.lost <= was.lost, "never more gaps, never more lost");
                 CHECK(now.gaps <= (c < 160u ? 1u : 0u), "no gap when the link carries three quarters of it");
-                CHECK(now.settled >= btc_rate_step_down(&r, btc_rate_step_down(&r, was.settled)), "not much below before");
+                uint8_t near = btc_rate_step_down(&r, btc_rate_step_down(&r, was.settled));
+                near = depth == 12u ? btc_rate_step_down(&r, near) : near; /* what it is held to fills that queue at the start */
+                CHECK(now.settled >= near, "not much below before");
                 CHECK(c < 210u || now.lowest >= 34u, "a link that carries it keeps it, absences or not");
                 /* and after a pause: where it was, without a gap */
                 const RateRun again = run_rate(c, now.settled, true, depth, 60u, 0u, l);
@@ -1199,17 +1201,30 @@ static int test_rate_at_the_start(void)
     }
     CHECK(up_from(40u, 40u, 90u) == low && r.bitpool == low, "no room, no step");
     CHECK(up_from(1u, 1u, 1u) == low && r.bitpool == 53u, "to the highest there is, and no further");
-    /* The queue fills up after all: from there step by step as well. */
+    /* The queue fills up after all, once: down, what is lost by the end of that window is the same moment, and three good
+     * windows later all the way. Again within BTC_RATE_AGAIN_WINDOWS: held, and step by step. */
     CHECK(up_from(90u, 90u, 90u) == low, "still from the start");
-    btc_rate_queue(&r, 10000000, 20u, 32u, 5u, 2902u);
-    btc_rate_sent(&r, 5000u);
-    const uint8_t full = btc_rate_queue(&r, 10500000, 31u, 32u, 5u, 2902u);
-    btc_rate_queue(&r, 10600000, 0u, 32u, 5u, 2902u);
+    const auto fill = [&](int64_t at_us) {
+        btc_rate_queue(&r, at_us, 20u, 32u, 5u, 2902u);
+        btc_rate_sent(&r, 5000u);
+        const uint8_t down = btc_rate_queue(&r, at_us + 500000, 31u, 32u, 5u, 2902u);
+        btc_rate_queue(&r, at_us + 600000, 0u, 32u, 5u, 2902u);
+        return btc_rate_end_window(&r, 99u, 7u) == down ? down : (uint8_t)0u;
+    };
+    const uint8_t full = fill(10000000);
+    CHECK(full != 0u && full < low, "down, once");
+    CHECK(btc_rate_end_window(&r, 40u, 0u) == full && btc_rate_end_window(&r, 40u, 0u) == full, "not up at once");
+    CHECK(btc_rate_end_window(&r, 40u, 0u) > btc_rate_step_up(&r, btc_rate_step_up(&r, full)), "then several steps");
+    const uint8_t again = fill(20000000);
     for (uint32_t i = 0; i < BTC_RATE_HOLD_WINDOWS + BTC_RATE_UP_WINDOWS; i++) {
-        CHECK(r.bitpool == full, "down and held");
+        CHECK(again != 0u && r.bitpool == again, "down and held");
         btc_rate_end_window(&r, 5u, 0u);
     }
-    CHECK(full < low && r.bitpool == btc_rate_step_up(&r, full), "after a full queue step by step");
+    CHECK(r.bitpool == btc_rate_step_up(&r, again), "the second time step by step");
+    for (uint32_t i = 0; i < BTC_RATE_AGAIN_WINDOWS; i++) {
+        btc_rate_end_window(&r, 99u, 0u);
+    }
+    CHECK(fill(90000000) != 0u && r.hold_windows == 0u && r.glimpse, "a minute later it counts as the first again");
     /* A loss before: the link is not what it looked like, so step by step. */
     fresh();
     play(0, 600, [](int64_t ms) { return ms / 20; });
@@ -1254,7 +1269,7 @@ static int test_rate_at_the_start(void)
     const uint8_t cut = overflow(700);
     btc_rate_queue(&r, 800000, 0u, 32u, 5u, 2902u);
     play(700, 5200, [](int64_t) { return 0; });
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) { /* the window it fell into, and three */
         CHECK(r.bitpool == cut && cut < top, "down, and not up at once");
         btc_rate_end_window(&r, 10u, 0u);
     }
@@ -1282,6 +1297,24 @@ static int test_rate_at_the_start(void)
     const uint8_t found = btc_rate_end_window(&r, 100u, 1u);
     btc_rate_resume(&r);
     CHECK(found < 35u && r.bitpool == found && r.down_pct == 70u && r.max_bitpool == 53u, "a pause changes nothing");
+    return 0;
+}
+
+/* Local change: a link with room for 35 is as good as gone for 1.5 s, once: the bitpool has to come down for it and must not
+ * stay there (2026-12-26: 42 to 13 for five bad seconds, and 13 to 17 for the next 25). */
+static int test_rate_after_a_bad_moment(void)
+{
+    for (const uint16_t depth : { 32u, 16u }) {
+        RateLink link;
+        link.packets = link.start = true;
+        const RateRun calm = run_rate(300u, 35u, true, depth, 60u, 0u, link);
+        link.still_at_ms = 20000u;
+        link.still_ms    = 1500u;
+        const RateRun bad = run_rate(300u, 35u, true, depth, 60u, 0u, link);
+        printf("  a bad moment at 20 s: bitpool %u, without it %u, lowest %u\n", bad.settled, calm.settled, bad.lowest);
+        CHECK(calm.settled >= 35u && bad.lowest < 25u, "the moment is bad enough to matter");
+        CHECK(bad.settled == calm.settled, "40 s later all is as before");
+    }
     return 0;
 }
 
@@ -6116,6 +6149,7 @@ int main(void)
     if (test_lmp_voice_review() != 0) return 1; /* local change, fix-voice */
     if (test_media_queue_bridges_a_gap() != 0) return 1;
     if (test_rate_follows_the_link() != 0) return 1;
+    if (test_rate_after_a_bad_moment() != 0) return 1;
     if (test_rate_on_a_link_that_falls_behind() != 0) return 1;
     if (test_browsing_next_to_music() != 0) return 1;
     if (test_rate_at_the_start() != 0) return 1;

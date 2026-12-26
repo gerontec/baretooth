@@ -84,7 +84,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **The SBC encoder takes a third of the time**: 47,000 instead of 129,000 cycles for a stereo frame on an ESP32-C3, 37,000
   instead of 97,000 on a C6, for the same bytes.
 - **A stream reaches its bitpool sooner**: after the first six seconds it goes to what the link has room for at once, not a
-  step at a time.
+  step at a time. After a single bad moment on the air as well: it stayed at the lowest quality for a minute or more after
+  one that lasted a second.
 - The packets that the radio part holds for the link are a memory setting (`BR_ACL_TX_CREDITS`); 8 instead of 12 in the low
   setting, 2.7 KB less.
 - **What the radio receives waits in a ring of bytes instead of a queue of whole packets** (`BTC_RX_RING_BYTES` instead of
