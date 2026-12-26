@@ -1,7 +1,7 @@
 # ESP32-C3: timing limits for the baseband slave role (static RE)
 
 Static analysis of the C3 BLE controller (RivieraWaves core v9, ROM plus IDF `libbtdm_app.a`) and of the PHY test
-libraries, for the slave role of softbr-a2dp (page scan, inquiry scan, connected slave) and for long master
+libraries, for the slave role of BareTooth (page scan, inquiry scan, connected slave) and for long master
 packets. No hardware was used; everything marked "probe" is listed at the end with an experiment.
 
 Sources: ROM ELF `~/.espressif/tools/esp-rom-elfs/20241011/esp32c3_rev3_rom.elf`; controller
@@ -83,7 +83,7 @@ late, call those three functions (all global in `libbtdm_app.a`) to release the 
 - `rwip_prog_delay` is the RAM byte `0x3fcdfc00`, loaded in `r_rwip_driver_init` from `opts+0x2c` (= 3) unless NVDS
   tag 24 exists; IDF setter `sdk_config_priv_update_prog_delay(uint8_t)`. 1 is the lowest useful value (0 makes the
   callback fire at the start itself). **[proven]** It also shortens margins in BLE connection timing
-  (`r_lld_con_evt_time_update`), which softbr-a2dp does not use.
+  (`r_lld_con_evt_time_update`), which BareTooth does not use.
 - Consequence: a reply that depends on the received packet cannot go through `r_sch_arb_insert`. **[proven]**
 
 ### 1.5 How to get a 625 us reply

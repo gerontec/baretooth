@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * How much RAM the library takes. SOFTBR_MEMORY_LOW 1 (menuconfig "Soft-BR A2DP" > "Memory", or -DSOFTBR_MEMORY_LOW=1)
+ * How much RAM the library takes. SOFTBR_MEMORY_LOW 1 (menuconfig "BareTooth" > "Memory", or -DSOFTBR_MEMORY_LOW=1)
  * sets the smaller sizes below; each can also be defined by itself, in either case. The standard sizes are next to the
  * code that uses them. What each one trades is in the component's README ("Memory").
  */

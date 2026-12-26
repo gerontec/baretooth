@@ -144,7 +144,7 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "it takes about %u.%u packets a second", load / 10u, load % 10u);
 
     softbr_a2dp_config_t cfg = SOFTBR_A2DP_CONFIG_DEFAULT();
-    cfg.device_name = "softbr aac";
+    cfg.device_name = "BareTooth aac";
     ESP_ERROR_CHECK(softbr_a2dp_init(&cfg));
     softbr_a2dp_set_event_cb(on_event, nullptr);
     for (;;) {

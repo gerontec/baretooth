@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
 name: Bug report
-description: Report a build, connection, audio, or crash problem in softbr-a2dp.
+description: Report a build, connection, audio, or crash problem in BareTooth.
 labels: ["bug"]
 body:
   - type: dropdown
@@ -39,7 +39,7 @@ body:
     id: role
     attributes:
       label: Role
-      description: Select the role softbr-a2dp is running.
+      description: Select the role BareTooth is running.
       options:
         - A2DP source
         - A2DP sink

@@ -16,7 +16,7 @@ Complete examples in this repository:
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
-set(EXTRA_COMPONENT_DIRS "/path/to/softbr-a2dp/components")
+set(EXTRA_COMPONENT_DIRS "/path/to/baretooth/components")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(my_app)
 ```
@@ -58,7 +58,7 @@ Target-specific options:
 With PlatformIO, put the `sdkconfig` options in `sdkconfig.defaults` (`framework = espidf`) or in `custom_sdkconfig`
 (`framework = arduino` with pioarduino).
 
-Component Kconfig options (`components/softbr_a2dp/Kconfig`, menu "Soft-BR A2DP"):
+Component Kconfig options (`components/softbr_a2dp/Kconfig`, menu "BareTooth"):
 - `CONFIG_SOFTBR_A2DP_SINK` (default `y`): include the A2DP sink (`softbr_a2dp_sink.h`). Set to `n` in a source-only
   application to save about 5 KB of flash in the protocol layer.
 - `CONFIG_SOFTBR_VOICE` (default `y`): include HFP/HSP voice (`softbr_voice.h`).
@@ -71,7 +71,7 @@ Component Kconfig options (`components/softbr_a2dp/Kconfig`, menu "Soft-BR A2DP"
 - `CONFIG_ESP_DEFAULT_TASK_PRIO` (C6, range `1..24`, default `22`): priority of the C6 `br_host` task.
 
 For low-RAM builds, compile-time macros size queues, rings, task stacks and flash-resident tables (`BR_CONST_TABLES=1`);
-see [Build-time settings](../README.md#build-time-settings).
+see [Memory](../README.md#memory).
 
 ## 3. Bring-up order
 

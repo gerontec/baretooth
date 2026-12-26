@@ -227,7 +227,7 @@ esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg)
 
     if (!s_host_up) {
         bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
-        bc.device_name = cfg->device_name ? cfg->device_name : "softbr-a2dp";
+        bc.device_name = cfg->device_name ? cfg->device_name : "BareTooth";
         bc.legacy_pin = cfg->legacy_pin ? cfg->legacy_pin : "0000";
         bc.sbc_bitpool = cfg->sbc_bitpool ? cfg->sbc_bitpool : 35u;
         bc.prefer_44k1 = cfg->prefer_44k1;

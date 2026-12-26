@@ -1,6 +1,6 @@
 # ESP32-C6 controller: slave reply timing, RX length and the sample recorder
 
-Static analysis of the closed-source ESP32-C6 BLE controller and PHY libraries, made for the softbr-a2dp slave role
+Static analysis of the closed-source ESP32-C6 BLE controller and PHY libraries, made for the BareTooth slave role
 (page scan, inquiry scan, connected slave) and for receiving long master packets. No hardware was used.
 
 Sources (ESP-IDF v5.5.5):

@@ -59,7 +59,7 @@ typedef enum {
 #define SOFTBR_VOICE_OUT_I2S 0x04u
 
 typedef struct {
-    const char *device_name;  /* our Classic name, NULL: "softbr-voice" */
+    const char *device_name;  /* our Classic name, NULL: "BareTooth voice" */
     const char *legacy_pin;   /* NULL: "0000" */
     bool store_bonds;         /* keep pairing keys in NVS */
     softbr_voice_side_t side;
@@ -90,7 +90,7 @@ typedef struct {
 } softbr_voice_config_t;
 
 #define SOFTBR_VOICE_CONFIG_DEFAULT() { \
-    .device_name = "softbr-voice",      \
+    .device_name = "BareTooth voice",   \
     .legacy_pin = "0000",               \
     .store_bonds = true,                \
     .side = SOFTBR_VOICE_HF,            \

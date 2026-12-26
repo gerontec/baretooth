@@ -12,7 +12,7 @@ Initializer macro for `softbr_a2dp_config_t`:
 
 ```c
 #define SOFTBR_A2DP_CONFIG_DEFAULT() { \
-    .device_name = "softbr-a2dp",      \
+    .device_name = "BareTooth",        \
     .legacy_pin = "0000",              \
     .sbc_bitpool = 35,                 \
     .prefer_44k1 = true,               \
@@ -28,7 +28,7 @@ Configuration passed to `softbr_a2dp_init`.
 
 | Field | Type | Description |
 |---|---|---|
-| `device_name` | `const char *` | Local Classic device name (UTF-8, up to 63 characters). If `NULL`, defaults to `"softbr-a2dp"`. |
+| `device_name` | `const char *` | Local Classic device name (UTF-8, up to 63 characters). If `NULL`, defaults to `"BareTooth"`. |
 | `legacy_pin` | `const char *` | PIN for pre-2.1 peers without Secure Simple Pairing (up to 15 characters). If `NULL`, defaults to `"0000"`. |
 | `sbc_bitpool` | `uint8_t` | Starting SBC bitpool in `10..53`; the stream adapts it to the link from there. `0` or any value outside `10..53` defaults to `35` (about 229 kbit/s at 44.1 kHz joint stereo). |
 | `prefer_44k1` | `bool` | If `true`, select 44.1 kHz when the sink offers both 44.1 kHz and 48 kHz. |
@@ -660,7 +660,7 @@ Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
 
 | Field | Default | Description |
 |---|---|---|
-| `device_name`, `legacy_pin`, `store_bonds` | `"softbr-a2dp sink"`, `"0000"`, `true` | As for the source. |
+| `device_name`, `legacy_pin`, `store_bonds` | `"BareTooth sink"`, `"0000"`, `true` | As for the source. |
 | `class_of_device` | `0` | `0` is `0x240414`: audio, rendering, loudspeaker. |
 | `max_bitpool` | `53` | The largest SBC bitpool offered, `53..250`. |
 | `scms_t` | `false` | Offer SCMS-T content protection. |

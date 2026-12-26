@@ -1,6 +1,6 @@
 # Voice: HFP and HSP
 
-Bluetooth Classic voice in softbr-a2dp covers the Hands-Free Profile 1.8 (Audio Gateway and Hands-Free unit) and the
+Bluetooth Classic voice in BareTooth covers the Hands-Free Profile 1.8 (Audio Gateway and Hands-Free unit) and the
 Headset Profile 1.2 (Audio Gateway and Headset), over RFCOMM, with SCO and eSCO links on the Soft-BR engine and the
 CVSD and mSBC codecs.
 

@@ -681,7 +681,7 @@ does not answer (page timeout), pages it again and is answered, and the other si
 5.2 s). Both then page each other, the first one's page ends, and the other's pages get it in the window (1.64 to 2.12
 s in 8 runs). The link stays, with frames both ways, until 30 s after the failed attempt began (past its three pages
 and its 12 s of setup). The host's attempt (`connect_internal`) runs on the boards only (FreeRTOS, the HCI transport):
-checked on hardware (`rowf.sh` on the bench, 180 s each, C6 sink and C3 tone source, the C3 booted once):
+checked on hardware (180 s each, C6 sink and C3 tone source, the C3 booted once):
 
 - f1 (1.6 s windows, the C3 first on an idle image so the sink's pages go unanswered): the C3 paged from 9.2 s; its
   ID was answered in the second window at its end and the next page cut the FHS (page heard 3, answered 3, FHS 1);

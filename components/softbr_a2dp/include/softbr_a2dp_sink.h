@@ -67,7 +67,7 @@ typedef struct {
 } softbr_a2dp_sink_i2s_t;
 
 typedef struct {
-    const char *device_name;     /* our Classic name, NULL: "softbr-a2dp sink" */
+    const char *device_name;     /* our Classic name, NULL: "BareTooth sink" */
     const char *legacy_pin;      /* PIN for pre-2.1 devices, NULL: "0000" */
     uint32_t    class_of_device; /* 0: 0x240414 (audio; rendering; loudspeaker), with calls 0x240404 (a headset) */
     bool        store_bonds;     /* keep pairing keys in NVS (namespace "softbr_a2dp"), as the source does */
@@ -95,7 +95,7 @@ typedef struct {
 } softbr_a2dp_sink_config_t;
 
 #define SOFTBR_A2DP_SINK_CONFIG_DEFAULT() {                                                                    \
-    .device_name        = "softbr-a2dp sink",                                                                  \
+    .device_name        = "BareTooth sink",                                                                    \
     .legacy_pin         = "0000",                                                                              \
     .class_of_device    = 0,                                                                                   \
     .store_bonds        = true,                                                                                \

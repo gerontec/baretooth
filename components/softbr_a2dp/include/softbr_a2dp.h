@@ -41,7 +41,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    const char *device_name;   /* our Classic name, NULL: "softbr-a2dp" */
+    const char *device_name;   /* our Classic name, NULL: "BareTooth" */
     const char *legacy_pin;    /* PIN for pre-2.1 devices without Secure Simple Pairing, NULL: "0000" */
     uint8_t sbc_bitpool;       /* starting SBC bitpool 10..53, 0: 35 (about 229 kbit/s at 44.1 kHz joint stereo) */
     bool prefer_44k1;          /* take 44.1 kHz when the device offers 44.1 and 48 kHz */
@@ -50,7 +50,7 @@ typedef struct {
 } softbr_a2dp_config_t;
 
 #define SOFTBR_A2DP_CONFIG_DEFAULT() { \
-    .device_name = "softbr-a2dp",      \
+    .device_name = "BareTooth",        \
     .legacy_pin = "0000",              \
     .sbc_bitpool = 35,                 \
     .prefer_44k1 = true,               \

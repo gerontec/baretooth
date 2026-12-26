@@ -1,5 +1,7 @@
 # softbr_a2dp
 
+The ESP-IDF component of [BareTooth](../../README.md).
+
 Bluetooth Classic A2DP audio source and sink (SBC) as an ESP-IDF component (and a PlatformIO library for the C3/S3) for ESP32 chips whose radio is BLE-only: ESP32-C6, ESP32-C3, and ESP32-S3.
 
 The Basic Rate link layer runs in software ("Soft-BR", `third_party/softbr/br_ll`) on top of the chip's 1 Msym/s BLE radio. The Classic host stack (`third_party/softbr/p4_bt_classic`: LMP, L2CAP, SDP, AVDTP, AVRCP, and an integer SBC encoder) runs on the same chip.
@@ -14,13 +16,13 @@ What it is:
 - A source connects outbound to Classic speakers or headphones (the central of the link).
 - Or an A2DP 1.3 sink (`softbr_a2dp_sink.h`; runs between two of these boards, not yet tested with a phone): a phone, a computer or another board streams to the board, which plays the audio on an I2S DAC, hands the PCM to a callback or sends it over USB. It supports AVRCP keys, track information, repeat and shuffle, battery and absolute volume, delay reporting, and SCMS-T when asked for. See [Sink](#sink).
 
-What it is not:
-- Source and sink at once: the library is one of the two for a boot. Calls go with either ([Music and calls](#music-and-calls)).
-- One link at a time.
+Limits:
+- It is either a source or a sink until the board restarts. Calls work with both ([Music and calls](#music-and-calls)).
+- It has one link at a time.
 - A2DP encodes SBC only. AAC files can be sent as they are to headphones that take AAC ([AAC](#aac)); no aptX or LDAC. Voice uses CVSD and mSBC.
 - No LE Audio (no CIS or BIS).
-- Equal on every chip when others connect to the board: that has run on the ESP32-C6 and ESP32-C3 and is only built for the ESP32-S3, and an ESP32-C3 or S3 sends no voice then ([docs/peripheral-role.md](../../docs/peripheral-role.md) has the state of each). A sink can also page its source itself.
-- Not a Bluetooth-qualified controller or host.
+- The chips differ when others connect to the board. That has run on the ESP32-C6 and ESP32-C3 and is only built for the ESP32-S3, and an ESP32-C3 or S3 sends no voice then ([docs/peripheral-role.md](../../docs/peripheral-role.md) has the state of each). A sink can also page its source itself.
+- It is not a Bluetooth-qualified controller or host.
 
 ## Status per chip
 
@@ -58,12 +60,11 @@ as the central and the ESP32-C6 as the peripheral (the C6 answers inquiry and pa
 
 Built and host-tested, but not yet run on hardware in this version:
 
-- 32 kHz streams (`softbr_a2dp_set_sample_rate`) and the low-pass in front of them (the low-pass has no host test).
 - The adaptive hop map (channels a Wi-Fi network blocks leave the hop sequence; `btc_afh.h`, host test in `test/`).
 - The fast slot pick (local change M3: a pair goes at the earliest slot its build allows) was on in the board runs above,
   but has not been measured on its own.
-- Stored SBC playback with re-encoding at the link's bitpool (`softbr_a2dp_write_sbc`) and the SBC encoder API
-  (built only; the encoder behind it is host-tested).
+- Stored SBC played at a lower bitpool than it was made with, which re-encodes it (`softbr_a2dp_write_sbc`), and the SBC
+  encoder API (built only; the encoder behind it is host-tested).
 - The A2DP sink with a phone or computer as the source. Its I2S output has run on the C6, but the sound has only been
   checked from the PCM sent over USB.
 - The ESP32-S3: its run above used an earlier version.
@@ -112,7 +113,7 @@ Built and host-tested, but not yet run on hardware in this version:
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
-set(EXTRA_COMPONENT_DIRS "/path/to/softbr-a2dp/components")
+set(EXTRA_COMPONENT_DIRS "/path/to/baretooth/components")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(my_app)
 ```
@@ -188,9 +189,9 @@ about 36 KB) by itself when nothing calls them.
 
 ## Music and calls
 
-`softbr_voice_init` (`softbr_voice.h`) after `softbr_a2dp_sink_init` makes the board a headset or a car kit, and after
-`softbr_a2dp_init` it has a phone's part: music and calls on the one link. Start the music's side first, and both before
-`set_scan` and before connecting.
+Music and calls can share the one link. Call `softbr_voice_init` (`softbr_voice.h`) after `softbr_a2dp_sink_init` to make
+the board a headset or a car kit, or after `softbr_a2dp_init` to have it take the place of the phone. Start the music's
+side first, and both before `set_scan` and before connecting.
 
 - A call interrupts the music. A source's stream is suspended when the call's audio is asked for and starts again by itself
   a second after it ended. Meanwhile `softbr_a2dp_write` with a timeout waits it out and takes nothing, so a file goes on
@@ -228,7 +229,7 @@ The component combines four layers inside one firmware image:
 
 ## Features
 
-Everything but browsing, pictures, the role switch and AAC is built in unless you turn it off, in `idf.py menuconfig` under "Soft-BR A2DP" > "Features" or, with PlatformIO, with `-DSOFTBR_WITH_...=0` in `build_flags`. The functions of a feature that is off do not exist, so an application that calls one fails to link instead of failing at run time.
+Everything but browsing, pictures, the role switch and AAC is built in unless you turn it off, in `idf.py menuconfig` under "BareTooth" > "Features" or, with PlatformIO, with `-DSOFTBR_WITH_...=0` in `build_flags`. The functions of a feature that is off do not exist, so an application that calls one fails to link instead of failing at run time.
 
 The savings are flash on an ESP32-C3 with ESP-IDF v5.5.5 at the examples' settings, one feature at a time; on other chips and in other combinations they differ somewhat.
 
@@ -275,7 +276,7 @@ This library has no AAC encoder. With `SOFTBR_AAC` on, AAC-LC from a file goes t
 
 ## Memory
 
-"Soft-BR A2DP" > "Memory" has three settings: standard, low and custom (each size by itself). With PlatformIO, `-DSOFTBR_MEMORY_LOW=1`, or the macros below one by one.
+"BareTooth" > "Memory" has three settings: standard, low and custom (each size by itself). With PlatformIO, `-DSOFTBR_MEMORY_LOW=1`, or the macros below one by one.
 
 | Macro | Standard | Low | What a smaller one costs |
 |---|---|---|---|

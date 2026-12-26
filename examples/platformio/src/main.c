@@ -89,7 +89,7 @@ static bool connect_any(void)
 void app_main(void)
 {
     softbr_a2dp_config_t cfg = SOFTBR_A2DP_CONFIG_DEFAULT();
-    cfg.device_name = "softbr tone";
+    cfg.device_name = "BareTooth tone";
     const esp_err_t err = softbr_a2dp_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "softbr_a2dp_init: %s", esp_err_to_name(err));

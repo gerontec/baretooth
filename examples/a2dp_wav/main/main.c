@@ -202,7 +202,7 @@ void app_main(void)
     usb_serial_jtag_vfs_use_driver();
 
     softbr_a2dp_config_t cfg = SOFTBR_A2DP_CONFIG_DEFAULT();
-    cfg.device_name = "softbr wav";
+    cfg.device_name = "BareTooth wav";
     const esp_err_t err = softbr_a2dp_init(&cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "softbr_a2dp_init: %s", esp_err_to_name(err));

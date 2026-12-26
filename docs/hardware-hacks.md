@@ -1,6 +1,6 @@
 # Hardware Hacks and Workarounds
 
-This document records the chip, radio, controller, protocol, and memory workarounds used by `softbr-a2dp` to run Bluetooth Classic Basic Rate (BR) audio in software ("Soft-BR") on BLE-only ESP32-C3, ESP32-S3, and ESP32-C6 chips.
+BareTooth runs Bluetooth Classic Basic Rate (BR) audio in software ("Soft-BR") on BLE-only ESP32-C3, ESP32-S3, and ESP32-C6 chips. These are the chip, radio, controller, protocol, and memory workarounds it needs for that.
 
 Upstream credit: the vendored Soft-BR link-layer engine (`components/softbr_a2dp/third_party/softbr/br_ll/`), the ESP32-C6 adapter (`components/softbr_a2dp/third_party/softbr/c6/`), and the Classic host (`components/softbr_a2dp/third_party/softbr/p4_bt_classic/`) come from `esp32-p4-c6-le-audio` v0.2.1 (MIT). Each entry states whether it comes from upstream, from local changes in this repository, or from static analysis of controller binaries.
 

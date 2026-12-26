@@ -1,4 +1,4 @@
-# softbr-a2dp
+# BareTooth
 
 Bluetooth Classic A2DP audio (SBC) on ESP32 chips that only have a Bluetooth LE radio: the ESP32-C3, ESP32-S3
 and ESP32-C6. As a source, pair a board with ordinary Bluetooth headphones or a speaker and stream PCM or stored
@@ -7,8 +7,11 @@ it, and it plays on an I2S DAC or hands the PCM on. For calls, it is a hands-fre
 and mSBC).
 
 Classic's Basic Rate link layer runs in software ("Soft-BR") on the chip's 1 Msym/s LE radio, and the Classic host
-(LMP, L2CAP, SDP, AVDTP, AVRCP, an integer SBC encoder and an SBC decoder) runs on the same chip. No second chip, no
-Bluedroid.
+(LMP, L2CAP, SDP, AVDTP, AVRCP, an integer SBC encoder and an SBC decoder) runs on the same chip. It needs no second
+chip and does not use Bluedroid.
+
+BareTooth was called softbr-a2dp up to version 0.2.0. The code keeps the old name: the component is `softbr_a2dp`,
+functions start with `softbr_` and settings with `SOFTBR_`.
 
 The library is the ESP-IDF component in [`components/softbr_a2dp`](components/softbr_a2dp); its
 [README](components/softbr_a2dp/README.md) has the details (requirements, `sdkconfig` options, usage notes, build-time
@@ -22,7 +25,7 @@ says the same on the issue tracker [[3]][idf-7783]. The wiki of ESP32-A2DP, a li
 that on the S3, the C3 and other variants "A2DP is not possible" [[4]][a2dp-wiki].
 
 They are right about what the chips support: there is no Classic controller in them, and Espressif has no software for
-one. What is missing is the link layer, though, not the radio, and a link layer can be written in software:
+one. But the radio is close enough to Classic's. Only the link layer is missing, and that can be written in software:
 
 - **The signal is nearly the same.** Classic's Basic Rate and LE's 1M mode both send one million GFSK symbols a second
   in the 2.4 GHz band. LE shifts the frequency further (about 250 kHz, where Classic asks for 140 to 175 kHz); the
@@ -36,10 +39,10 @@ one. What is missing is the link layer, though, not the radio, and a link layer 
 - **The CPU does the rest.** Paging, frequency hopping, the 625 us time slots, checksums, retransmission, pairing and
   encryption all run as code on the chip, next to the audio codec.
 
-The limits come from the same place. The faster Classic modes (EDR) use a different modulation that this radio cannot
-send, so the link stays at 1 Mbit/s; the library takes over the LE controller; and none of it is supported by Espressif.
+This has its limits. The faster Classic modes (EDR) use a different modulation that this radio cannot send, so the link
+stays at 1 Mbit/s. The library takes over the LE controller, and Espressif supports none of this.
 
-The idea is not only ours. Researchers at the University of Michigan streamed to ordinary headphones from a BLE-only TI
+Others have done this too. Researchers at the University of Michigan streamed to ordinary headphones from a BLE-only TI
 chip driven by a PC [[5]][bbc] ([comparison](docs/related-work.md)), and the engine used here began as
 esp32-p4-c6-le-audio, which did it on an ESP32-C6 [[6]][upstream]. The details are in
 [`docs/hardware-hacks.md`](docs/hardware-hacks.md).
@@ -104,17 +107,20 @@ A phone, computer, headset or speaker is named here once it has been tried by ha
 |---|---|---|---|
 | Baseus Bass BH1 Lite (headphones) | ESP32-C3, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 45 s and 24 s, no packet lost, bitpool 28 |
 | Baseus Bass BH1 Lite (headphones) | ESP32-C6, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 24 s and 46 s; crackles in the first 15 s (162 packets lost) while the bitpool came down from 35 to 16, clean after that |
-| Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, AAC | after 0.2.0, 2026-12-24 | AAC-LC 96 kbit/s, 44.1 kHz stereo, a track of 45 s: no frame lost, one short dropout heard |
+| Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, AAC | before 0.3.0, 2026-12-24 | AAC-LC 96 kbit/s, 44.1 kHz stereo, a track of 45 s: no frame lost, one short dropout heard |
 
 Both boards reconnected from a saved pairing. The other runs with headphones in these documents are from earlier
 versions, so they give no names.
 
 ### Not yet tested on hardware
 
-- **Built and host-tested, not yet run on hardware in this version**: 32 kHz streams (the 31-tap low-pass has no host
-  test), the adaptive hop map that leaves Wi-Fi-blocked channels, and stored SBC playback with re-encoding. The fast
-  slot pick (`fast_pick`) is on by default in the board runs above, but not separately benchmarked on hardware; the
-  public SBC encoder API (`softbr_a2dp_sbc_encoder_*`) is built only (its `sbc_enc.c` encoder is host-tested).
+- **Built and host-tested, not yet run on hardware in this version**: the adaptive hop map that leaves Wi-Fi-blocked
+  channels, and stored SBC played at a lower bitpool than it was made with.
+- **Run from an ESP32-C3 to an ESP32-C6, but not to headphones**: 32 kHz streams (the 31-tap low-pass has no host test)
+  and stored SBC.
+- **Not tested by itself**: the fast slot pick (`fast_pick`) was on in the board runs above, as it is by default, but has
+  no hardware benchmark of its own. The public SBC encoder API (`softbr_a2dp_sbc_encoder_*`) has only been built; the
+  `sbc_enc.c` encoder behind it is host-tested.
 - **Phones, computers and headsets**: no phone or computer has been tested as the source of the sink, or as the central
   of either the C6 or the C3 peripheral, and no commercial headset or phone has been in a call with a board yet.
 - **ESP32-S3**: shares the C3 port; this version is built, not run.
@@ -135,7 +141,7 @@ ESP-IDF v5.5.5: add `softbr_a2dp` as a `git:` dependency in your project's `main
 ```yaml
 dependencies:
   softbr_a2dp:
-    git: https://github.com/pcider/softbr-a2dp.git
+    git: https://github.com/pcider/baretooth.git
     path: components/softbr_a2dp
 ```
 
@@ -143,7 +149,7 @@ Or point `EXTRA_COMPONENT_DIRS` at a local checkout's `components` folder in you
 [`examples/a2dp_tone/CMakeLists.txt`](examples/a2dp_tone/CMakeLists.txt) does):
 
 ```cmake
-set(EXTRA_COMPONENT_DIRS "/path/to/softbr-a2dp/components")
+set(EXTRA_COMPONENT_DIRS "/path/to/baretooth/components")
 ```
 
 You can also copy `components/softbr_a2dp` into your project's `components/` directory. Take the `sdkconfig` options
@@ -186,7 +192,7 @@ with a button, a display or keys can ask before each new pairing, using the six 
 (`softbr_a2dp_set_pairing`), or take what an NFC tag says (`softbr_a2dp_oob_accept`). With `softbr_a2dp_set_security`, it
 can refuse devices that can do neither. See [SECURITY.md](SECURITY.md).
 
-The library is a source or a sink for a boot, not both; calls go with either ([below](#for-calls)). A sink:
+The library is either a source or a sink until the board restarts. Calls work with both ([below](#for-calls)). A sink:
 
 - plays on an I2S DAC or amplifier (pins of your choice, an optional enable pin for the amplifier), hands every
   block of PCM to a callback, or sends it over the board's USB port, where
@@ -211,7 +217,7 @@ and out by callbacks; a second call, touch tones, voice recognition and battery 
 [`docs/voice.md`](docs/voice.md) describes how it works and what was measured, and
 [`examples/voice_bench`](examples/voice_bench) is a complete program for both sides of a call.
 
-Music and calls on the same connection, as headphones and car kits have them: start the sink first, then the calls.
+For music and calls on the same connection, as on headphones and car kits, start the sink first, then the calls.
 A call interrupts the music and comes out of the same DAC; the music goes on after it.
 
 ```c
@@ -230,8 +236,8 @@ ESP_ERROR_CHECK(softbr_voice_init(&calls));
 softbr_a2dp_sink_set_scan(true, true);           /* a phone finds a headset for music and calls */
 ```
 
-With `softbr_a2dp_init` and `SOFTBR_VOICE_AG` instead, the board has the phone's part: its music stops for a call and
-starts again after it.
+With `softbr_a2dp_init` and `SOFTBR_VOICE_AG` instead, the board takes the place of the phone: its music stops for a
+call and starts again after it.
 
 ### PlatformIO
 
@@ -240,9 +246,9 @@ ESP32-C3/S3, Arduino or ESP-IDF framework: add this repository (or a local copy,
 `framework = espidf` project with `esp32c3` and `esp32s3` environments. The C3/S3 port needs these `sdkconfig` options:
 `CONFIG_BT_ENABLED=y`, `CONFIG_BT_CONTROLLER_ONLY=y`, `CONFIG_BT_CONTROLLER_ENABLED=y`, `CONFIG_FREERTOS_HZ=1000`,
 `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y` and `CONFIG_GPTIMER_ISR_IRAM_SAFE=y` (the build stops with an `#error` without the
-GPTIMER ones). With
-`framework = espidf` put them in `sdkconfig.defaults`; with the Arduino framework (pioarduino) in `custom_sdkconfig`,
-which rebuilds the Arduino libraries. The ESP32-C6 port needs the ESP-IDF build (its link-time hook is CMake).
+GPTIMER ones). With `framework = espidf`, put them in `sdkconfig.defaults`. With the Arduino framework (pioarduino), put
+them in `custom_sdkconfig`, which rebuilds the Arduino libraries. The ESP32-C6 port needs the ESP-IDF build (its
+link-time hook is CMake).
 
 ## Examples
 
@@ -310,7 +316,7 @@ qualification and radio regulations. It drives the radio in ways the chip vendor
 
 ## Licence and credits
 
-Copyright 2026 the softbr-a2dp authors. GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)), with
+Copyright 2026 the BareTooth authors. GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)), with
 an additional permission for Espressif's binary libraries ([ADDITIONAL-PERMISSION.md](ADDITIONAL-PERMISSION.md)).
 
 In short (the licence text is what counts): use it for anything, and what you only use yourself you need not share. A

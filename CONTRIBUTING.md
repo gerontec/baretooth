@@ -1,4 +1,4 @@
-# Contributing to softbr-a2dp
+# Contributing to BareTooth
 
 ## Running the tests
 

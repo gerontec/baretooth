@@ -1024,7 +1024,7 @@ esp_err_t softbr_voice_init(const softbr_voice_config_t *cfg)
     softbr_role = SOFTBR_ROLE_VOICE;
     if (!host_up) {
         bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
-        bc.device_name = v->cfg.device_name ? v->cfg.device_name : "softbr-voice";
+        bc.device_name = v->cfg.device_name ? v->cfg.device_name : "BareTooth voice";
         bc.legacy_pin = v->cfg.legacy_pin ? v->cfg.legacy_pin : "0000";
         if (SOFTBR_WITH_BONDS != 0 && bonds) {
             bc.kv = sbr_store_kv();

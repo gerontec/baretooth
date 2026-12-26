@@ -9,31 +9,30 @@ HFP/HSP and SBC) from any Classic device in radio range during inquiry, paging, 
 ## Reporting a vulnerability
 
 Report security issues privately using GitHub's "Report a vulnerability" button on the Security tab of this repository
-(https://github.com/pcider/softbr-a2dp/security/advisories/new). Do not open a public issue.
+(https://github.com/pcider/baretooth/security/advisories/new). Do not open a public issue.
 
 ## Supported versions
 
-Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives security fixes.
+Only the current release on `main` (`0.3.0`, targeting ESP-IDF v5.5.5) receives security fixes.
 
 ## Known weaknesses
 
 - **Pairing (`btc_lmp.cpp`)**: unless the application asks for more, Secure Simple Pairing uses P-192 ECDH (P-256 with
   `SOFTBR_SECURE_CONNECTIONS` and a device that has it too) with `NoInputNoOutput` (Just Works, no man-in-the-middle
-  check). On a board with a display
-  `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: the same six digits on both devices. On one
-  with keys and no display `SOFTBR_A2DP_PAIRING_KEYBOARD` does: the digits that the other device shows are typed here.
-  It cannot help with a device that says it has no display, or that it is from before 2.1, and an attacker's device can
-  claim either in place of one that has a display. The callback then gets `SOFTBR_A2DP_PAIRING_ASK`, or, when the board
-  makes the connection, no question at all. An application that wants only checked pairings says so with
-  `softbr_a2dp_set_security(SOFTBR_A2DP_SECURITY_CHECKED)`: such devices are then refused, on connections either side
-  makes, and a bond from an unchecked pairing is not used. With data passed another way
-  (`SOFTBR_OOB`) the check needs neither display nor keys. It is as good as that way: whoever reads the block may pair, also
-  while the board is not discoverable, until it is used, replaced or the board restarts. It is used up by a pairing that
-  fails too, so anybody near can make it useless by saying that they have it: a nuisance, not a way in. When the pairing
-  with a block that was taken in fails, the device is refused until the application gets a new block or takes the demand
-  back (`softbr_a2dp_oob_accept(NULL, 0, NULL)`). Peers without SSP fall back to legacy
-  Bluetooth 2.0 PIN pairing (default `"0000"`, retrying `"1234"`); `SOFTBR_PIN` off refuses it. A peer that has SSP
-  cannot ask for the PIN instead (up to 0.2.0 it could).
+  check). On a board with a display, `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: both
+  devices show the same six digits. On one with keys and no display, `SOFTBR_A2DP_PAIRING_KEYBOARD` adds it: a person
+  types the digits that the other device shows. The check cannot help with a device that says it has no display, or that
+  it is from before 2.1, and an attacker's device can claim either in place of one that has a display. The callback then
+  gets `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the connection, no question at all. An application that wants
+  only checked pairings says so with `softbr_a2dp_set_security(SOFTBR_A2DP_SECURITY_CHECKED)`: such devices are then
+  refused, on connections either side makes, and a bond from an unchecked pairing is not used. With data passed another
+  way (`SOFTBR_OOB`) the check needs neither display nor keys. It is only as safe as the way the data travels: whoever
+  reads the block may pair, also while the board is not discoverable, until it is used, replaced or the board restarts.
+  A pairing that fails uses it up too, so anybody near can make it useless by saying that they have it. That is a
+  nuisance, but it lets nobody in. When the pairing with a block that was taken in fails, the device is refused until
+  the application gets a new block or takes the demand back (`softbr_a2dp_oob_accept(NULL, 0, NULL)`). Peers without SSP
+  fall back to legacy Bluetooth 2.0 PIN pairing (default `"0000"`, retrying `"1234"`); `SOFTBR_PIN` off refuses it. A
+  peer that has SSP cannot ask for the PIN instead (up to 0.2.0 it could).
 - **A device that says it lost the key (`btc_lmp.cpp`)**: when this board makes the connection and the other side has no
   link key or the wrong one, the board pairs again by itself, so that headphones that were reset still work. A device
   that fakes the address of known headphones can use this to take their place, get the audio (in a call, the
@@ -79,7 +78,7 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   again (audio, commands and volume changes wait for it), and after about 45 s without it the link is ended. Audio
   packets the radio already holds at that moment, up to eight, may still go out in clear.
 - **Role switch (`btc_lmp.cpp`)**: off by default; when enabled (`-DSOFTBR_ROLE_SWITCH=1`), encryption is paused during
-  the switch, or stopped and started again with a device that cannot pause it. What is said above about encryption that
-  stops holds in between.
+  the switch, or stopped and started again with a device that cannot pause it. In the meantime, the point above
+  about encryption that stops applies.
 - **Stored bonds (`sbr_store.c`)**: link keys are stored in NVS (namespace `softbr_a2dp`); flash encryption is left to
   the application's ESP-IDF configuration.

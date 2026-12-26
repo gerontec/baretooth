@@ -41,7 +41,7 @@ set(OI_SRCS
     "${OI}/srce/synthesis-dct8.c"
     "${OI}/srce/synthesis-sbc.c")
 
-# The roles (menuconfig "Soft-BR A2DP" > "Features"). The sink: its runtime, jitter buffer and media path. Voice: HFP
+# The roles (menuconfig "BareTooth" > "Features"). The sink: its runtime, jitter buffer and media path. Voice: HFP
 # and HSP over RFCOMM, the SCO/eSCO audio path and its codecs. Both use the SBC decoder and the PCM over USB. The
 # features within a role are compiled out with the definitions below. The drivers stay in PRIV_REQUIRES in any case:
 # ESP-IDF works out the requirements before the options are known.

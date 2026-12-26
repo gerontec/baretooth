@@ -1054,7 +1054,7 @@ esp_err_t softbr_a2dp_sink_init(const softbr_a2dp_sink_config_t *cfg)
 #endif
         atomic_store(&s->delay_100us, hc.delay_100us);
         bt_classic_config_t bc = BT_CLASSIC_CONFIG_DEFAULT();
-        bc.device_name = s->cfg.device_name ? s->cfg.device_name : "softbr-a2dp sink";
+        bc.device_name = s->cfg.device_name ? s->cfg.device_name : "BareTooth sink";
         bc.legacy_pin = s->cfg.legacy_pin ? s->cfg.legacy_pin : "0000";
         if (SOFTBR_WITH_BONDS != 0 && bonds) {
             bc.kv = sbr_store_kv();

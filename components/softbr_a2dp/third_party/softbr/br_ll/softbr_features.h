@@ -2,7 +2,7 @@
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
  * What is built in. Everything is but the role switch, Secure Connections, AAC, browsing and cover art, unless a switch here says otherwise: with
- * ESP-IDF in menuconfig ("Soft-BR A2DP" > "Features"; the component's CMakeLists.txt turns CONFIG_SOFTBR_... into these), with PlatformIO as
+ * ESP-IDF in menuconfig ("BareTooth" > "Features"; the component's CMakeLists.txt turns CONFIG_SOFTBR_... into these), with PlatformIO as
  * -DSOFTBR_WITH_...=0 or 1 in build_flags. A function of the public API whose feature is off does not exist: a program
  * that calls it does not link. What each switch saves is in the component's README.
  */

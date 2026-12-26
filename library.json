@@ -1,13 +1,13 @@
 {
-  "name": "SoftbrA2dp",
-  "version": "0.2.0",
+  "name": "BareTooth",
+  "version": "0.3.0",
   "description": "Bluetooth Classic A2DP audio source and sink (SBC), AVRCP, and HFP/HSP voice on the BLE-only ESP32-C3/S3 radio, through Soft-BR. PlatformIO builds the C3/S3 port; the ESP32-C6 port needs the ESP-IDF build.",
   "keywords": ["bluetooth", "a2dp", "avrcp", "hfp", "sbc", "audio", "esp32c3", "esp32s3"],
   "repository": {
     "type": "git",
-    "url": "https://github.com/pcider/softbr-a2dp.git"
+    "url": "https://github.com/pcider/baretooth.git"
   },
-  "homepage": "https://github.com/pcider/softbr-a2dp",
+  "homepage": "https://github.com/pcider/baretooth",
   "license": "AGPL-3.0-or-later",
   "frameworks": ["arduino", "espidf"],
   "platforms": ["espressif32"],

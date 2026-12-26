@@ -1,6 +1,6 @@
 # Additional permission for Espressif's binary libraries
 
-softbr-a2dp is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version
+BareTooth is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version
 ([LICENSE](LICENSE)), with this additional permission:
 
 > **Additional permission under GNU AGPL version 3 section 7**

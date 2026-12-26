@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
-version: "0.2.0"
+version: "0.3.0"
 description: >-
   Bluetooth Classic A2DP source and sink (SBC), AVRCP, and HFP/HSP voice on BLE-only ESP32-C3, ESP32-S3 and ESP32-C6
   chips through Soft-BR.
-url: "https://github.com/pcider/softbr-a2dp"
-repository: "https://github.com/pcider/softbr-a2dp.git"
-documentation: "https://github.com/pcider/softbr-a2dp/blob/main/components/softbr_a2dp/README.md"
-issues: "https://github.com/pcider/softbr-a2dp/issues"
+url: "https://github.com/pcider/baretooth"
+repository: "https://github.com/pcider/baretooth.git"
+documentation: "https://github.com/pcider/baretooth/blob/main/components/softbr_a2dp/README.md"
+issues: "https://github.com/pcider/baretooth/issues"
 # With an additional permission for Espressif's binary libraries (ADDITIONAL-PERMISSION.md); upstream's Soft-BR code is
 # MIT and the SBC decoder Apache-2.0 (NOTICE).
 license: "AGPL-3.0-or-later"

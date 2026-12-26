@@ -4,7 +4,7 @@ menu "A2DP sink example"
 
     config A2DP_SINK_NAME
         string "Bluetooth name"
-        default "softbr sink"
+        default "BareTooth sink"
 
     choice A2DP_SINK_OUTPUT
         prompt "Output"

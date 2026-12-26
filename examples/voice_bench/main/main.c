@@ -336,14 +336,14 @@ static esp_err_t music_init(void)
 {
     if (AG) {
         softbr_a2dp_config_t c = SOFTBR_A2DP_CONFIG_DEFAULT();
-        c.device_name = "softbr phone";
+        c.device_name = "BareTooth phone";
         c.prefer_44k1 = true;
         const esp_err_t err = softbr_a2dp_init(&c);
         softbr_a2dp_set_event_cb(on_music, NULL);
         return err;
     }
     softbr_a2dp_sink_config_t c = SOFTBR_A2DP_SINK_CONFIG_DEFAULT();
-    c.device_name = "softbr headset";
+    c.device_name = "BareTooth headset";
     c.volume = 127;
 #ifdef VOICE_BENCH_MUSIC_MS
     c.buffer_ms = VOICE_BENCH_MUSIC_MS;
@@ -776,7 +776,7 @@ void app_main(void)
     }
 
     softbr_voice_config_t cfg = SOFTBR_VOICE_CONFIG_DEFAULT();
-    cfg.device_name = AG ? "softbr-voice AG" : "softbr-voice HF";
+    cfg.device_name = AG ? "BareTooth AG" : "BareTooth HF";
     cfg.side = AG ? SOFTBR_VOICE_AG : SOFTBR_VOICE_HF;
     cfg.wide_band = VOICE_BENCH_WB != 0;
 #ifdef VOICE_BENCH_SCO

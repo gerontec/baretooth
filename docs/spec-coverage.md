@@ -1,8 +1,8 @@
 # Bluetooth Classic specification coverage
 
-This document lists what `softbr-a2dp` implements of the Bluetooth Classic audio specifications (Core Spec Basic Rate,
-A2DP 1.3, AVDTP 1.3, AVRCP 1.5 and 1.6's cover art, RFCOMM 1.2, HFP 1.8 and HSP 1.2) across ESP32-C3, ESP32-S3 and
-ESP32-C6. Every row comes from the code, the host tests and the documented bench runs.
+What BareTooth implements of the Bluetooth Classic audio specifications (Core Spec Basic Rate, A2DP 1.3, AVDTP 1.3,
+AVRCP 1.5 and 1.6's cover art, RFCOMM 1.2, HFP 1.8 and HSP 1.2) across ESP32-C3, ESP32-S3 and ESP32-C6. Every row comes
+from the code, the host tests and the documented bench runs.
 
 ## Reading the tables
 
