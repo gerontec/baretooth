@@ -233,13 +233,19 @@ static struct {
 	xmit_t   x[XMITS];
 	uint32_t x_seq;
 	defer_t  d[DEFERS];
+	uint32_t     pair_lead_us; /* --pair-lead: the central's, for a pair with nothing else queued or on the air; 0: none */
+	uint32_t     pairs_close;  /* its pairs that needed it */
 } W;
 
 static int C, P; /* central and peripheral of the current run */
 
 /* local change: the radio's lead of a node by its role (--p-lead, --c-lead) */
+static bool g_pair_alone; /* op_tx_rx at work, with nothing else queued: --pair-lead holds */
 static uint32_t lead_of(const node_t *n)
 {
+	if (g_pair_alone) {
+		return W.pair_lead_us;
+	}
 	if (n->id == P && W.p_lead_us != 0u) {
 		return W.p_lead_us;
 	}
@@ -402,7 +408,17 @@ static int op_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_re
 		fprintf(stderr, "SIM FAIL: a packet of %u bytes is too long for the C3 before its answer\n", tx->tx_len);
 		g_fail = 1;
 	}
-	if (put_tx(n, tx, true) != 0) {
+	bool alone = W.pair_lead_us != 0u && n->id == C;
+	for (int i = 0; i < ITEMS && alone; i++) {
+		alone = n->items[i].kind == IT_FREE;
+	}
+	if (alone && true_of(n, tx->anchor_us - tx->lead_us) < W.now + (int64_t)lead_of(n) * NS) {
+		W.pairs_close++;
+	}
+	g_pair_alone    = alone;
+	const bool sent = put_tx(n, tx, true) == 0;
+	g_pair_alone    = false;
+	if (!sent) {
 		return -1;
 	}
 	if (put_rx(n, rx, IT_RX) != 0) {
@@ -435,6 +451,7 @@ static void op_caps(void *ctx, br_radio_caps_t *out)
 {
 	out->sched_lead_us        = lead_of((const node_t *)ctx);
 	out->reply_lead_us        = W.p_win_us;
+	out->pair_lead_us         = ((const node_t *)ctx)->id == C ? W.pair_lead_us : 0u;
 	out->max_pipelined_slots  = pool_of((const node_t *)ctx);
 	out->supports_gauss_scale = false;
 	out->answers_early        = W.c6;
@@ -1129,8 +1146,8 @@ static void rx_settle(node_t *n, item_t *it)
 		if (g != NULL) {
 			/* the stand-in's slots and length are fixed by the time the pick comes (the radio reads them at its
 			 * pre-fetch): the same slot count, and a frame the picked packet fits (padded to 47 or 204 bytes with the
-			 * sync word in the payload); then the same packet, so that a stand-in sent as it is says the right thing */
-			const uint32_t gdur = g->duration_us, gtl = g->tx_len, gframe = gtl <= 9u ? gtl : (gtl <= 47u ? 47u : 204u);
+			 * sync word in the payload, a full 3-slot packet with a MIC 208); then the same packet, so that a stand-in sent as it is says the right thing */
+			const uint32_t gdur = g->duration_us, gtl = g->tx_len, gframe = gtl <= 9u ? gtl : gtl <= 47u ? 47u : gtl <= 204u ? 204u : gtl;
 			const bool same = tx != NULL && tx->chan_1mhz == gch &&
 			                  tx->anchor_us == d->ind.rx_timestamp_us + (uint32_t)gslots * 625u &&
 			                  (tx->duration_us > 1000u) == (gdur > 1000u) && tx->tx_len <= gframe;
@@ -1427,6 +1444,8 @@ static int stream(uint32_t c2p, uint16_t lc, uint32_t p2c, uint16_t lp, uint32_t
 	return aes_check(what);
 }
 
+/* Local change, --pair-lead US: the central's radio takes a pair with nothing else queued or on the air at this lead instead
+ * of --c-lead (br_radio_caps_t pair_lead_us); nothing takes time here, so both include what a packet takes to build. */
 /* Local change, --paced RATE[xBYTES]: `rate` frames a second (of 668 B), one way, as music comes: most of the time the
  * sender has nothing to send. Twice a second the other side has something small (--back BYTES, else 20). How long each
  * takes from when it was due. */
@@ -1443,6 +1462,8 @@ static int paced(int from, uint32_t s, const char *what)
 	br_slave_diag_t d;
 	br_engine_get_slave_diag(W.n[P].eng, &d);
 	const uint32_t answers = d.replies, with_data = d.replies_data;
+	br_build_times_t b0, b1;
+	br_engine_get_build_times(W.n[C].eng, &b0);
 	for (int k = 0; k < NODES; k++) {
 		send_vendor(&W.n[k], BR_VS_GET_LOAD, (const uint8_t *)"", 0u); /* the counts start here */
 	}
@@ -1490,6 +1511,12 @@ static int paced(int from, uint32_t s, const char *what)
 	CHECK(came == count, "%s: %u of %u frames came", what, (unsigned)came, (unsigned)count);
 	CHECK(to->h.sdu_bad == 0u, "%s: a frame came wrong or out of order", what);
 	CHECK(late * 20u <= count, "%s: %u of %u frames came late", what, (unsigned)late, (unsigned)count);
+	/* the central's keystream computed during the exchange before: right for most packets, also after the pauses */
+	br_engine_get_build_times(W.n[C].eng, &b1);
+	const uint32_t hits = (uint16_t)(b1.ks_hits - b0.ks_hits), misses = (uint16_t)(b1.ks_misses - b0.ks_misses);
+	printf("  %-24s keystream ready for %u of the central's %u packets\n", what, (unsigned)hits, (unsigned)(hits + misses));
+	CHECK(W.pair_lead_us == 0u || from != C || W.loss_pct > 0u || hits * 100u > (hits + misses) * 65u,
+			"%s: the keystream was ready for %u of %u packets", what, (unsigned)hits, (unsigned)(hits + misses));
 	/* found once and kept: an answer that came too late to be sent is no miss of the slot it was meant for */
 	CHECK(W.loss_pct > 0 || d.slot_steps[1] <= 3u, "%s: the slot after our 3-slot packets moved %u times", what,
 			(unsigned)d.slot_steps[1]);
@@ -1695,7 +1722,17 @@ static int run_paced(int central, int periph)
 	send_vendor(&W.n[C], BR_VS_SET_TX_SLOTS, &three, 1u);
 	send_vendor(&W.n[C], BR_VS_SET_RX_SLOTS, &three, 1u);
 	send_vendor(&W.n[P], BR_VS_SET_TX_SLOTS, &three, 1u);
-	return start_enc() || paced(C, 60u, "central -> peripheral") || paced(P, 60u, "peripheral -> central");
+	const uint32_t refused = W.n[C].refused;
+	if (start_enc() || paced(C, 60u, "central -> peripheral") || paced(P, 60u, "peripheral -> central")) {
+		return 1;
+	}
+	if (W.pair_lead_us != 0u) {
+		printf("  the shorter lead for %u pairs, %u of the central's items refused\n", (unsigned)W.pairs_close,
+				(unsigned)(W.n[C].refused - refused));
+		CHECK(W.pairs_close > 1000u, "--pair-lead made no difference: %u pairs", (unsigned)W.pairs_close);
+		CHECK(W.n[C].refused == refused, "the central's radio refused %u", (unsigned)(W.n[C].refused - refused));
+	}
+	return 0;
 }
 
 static int run_roles(int central, int periph, uint32_t stream_n)
@@ -3610,6 +3647,8 @@ int main(int argc, char **argv)
 			W.p_lead_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--c-lead") && i + 1 < argc) {
 			W.c_lead_us = (uint32_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--pair-lead") && i + 1 < argc) {
+			W.pair_lead_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--c3-periph")) {
 			/* the C3 peripheral listens every second central slot at best (872 us of lead, its answers built first:
 			 * 1300 us from an empty window's report); the C6 central with work to do sends every second slot */

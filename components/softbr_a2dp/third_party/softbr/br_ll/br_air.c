@@ -4,6 +4,7 @@
  * Bluetooth Classic Baseband Air-Framing, FEC, Whitening, HEC, CRC-16, and ESP32-C6 Mode-0 codecs.
  */
 #include "br_air.h"
+#include "br_fast.h" /* BR_HOT */
 #include "softbr_features.h"
 #include <string.h>
 
@@ -94,7 +95,7 @@ static uint16_t bitrev16(uint16_t v)
  * Before the 10 header bits are shifted in (LSB first) the register holds the UAP, "the LSB of the UAP goes to the
  * left-most shift register element", which is position 0, and UAP_7 to position 7. Read out from position 7 down.
  * Checked against the sample data of Vol 2 Part G section 4 (test_official_sample_data). */
-uint8_t br_hec_compute(uint16_t hdr10, uint8_t uap)
+BR_HOT uint8_t br_hec_compute(uint16_t hdr10, uint8_t uap)
 {
 	/* Bit i of the variable is position i of the register. */
 	uint8_t lfsr = uap;
@@ -194,7 +195,7 @@ static void byte_tables_init(void)
 }
 #endif
 
-uint16_t br_crc16_compute(const uint8_t *data, size_t len_bytes, uint8_t uap)
+BR_HOT uint16_t br_crc16_compute(const uint8_t *data, size_t len_bytes, uint8_t uap)
 {
 	byte_tables_init();
 	uint16_t lfsr = uap; /* bit i of the variable is position i of the register */
@@ -333,7 +334,7 @@ static inline void bitstream_append_bits(uint8_t *buf, size_t *bit_pos, uint64_t
 }
 
 /* Whole bytes into a zeroed bit stream at any bit position: each byte lands in at most two bytes of the stream. */
-static void bitstream_append_bytes(uint8_t *buf, size_t *bit_pos, const uint8_t *bytes, size_t num_bytes)
+static BR_HOT void bitstream_append_bytes(uint8_t *buf, size_t *bit_pos, const uint8_t *bytes, size_t num_bytes)
 {
 	if (num_bytes == 0u) {
 		return; /* an ID packet has nothing after its sync word, and no buffer to copy nothing from */
@@ -353,7 +354,7 @@ static void bitstream_append_bytes(uint8_t *buf, size_t *bit_pos, const uint8_t 
 }
 
 /* The first `num_bits` bits of `bits` (bit i of the stream is bit i & 7 of byte i >> 3). */
-static void bitstream_append_stream(uint8_t *buf, size_t *bit_pos, const uint8_t *bits, size_t num_bits)
+static BR_HOT void bitstream_append_stream(uint8_t *buf, size_t *bit_pos, const uint8_t *bits, size_t num_bits)
 {
 	bitstream_append_bytes(buf, bit_pos, bits, num_bits >> 3);
 	if ((num_bits & 7u) != 0u) {
@@ -424,7 +425,7 @@ size_t br_fec23_decode_bytes(const uint8_t *in_bits_packed, size_t num_blocks15,
 }
 
 /* Pack arbitrary air bitstream (starting immediately after preamble) into C6 Mode-0 TX descriptor. */
-static bool pack_c6_tx_request(uint64_t sw_air, const uint8_t *post_sw_bits, size_t post_sw_nbits,
+static BR_HOT bool pack_c6_tx_request(uint64_t sw_air, const uint8_t *post_sw_bits, size_t post_sw_nbits,
 		uint8_t chan_1mhz, uint32_t anchor_us, br_tx_mode_t mode, br_radio_tx_req_t *out_tx)
 {
 	memset(out_tx, 0, sizeof(*out_tx));
@@ -558,7 +559,7 @@ void br_air_build_id_tx(uint64_t sw_air, uint8_t chan_1mhz, uint32_t anchor_us,
 
 /* Local change, voice: with_payload/with_crc say what follows the header (an ACL type: what its type says; a voice
  * packet: its fixed payload, with a CRC for EV3). */
-static bool build_tx(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7,
+static BR_HOT bool build_tx(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7,
 		const br_pkt_hdr_t *hdr, const uint8_t *body, uint16_t body_len,
 		br_payload_cipher_fn cipher_fn, void *cipher_ctx,
 		uint8_t chan_1mhz, uint32_t anchor_us, br_tx_mode_t mode,
@@ -636,7 +637,7 @@ static bool build_tx(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7,
 	return pack_c6_tx_request(sw_air, post_sw, post_bits, chan_1mhz, anchor_us, mode, out_tx);
 }
 
-bool br_air_build_packet_tx(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7,
+BR_HOT bool br_air_build_packet_tx(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7,
 		const br_pkt_hdr_t *hdr, const uint8_t *body, uint16_t body_len,
 		br_payload_cipher_fn cipher_fn, void *cipher_ctx,
 		uint8_t chan_1mhz, uint32_t anchor_us, br_tx_mode_t mode,
@@ -1009,11 +1010,59 @@ static bool extract_any(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t 
 	return false;
 }
 
-bool br_air_extract_rx(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
+/* A NULL or a POLL without bits lost or gained, which is what answers most packets of a stream: as extract_any has it,
+ * without its 3 KB of code. False: anything else. */
+static BR_HOT bool short_answer(uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7, const br_radio_rx_ind_t *ind,
+		br_rx_decoded_t *out)
+{
+	if (!ind || ind->skipped || !ind->sync_matched || ind->raw_len < 10u || !ind->raw_payload) {
+		return false;
+	}
+	const uint8_t *raw = ind->raw_payload; /* sync word bits 48..63, 4 of trailer, 54 of header */
+	uint32_t diff = (uint32_t)(sw_air >> 32) ^ ((uint32_t)ind->rx_hdr | ((uint32_t)ind->rx_len << 8) |
+			((uint32_t)raw[0] << 16) | ((uint32_t)raw[1] << 24));
+	uint8_t errs = 0;
+	for (; diff != 0u; diff &= diff - 1u) {
+		if (++errs > 3u) {
+			return false;
+		}
+	}
+	uint32_t hdr18 = 0;
+	uint32_t bits  = (uint32_t)raw[2] >> 4;
+	uint8_t  have = 4u, at = 3u, flips = 0u;
+	uint8_t  s = (uint8_t)(whiten_seed7 & 0x7Fu);
+	for (uint8_t i = 0; i < 18u; i++) {
+		if (have < 3u) {
+			bits |= (uint32_t)raw[at++] << have;
+			have = (uint8_t)(have + 8u);
+		}
+		const uint32_t three = bits & 7u;
+		bits >>= 3;
+		have   = (uint8_t)(have - 3u);
+		flips  = (uint8_t)(flips + ((three != 0u && three != 7u) ? 1u : 0u));
+		hdr18 |= (((0xE8u >> three) & 1u) ^ br_whiten_step_bit(&s)) << i;
+	}
+	const uint16_t hdr10 = (uint16_t)(hdr18 & 0x3FFu);
+	const uint8_t  type  = (uint8_t)((hdr10 >> 3) & 0x0Fu);
+	if (flips > 12u || (type != BR_PKT_NULL && type != BR_PKT_POLL) || br_hec_compute(hdr10, uap) != (uint8_t)(hdr18 >> 10)) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	out->sync_ok          = true;
+	out->hec_ok           = true;
+	out->crc_ok           = true;
+	out->fec13_flips      = flips;
+	out->whiten_seed_used = whiten_seed7;
+	br_pkt_hdr_unpack10(hdr10, &out->hdr);
+	return true;
+}
+
+BR_HOT bool br_air_extract_rx(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
 		bool search_fhs_seeds, br_payload_cipher_fn decipher_fn, void *cipher_ctx,
 		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out)
 {
-	return extract_any(expected_sw_air, expected_uap, whiten_seed7, search_fhs_seeds, decipher_fn, cipher_ctx, rx_ind,
+	return (!search_fhs_seeds && short_answer(expected_sw_air, expected_uap, whiten_seed7, rx_ind, out)) ||
+	       extract_any(expected_sw_air, expected_uap, whiten_seed7, search_fhs_seeds, decipher_fn, cipher_ctx, rx_ind,
 			out, 0u, false, false);
 }
 
@@ -1021,7 +1070,8 @@ bool br_air_extract_rx(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t w
 bool br_air_extract_rx_mic(uint64_t expected_sw_air, uint8_t expected_uap, uint8_t whiten_seed7,
 		const br_radio_rx_ind_t *rx_ind, br_rx_decoded_t *out)
 {
-	return extract_any(expected_sw_air, expected_uap, whiten_seed7, false, NULL, NULL, rx_ind, out, 0u, false, true);
+	return short_answer(expected_sw_air, expected_uap, whiten_seed7, rx_ind, out) ||
+	       extract_any(expected_sw_air, expected_uap, whiten_seed7, false, NULL, NULL, rx_ind, out, 0u, false, true);
 }
 #endif
 

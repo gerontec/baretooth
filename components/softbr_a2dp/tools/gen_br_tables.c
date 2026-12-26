@@ -41,11 +41,8 @@ int main(void)
 	printf("#pragma once\n#include <stdint.h>\n\n");
 #if defined(GEN_CRYPTO)
 	init_saferp_tables();
-	e0_init_fsm();
 	print_u8("g_exp45", g_exp45, 256u);
 	print_u8("g_log45", g_log45, 256u);
-	print_u8("g_e0_fsm", g_e0_fsm, 256u);
-	print_u8("g_e0_fsm2", g_e0_fsm2, 4096u);
 #else
 	byte_tables_init();
 	print_u16("g_crc_step", g_crc_step, 256u);

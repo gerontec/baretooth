@@ -86,6 +86,8 @@ constexpr size_t kPcmTargetFrames = 2205u;
 static_assert(kPcmRingFrames >= (kAhead ? 1024u : kPcmTargetFrames + 1024u),
               "the PCM ring must hold the target fill and one write, or 1024 frames with BTC_MEDIA_AHEAD_MS");
 constexpr size_t kRingPaceTarget = BTC_MEDIA_RING_PACE(kPcmRingFrames, kPcmTargetFrames, kMediaAheadMs);
+static_assert(BTC_MEDIA_PKT_MAX >= BTC_RATE_MAX_DH3 * BR_DEFAULT_DH3_CAP - BTC_RATE_MEDIA_OVERHEAD,
+              "the media queue's packets must hold what btc_rate_packing puts into one");
 /* What the packets hold at least, at 32 kHz and with 3 frames in each: with less than this the target fill would never
  * be reached, and nothing be heard */
 static_assert(!kAhead || (BTC_MEDIA_QUEUE_DEPTH > BTC_MEDIA_DUE_RESERVE &&

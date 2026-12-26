@@ -58,7 +58,7 @@ typedef struct {
 typedef struct {
 	br_tx_mode_t tx_mode;
 	bool         gauss_bt05;
-	uint8_t      dh3_max_bytes;     /* 27..183 (default 168; <=27 forces DH1-only) */
+	uint8_t      dh3_max_bytes;     /* 27..183 (default BR_DEFAULT_DH3_CAP; <=27 forces DH1-only) */
 	uint8_t      poll_interval_slots; /* Keepalive POLL spacing in slots (default 24 = 15 ms) */
 	bool         prefer_fec_dm;     /* Force DM1/DM3 2/3-FEC when link has high NAK rate */
 	bool         id_ends_with_sync; /* ID packets end with the sync word (br_air_build_id_tx); bench comparison */

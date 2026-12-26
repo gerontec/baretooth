@@ -135,6 +135,11 @@ _Static_assert(C3_POOL_DEFAULT_PAIRS >= 1u && C3_POOL_DEFAULT_PAIRS <= C3_POOL_M
 #define C3_SCHED_LEAD_US       250u /* default; br_c3_radio_set_lead() */
 #define C3_WIN_LEAD_US         300u /* the same for a peripheral's window (reply_lead_us): C3_PUSH_LEAD_US and the time to set
                                     * it up */
+#define C3_PUSH_LEAD_US        230u /* a push straight into the ROM ring at least this long before the item (probe stage 2:
+                                     * 218 ok, 198 not) */
+#define C3_PAIR_SETUP_US       60u  /* c3_sched_tx_rx usually takes less than that until the pair is queued */
+#define C3_PAIR_ARB_US         260u /* and with cold caches up to 208 (an e-paper reader that plays, 2026-12-26): a pair
+                                     * with less than that to spare for the arbiter goes past it */
 #define C3_RX_EARLY_US         80u
 #define C3_ARB_MARGIN_US       60u  /* between the engine's last look at the clock and the arbiter's check */
 /* A packet that starts at its slot matches the access address about this much later: 36 us of preamble and access
@@ -2626,6 +2631,17 @@ static bool c3_long_tx(const br_radio_tx_req_t *tx, uint32_t rx_anchor_us)
 }
 #endif
 
+/* Something of ours is queued or on the air; `answer` counts the peripheral's answer too. Caller holds s_mux. */
+static bool others_locked(bool answer)
+{
+    for (uint8_t i = 0u; i < C3_POOL_MAX_SLOTS; i++) {
+        if ((answer || i != C3_REPLY_SLOT) && (s_pool[i].active || s_item_running[i] != 0u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int c3_sched_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx)
 {
     (void)ctx;
@@ -2662,7 +2678,7 @@ static int c3_sched_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio
     int32_t  tx_delta = 0, rx_delta = 0;
 
     if (!us_to_bb_time_from(now_hs, now_hus, tx_air_us, &tx_hs, &tx_hus, &tx_delta) ||
-        tx_delta < (int32_t)s_min_delta_us) {
+        tx_delta < (int32_t)(s_use_arb ? C3_PUSH_LEAD_US : s_min_delta_us)) {
         s_stats.push_late++;
         return -1;
     }
@@ -2685,6 +2701,15 @@ static int c3_sched_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio
     portENTER_CRITICAL(&s_mux);
     reap_expired_slots_locked(now_hs, now_hus);
 
+    /* too late for the arbiter, or perhaps by the time the pair is set up: straight into the ROM ring, as the arbiter's
+     * start callback would do later. The arbiter does not know about such items, so only with nothing else of ours
+     * there. */
+    const bool direct = s_use_arb && tx_delta < (int32_t)(s_arb_min_lead_us + C3_PAIR_ARB_US) && !others_locked(true);
+    if (s_use_arb && !direct && tx_delta < (int32_t)(s_arb_min_lead_us + C3_PAIR_SETUP_US)) {
+        s_stats.pairs_crowded++;
+        portEXIT_CRITICAL(&s_mux);
+        return -1;
+    }
     uint8_t tx_p = 0u, rx_p = 0u;
     c3_slot_t *tx_sl = find_free_slot_locked(true, &tx_p);
     c3_slot_t *rx_sl = find_free_slot_locked(false, &rx_p);
@@ -2698,7 +2723,20 @@ static int c3_sched_tx_rx(void *ctx, const br_radio_tx_req_t *tx, const br_radio
     const uint32_t tx_dummy = setup_tx_slot_locked(tx_sl, tx, tx_hs, tx_hus, tx_bw_hus);
     const uint32_t rx_dummy = setup_rx_slot_locked(rx_sl, rx, rx_hs, rx_hus, rx_win_us);
 
-    if (s_use_arb) {
+    if (direct) {
+        if ((int32_t)(tx_air_us - bb_now_us()) < (int32_t)C3_PUSH_LEAD_US) {
+            tx_sl->active = false;
+            rx_sl->active = false;
+            s_stats.push_late++;
+            portEXIT_CRITICAL(&s_mux);
+            return -1;
+        }
+        arb_fill(&tx_sl->elt, tx_sl->cs_idx, tx_sl->slot_id, true, tx_dummy, tx_hs, tx_hus, tx_bw_hus, tx_end_us);
+        arb_fill(&rx_sl->elt, rx_sl->cs_idx, rx_sl->slot_id, false, rx_dummy, rx_hs, rx_hus, rx_bw_hus, 0u);
+        arb_start(&tx_sl->elt);
+        arb_start(&rx_sl->elt);
+        s_stats.pairs_direct++;
+    } else if (s_use_arb) {
         if (!arb_insert(&tx_sl->elt, tx_sl->cs_idx, tx_sl->slot_id, true, tx_dummy, tx_hs, tx_hus, tx_bw_hus,
                         tx_end_us)) {
             tx_sl->active = false;
@@ -2870,7 +2908,6 @@ static int c3_sched_rx(void *ctx, const br_radio_rx_req_t *rx)
  * goes out with a broken access address, which no receiver takes. ID windows (scanning) end at the length byte
  * (RXMAXBUF 0, LEN_ERR, 117 us after the ID): their answer is pushed from the RX interrupt. */
 #define C3_REPLY_PRIO    31u   /* above the arbiter's 5: starts on time while a lower item is still on air (probe stage 1) */
-#define C3_PUSH_LEAD_US  230u  /* a direct push at least this long before the item (probe stage 2: 218 ok, 198 not) */
 #define C3_WIN_SETUP_US  150u  /* c3_sched_rx_reply takes less than that until the window is queued */
 #define C3_FETCH_US      150u  /* TIMGENCNTL pre-fetch: the item's control structure and TXDESC are read then */
 #define C3_ABORT_ANSWER  165u  /* TIMGENCNTL [25:16] (us) while an answer is queued: the instant the item before it is
@@ -3112,8 +3149,8 @@ IRAM_ATTR static bool rep_push(const br_radio_tx_req_t *in)
         tx = d;
     } else if (in->access_addr == 0x55555555u && !id && in->tx_len < 204u) {
         /* the sync word in the payload: the frame as long as the longest packet of its slots (a DH1, DM1 or FHS: 47
-         * bytes, with a MIC 55; a DH3 or DM3: 204, which the engine keeps to with a MIC too), so that the packet picked
-         * later fits */
+         * bytes, with a MIC 55; a DH3 or DM3: 204), so that the packet picked later fits. A full DH3 with a MIC has 208
+         * and goes as it is: nothing picked in its place is longer. */
         const uint8_t one = s_rep.mic ? 55u : 47u;
         const uint8_t max = in->tx_len <= one ? one : 204u;
         if (in != d) {
@@ -3624,18 +3661,6 @@ static uint32_t rep_window_shift(uint32_t start)
     return (uint32_t)((int32_t)C3_FETCH_GAP_US - gap);
 }
 
-/* Something other than an answer waits in the arbiter or is in the ROM ring (our own inquiry response, a cancelled item
- * that still has to end): a window then takes the arbiter's way, which refuses what would overlap. Caller holds s_mux. */
-static bool rep_others_locked(void)
-{
-    for (uint8_t i = 0u; i < C3_POOL_MAX_SLOTS; i++) {
-        if (i != C3_REPLY_SLOT && (s_pool[i].active || s_item_running[i] != 0u)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_radio_tx_req_t *hint)
 {
     (void)ctx;
@@ -3692,7 +3717,7 @@ static int c3_sched_rx_reply(void *ctx, const br_radio_rx_req_t *rx, const br_ra
     }
     /* too late for the arbiter, or too late by the time the window is set up (2026-12-25: refused with up to 950 us left
      * at this point) */
-    const bool now_push = rx_delta < (int32_t)(s_arb_min_lead_us + C3_WIN_SETUP_US) && !rep_others_locked();
+    const bool now_push = rx_delta < (int32_t)(s_arb_min_lead_us + C3_WIN_SETUP_US) && !others_locked(false);
     uint8_t p = 0u;
     c3_slot_t *sl = find_free_slot_locked(false, &p);
     if (!sl) {
@@ -3854,6 +3879,7 @@ static void c3_radio_caps(void *ctx, br_radio_caps_t *out)
     const uint8_t pairs = s_radio_inited && s_alloc_pairs < s_pool_pairs ? s_alloc_pairs : s_pool_pairs;
     out->sched_lead_us        = s_lead_us;
     out->reply_lead_us        = rep_answers() ? C3_WIN_LEAD_US : 0u;
+    out->pair_lead_us         = s_use_arb ? C3_PUSH_LEAD_US + C3_PAIR_SETUP_US : 0u;
     out->max_pipelined_slots  = (uint8_t)(pairs * 2u);
     out->supports_gauss_scale = false;
     /* A reception that took a packet runs to the length byte's end and some 80 us more (docs/re/c3-slave-timing.md

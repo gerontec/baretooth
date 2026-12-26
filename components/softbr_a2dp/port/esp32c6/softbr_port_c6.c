@@ -243,5 +243,6 @@ void softbr_port_get_stats(softbr_port_stats_t *out)
     out->radio_rx_desc = 0u;
     out->radio_rx_sync = 0u;
     out->radio_rx_long = 0u;
+    out->radio_direct       = 0u;
     out->radio_rx_long_sync = 0u;
 }

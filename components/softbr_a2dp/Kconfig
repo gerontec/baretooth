@@ -275,7 +275,7 @@ menu "Soft-BR A2DP"
             default 32
             depends on SOFTBR_A2DP_SOURCE
             help
-                516 bytes each. A smaller queue covers a shorter silence of the headphones (a turned head, a hand over
+                536 bytes each. A smaller queue covers a shorter silence of the headphones (a turned head, a hand over
                 the antenna) before sound is lost: 32 packets hold at least 279 ms, 16 at least 139 ms (shared with
                 packets encoded ahead when BTC_MEDIA_AHEAD_MS is above 0).
 
@@ -387,9 +387,18 @@ menu "Soft-BR A2DP"
             default n
             depends on IDF_TARGET_ESP32C6 || !SOFTBR_INCOMING
             help
-                Saves 5.9 KB of RAM and takes as much flash. The radio's preparation of a packet then depends on the
+                Saves 1.5 KB of RAM and takes as much flash. The radio's preparation of a packet then depends on the
                 flash cache. An ESP32-C3 or S3 that others connect to is too slow for that: it would miss
                 much of what a busy central sends (docs/hardware-hacks.md 103).
+
+        config SOFTBR_MEM_HOT_IN_IRAM
+            bool "Keep the code that prepares the next packet in RAM"
+            default y if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+            default n
+            help
+                Takes 5.1 KB of RAM. On an ESP32-C3 or S3 that made the connection, the next packet then goes out up to
+                1.25 ms earlier, which leaves room for a higher bitrate. It helps most when the application keeps the
+                flash cache busy with other things.
 
         endif
     endmenu

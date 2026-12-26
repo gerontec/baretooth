@@ -1257,6 +1257,22 @@ static int test_rate_at_the_start(void)
     CHECK(play(0, 5100, [](int64_t) { return 1; }) == top && play(5100, 9000, [](int64_t) { return 9; }) == top,
           "the start is over: btc_rate_queue watches now");
     CHECK(btc_rate_end_window(&r, 100u, 0u) < top, "and the windows");
+    /* A careful start: nothing stays behind, so the windows of the first 5 s count for the way up, all the way after 6 s
+     * instead of 11. Not when something had stayed behind, nor for the way down. */
+    const auto careful = [&](uint32_t busy, int64_t behind_ms, uint32_t windows) {
+        btc_rate_init(&r, 17u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+        play(0, 1990, [&](int64_t ms) { return ms < 900 ? ms * behind_ms / 14512 : 0; });
+        for (uint32_t i = 1u; i < windows; i++) {
+            btc_rate_end_window(&r, busy, 0u);
+            play(2000 * i - 10, 2000 * i + 1990, [](int64_t) { return 0; });
+        }
+        return btc_rate_end_window(&r, busy, 0u);
+    };
+    CHECK(careful(40u, 0, 3u) > btc_rate_step_up(&r, btc_rate_step_up(&r, 17u)), "three good windows from the start: several steps up");
+    btc_rate_init(&r, 17u, 10u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    const uint8_t first = r.bitpool;
+    CHECK(careful(100u, 0, 2u) == first, "busy in the first seconds: not down for that");
+    CHECK(careful(40u, 400, 3u) < first, "something stayed behind: not up yet");
     /* The queue fills up at the start: as little to go by, so the way up is as after btc_rate_start_watch, and what waits
      * then has 0.8 s from its next look to get less. */
     const auto overflow = [&](int64_t at_ms) {

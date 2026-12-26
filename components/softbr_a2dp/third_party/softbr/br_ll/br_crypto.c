@@ -9,7 +9,7 @@
 #include "br_fast.h" /* BR_ISR_CODE, BR_ISR_TABLE */
 #include <string.h>
 
-/* BR_CONST_TABLES=1 takes the tables below and the E0 ones from br_crypto_tables.h, which tools/gen_br_tables.c
+/* BR_CONST_TABLES=1 takes the tables below from br_crypto_tables.h, which tools/gen_br_tables.c
  * makes with these same loops: they then sit in flash instead of RAM. */
 #if defined(BR_CONST_TABLES) && BR_CONST_TABLES
 #include "br_crypto_tables.h"
@@ -333,20 +333,19 @@ void br_crypto_kc_prime(const uint8_t kc[16], uint8_t key_len_bytes, uint8_t out
  *
  * The ESP32-C6 has 32-bit registers, and the second version, on 64-bit variables with 56 ticks done one by one,
  * took 310 us to start and 2 us per byte there (368 us for a 30-byte packet, 640 us for a 3-slot one). Registers
- * 3 and 4 are therefore kept as a low word (positions 1 to 32) and the positions above, and the start is serial
- * only where it has to be:
- *   t = 0..24   no switch is closed: each register simply holds its first 25 input bits;
- *   t = 25..39  the switches close one by one (after 25, 31, 33 and 39 ticks) and the blend registers start at
- *               t = 39: fifteen ticks one by one;
- *   t = 40..    whole bytes; until t = 55 the last input bits are still entering, XORed into the new bits.
+ * 3 and 4 are therefore kept as a low word (positions 1 to 32) and the positions above, and everything goes a byte
+ * at a time:
+ *   t = 0..23   no switch is closed: each register simply holds its first 24 input bits;
+ *   t = 24..39  two byte steps in which the switches close one by one (after 25, 31, 33 and 39 ticks): a mask lets
+ *               the feedback into the clocks from there on. The blend registers start at t = 39;
+ *   t = 40..    until t = 55 the last input bits are still entering, XORed into the new bits.
  * test_fast_paths.c compares the key stream of 400 random keys with what the second version produced. */
 #define E0_MASK1 0x01FFFFFFu
 #define E0_MASK2 0x7FFFFFFFu
 #define E0_HI3   0x01u  /* register 3: position 33 */
 #define E0_HI4   0x7Fu  /* register 4: positions 33 to 39 */
-#define E0_LOADED_TICKS 25u /* t = 0..24: no feedback anywhere, the registers hold their first 25 input bits */
-#define E0_BLEND_START  39u /* "At t = 39 reset both blend registers": zero at this tick, updated from it on */
-#define E0_SERIAL_END   40u /* from here on all four switches are closed and the blend registers run */
+#define E0_LOADED_TICKS 24u /* t = 0..23: no feedback anywhere, the registers hold their first 24 input bits */
+#define E0_BLEND_START  40u /* the blend registers are zero at t = 39 and hold this tick's symbol sum from here on */
 #define E0_INPUT_END    56u /* the longest input stream of Figure 4.5 has 55 bits */
 #define E0_MIX_BYTES    25u /* t = 40..239 */
 #define E0_KEPT_BYTES   16u /* "the last 128 generated bits" are loaded into the registers at t = 240 */
@@ -358,62 +357,19 @@ typedef struct {
 	uint32_t r3_hi; /* position 33 */
 	uint32_t r4_lo; /* positions 1..32 */
 	uint32_t r4_hi; /* positions 33..39 */
-	uint8_t  blend; /* c_t in bits 1..0, c_(t-1) in bits 3..2 */
+	uint8_t  blend;      /* c_t in bits 1..0, c_(t-1) in bits 3..2 */
+	uint8_t  blend_last; /* the blend value the last symbol was made with */
 } e0_state_t;
 
-/* Summation combiner (equations 6 to 9): index = blend << 4 | x4 x3 x2 x1, value = next blend | z << 4.
- * g_e0_fsm2 is the same table applied twice: index = blend << 8 | x of the first step << 4 | x of the second,
- * value = blend after both | z of the first << 4 | z of the second << 5. */
-#if defined(BR_CONST_TABLES) && BR_CONST_TABLES
-static void e0_init_fsm(void)
-{
-}
-#else
-static uint8_t g_e0_fsm[256];
-static uint8_t g_e0_fsm2[4096];
-static bool    g_e0_fsm_ready = false;
-
-static void e0_init_fsm(void)
-{
-	if (g_e0_fsm_ready) {
-		return;
-	}
-	for (uint16_t blend = 0; blend < 16u; blend++) {
-		const uint8_t c  = (uint8_t)(blend & 3u);
-		const uint8_t p  = (uint8_t)(blend >> 2);
-		/* T1 is the identity, T2 maps (x1, x0) to (x0, x1 xor x0). */
-		const uint8_t t2 = (uint8_t)(((p & 1u) << 1) | (((p >> 1) ^ p) & 1u));
-		for (uint16_t x = 0; x < 16u; x++) {
-			const uint8_t y      = (uint8_t)((x & 1u) + ((x >> 1) & 1u) + ((x >> 2) & 1u) + ((x >> 3) & 1u));
-			const uint8_t z      = (uint8_t)((y ^ c) & 1u);
-			const uint8_t c_next = (uint8_t)((((y + c) >> 1) ^ c ^ t2) & 3u);
-			g_e0_fsm[(blend << 4) | x] = (uint8_t)(c_next | (c << 2) | (z << 4));
-		}
-	}
-	for (uint16_t i = 0; i < 4096u; i++) {
-		const uint8_t first  = g_e0_fsm[i >> 4];
-		const uint8_t second = g_e0_fsm[(uint8_t)(((first & 0xFu) << 4) | (i & 0xFu))];
-		g_e0_fsm2[i] = (uint8_t)((second & 0xFu) | ((first >> 4) << 4) | ((second >> 4) << 5));
-	}
-	g_e0_fsm_ready = true;
-}
-#endif
-
-/* "The output symbols are taken from the positions 24, 24, 32, and 32." */
-static inline uint8_t e0_taps_now(const e0_state_t *s)
-{
-	return (uint8_t)(((s->r1 >> 23) & 1u) | (((s->r2 >> 23) & 1u) << 1) | ((s->r3_lo >> 31) << 2) |
-	                 ((s->r4_lo >> 31) << 3));
-}
-
-/* Bit k of a byte to bit 4k of a word. */
-static inline uint32_t e0_spread(uint32_t x)
-{
-	x = (x | (x << 12)) & 0x000F000Fu;
-	x = (x | (x << 6)) & 0x03030303u;
-	x = (x | (x << 3)) & 0x11111111u;
-	return x;
-}
+/* The summation combiner (equations 6 to 9) only asks how many of the four output bits are set, 0 to 4.
+ * g_e0_spread moves bit k of a byte to bit 3k, so that the four registers' next eight output bits add up to eight
+ * such numbers in one word. g_e0_pair takes two of them at once: index = first << 7 | second << 4 | blend, value =
+ * blend after both | z of the first << 4 | z of the second << 5. In RAM: a table in flash is read in random order
+ * here, and on a C3 that plays, reads the SD card and draws at the same time each of those reads was a cache miss
+ * (2026-12-26: 10 % of the CPU for the key stream with the 4 KB table that was here before, in flash). */
+#define E0_SUMS 5u
+static uint32_t g_e0_spread[256];
+static uint8_t  g_e0_pair[(((E0_SUMS - 1u) << 3 | (E0_SUMS - 1u)) + 1u) << 4];
 
 static inline uint32_t e0_rev8(uint32_t x)
 {
@@ -423,76 +379,94 @@ static inline uint32_t e0_rev8(uint32_t x)
 	return x;
 }
 
-/* Eight clocks with all switches closed: the eight symbols, the first in bit 0. in[k] holds the input bits of
- * register k + 1 for these clocks, the first of them in bit 7 (zero once the input streams have ended).
- * blend_at_last, when asked for, receives the blend value the last of the symbols was made with. */
-static uint8_t e0_byte(e0_state_t *s, const uint8_t in[4], uint8_t *blend_at_last)
+/* One symbol from the sum y of the output bits: the next blend value | z << 4. */
+static uint8_t e0_combine(uint8_t blend, uint8_t y)
 {
-	/* Step j reads the output tap j positions below the tap of step 0: nibble 7 - j of w is its x4 x3 x2 x1. */
-	const uint32_t w = e0_spread((s->r1 >> 16) & 0xFFu) | (e0_spread((s->r2 >> 16) & 0xFFu) << 1) |
-	                   (e0_spread(s->r3_lo >> 24) << 2) | (e0_spread(s->r4_lo >> 24) << 3);
-	uint32_t blend = s->blend;
-	uint32_t z     = 0;
-	if (blend_at_last != NULL) {
-		for (uint8_t j = 0; j < 8u; j++) {
-			*blend_at_last = (uint8_t)blend;
-			const uint32_t e = g_e0_fsm[(blend << 4) | ((w >> (28u - 4u * j)) & 0xFu)];
-			z    |= (e >> 4) << j;
-			blend = e & 0xFu;
-		}
-	} else {
-		for (uint8_t j = 0; j < 8u; j += 2u) {
-			const uint32_t e = g_e0_fsm2[(blend << 8) | ((w >> (24u - 4u * j)) & 0xFFu)];
-			z    |= ((e >> 4) & 3u) << j;
-			blend = e & 0xFu;
+	const uint8_t c  = (uint8_t)(blend & 3u);
+	const uint8_t p  = (uint8_t)(blend >> 2);
+	/* T1 is the identity, T2 maps (x1, x0) to (x0, x1 xor x0). */
+	const uint8_t t2 = (uint8_t)(((p & 1u) << 1) | (((p >> 1) ^ p) & 1u));
+	const uint8_t z  = (uint8_t)((y ^ c) & 1u);
+	return (uint8_t)(((((y + c) >> 1) ^ c ^ t2) & 3u) | (c << 2) | (z << 4));
+}
+
+static void e0_init_tables(void)
+{
+	if (g_e0_spread[1] != 0u) {
+		return;
+	}
+	for (uint8_t y1 = 0; y1 < E0_SUMS; y1++) {
+		for (uint8_t y2 = 0; y2 < E0_SUMS; y2++) {
+			for (uint8_t blend = 0; blend < 16u; blend++) {
+				const uint8_t first  = e0_combine(blend, y1);
+				const uint8_t second = e0_combine((uint8_t)(first & 0xFu), y2);
+				g_e0_pair[((uint32_t)y1 << 7) | ((uint32_t)y2 << 4) | blend] =
+						(uint8_t)((second & 0xFu) | (first & 0x10u) | ((second & 0x10u) << 1));
+			}
 		}
 	}
-	s->blend = (uint8_t)blend;
+	for (uint32_t i = 255u; i > 0u; i--) { /* [1] last: it says that the tables are there */
+		uint32_t x = i;
+		x = (x | (x << 8)) & 0x0000F00Fu;
+		x = (x | (x << 4)) & 0x000C30C3u;
+		x = (x | (x << 2)) & 0x00249249u;
+		g_e0_spread[i] = x;
+	}
+}
 
-	/* Feedback polynomials t^25+t^20+t^12+t^8+1, t^31+t^24+t^16+t^12+1, t^33+t^28+t^24+t^4+1,
-	 * t^39+t^36+t^28+t^4+1: the tap of position p for the step that lands in bit i is bit p - 1 - (n - 1) + i,
-	 * n being the number of steps taken at once. Registers 3 and 4: the first four steps make the nibble a from
-	 * the state as it is; the second four read their taps four positions lower, and position 4 is a itself. */
+/* Eight clocks of the four shift registers while the input streams are still entering: in[k] holds the input bits of
+ * register k + 1, closed[k] the clocks in which its switch is closed, the first clock in bit 7 of both.
+ *
+ * Feedback polynomials t^25+t^20+t^12+t^8+1, t^31+t^24+t^16+t^12+1, t^33+t^28+t^24+t^4+1, t^39+t^36+t^28+t^4+1: the
+ * tap of position p for the step that lands in bit i is bit p - 1 - (n - 1) + i, n being the number of steps taken
+ * at once. Registers 3 and 4: the first four steps make the nibble a from the state as it is; the second four read
+ * their taps four positions lower, and position 4 is a itself. */
+static void e0_shift_in(e0_state_t *s, const uint8_t in[4], const uint8_t closed[4])
+{
 	const uint32_t f1 = (s->r1 >> 17) ^ (s->r1 >> 12) ^ (s->r1 >> 4) ^ s->r1;
-	s->r1 = ((s->r1 << 8) | ((f1 ^ in[0]) & 0xFFu)) & E0_MASK1;
+	s->r1 = ((s->r1 << 8) | ((f1 & closed[0]) ^ in[0])) & E0_MASK1;
 	const uint32_t f2 = (s->r2 >> 23) ^ (s->r2 >> 16) ^ (s->r2 >> 8) ^ (s->r2 >> 4);
-	s->r2 = ((s->r2 << 8) | ((f2 ^ in[1]) & 0xFFu)) & E0_MASK2;
+	s->r2 = ((s->r2 << 8) | ((f2 & closed[1]) ^ in[1])) & E0_MASK2;
 
 	const uint32_t lo3 = s->r3_lo;
-	const uint32_t a3  = ((((lo3 >> 29) | (s->r3_hi << 3)) ^ (lo3 >> 24) ^ (lo3 >> 20) ^ lo3) ^ ((uint32_t)in[2] >> 4)) & 0xFu;
-	const uint32_t b3  = ((lo3 >> 25) ^ (lo3 >> 20) ^ (lo3 >> 16) ^ a3 ^ in[2]) & 0xFu;
+	const uint32_t f3a = (((lo3 >> 29) | (s->r3_hi << 3)) ^ (lo3 >> 24) ^ (lo3 >> 20) ^ lo3) & 0xFu;
+	const uint32_t a3  = (f3a & ((uint32_t)closed[2] >> 4)) ^ ((uint32_t)in[2] >> 4);
+	const uint32_t f3b = (lo3 >> 25) ^ (lo3 >> 20) ^ (lo3 >> 16) ^ a3;
+	const uint32_t b3  = ((f3b & closed[2]) ^ in[2]) & 0xFu;
 	s->r3_hi = (lo3 >> 24) & E0_HI3;
 	s->r3_lo = (lo3 << 8) | (a3 << 4) | b3;
 
 	const uint32_t lo4 = s->r4_lo;
 	const uint32_t hi4 = s->r4_hi;
-	const uint32_t a4  = (((hi4 >> 3) ^ hi4 ^ (lo4 >> 24) ^ lo4) ^ ((uint32_t)in[3] >> 4)) & 0xFu;
-	const uint32_t b4  = (((lo4 >> 31) | (hi4 << 1)) ^ (lo4 >> 28) ^ (lo4 >> 20) ^ a4 ^ in[3]) & 0xFu;
+	const uint32_t f4a = ((hi4 >> 3) ^ hi4 ^ (lo4 >> 24) ^ lo4) & 0xFu;
+	const uint32_t a4  = (f4a & ((uint32_t)closed[3] >> 4)) ^ ((uint32_t)in[3] >> 4);
+	const uint32_t f4b = ((lo4 >> 31) | (hi4 << 1)) ^ (lo4 >> 28) ^ (lo4 >> 20) ^ a4;
+	const uint32_t b4  = ((f4b & closed[3]) ^ in[3]) & 0xFu;
 	s->r4_hi = (lo4 >> 24) & E0_HI4;
 	s->r4_lo = (lo4 << 8) | (a4 << 4) | b4;
-	return (uint8_t)z;
 }
 
-/* Local change: the key stream itself, the same steps as e0_byte with the registers in local variables, the spread
- * looked up and the code in RAM. The ESP32-C6 took 2 us a byte before, 445 us for the 192 bytes that a peripheral
- * needs before every window for 3-slot packets, and with one data packet of its own to send it missed the next central
- * slot (2026-12-16). */
-static uint32_t g_e0_spread[256];
-
+/* n times eight clocks with all switches closed and no input: the symbols, the first in bit 0 of the first byte.
+ * Step j of a byte reads the output tap ("positions 24, 24, 32, and 32") j positions below the tap of step 0, so
+ * its sum is in bits 21 - 3j and up of w. Local variables and code in RAM: the ESP32-C6 took 2 us a byte before,
+ * 445 us for the 192 bytes that a peripheral needs before every window for 3-slot packets, and with one data packet
+ * of its own to send it missed the next central slot (2026-12-16). */
 static void BR_ISR_CODE e0_run(e0_state_t *s, uint8_t *out, size_t n)
 {
-	const uint32_t *const sp  = g_e0_spread;
-	const uint8_t  *const fsm = g_e0_fsm2;
+	const uint32_t *const sp   = g_e0_spread;
+	const uint8_t  *const pair = g_e0_pair;
 	uint32_t r1 = s->r1, r2 = s->r2, lo3 = s->r3_lo, hi3 = s->r3_hi, lo4 = s->r4_lo, hi4 = s->r4_hi;
-	uint32_t blend = s->blend;
+	uint32_t e2 = 0u, e3 = s->blend;
+	if (n == 0u) {
+		return;
+	}
 	while (n-- > 0u) {
-		const uint32_t w = sp[(r1 >> 16) & 0xFFu] | (sp[(r2 >> 16) & 0xFFu] << 1) | (sp[lo3 >> 24] << 2) | (sp[lo4 >> 24] << 3);
-		const uint32_t e0 = fsm[(blend << 8) | (w >> 24)];
-		const uint32_t e1 = fsm[((e0 & 0xFu) << 8) | ((w >> 16) & 0xFFu)];
-		const uint32_t e2 = fsm[((e1 & 0xFu) << 8) | ((w >> 8) & 0xFFu)];
-		const uint32_t e3 = fsm[((e2 & 0xFu) << 8) | (w & 0xFFu)];
-		blend  = e3 & 0xFu;
-		*out++ = (uint8_t)(((e0 >> 4) & 3u) | ((e1 >> 2) & 0xCu) | (e2 & 0x30u) | ((e3 & 0x30u) << 2));
+		const uint32_t w  = sp[(r1 >> 16) & 0xFFu] + sp[(r2 >> 16) & 0xFFu] + sp[lo3 >> 24] + sp[lo4 >> 24];
+		const uint32_t e0 = pair[((w >> 14) & 0x3F0u) | (e3 & 0xFu)];
+		const uint32_t e1 = pair[((w >> 8) & 0x3F0u) | (e0 & 0xFu)];
+		e2 = pair[((w >> 2) & 0x3F0u) | (e1 & 0xFu)];
+		e3 = pair[((w << 4) & 0x3F0u) | (e2 & 0xFu)];
+		*out++ = (uint8_t)((e0 >> 4) | ((e1 >> 2) & 0xCu) | (e2 & 0x30u) | ((e3 & 0x30u) << 2));
 
 		r1 = ((r1 << 8) | (((r1 >> 17) ^ (r1 >> 12) ^ (r1 >> 4) ^ r1) & 0xFFu)) & E0_MASK1;
 		r2 = ((r2 << 8) | (((r2 >> 23) ^ (r2 >> 16) ^ (r2 >> 8) ^ (r2 >> 4)) & 0xFFu)) & E0_MASK2;
@@ -511,26 +485,15 @@ static void BR_ISR_CODE e0_run(e0_state_t *s, uint8_t *out, size_t n)
 	s->r3_hi = hi3;
 	s->r4_lo = lo4;
 	s->r4_hi = hi4;
-	s->blend = (uint8_t)blend;
-}
-
-/* The first 25 bits of an input stream as a register holds them after 25 ticks: the first bit has moved up to
- * position 25 (bit 24), the last one sits at position 1. */
-static inline uint32_t e0_first_25(uint32_t in_lo)
-{
-	return (e0_rev8(in_lo & 0xFFu) << 17) | (e0_rev8((in_lo >> 8) & 0xFFu) << 9) | (e0_rev8((in_lo >> 16) & 0xFFu) << 1) |
-	       ((in_lo >> 24) & 1u);
+	s->blend = (uint8_t)(e3 & 0xFu);
+	/* Of the two symbols of the last pair the second was made with c_t (in e3 as c_(t-1)) and the c_t of e2. */
+	s->blend_last = (uint8_t)(((e3 >> 2) & 3u) | ((e2 & 3u) << 2));
 }
 
 void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
 		uint8_t *out_ks, size_t len_bytes)
 {
-	e0_init_fsm();
-	if (g_e0_spread[1] == 0u) {
-		for (uint32_t i = 1; i < 256u; i++) {
-			g_e0_spread[256u - i] = e0_spread(256u - i); /* [1] last: it says that the table is there */
-		}
-	}
+	e0_init_tables();
 	const uint32_t cl = (clk >> 1) & 0x03FFFFFFu; /* CL_0 is CLK_1, ..., CL_25 is CLK_26 */
 
 	/* Figure 4.5, each stream in the order its bits enter the register (the figure's rightmost bit first), an
@@ -547,6 +510,7 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 	                              { (uint8_t)(cl >> 16), master_bd_addr[4] }, { master_bd_addr[1], master_bd_addr[5] } };
 	uint32_t in_lo[4];
 	uint32_t in_hi[4];
+	uint32_t first[4]; /* the first 24 bits as a register holds them: the first has moved up to position 24 */
 	for (uint8_t k = 0; k < 4u; k++) {
 		/* 48 bits after the lead: four key octets and two more, as two words that are then moved up by the lead. */
 		const uint32_t w0 = (uint32_t)kc_prime[k] | ((uint32_t)kc_prime[4u + k] << 8) |
@@ -555,59 +519,45 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 		const uint8_t  n  = lead_n[k];
 		in_lo[k] = lead[k] | (w0 << n);
 		in_hi[k] = (w0 >> (32u - n)) | (w1 << n);
+		first[k] = (e0_rev8(in_lo[k] & 0xFFu) << 16) | (e0_rev8((in_lo[k] >> 8) & 0xFFu) << 8) |
+		           e0_rev8((in_lo[k] >> 16) & 0xFFu);
 	}
 
-	e0_state_t st;
-	st.r1    = e0_first_25(in_lo[0]);
-	st.r2    = e0_first_25(in_lo[1]);
-	st.r3_lo = e0_first_25(in_lo[2]);
-	st.r3_hi = 0u;
-	st.r4_lo = e0_first_25(in_lo[3]);
-	st.r4_hi = 0u;
-	st.blend = 0u;
-
-	/* One tick at a time while the switches close: a register's switch closes when its first bit has reached its
-	 * last position (after as many ticks as the register is long); the blend registers are zero at t = 39 and
-	 * follow equation 9 from then on. */
-	for (uint8_t t = E0_LOADED_TICKS; t < E0_SERIAL_END; t++) {
-		if (t >= E0_BLEND_START) {
-			st.blend = (uint8_t)(g_e0_fsm[(uint8_t)((st.blend << 4) | e0_taps_now(&st))] & 0xFu);
-		}
-		uint32_t bit[4];
-		for (uint8_t k = 0; k < 4u; k++) {
-			bit[k] = (t < 32u) ? ((in_lo[k] >> t) & 1u) : ((in_hi[k] >> (t - 32u)) & 1u);
-		}
-		const uint32_t fb1 = ((st.r1 >> 24) ^ (st.r1 >> 19) ^ (st.r1 >> 11) ^ (st.r1 >> 7)) & 1u; /* closed from t = 25 */
-		const uint32_t fb2 = (t >= 31u) ? ((st.r2 >> 30) ^ (st.r2 >> 23) ^ (st.r2 >> 15) ^ (st.r2 >> 11)) & 1u : 0u;
-		const uint32_t fb3 = (t >= 33u) ? (st.r3_hi ^ (st.r3_lo >> 27) ^ (st.r3_lo >> 23) ^ (st.r3_lo >> 3)) & 1u : 0u;
-		const uint32_t fb4 = (t >= 39u) ? ((st.r4_hi >> 6) ^ (st.r4_hi >> 3) ^ (st.r4_lo >> 27) ^ (st.r4_lo >> 3)) & 1u : 0u;
-		st.r1    = ((st.r1 << 1) | (bit[0] ^ fb1)) & E0_MASK1;
-		st.r2    = ((st.r2 << 1) | (bit[1] ^ fb2)) & E0_MASK2;
-		st.r3_hi = (st.r3_lo >> 31) & E0_HI3;
-		st.r3_lo = (st.r3_lo << 1) | (bit[2] ^ fb3);
-		st.r4_hi = ((st.r4_hi << 1) | (st.r4_lo >> 31)) & E0_HI4;
-		st.r4_lo = (st.r4_lo << 1) | (bit[3] ^ fb4);
-	}
-
-	/* Mix up to t = 239, a byte at a time; the last sixteen bytes are Z[0..15]. "It is a parallel load and no
-	 * update of the blend registers is done": the blend value the last symbol was made with stays. */
+	e0_state_t st = { .r1 = first[0], .r2 = first[1], .r3_lo = first[2], .r4_lo = first[3] };
 	uint8_t mix[E0_MIX_BYTES];
-	uint8_t blend_at_last = 0;
-	uint8_t b = 0;
-	for (; E0_SERIAL_END + 8u * b < E0_INPUT_END; b++) {
+	uint8_t b = 0; /* bytes of mix[] made */
+	for (uint8_t t = E0_LOADED_TICKS; t < E0_INPUT_END; t = (uint8_t)(t + 8u)) {
+		/* The clocks from t = 25, 31, 33 and 39 on in the bytes that begin at t = 24 and 32. */
+		static const uint8_t closing[2][4] = { { 0x7Fu, 0x01u, 0x00u, 0x00u }, { 0xFFu, 0xFFu, 0x7Fu, 0x01u } };
 		uint8_t in[4];
 		for (uint8_t k = 0; k < 4u; k++) {
-			in[k] = (uint8_t)e0_rev8((in_hi[k] >> (E0_SERIAL_END + 8u * b - 32u)) & 0xFFu);
+			in[k] = (uint8_t)e0_rev8(((t < 32u) ? (in_lo[k] >> t) : (in_hi[k] >> (t - 32u))) & 0xFFu);
 		}
-		mix[b] = e0_byte(&st, in, NULL);
+		if (t < E0_BLEND_START) {
+			e0_shift_in(&st, in, closing[(t - E0_LOADED_TICKS) / 8u]);
+			continue;
+		}
+		if (t == E0_BLEND_START) {
+			/* The one update of the blend registers at t = 39, from zero: the output bits of that tick have
+			 * since moved up by one position. */
+			const uint32_t y = ((st.r1 >> 24) & 1u) + ((st.r2 >> 24) & 1u) + st.r3_hi + (st.r4_hi & 1u);
+			st.blend = (uint8_t)(e0_combine(0u, (uint8_t)y) & 0xFu);
+		}
+		e0_run(&st, &mix[b++], 1u);
+		/* The input bits of these clocks, added afterwards: in registers 3 and 4 the first four of them have been
+		 * fed back into the second four through the tap at position 4. */
+		st.r1    ^= in[0];
+		st.r2    ^= in[1];
+		st.r3_lo ^= in[2] ^ ((uint32_t)in[2] >> 4);
+		st.r4_lo ^= in[3] ^ ((uint32_t)in[3] >> 4);
 	}
-	e0_run(&st, &mix[b], (size_t)(E0_MIX_BYTES - 1u - b)); /* local change */
-	static const uint8_t no_input[4] = { 0u, 0u, 0u, 0u };
-	mix[E0_MIX_BYTES - 1u] = e0_byte(&st, no_input, &blend_at_last);
+	/* Mix up to t = 239; the last sixteen bytes are Z[0..15]. "It is a parallel load and no update of the blend
+	 * registers is done": the blend value the last symbol was made with stays. */
+	e0_run(&st, &mix[b], (size_t)(E0_MIX_BYTES - b));
 	const uint8_t *const z = &mix[E0_MIX_BYTES - E0_KEPT_BYTES];
 
 	/* Figure 4.6: Z[0..15] into the registers, the LSB of each octet in the lower position. */
-	st.blend = blend_at_last;
+	st.blend = st.blend_last;
 	st.r1    = (uint32_t)z[0] | ((uint32_t)z[4] << 8) | ((uint32_t)z[8] << 16) | ((uint32_t)(z[12] & 1u) << 24);
 	st.r2    = (uint32_t)z[1] | ((uint32_t)z[5] << 8) | ((uint32_t)z[9] << 16) | ((uint32_t)(z[12] >> 1) << 24);
 	st.r3_lo = (uint32_t)z[2] | ((uint32_t)z[6] << 8) | ((uint32_t)z[10] << 16) | ((uint32_t)z[13] << 24);
@@ -619,7 +569,7 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 	e0_run(&st, out_ks, len_bytes);
 }
 
-void br_crypto_e0_xor(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
+BR_HOT void br_crypto_e0_xor(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
 		uint8_t *data, size_t len_bytes)
 {
 	uint8_t ks[256];

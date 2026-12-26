@@ -16,6 +16,9 @@
 #endif
 
 #if SOFTBR_MEMORY_LOW
+#ifndef BR_HOT_IN_IRAM
+#define BR_HOT_IN_IRAM 0              /* the central's code from an answer to the next packet runs from flash (br_fast.h) */
+#endif
 #ifndef BR_CONST_TABLES
 /* The CRC, whitening and cipher tables stay in flash. Not where an ESP32-C3 or S3 may be connected to: it takes 1000
  * to 1300 us instead of about 750 to build an answer then, and hears too little of a busy central
@@ -68,3 +71,11 @@
 #define BTC_SBC_STACK 8192
 #endif
 #endif /* SOFTBR_MEMORY_LOW */
+
+#ifndef BR_HOT_IN_IRAM
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
+#define BR_HOT_IN_IRAM 1
+#else
+#define BR_HOT_IN_IRAM 0
+#endif
+#endif

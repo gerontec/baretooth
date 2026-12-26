@@ -26,6 +26,8 @@ typedef struct {
     uint32_t arb_started;   /* arbiter mode: start callbacks (ET entry pushed) */
     uint32_t arb_cancelled; /* arbiter mode: items the arbiter cancelled */
     uint32_t arb_refused;   /* arbiter mode: inserts refused */
+    uint32_t pairs_direct;  /* pairs straight into the ROM ring: too close for the arbiter */
+    uint32_t pairs_crowded; /* such pairs refused: something else of ours was queued or on the air */
     uint32_t arb_stale_removed; /* arbiter mode: elements still in the list when their item was queued again */
     uint32_t pool_full;     /* schedule refused because no free pool slot was available */
     uint32_t ring_unstuck;  /* entries taken out of the ROM ring that never started (interrupts were off too long) */

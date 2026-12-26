@@ -558,6 +558,50 @@ static int test_offsets_for_any_central(void)
 	return 0;
 }
 
+/* Most answers of a stream are a NULL or a POLL, and br_air_extract_rx has a short way for them. The long way is what
+ * br_air_extract_sync takes for a packet that is no voice: both must say the same, whatever bits are wrong. */
+static int test_short_answers(void)
+{
+	uint32_t rnd = 12345u, taken = 0u, refused = 0u;
+	for (uint32_t n = 0; n < 20000u; n++) {
+		const uint32_t lap = (lcg(&rnd) >> 8) & 0xFFFFFFu;
+		const uint8_t  uap = (uint8_t)(lcg(&rnd) >> 13);
+		const uint64_t sw  = br_syncword_from_lap(lap);
+		const uint8_t  seed = br_whiten_seed_clk(lcg(&rnd) & 0x0FFFFFFFu);
+		const uint32_t v = lcg(&rnd) >> 9;
+		br_pkt_hdr_t h = {.lt_addr = (uint8_t)(v & 7u), .type = (v & 8u) ? BR_PKT_POLL : BR_PKT_NULL,
+		                  .flow = (uint8_t)((v >> 4) & 1u), .arqn = (uint8_t)((v >> 5) & 1u),
+		                  .seqn = (uint8_t)((v >> 6) & 1u)};
+		br_radio_tx_req_t tx;
+		CHECK(br_air_build_packet_tx(sw, uap, seed, &h, NULL, 0u, NULL, NULL, 5u, 1000u, BR_TX_MODE_IN_PAYLOAD, &tx),
+		      "build a NULL or a POLL");
+		uint8_t air[256], rxh = 0, rxl = 0, raw[256];
+		size_t  air_bits = 0;
+		uint16_t raw_len = 0;
+		CHECK(br_air_tx_to_bitstream(&tx, air, sizeof(air), &air_bits) > 0u, "its bits");
+		CHECK(br_air_bitstream_to_c6_rx(air, air_bits, sw, false, (int8_t)((v >> 7) % 8u == 0u ? 1 : 0), &rxh, &rxl, raw,
+		                                &raw_len), "received");
+		/* bits lost: none to three of the sync word's second half, none to eleven of the header */
+		for (uint32_t k = (v >> 10) & 3u; k > 0u; k--) {
+			raw[(lcg(&rnd) >> 11) & 1u] ^= (uint8_t)(1u << ((lcg(&rnd) >> 12) & 7u));
+		}
+		for (uint32_t k = ((v >> 12) & 3u) == 3u ? (v >> 14) % 12u : 0u; k > 0u; k--) {
+			const uint32_t b = 20u + (lcg(&rnd) >> 10) % 54u;
+			raw[b >> 3] ^= (uint8_t)(1u << (b & 7u));
+		}
+		const br_radio_rx_ind_t ind = {.sync_matched = true, .rx_hdr = rxh, .rx_len = rxl,
+		                               .raw_len = (uint16_t)((v >> 18) % 16u == 0u ? 9u : raw_len), .raw_payload = raw};
+		br_rx_decoded_t a, b;
+		const bool ok_a = br_air_extract_rx(sw, uap, seed, false, NULL, NULL, &ind, &a);
+		const bool ok_b = br_air_extract_sync(sw, uap, seed, NULL, NULL, &ind, 10u, false, &b);
+		CHECK(ok_a == ok_b && memcmp(&a, &b, sizeof(a)) == 0, "the short way says what the long one says");
+		taken   += ok_a ? 1u : 0u;
+		refused += ok_a ? 0u : 1u;
+	}
+	CHECK(taken > 10000u && refused > 500u, "both kinds came up");
+	return 0;
+}
+
 int main(void)
 {
 	if (test_official_sample_data() != 0) return 1;
@@ -568,6 +612,7 @@ int main(void)
 	if (test_id_packet_that_ends_with_the_sync_word() != 0) return 1;
 	if (test_hop_kernel_and_afh() != 0) return 1;
 	if (test_offsets_for_any_central() != 0) return 1;
+	if (test_short_answers() != 0) return 1;
 	printf("test_air_hop: OK\n");
 	return 0;
 }

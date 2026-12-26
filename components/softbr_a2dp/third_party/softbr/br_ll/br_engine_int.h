@@ -542,6 +542,7 @@ struct br_engine {
 	uint32_t   ks_clk;
 	uint32_t   ks_prev_rx_clk;    /* RX slot of the last ACL pair, and how far after it the next packet went */
 	uint8_t    ks_delta;
+	bool       ks_waited;         /* since then there was nothing to send for a while */
 	uint8_t    ks_buf[BR_KS_BYTES];
 	/* Local change: the same for the peripheral's answer: ks_rx_buf holds ks_rx_len bytes of the E0 keystream for the
 	 * slot ks_rx_clk of the pair in flight (0: none), made while the pair is on the air. A DH3 of the peripheral then

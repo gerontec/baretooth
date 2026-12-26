@@ -12,6 +12,7 @@
 
 #include "br_platform.h"
 #include "br_proto.h"
+#include "softbr_memory.h" /* BR_HOT_IN_IRAM */
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +26,16 @@ extern "C" {
 #else
 #define BR_ISR_CODE
 #define BR_ISR_TABLE
+#endif
+
+/* The central's code between the end of an answer and the next packet, some 5 KB. The baseband takes that packet 230 us
+ * before its slot, and an ESP32-C3 in a program that uses its 16 KB flash cache for other things finds none of this there:
+ * one line of 32 bytes takes 1 to 2 us from flash. With it in RAM most packets go out two slots earlier
+ * (docs/optimisations.md 70). It runs in a task only: BR_ISR_CODE is what the interrupts need. */
+#if BR_HOT_IN_IRAM && defined(ESP_PLATFORM)
+#define BR_HOT IRAM_ATTR
+#else
+#define BR_HOT
 #endif
 
 /* br_pkt_has_crc and br_pkt_slot_count for the interrupt: the originals are ordinary code in flash, and the first

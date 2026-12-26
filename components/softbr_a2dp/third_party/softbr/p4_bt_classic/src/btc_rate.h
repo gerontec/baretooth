@@ -35,8 +35,8 @@
  * down by the share of the sound that stayed behind. A link that has only just come up may carry nothing for the first
  * 0.1 to 0.2 s, so that share is never taken for more than the whole time since the start shows; and what 0.4 s have shown
  * is little to go by, so the first way up, from there or from the bitpool of the start, goes at once to what the measured load
- * leaves room for: a careful start (17 to 28 on an ESP32-C3) took 30 s for it. A stream that goes on
- * after a pause keeps what it had found (btc_rate_resume).
+ * leaves room for: a careful start (17 to 28 on an ESP32-C3) took 30 s for it. As long as nothing has stayed behind, the
+ * windows of the start count for that. A stream that goes on after a pause keeps what it had found (btc_rate_resume).
  *
  * Local change: a full queue in the middle of a stream says as little about the link as a start does: five bad seconds took
  * the bitpool from 42 to 13, and it was at 17 when the run ended 25 s later (2026-12-26). So the way up from there is also as
@@ -62,7 +62,9 @@ extern "C" {
 #define BTC_RATE_MEDIA_OVERHEAD 17u /* L2CAP header 4, RTP header 12, SBC payload header 1 */
 #define BTC_RATE_MAX_DH3        3u  /* 3-slot packets per media packet */
 #define BTC_RATE_MAX_FRAMES     15u /* the SBC payload header counts frames in four bits */
+#ifndef BTC_RATE_UP_PCT
 #define BTC_RATE_UP_PCT         85u /* sound trial 13: 74 % busy at bitpool 20 with nothing lost and 3 packets waiting at most */
+#endif
 #define BTC_RATE_DOWN_PCT       95u
 #define BTC_RATE_UP_WINDOWS     3u
 #define BTC_RATE_HOLD_WINDOWS   10u
@@ -433,7 +435,7 @@ static inline uint8_t btc_rate_end_window(btc_rate_t *r, uint32_t busy_pct, uint
             return r->bitpool;
         }
     }
-    if (lost == 0u && r->starting && r->start_us != 0) {
+    if (lost == 0u && r->starting && r->start_us != 0 && (r->rest0_us != 0u || busy_pct > r->down_pct)) {
         return r->bitpool; /* local change: btc_rate_start_watch does that, and what had stayed behind keeps the link busy */
     }
     if (lost > 0u || busy_pct > r->down_pct) {

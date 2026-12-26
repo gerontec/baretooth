@@ -77,7 +77,7 @@ void br_i_chan_count(br_engine_t *e, uint8_t ch, bool heard)
 	}
 }
 
-void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len)
+BR_HOT void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len)
 {
 	const e0_cb_ctx_t *c = (const e0_cb_ctx_t *)ctx_ptr;
 	if (c->ks && len <= c->ks_len) {
@@ -600,7 +600,7 @@ uint32_t br_i_clk_to_us(const br_engine_t *e, uint32_t clk)
 }
 
 /* Local change, voice: the same for br_sco.c, extra_us on top of the build allowance. */
-uint32_t br_i_pick_clk(br_engine_t *e, uint32_t min_clk, uint32_t extra_us)
+BR_HOT uint32_t br_i_pick_clk(br_engine_t *e, uint32_t min_clk, uint32_t extra_us)
 {
 	uint32_t now = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us;
 	sync_clk_to_now(e, now);
@@ -612,6 +612,10 @@ uint32_t br_i_pick_clk(br_engine_t *e, uint32_t min_clk, uint32_t extra_us)
 	}
 	/* Ensure anchor_us - 60 - sched_lead >= now + 50 us safety margin once the pair is built: the packet is put
 	 * together after this choice, and with a payload to cipher that takes longer than the margin. */
+	/* Local change: a connection's pairs go one at a time, so the shorter lead of a radio with nothing else to do holds */
+	if (caps.pair_lead_us != 0u && e->state == BR_STATE_CONNECTED && !e->pair_in_flight && !BR_SCO_ON(e)) {
+		caps.sched_lead_us = caps.pair_lead_us;
+	}
 	uint32_t lead_needed = caps.sched_lead_us + 110u;
 	uint32_t earliest_us = now + lead_needed + e->build_allow_us[e->build_class] + extra_us;
 	e->pick_now_us  = now;
@@ -933,7 +937,7 @@ void br_i_commit_next(br_engine_t *e, const br_next_pkt_t *nx)
 #endif
 }
 
-void br_i_prepare_next_acl_tx(br_engine_t *e, uint32_t tx_clk,
+BR_HOT void br_i_prepare_next_acl_tx(br_engine_t *e, uint32_t tx_clk,
 		br_pkt_hdr_t *out_hdr, uint8_t *out_body, uint16_t *out_body_len, bool *out_encrypt)
 {
 	(void)br_i_afh_at(e, tx_clk);
@@ -1099,7 +1103,7 @@ static void conn_timer(br_engine_t *e, uint32_t delay_us)
 	e->ops.timer_start(e->ops.ctx, delay_us);
 }
 
-static bool pair_built_in_time(br_engine_t *e, const br_radio_tx_req_t *tx)
+static BR_HOT bool pair_built_in_time(br_engine_t *e, const br_radio_tx_req_t *tx)
 {
 	const uint32_t now      = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us;
 	const uint32_t built_us = now - e->pick_now_us;
@@ -1123,7 +1127,7 @@ static bool pair_built_in_time(br_engine_t *e, const br_radio_tx_req_t *tx)
 	return false;
 }
 
-static void queue_pair(br_engine_t *e, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx)
+static BR_HOT void queue_pair(br_engine_t *e, const br_radio_tx_req_t *tx, const br_radio_rx_req_t *rx)
 {
 	if (!pair_built_in_time(e, tx)) {
 		if (e->ops.timer_start) {
@@ -2106,6 +2110,7 @@ static void schedule_step(br_engine_t *e)
 			int32_t wait_us = (int32_t)(clk_to_us(e, poll_clk) - now);
 			if (wait_us > 3500) {
 				/* Sleep between idle POLLs so BLE/Wi-Fi gets 100% uncontested radio time! */
+				e->ks_waited = true;
 				conn_timer(e, (uint32_t)(wait_us - 2000));
 				return;
 			}
@@ -2224,7 +2229,9 @@ static void schedule_step(br_engine_t *e)
 			 * and it stays the same from pair to pair, so it predicts the next one (M3: how far it could go with its
 			 * keystream ready) */
 			uint32_t d = ((fast_tried ? fast_clk : tx_clk) - e->ks_prev_rx_clk) & 0x0FFFFFFFu;
-			if (d >= 2u && d <= 18u) {
+			/* Not from a packet that had to wait for something to send: how late that one was says nothing about the next
+			 * (2026-12-26: after each pause of a stream the keystream was made for a slot two or three too late). */
+			if (d >= 2u && d <= 18u && ((has_work && !e->ks_waited) || e->ks_delta == 0u)) {
 				e->ks_delta = (uint8_t)d;
 			}
 		}
@@ -2287,6 +2294,7 @@ static void schedule_step(br_engine_t *e)
 			}
 		}
 		e->ks_prev_rx_clk = rx_clk;
+		e->ks_waited      = false;
 		e->ks_rx_len      = 0u;
 		if (BR_KS_AHEAD(e) && e->enc_rx_on && e->pair_in_flight) {
 			/* Local change: the answer's keystream first, it is needed first (see ks_rx_buf) */
@@ -2494,7 +2502,7 @@ static void handle_inquiry_fhs(br_engine_t *e, uint32_t rx_clk, const br_fhs_t *
 	e->inq_rsp_cnt++;
 }
 
-void br_i_process_acl_ack(br_engine_t *e)
+BR_HOT void br_i_process_acl_ack(br_engine_t *e)
 {
 	if (!e->arq_waiting_ack) {
 		return;

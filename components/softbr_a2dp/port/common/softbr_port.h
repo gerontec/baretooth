@@ -53,6 +53,7 @@ typedef struct {
     uint32_t radio_rx_desc;  /* C3/S3: RX descriptors the baseband filled (any packet heard); C6: 0 */
     uint32_t radio_rx_sync;  /* C3/S3: RX windows that matched the sync word; C6: 0 */
     uint32_t radio_rx_long;  /* C3/S3: RX windows for 3-slot packets as the central (correlator one byte on); C6: 0 */
+    uint32_t radio_direct;       /* C3/S3: pairs of the central queued past the arbiter; C6: 0 */
     uint32_t radio_rx_long_sync; /* C3/S3: of them, with a packet; C6: 0 */
 } softbr_port_stats_t;
 void softbr_port_get_stats(softbr_port_stats_t *out);

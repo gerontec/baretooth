@@ -209,7 +209,7 @@ TEST(AacPackets, LargeUnitsAreCutWithTheMarkerOnTheLast) {
   ASSERT_TRUE(btc_aac_tx_queue(&t, &q, large.data(), 1536, nullptr, 0));
   std::vector<Packet> pk = drain(q);
   ASSERT_EQ(pk.size(), 1u + btc_aac_tx_packets(&t, 1536));
-  EXPECT_EQ(btc_aac_tx_packets(&t, 1536), 4);
+  EXPECT_EQ(btc_aac_tx_packets(&t, 1536), 3);
   EXPECT_TRUE(pk[0].marker);
   EXPECT_EQ(pk[0].frames, 1);
   EXPECT_EQ(pk[0].ts, 0u);
@@ -235,7 +235,7 @@ TEST(AacPackets, LargeUnitsAreCutWithTheMarkerOnTheLast) {
   ASSERT_TRUE(btc_aac_tx_queue(&t, &q, small.data(), 180, nullptr, 0));
   pk = drain(q);
   ASSERT_EQ(pk.size(), 1u);
-  EXPECT_EQ(pk[0].seq, 6);
+  EXPECT_EQ(pk[0].seq, 5);
   EXPECT_EQ(pk[0].ts, 3u * 1024u);
   EXPECT_EQ(t.units_lost, 1u);
 }

@@ -54,8 +54,11 @@ extern "C" {
 #define BR_SHORT_DH1_BYTES      20u
 #define BR_MAX_DM3_BYTES        121u
 #define BR_MAX_DH3_BYTES        183u
-/* Default Soft-BR DH3 cap leaving >180 us PLL turnaround margin before Slave RX slot. */
-#define BR_DEFAULT_DH3_CAP      168u
+/* The longest 3-slot packets sent (BR_VS_SET_KNOBS changes it). The full 183 bytes leave 253 us before the answer's slot;
+ * it was 168 at first, to leave the radio 373 us to turn round, which neither the C3 nor the C6 needs. */
+#ifndef BR_DEFAULT_DH3_CAP
+#define BR_DEFAULT_DH3_CAP      BR_MAX_DH3_BYTES
+#endif
 
 /* Local change, voice: the payload of an HV3 and the longest EV3 */
 #define BR_SCO_PKT_BYTES        30u

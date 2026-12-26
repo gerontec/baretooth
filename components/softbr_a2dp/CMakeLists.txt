@@ -121,6 +121,11 @@ elseif(CONFIG_SOFTBR_MEMORY_CUSTOM)
     if(CONFIG_SOFTBR_MEM_CONST_TABLES)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE BR_CONST_TABLES=1)
     endif()
+    if(CONFIG_SOFTBR_MEM_HOT_IN_IRAM)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE BR_HOT_IN_IRAM=1)
+    else()
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE BR_HOT_IN_IRAM=0)
+    endif()
 endif()
 # Role switch (CONFIG_SOFTBR_ROLE_SWITCH, or idf.py ... -DSOFTBR_ROLE_SWITCH=0|1 in its place): off, LMP_switch_req is
 # refused with 0x21. -DSOFTBR_ROLE_SWITCH_ASK=0|1|2: never ask as the peripheral, ask when the radio receives better as

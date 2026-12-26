@@ -350,7 +350,8 @@ void softbr_port_get_stats(softbr_port_stats_t *out)
     br_c3_radio_get_stats(&rs);
     out->radio_tx = rs.tx_eof;
     out->radio_rx = rs.rx_eof;
-    out->radio_skip = rs.tx_skip + rs.rx_skip + rs.arb_cancelled + rs.arb_refused + rs.push_late;
+    out->radio_skip = rs.tx_skip + rs.rx_skip + rs.arb_cancelled + rs.arb_refused + rs.push_late + rs.pairs_crowded;
+    out->radio_direct = rs.pairs_direct;
     uint32_t errs, or_bits;
     br_c3_radio_errors(&errs, &or_bits, false);
     out->radio_err = errs;

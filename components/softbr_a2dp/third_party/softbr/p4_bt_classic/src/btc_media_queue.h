@@ -36,8 +36,8 @@ extern "C" {
 #ifndef BTC_MEDIA_AHEAD_MS
 #define BTC_MEDIA_AHEAD_MS    0u
 #endif
-/* The SBC frames of the largest media packet: three 3-slot packets of 168 bytes less the 17 bytes of headers. */
-#define BTC_MEDIA_PKT_MAX     512u
+/* The SBC frames of the largest media packet: three 3-slot packets of 183 bytes less the 17 bytes of headers. */
+#define BTC_MEDIA_PKT_MAX     532u
 /* Slots always left for due packets when encoding ahead of time. */
 #define BTC_MEDIA_DUE_RESERVE 4u
 /* Queue depth for `ms` of ahead sound at every bitrate (3 frames per packet at 44.1 kHz: 384 samples a packet), leaving

@@ -45,7 +45,7 @@ static inline uint8_t swap_pair(uint8_t z, uint8_t b0, uint8_t b1, bool do_swap)
  * Stage 5:                      P5  {1,3}, P4  {0,4}
  * Stage 6:                      P3  {3,4}, P2  {1,2}
  * Stage 7 (last):               P1  {2,3}, P0  {0,1} */
-uint8_t br_hop_perm5(uint8_t z5, uint16_t p14)
+BR_HOT uint8_t br_hop_perm5(uint8_t z5, uint16_t p14)
 {
 	static const uint8_t pairs[14][2] = {
 		{0, 1}, /* P0 */
@@ -234,7 +234,7 @@ static void conn_params_from_clk(uint32_t master_ulap, uint32_t clk,
 	*e  = addr_e7(master_ulap);
 }
 
-uint8_t br_hop_connection_79(uint32_t master_ulap, uint32_t clk)
+BR_HOT uint8_t br_hop_connection_79(uint32_t master_ulap, uint32_t clk)
 {
 	uint8_t x, y1, y2, a, b, c, e;
 	uint16_t d;
