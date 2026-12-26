@@ -3492,6 +3492,24 @@ static bool inbound_up(BtcRuntime *rt)
  * sim_duplex it got in 1.6 to 2.6 s and more into the window, as its subtrains came round. */
 static constexpr uint32_t kInboundWindowMs = 5200u;
 
+/* bt_classic_cancel: s_cancellable while a connect or a search runs, s_cancel once it is told to end. */
+static std::atomic<bool> s_cancellable{false};
+static std::atomic<bool> s_cancel{false};
+
+struct CancelScope {
+    CancelScope()
+    {
+        s_cancel.store(false, std::memory_order_relaxed);
+        s_cancellable.store(true, std::memory_order_release);
+    }
+    ~CancelScope() { s_cancellable.store(false, std::memory_order_release); }
+};
+
+static bool cancelled(void)
+{
+    return s_cancel.load(std::memory_order_acquire);
+}
+
 static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_t clk_off,
                                   uint8_t sr, const char *known_name)
 {
@@ -3499,6 +3517,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
         return ESP_ERR_INVALID_STATE;
     }
     std::lock_guard<std::mutex> al(rt->api_mtx);
+    const CancelScope cancel_scope; /* local change */
     if (!rt->c6_ready && !probe_c6_soft_br(rt)) {
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -3562,6 +3581,10 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
     for (unsigned attempt = 1u;; attempt++) {
         xSemaphoreTake(rt->conn_sem, 0);
         xSemaphoreTake(rt->setup_sem, 0);
+        if (cancelled()) { /* local change: asked after the semaphores are empty, so that its give is not lost */
+            abort_and_disconnect_sync(rt);
+            return ESP_ERR_NOT_FINISHED;
+        }
 
         if (!send_hci_cmd_sync(rt, BR_HCI_OP_CREATE_CONN, cc, sizeof(cc), 1000u)) {
             if (inbound_up(rt)) { /* local change: refused because a device has just connected to us */
@@ -3580,6 +3603,10 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
             ESP_LOGI(kTag, "Classic: a device connected to us during page %u: that link stays", attempt);
             return ESP_ERR_INVALID_STATE;
         }
+        if (cancelled()) { /* local change */
+            abort_and_disconnect_sync(rt);
+            return ESP_ERR_NOT_FINISHED;
+        }
         ESP_LOGW(kTag, "Classic: page %u of %u unanswered (status 0x%02X)", attempt, kPageAttempts,
                  rt->conn_status);
         abort_and_disconnect_sync(rt);
@@ -3589,7 +3616,7 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
         if (rt->scan_enable & 0x02u) {
             /* local change: connectable: a window for a device that pages us meanwhile (kInboundWindowMs) */
             const int64_t until = esp_timer_get_time() + (int64_t)kInboundWindowMs * 1000;
-            while (esp_timer_get_time() < until && !inbound_up(rt)) {
+            while (esp_timer_get_time() < until && !inbound_up(rt) && !cancelled()) {
                 xSemaphoreTake(rt->conn_sem, pdMS_TO_TICKS(100));
             }
             if (inbound_up(rt)) {
@@ -3672,6 +3699,10 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
             /* local change: ours was lost and the device (or another) has connected to us at once: that link stays */
             ESP_LOGI(kTag, "Classic: the link was lost and a device has connected to us: that link stays");
             return ESP_ERR_INVALID_STATE;
+        }
+        if (cancelled()) { /* local change */
+            abort_and_disconnect_sync(rt);
+            return ESP_ERR_NOT_FINISHED;
         }
         if (setup_us == 0 && rt->setup_ok) {
             setup_us = esp_timer_get_time();
@@ -4211,6 +4242,7 @@ extern "C" int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t d
     (void)send_hci_cmd_sync(rt, BR_HCI_OP_WRITE_INQUIRY_MODE, &mode, 1u, 500u);
 #endif
     xSemaphoreTake(rt->inq_sem, 0);
+    const CancelScope cancel_scope; /* local change */
     uint8_t inq[5] = { 0x33u, 0x8Bu, 0x9Eu /* GIAC 0x9E8B33 */, (uint8_t)units, 0u };
     if (!send_hci_cmd_sync(rt, BR_HCI_OP_INQUIRY, inq, sizeof(inq), 1000u)) {
         std::lock_guard<std::mutex> sl(rt->state_mtx);
@@ -4245,7 +4277,7 @@ extern "C" int bt_classic_scan(bt_classic_device_t *out, int max_out, uint32_t d
             rt->status.phase = BTC_PHASE_NAME_RESOLVE;
         }
         int resolved = 0;
-        for (int i = 0; i < count && resolved < 4; i++) {
+        for (int i = 0; i < count && resolved < 4 && !cancelled(); i++) {
             bt_classic_device_t dev = rt->scan_devs[i];
             if (!dev.is_audio_sink || dev.name_full) continue; /* local change: name_full */
             {
@@ -4413,6 +4445,27 @@ extern "C" esp_err_t bt_classic_disconnect(void)
     std::lock_guard<std::mutex> al(rt->api_mtx);
     abort_and_disconnect_sync(rt);
     return ESP_OK;
+}
+
+/* Local change: ends a running connect (ESP_ERR_NOT_FINISHED) or search (what it has found so far) of another task.
+ * Takes no lock: they hold api_mtx. */
+extern "C" esp_err_t bt_classic_cancel(void)
+{
+    BtcRuntime *rt = g_rt;
+    if (!rt || !rt->initialized || !s_cancellable.load(std::memory_order_acquire)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_cancel.store(true, std::memory_order_release);
+    xSemaphoreGive(rt->inq_sem);
+    xSemaphoreGive(rt->conn_sem);
+    xSemaphoreGive(rt->setup_sem);
+    return ESP_OK;
+}
+
+/* Local change: whether the last connect or search was told to end. */
+extern "C" bool bt_classic_cancelled(void)
+{
+    return cancelled();
 }
 
 extern "C" esp_err_t bt_classic_forget_bonds(void)

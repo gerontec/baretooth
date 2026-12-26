@@ -351,6 +351,10 @@ esp_err_t softbr_a2dp_connect_nearest(uint32_t scan_ms)
         return ESP_ERR_NO_MEM;
     }
     const int n = bt_classic_scan(raw, 12, scan_ms, false);
+    if (n >= 0 && bt_classic_cancelled()) {
+        free(raw);
+        return ESP_ERR_NOT_FINISHED;
+    }
     int best = -1;
     for (int i = 0; i < n; i++) {
         if (raw[i].is_audio_sink && (best < 0 || raw[i].rssi > raw[best].rssi)) {
@@ -381,6 +385,11 @@ esp_err_t softbr_a2dp_stop(void)
 esp_err_t softbr_a2dp_disconnect(void)
 {
     return s_up ? bt_classic_disconnect() : ESP_ERR_INVALID_STATE;
+}
+
+esp_err_t softbr_a2dp_cancel(void)
+{
+    return s_up ? bt_classic_cancel() : ESP_ERR_INVALID_STATE;
 }
 
 size_t softbr_a2dp_write(const int16_t *pcm, size_t frames, uint32_t sample_rate, int channels, int timeout_ms)

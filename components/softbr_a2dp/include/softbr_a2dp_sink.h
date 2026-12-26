@@ -231,6 +231,8 @@ esp_err_t softbr_a2dp_sink_connect_addr(const uint8_t addr[6]);
 /* The source used last (ESP_ERR_NOT_FOUND if none is remembered). */
 esp_err_t softbr_a2dp_sink_connect_last(void);
 esp_err_t softbr_a2dp_sink_disconnect(void);
+/* From another task: ends a connect that runs right now; it returns ESP_ERR_NOT_FINISHED (softbr_a2dp_cancel). */
+esp_err_t softbr_a2dp_sink_cancel(void);
 
 /* A key for the source's player (AVRCP PASS THROUGH): pressed and released; FAST_FORWARD and REWIND stay pressed until
  * this is called again with SOFTBR_A2DP_KEY_RELEASED added. At most four wait to go out. ESP_ERR_INVALID_STATE: no

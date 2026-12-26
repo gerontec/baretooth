@@ -1125,6 +1125,11 @@ esp_err_t softbr_voice_disconnect(void)
     return s_v ? bt_classic_disconnect() : ESP_ERR_INVALID_STATE;
 }
 
+esp_err_t softbr_voice_cancel(void)
+{
+    return s_v ? bt_classic_cancel() : ESP_ERR_INVALID_STATE;
+}
+
 static esp_err_t request(unsigned what)
 {
     voice_t *v = s_v;

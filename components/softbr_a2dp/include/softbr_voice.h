@@ -270,6 +270,8 @@ esp_err_t softbr_voice_set_scan(bool discoverable, bool connectable);
 esp_err_t softbr_voice_connect_addr(const uint8_t addr[6]);
 esp_err_t softbr_voice_connect_last(void);
 esp_err_t softbr_voice_disconnect(void);
+/* From another task: ends a connect that runs right now; it returns ESP_ERR_NOT_FINISHED (softbr_a2dp_cancel). */
+esp_err_t softbr_voice_cancel(void);
 
 /* The audio connection: on (AG: codec negotiation, then the link; HF: asks the AG) or off. */
 esp_err_t softbr_voice_audio(bool on);

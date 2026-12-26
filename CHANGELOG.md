@@ -14,6 +14,8 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   heap, and 100 ms instead of 75.
 - **AAC files as they are** (`softbr_a2dp_use_aac`, `softbr_a2dp_write_aac`, `examples/a2dp_aac`), for headphones that
   take AAC; off by default.
+- **A running connect or search can be ended** from another task: `softbr_a2dp_cancel`, `softbr_a2dp_sink_cancel`,
+  `softbr_voice_cancel`.
 - `softbr_a2dp_diag_text` shows how many frames the other side has confirmed.
 - **Track information from a source**: title, artist, album, genre, length and position, repeat and shuffle, play status
   and battery, for car radios and speakers that show them, with the names of repeat, shuffle and the other modes for

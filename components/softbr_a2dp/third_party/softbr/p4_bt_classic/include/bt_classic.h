@@ -218,6 +218,9 @@ esp_err_t bt_classic_forget(const uint8_t addr[6]);
 esp_err_t bt_classic_start(void);
 esp_err_t bt_classic_stop(void);
 esp_err_t bt_classic_disconnect(void);
+/* local change: a running connect or search ends; whether the last one was told to */
+esp_err_t bt_classic_cancel(void);
+bool bt_classic_cancelled(void);
 esp_err_t bt_classic_forget_bonds(void);
 
 bool bt_classic_ready(void);

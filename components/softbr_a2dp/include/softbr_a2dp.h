@@ -178,6 +178,9 @@ esp_err_t softbr_a2dp_connect_nearest(uint32_t scan_ms);
 esp_err_t softbr_a2dp_start(void);       /* start streaming (AVDTP START) */
 esp_err_t softbr_a2dp_stop(void);        /* suspend streaming, keep the link */
 esp_err_t softbr_a2dp_disconnect(void);
+/* From another task: ends a connect or a search that runs right now, usually within a second. The connect returns
+ * ESP_ERR_NOT_FINISHED, the search what it has found so far. ESP_ERR_INVALID_STATE: neither runs. */
+esp_err_t softbr_a2dp_cancel(void);
 
 /* 16-bit PCM, interleaved when channels == 2, at any input rate (resampled to the negotiated rate).
  * timeout_ms > 0: wait for room, so a loop that only writes is paced by the stream (file players). While no stream runs

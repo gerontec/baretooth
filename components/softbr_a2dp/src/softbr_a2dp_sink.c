@@ -1166,6 +1166,11 @@ esp_err_t softbr_a2dp_sink_disconnect(void)
     return s_sink ? bt_classic_disconnect() : ESP_ERR_INVALID_STATE;
 }
 
+esp_err_t softbr_a2dp_sink_cancel(void)
+{
+    return s_sink ? bt_classic_cancel() : ESP_ERR_INVALID_STATE;
+}
+
 #if SOFTBR_WITH_AVRCP
 esp_err_t softbr_a2dp_sink_key(softbr_a2dp_key_t key)
 {
