@@ -26,11 +26,18 @@
 #define BR_CONST_TABLES 1
 #endif
 #endif
+#ifndef BTC_MEDIA_AHEAD_MS
+#define BTC_MEDIA_AHEAD_MS 100u       /* SBC encoded ahead into the media queue */
+#endif
 #ifndef BTC_PCM_RING_FRAMES
-#define BTC_PCM_RING_FRAMES 3328u     /* 75 ms at 44.1 kHz */
+#if SOFTBR_WITH_AAC
+#define BTC_PCM_RING_FRAMES 3328u     /* AAC holds access units in the ring: 8 of the largest */
+#else
+#define BTC_PCM_RING_FRAMES 1024u     /* 23 ms at 44.1 kHz; ahead packets hold the rest */
+#endif
 #endif
 #ifndef BTC_MEDIA_QUEUE_DEPTH
-#define BTC_MEDIA_QUEUE_DEPTH 12u     /* 105 ms and more */
+#define BTC_MEDIA_QUEUE_DEPTH 16u     /* 100 ms ahead plus at least 4 slots for the link */
 #endif
 #ifndef BTC_RX_RING_BYTES
 #if SOFTBR_WITH_SINK || SOFTBR_WITH_VOICE
@@ -38,6 +45,9 @@
 #else
 #define BTC_RX_RING_BYTES 2048u       /* a source gets signalling only */
 #endif
+#endif
+#ifndef BR_ACL_TX_CREDITS
+#define BR_ACL_TX_CREDITS 8u          /* 4 of music, 35 to 60 ms, and 4 of signalling; the media queue holds the rest */
 #endif
 #ifndef BTC_LMP_TRACE
 #define BTC_LMP_TRACE 4u

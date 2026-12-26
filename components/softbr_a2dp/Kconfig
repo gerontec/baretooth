@@ -244,14 +244,30 @@ menu "Soft-BR A2DP"
 
         if SOFTBR_MEMORY_CUSTOM
 
+        config SOFTBR_MEM_BTC_MEDIA_AHEAD_MS
+            int "Source: SBC sound encoded ahead into the media queue, in ms"
+            range 0 400
+            default 0
+            depends on SOFTBR_A2DP_SOURCE
+            help
+                0 encodes each packet when it is due. Above 0, the sound that waits is kept encoded, at a sixth of the
+                memory: the PCM buffer can be small, and the application can still be away for this long between two
+                writes. A packet holds 9 ms at the highest bitrate and 15 ms at a usual one, and 4 of the queue are
+                left for the link: 100 ms take 16 packets, or 12 at a usual bitrate. With a buffer of 1024 frames at
+                least 53 ms.
+
         config SOFTBR_MEM_BTC_PCM_RING_FRAMES
             int "Source: sound between softbr_a2dp_write and the encoder, in stereo frames"
+            range 3076 32768 if SOFTBR_AAC && SOFTBR_MEM_BTC_MEDIA_AHEAD_MS >= 21
+            range 1024 32768 if !SOFTBR_AAC && SOFTBR_MEM_BTC_MEDIA_AHEAD_MS >= 53 && SOFTBR_MEM_BTC_MEDIA_QUEUE_DEPTH >= 9
             range 3229 32768
             default 8192
             depends on SOFTBR_A2DP_SOURCE
             help
-                4 bytes each. A smaller ring lets the application be away for a shorter time between two writes: 8192
-                are 186 ms at 44.1 kHz, 3328 are 75 ms. 50 ms are kept filled.
+                4 bytes each. A smaller ring lets the application be away for a shorter time between two writes unless
+                BTC_MEDIA_AHEAD_MS holds the cushion in coded packets: 8192 are 186 ms at 44.1 kHz, 1024 are 23 ms.
+                It must hold at least 3229 frames (50 ms and one write). With 53 ms or more encoded ahead and 9 packets
+                or more it may go down to 1024 (with AAC to 3076, from 21 ms on).
 
         config SOFTBR_MEM_BTC_MEDIA_QUEUE_DEPTH
             int "Source: encoded packets waiting for the link"
@@ -260,7 +276,16 @@ menu "Soft-BR A2DP"
             depends on SOFTBR_A2DP_SOURCE
             help
                 516 bytes each. A smaller queue covers a shorter silence of the headphones (a turned head, a hand over
-                the antenna) before sound is lost: 32 packets hold at least 279 ms, 12 at least 105 ms.
+                the antenna) before sound is lost: 32 packets hold at least 279 ms, 16 at least 139 ms (shared with
+                packets encoded ahead when BTC_MEDIA_AHEAD_MS is above 0).
+
+        config SOFTBR_MEM_BR_ACL_TX_CREDITS
+            int "Packets the radio part holds for the link"
+            range 8 24
+            default 12
+            help
+                680 bytes each. 4 are for signalling, the rest for music. They cover the time
+                until the host's task runs again and hands over the next one.
 
         config SOFTBR_MEM_BTC_RX_RING_BYTES
             int "Packets from the radio waiting for the host, bytes"

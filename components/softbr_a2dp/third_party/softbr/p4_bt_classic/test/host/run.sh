@@ -71,6 +71,40 @@ EOF
 $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -I"$BR" -I"$BTC/include" -I"$BTC/src" \
     "$DIR/test_rx_ring.cpp" -o "$BUILD/test_rx_ring"
 "$BUILD/test_rx_ring" > "$BUILD/test_rx_ring.log" 2>&1 & R=$!
+# Local change: SBC ahead-of-time encoding in btc_media_queue.h (C11 header check + C++17 host tests)
+$CC -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion -I"$BR" -I"$BTC/src" \
+    -x c -c - -o "$BUILD/media_queue_c11.o" <<'EOF'
+#include "btc_media_queue.h"
+uint16_t media_queue_c11_check(btc_media_queue_t *q, const uint8_t *in, uint16_t len)
+{
+    btc_media_queue_reset(q);
+    (void)btc_media_queue_push(q, in, len, 3u);
+    if (btc_media_queue_open_begin(q, 2u, 28u)) {
+        uint16_t room = 0u;
+        uint8_t *buf = btc_media_queue_open_buf(q, &room);
+        if (room >= len) {
+            memcpy(buf, in, len);
+            (void)btc_media_queue_open_add(q, len);
+        }
+        btc_media_queue_commit_ahead(q);
+    }
+    (void)btc_media_queue_insert_due(q);
+    (void)btc_media_queue_release(q);
+    uint8_t df = 0u;
+    (void)btc_media_queue_drop_due(q, &df);
+    btc_media_queue_drop_ahead(q);
+    return btc_media_queue_due(q);
+}
+EOF
+media_ahead() {
+    $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -DBTC_MEDIA_QUEUE_DEPTH=16 -DBTC_MEDIA_AHEAD_MS=100 \
+        -I"$BR" -I"$BTC/include" -I"$BTC/src" "$DIR/test_media_ahead.cpp" -o "$BUILD/test_media_ahead" || return 1
+    "$BUILD/test_media_ahead" || return 1
+    $CXX -std=c++17 -O2 -g -Wall -Wextra -Werror $SAN -DBTC_MEDIA_QUEUE_DEPTH=8 -DBTC_MEDIA_AHEAD_MS=100 \
+        -I"$BR" -I"$BTC/include" -I"$BTC/src" "$DIR/test_media_ahead.cpp" -o "$BUILD/test_media_ahead_short" || return 1
+    "$BUILD/test_media_ahead_short" || return 1
+}
+media_ahead > "$BUILD/test_media_ahead.log" 2>&1 & Q=$!
 # Local change: Secure Connections: built in and not used the same tests as ever; its ciphers; and the link manager with it
 variant test_bt_classic_sc -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -Wno-missing-field-initializers \
     "$BTC/src/btc_p256.cpp" > "$BUILD/test_bt_classic_sc.log" 2>&1 & S=$!
@@ -106,6 +140,7 @@ wait $A || FAILED=1
 wait $W || FAILED=1
 wait $E || FAILED=1
 wait $R || FAILED=1
+wait $Q || FAILED=1
 wait $S || FAILED=1
 wait $N || FAILED=1
 wait $O || FAILED=1
@@ -116,7 +151,7 @@ wait $B || FAILED=1
 wait $C || FAILED=1
 cat "$BUILD/test_bt_classic.log" "$BUILD/test_bt_classic_hold.log" "$BUILD/test_bt_classic_aac.log" \
     "$BUILD/test_bt_classic_no_msbc.log" "$BUILD/test_bt_classic_browse.log" "$BUILD/test_ertm.log" \
-    "$BUILD/test_rx_ring.log" "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log" \
+    "$BUILD/test_rx_ring.log" "$BUILD/test_media_ahead.log" "$BUILD/test_bt_classic_sc.log" "$BUILD/test_secure.log" \
     "$BUILD/test_bt_classic_oob.log" "$BUILD/test_oob0.log" "$BUILD/test_oob1.log"
 "$BUILD/test_aac" || FAILED=1
 exit $FAILED

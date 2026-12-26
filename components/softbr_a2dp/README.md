@@ -279,9 +279,11 @@ This library has no AAC encoder. With `SOFTBR_AAC` on, AAC-LC from a file goes t
 
 | Macro | Standard | Low | What a smaller one costs |
 |---|---|---|---|
-| `BTC_PCM_RING_FRAMES` | `8192` (186 ms) | `3328` (75 ms) | the application may be away for a shorter time between two writes |
-| `BTC_MEDIA_QUEUE_DEPTH` | `32` | `12` | a shorter silence of the headphones is covered before sound is lost: at least 105 ms instead of 279 |
+| `BTC_PCM_RING_FRAMES` | `8192` (186 ms) | `1024` (23 ms), or `3328` with AAC | the application may be away for a shorter time between two writes, unless `BTC_MEDIA_AHEAD_MS` makes up for it |
+| `BTC_MEDIA_QUEUE_DEPTH` | `32` | `16` | a shorter silence of the headphones is covered before sound is lost: at least 139 ms instead of 279 |
+| `BTC_MEDIA_AHEAD_MS` | `0` | `100` | sound that waits in the media queue already encoded, at a sixth of the memory. It is on in the low setting, so that the small PCM ring is enough; a pause drops up to this much |
 | `BTC_RX_RING_BYTES` | `16384` | `2048`, or `10240` with the sink or voice | a sink can lose packets while the host is busy |
+| `BR_ACL_TX_CREDITS` | `12` | `8` | packets (680 bytes each) that the radio part holds: 4 are for signalling, the rest for music. With 8 the host's task has at least 35 ms to hand over the next one |
 | `BR_CONST_TABLES` | `0` | `1`; `0` on a C3 or S3 with `SOFTBR_INCOMING` | CRC, whitening and cipher tables (5.9 KB) are read from flash instead of RAM. A C3 or S3 that others connect to is too slow then and loses sound |
 | `BTC_LMP_TRACE`, `BTC_UPPER_TRACE` | `64` | `4` | `softbr_a2dp_diag_text` shows less of what went before |
 | `BTC_MAX_SCAN_DEVICES` | `24` | `8` | a search keeps fewer devices |

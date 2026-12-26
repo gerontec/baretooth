@@ -13,6 +13,7 @@
 #include "br_hop.h"
 #include "br_platform.h"
 #include "br_proto.h"
+#include "softbr_features.h" /* and with it softbr_memory.h: BR_ACL_TX_CREDITS */
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,7 +21,9 @@ extern "C" {
 
 #define BR_MAX_INQ_CACHE    24u
 #define BR_LMP_TX_QUEUE     8u
-#define BR_ACL_TX_CREDITS   12u
+#ifndef BR_ACL_TX_CREDITS
+#define BR_ACL_TX_CREDITS   12u /* packets the engine holds for the link, 678 bytes each */
+#endif
 #define BR_ACL_SDU_MAX      672u
 #define BR_ACL_RX_REASM_MAX 1024u
 

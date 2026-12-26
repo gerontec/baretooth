@@ -76,11 +76,22 @@ constexpr size_t kRxItemMax = (1u + 4u + 4u + BTC_L2CAP_LOCAL_MTU) > (1u + 2u + 
 #endif
 constexpr size_t kRxRingBytes    = BTC_RX_RING_BYTES;
 static_assert(kRxRingBytes >= 2u * (kRxItemMax + 2u), "the RX ring must hold two of the longest item");
-constexpr size_t kPcmRingFrames  = BTC_PCM_RING_FRAMES;
-/* What the ring holds before it is read, and what the resampler steers it back to: 50 ms at 44.1 kHz. The writer
- * brings 10 ms at a time on the codec's clock, the reader takes 15 to 23 ms at a time on the system timer's. */
+constexpr size_t   kPcmRingFrames   = BTC_PCM_RING_FRAMES;
+constexpr uint32_t kMediaAheadMs    = BTC_MEDIA_AHEAD_MS;
+constexpr bool     kAhead           = kMediaAheadMs != 0u;
+/* What the ring, with the packets encoded ahead, holds before sound goes out, and what the resampler steers it back to:
+ * 50 ms at 44.1 kHz. The writer brings 10 ms at a time on the codec's clock, the reader takes 15 to 23 ms at a time on the
+ * system timer's. */
 constexpr size_t kPcmTargetFrames = 2205u;
-static_assert(kPcmRingFrames >= kPcmTargetFrames + 1024u, "the PCM ring must hold the target fill and one write");
+static_assert(kPcmRingFrames >= (kAhead ? 1024u : kPcmTargetFrames + 1024u),
+              "the PCM ring must hold the target fill and one write, or 1024 frames with BTC_MEDIA_AHEAD_MS");
+constexpr size_t kRingPaceTarget = BTC_MEDIA_RING_PACE(kPcmRingFrames, kPcmTargetFrames, kMediaAheadMs);
+/* What the packets hold at least, at 32 kHz and with 3 frames in each: with less than this the target fill would never
+ * be reached, and nothing be heard */
+static_assert(!kAhead || (BTC_MEDIA_QUEUE_DEPTH > BTC_MEDIA_DUE_RESERVE &&
+                          kRingPaceTarget + kMediaAheadMs * 32u >= kPcmTargetFrames &&
+                          kRingPaceTarget + (BTC_MEDIA_QUEUE_DEPTH - BTC_MEDIA_DUE_RESERVE) * 3u * 128u >= kPcmTargetFrames),
+              "BTC_MEDIA_AHEAD_MS or BTC_MEDIA_QUEUE_DEPTH is too small for this PCM ring");
 /* Stored SBC frames (bt_classic_write_sbc) take the ring's bytes, each after its length in two bytes; one is copied
  * out into the stream task's PCM frame buffer (128 stereo samples) before it is re-encoded, which bounds its size
  * (a 16-block joint stereo frame up to bitpool 249). */
@@ -96,8 +107,9 @@ constexpr size_t kSbcStoredMax = 128u * 2u * sizeof(int16_t);
 #define BTC_SBC_STACK 12288
 #endif
 constexpr int    kMaxScanDevices = SOFTBR_WITH_SCAN != 0 ? BTC_MAX_SCAN_DEVICES : 1;
-constexpr int    kMaxFlightCreds = 8;     /* Leaves 4 credits in C6 Soft-BR (12 total) for signaling */
-constexpr int    kSignalCreds    = 4;     /* local change: those four, which media does not get */
+constexpr int    kSignalCreds    = 4;     /* local change: of the engine's packets, those media does not get */
+constexpr int    kMaxFlightCreds = (int)BR_ACL_TX_CREDITS - kSignalCreds;
+static_assert(kMaxFlightCreds >= 4, "BR_ACL_TX_CREDITS: at least 8");
 constexpr uint8_t kReqStart   = 1u << 0; /* BtcRuntime::upper_req */
 constexpr uint8_t kReqSuspend = 1u << 1;
 constexpr uint8_t kReqVolume  = 1u << 2;
@@ -218,7 +230,12 @@ struct BtcRuntime {
 
     /* Media packets waiting for room in the controller (btc_media_queue.h): the stream task's alone. Local change:
      * allocated apart, so that a sink, which sends none, does without its 16 KB. */
-    btc_media_queue_t   *media_q          = nullptr;
+    btc_media_queue_t    *media_q          = nullptr;
+    /* Coded-ahead SBC samples held in media_q (ahead + open), and ring_clear handshaking with the stream task. */
+    std::atomic<uint32_t> ahead_samples{0u};
+    std::atomic<uint32_t> ahead_clear_req{0u};
+    std::atomic<uint32_t> sbc_cfg_gen{0u};   /* local change: goes up when sbc_cfg is negotiated (under state_mtx) */
+    std::atomic<uint32_t> ahead_clear_ack{0u};
 
 #if SOFTBR_WITH_AAC
     /* Local change: AAC pass-through (btc_aac.h). With src_aac the ring holds access units as it holds stored SBC
@@ -1319,9 +1336,7 @@ static void cb_on_avdtp_ready(void *ctx, const sbc_params_t *negotiated_sbc, uin
     {
         std::lock_guard<std::mutex> sl(rt->state_mtx);
         rt->sbc_cfg = *negotiated_sbc;
-        if (!no_stream()) { /* local change: a sink has no encoder */
-            sbc_enc_init(&rt->sbc, &rt->sbc_cfg);
-        }
+        rt->sbc_cfg_gen.fetch_add(1u, std::memory_order_release); /* local change: the stream task sets its encoder up */
         rt->status.sample_rate     = sbc_sample_rate_hz(rt->sbc_cfg.freq);
         rt->status.sbc_bitpool     = rt->sbc_cfg.bitpool;
         rt->status.sbc_frame_bytes = sbc_frame_length(&rt->sbc_cfg);
@@ -2506,8 +2521,45 @@ static void send_waiting_media(BtcRuntime *rt, uint16_t spf, btc_rate_t *rate)
         btc_rate_sent(rate, p->len); /* local change */
         btc_media_queue_pop(rt->media_q);
     }
-    s_media_waiting.store(rt->media_q->count, std::memory_order_relaxed);
+    s_media_waiting.store(btc_media_queue_due(rt->media_q), std::memory_order_relaxed);
     BTC_PROF_ADD(s_prof_send_us);
+}
+
+/* Samples held in ahead and open packets of media_q; 0 when ahead encoding is off or a ring_clear is pending. */
+static inline uint32_t ahead_samples_now(const BtcRuntime *rt)
+{
+    if (!kAhead) {
+        return 0u;
+    }
+    const uint32_t req = rt->ahead_clear_req.load(std::memory_order_acquire);
+    const uint32_t ack = rt->ahead_clear_ack.load(std::memory_order_acquire);
+    if (req != ack) {
+        return 0u;
+    }
+    const uint32_t s = rt->ahead_samples.load(std::memory_order_acquire);
+    if (rt->ahead_clear_req.load(std::memory_order_acquire) != ack) {
+        return 0u;
+    }
+    return s;
+}
+
+/* Drops ahead and open packets if ring_clear ran in another task. Stream task only. */
+static inline bool stream_sync_clear(BtcRuntime *rt)
+{
+    if (!kAhead) {
+        return false;
+    }
+    const uint32_t req = rt->ahead_clear_req.load(std::memory_order_acquire);
+    if (req == rt->ahead_clear_ack.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    btc_media_queue_drop_ahead(rt->media_q);
+    /* the sound encoded last is not what the peer hears last: what comes next starts afresh */
+    memset(rt->sbc.x, 0, sizeof(rt->sbc.x));
+    rt->sbc.x1_from_x0 = false;
+    rt->ahead_samples.store(0u, std::memory_order_release);
+    rt->ahead_clear_ack.store(req, std::memory_order_release);
+    return true;
 }
 
 /* The ring holds stored SBC (pcm_mtx held). */
@@ -2523,6 +2575,25 @@ static void ring_clear(BtcRuntime *rt)
     rt->sbc_r = rt->sbc_w = rt->sbc_bytes = 0u;
     rt->resamp_has_prev = false;
     rt->pcm_primed = false;
+    if (kAhead) {
+        rt->ahead_clear_req.fetch_add(1u, std::memory_order_acq_rel);
+    }
+}
+
+/* Drops the oldest due packet to make room, counting it and telling the upper layer its frame count. Stream task only. */
+static bool drop_oldest_due_for_room(BtcRuntime *rt, uint16_t spf)
+{
+    uint8_t dropped_f = 0u;
+    if (!btc_media_queue_drop_due(rt->media_q, &dropped_f)) {
+        return false;
+    }
+    rt->status.tx_drops++;
+    s_media_lost.fetch_add(1u, std::memory_order_relaxed);
+    const ProtoLock pl(rt, kStreamProtoWait); /* local change; not held: the timestamp runs on late */
+    if (pl.held()) {
+        btc_upper_skip_media_packet(&rt->upper, dropped_f, spf);
+    }
+    return true;
 }
 
 static inline uint8_t *ring_bytes(BtcRuntime *rt)
@@ -2782,6 +2853,127 @@ static bool aac_on_ready(BtcRuntime *rt, uint16_t media_mtu)
 }
 #endif /* SOFTBR_WITH_AAC */
 
+/* Takes one SBC frame from the ring (up to *take samples; 0 means silence) and encodes it into `out`.
+ * With `for_ahead`, returns 0 without reading the ring if less than one full frame waits. When `kAhead` and
+ * `*take > 0`, syncs any pending ring_clear under pcm_mtx first (returning 0 with `*cleared = true`) and writes
+ * the generation seen to `*gen_taken`. */
+static size_t encode_one_frame(BtcRuntime *rt, int16_t *frame_pcm, uint16_t spf, int32_t gain_q15,
+                               size_t *take, bool *last_from_sbc, uint8_t *out, size_t out_cap,
+                               bool for_ahead, uint32_t *gen_taken, bool *cleared)
+{
+    uint8_t *stored     = reinterpret_cast<uint8_t *>(frame_pcm);
+    uint16_t stored_len = 0u;
+    bool     from_sbc   = false;
+    if (cleared) {
+        *cleared = false;
+    }
+    if (*take > 0u) {
+        std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+        if (kAhead) {
+            if (stream_sync_clear(rt)) {
+                if (cleared) {
+                    *cleared = true;
+                }
+                if (gen_taken) {
+                    *gen_taken = rt->ahead_clear_ack.load(std::memory_order_relaxed);
+                }
+                return 0u;
+            }
+            if (gen_taken) {
+                *gen_taken = rt->ahead_clear_ack.load(std::memory_order_relaxed);
+            }
+        }
+        from_sbc = ring_is_sbc(rt);
+        if (for_ahead) {
+            const bool have_one = (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc)
+                                      ? (rt->sbc_bytes >= 2u)
+                                      : (rt->pcm_avail >= spf);
+            if (!have_one) {
+                return 0u;
+            }
+        }
+        if (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc) {
+            if (*take >= spf) {
+                stored_len = sbc_ring_take(rt, stored);
+                if (stored_len != 0u) {
+                    *take -= spf;
+                } else {
+                    *take = 0u;
+                }
+            }
+        } else {
+            for (uint16_t s = 0u; s < spf; s++) {
+                if (*take > 0u && rt->pcm_avail > 0u) {
+                    (*take)--;
+                    int32_t l = rt->pcm_ring[rt->pcm_r * 2u];
+                    int32_t r = rt->pcm_ring[rt->pcm_r * 2u + 1u];
+                    rt->pcm_r = (rt->pcm_r + 1u) % kPcmRingFrames;
+                    rt->pcm_avail--;
+                    if (gain_q15 < 32767) {
+                        l = (l * gain_q15) >> 15;
+                        r = (r * gain_q15) >> 15;
+                    }
+                    frame_pcm[s * 2u]     = (int16_t)l;
+                    frame_pcm[s * 2u + 1u] = (int16_t)r;
+                } else {
+                    frame_pcm[s * 2u]     = 0;
+                    frame_pcm[s * 2u + 1u] = 0;
+                }
+            }
+        }
+        if (kAhead && for_ahead) {
+            rt->ahead_samples.store(btc_media_queue_coded_frames(rt->media_q) * (uint32_t)spf + (uint32_t)spf,
+                                    std::memory_order_release);
+        }
+    } else {
+        memset(frame_pcm, 0, (size_t)spf * 2u * sizeof(int16_t));
+    }
+
+    if (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc != *last_from_sbc) {
+        /* The filter's history is of the other kind of sound: what is encoded from PCM next starts afresh. */
+        memset(rt->sbc.x, 0, sizeof(rt->sbc.x));
+        rt->sbc.x1_from_x0 = false;
+        *last_from_sbc = from_sbc;
+    }
+
+    size_t enc_b = 0u;
+    if (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc) {
+        if (stored_len != 0u) {
+            BTC_PROF_START();
+            enc_b = sbc_transcode_frame(&rt->sbc, stored, stored_len, gain_q15, out, out_cap);
+            BTC_PROF_ADD(s_prof_enc_us);
+            if (enc_b == 0u) {
+                s_pcm_dropped.fetch_add(spf, std::memory_order_relaxed);
+            }
+        }
+        if (enc_b == 0u) {
+            memset(frame_pcm, 0, (size_t)spf * 2u * sizeof(int16_t));
+        }
+    }
+    if (enc_b == 0u) {
+        BTC_PROF_START();
+        enc_b = sbc_encode_frame(&rt->sbc, frame_pcm, 2, out, out_cap);
+        BTC_PROF_ADD(s_prof_enc_us);
+    }
+#ifdef BTC_PROFILE
+    s_prof_frames.fetch_add(1u, std::memory_order_relaxed);
+#endif
+    return enc_b;
+}
+
+/* Fills `dst` with silence that has nothing to do with the sound encoded last; returns its length. */
+static uint16_t silent_packet(BtcRuntime *rt, btc_media_pkt_t *dst, uint8_t frames)
+{
+    const size_t one = sbc_encode_silence(&rt->sbc, dst->data, BTC_MEDIA_PKT_MAX);
+    if (one == 0u || one * frames > BTC_MEDIA_PKT_MAX) {
+        return 0u;
+    }
+    for (uint8_t f = 1u; f < frames; f++) {
+        memcpy(&dst->data[f * one], dst->data, one);
+    }
+    return (uint16_t)(one * frames);
+}
+
 /* ---- Real-Time A2DP RTP+SBC Streamer Task (12 KB PSRAM stack) ---- */
 static void stream_worker_task(void *arg)
 {
@@ -2789,7 +2981,6 @@ static void stream_worker_task(void *arg)
     int64_t next_deadline_us = 0;
     uint32_t frac_rem_ns     = 0u;
     int16_t  frame_pcm[128 * 2];
-    uint8_t  sbc_pkt[BTC_MEDIA_PKT_MAX];
     /* The bitpool follows the link (btc_rate.h): judged every kRateWindowUs while the stream runs. */
     static constexpr int64_t kRateWindowUs = 2000000;
     static constexpr int64_t kLoadAskUs    = 150000; /* local change: the answer is there by the window's end */
@@ -2816,7 +3007,11 @@ static void stream_worker_task(void *arg)
     bool    was_streaming = false;
     bool    window_streamed = false; /* the stream has run all through the channel window being counted */
     bool    last_from_sbc = false;
+    uint32_t cfg_gen      = rt->sbc_cfg_gen.load(std::memory_order_acquire) - 1u;
     for (;;) {
+        if (kAhead) {
+            (void)stream_sync_clear(rt);
+        }
         if (SOFTBR_WITH_DIAG != 0 && rt->acl_up && esp_timer_get_time() - last_diag_us >= 1000000) {
             last_diag_us = esp_timer_get_time();
             const uint8_t ask[5] = { BR_VENDOR_MAGIC_0, BR_VENDOR_MAGIC_1, BR_VENDOR_MAGIC_2, BR_VENDOR_MAGIC_3,
@@ -2857,6 +3052,14 @@ static void stream_worker_task(void *arg)
             can_send = btc_upper_can_send_media(&rt->upper) && !s_call.load(std::memory_order_acquire);
             call     = stream_and_calls() && rt->lmp.sync_state == BTC_SYNC_ON;
         }
+        if (rt->sbc_cfg_gen.load(std::memory_order_acquire) != cfg_gen) {
+            /* Local change: set up anew, perhaps since the last look only: what was made for the stream before does not go
+             * out on this one. */
+            std::lock_guard<std::mutex> sl(rt->state_mtx);
+            cfg_gen = rt->sbc_cfg_gen.load(std::memory_order_relaxed);
+            sbc_enc_init(&rt->sbc, &rt->sbc_cfg);
+            can_send = false;
+        }
         if (!can_send) {
             next_deadline_us = 0;
             frac_rem_ns = 0u;
@@ -2867,6 +3070,11 @@ static void stream_worker_task(void *arg)
             aac_running = false;
 #endif
             btc_media_queue_reset(rt->media_q);
+            if (kAhead) {
+                rt->ahead_samples.store(0u, std::memory_order_release);
+                rt->ahead_clear_ack.store(rt->ahead_clear_req.load(std::memory_order_acquire),
+                                          std::memory_order_release);
+            }
             s_media_waiting.store(0u, std::memory_order_relaxed);
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
@@ -2881,6 +3089,11 @@ static void stream_worker_task(void *arg)
             rate_running     = false;
             was_streaming    = false;
             btc_media_queue_reset(rt->media_q);
+            if (kAhead) {
+                rt->ahead_samples.store(0u, std::memory_order_release);
+                rt->ahead_clear_ack.store(rt->ahead_clear_req.load(std::memory_order_acquire),
+                                          std::memory_order_release);
+            }
         }
         if (aac) {
             aac_stream_step(rt, &aac_clk); /* units, not samples */
@@ -2894,6 +3107,9 @@ static void stream_worker_task(void *arg)
              * was told that they are taken, and stopped at one write above the target. */
             was_streaming = true;
             std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+            if (kAhead) {
+                (void)stream_sync_clear(rt);
+            }
             if (!rt->pcm_paced) {
                 ring_drop_to(rt, kPcmTargetFrames, reinterpret_cast<uint8_t *>(frame_pcm));
             }
@@ -2968,7 +3184,7 @@ static void stream_worker_task(void *arg)
             ask_load(); /* local change */
             load_state = load_state == LOAD_START ? LOAD_COUNTS : LOAD_ASKED;
         }
-        if (rate.bitpool != rt->sbc_cfg.bitpool) {
+        if ((!kAhead || !btc_media_queue_has_open(rt->media_q)) && rate.bitpool != rt->sbc_cfg.bitpool) {
             std::lock_guard<std::mutex> sl(rt->state_mtx);
             (rate.bitpool > rt->sbc_cfg.bitpool ? s_bitpool_up : s_bitpool_down)
                 .fetch_add(1u, std::memory_order_relaxed);
@@ -2985,9 +3201,17 @@ static void stream_worker_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        size_t needed_pcm_frames = (size_t)frames_per_pkt * (size_t)spf;
 
         send_waiting_media(rt, spf, &rate);
+
+        /* A speaker that took SetAbsoluteVolume sets the level itself and gets the samples at full scale; for any
+         * other the samples are scaled here. */
+        const int32_t gain_q15 = btc_upper_peer_sets_volume(&rt->upper)
+                                     ? 32767 : (int32_t)s_soft_gain_q15.load(std::memory_order_relaxed);
+        const uint32_t ahead_limit = kAhead ? btc_media_ahead_limit_samples(kMediaAheadMs, srate) : 0u;
+        const size_t   prime_at    = kAhead ? btc_media_prime_target(kPcmTargetFrames, kRingPaceTarget, ahead_limit,
+                                                                     (size_t)frames_per_pkt * spf)
+                                            : kPcmTargetFrames;
 
         int64_t now_us = esp_timer_get_time();
         rate_seen_us = now_us;
@@ -2995,10 +3219,44 @@ static void stream_worker_task(void *arg)
             next_deadline_us = now_us;
             frac_rem_ns = 0u;
         } else if (now_us < next_deadline_us) {
+            if (kAhead && btc_media_queue_can_encode_ahead(rt->media_q, spf, ahead_limit)) {
+                uint16_t out_cap = 0u;
+                uint8_t *out     = btc_media_queue_open_buf(rt->media_q, &out_cap);
+                size_t   take    = spf;
+                uint32_t gen     = 0u;
+                bool     cleared = false;
+                const size_t enc_b = encode_one_frame(rt, frame_pcm, spf, gain_q15, &take, &last_from_sbc,
+                                                      out, out_cap, true, &gen, &cleared);
+                if (cleared) {
+                    continue;
+                }
+                if (enc_b > 0u) {
+                    if (rt->ahead_clear_req.load(std::memory_order_acquire) != gen) {
+                        (void)stream_sync_clear(rt);
+                    } else {
+                        if (!btc_media_queue_has_open(rt->media_q)) {
+                            (void)btc_media_queue_open_begin(rt->media_q, frames_per_pkt, rt->sbc_cfg.bitpool);
+                        }
+                        if (btc_media_queue_open_add(rt->media_q, (uint16_t)enc_b) &&
+                            btc_media_queue_open_full(rt->media_q)) {
+                            btc_media_queue_commit_ahead(rt->media_q);
+                        }
+                        rt->ahead_samples.store(btc_media_queue_coded_frames(rt->media_q) * (uint32_t)spf,
+                                                std::memory_order_release);
+                    }
+                    continue;
+                }
+                if (take < spf) {
+                    rt->ahead_samples.store(btc_media_queue_coded_frames(rt->media_q) * (uint32_t)spf,
+                                            std::memory_order_release);
+                }
+            }
             int64_t sleep_us = next_deadline_us - now_us;
-            /* With packets waiting the controller is asked again every 2 ms: after a gap the link takes them
-             * faster than the stream makes them. */
-            if (rt->media_q->count > 0u && sleep_us > 2000) {
+            /* With due packets waiting the controller is asked again every 2 ms: after a gap the link takes them
+             * faster than the stream makes them. With ahead room free, wake promptly to drain the small PCM ring. */
+            if ((btc_media_queue_due(rt->media_q) > 0u ||
+                 (kAhead && btc_media_queue_can_encode_ahead(rt->media_q, spf, ahead_limit))) &&
+                sleep_us > 2000) {
                 sleep_us = 2000;
             }
             /* Always a real sleep: at this priority a loop that only looks at the clock would keep core 1 from
@@ -3007,8 +3265,48 @@ static void stream_worker_task(void *arg)
             continue;
         }
 
+        /* The ring (plus coded-ahead packets) is read only once it holds its target. A packet it cannot fill goes
+         * out as silence and the level fills up again first; what is left when the writer has stopped goes out
+         * followed by silence. */
+        btc_media_deadline_action_t action = BTC_MEDIA_DEADLINE_BUILD_TAIL;
+        uint8_t  pkt_frames = frames_per_pkt;
+        uint8_t  already    = 0u;
+        uint16_t open_len   = 0u;
+        size_t   take       = 0u;
+        uint32_t gen_start  = 0u;
+        bool     made_pkt   = false;
+        {
+            std::lock_guard<std::mutex> pl(rt->pcm_mtx);
+            if (kAhead) {
+                (void)stream_sync_clear(rt);
+                gen_start = rt->ahead_clear_ack.load(std::memory_order_relaxed);
+            }
+            const bool writer_gone = now_us - rt->pcm_last_write_us > 60000;
+            bool underrun = false;
+            action = btc_media_deadline_decide(rt->media_q, rt->pcm_avail, spf, frames_per_pkt,
+                                               prime_at, writer_gone, &rt->pcm_primed, &underrun,
+                                               &take, &pkt_frames);
+            if (underrun) {
+                s_pcm_underruns.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (kAhead && action == BTC_MEDIA_DEADLINE_RELEASE) {
+                const btc_media_pkt_t *rel = btc_media_queue_release(rt->media_q);
+                if (rel) {
+                    pkt_frames = rel->frames;
+                    made_pkt   = true;
+                }
+                rt->ahead_samples.store(btc_media_queue_coded_frames(rt->media_q) * (uint32_t)spf,
+                                        std::memory_order_release);
+            } else if (kAhead && action == BTC_MEDIA_DEADLINE_BUILD_TAIL && btc_media_queue_has_open(rt->media_q)) {
+                already  = rt->media_q->open_frames;
+                open_len = rt->media_q->open_len;
+                rt->ahead_samples.store(0u, std::memory_order_release);
+            }
+        }
+
         /* Advance exact fractional deadline (zero cumulative drift at 44100 Hz!) */
-        uint64_t total_ns = (uint64_t)needed_pcm_frames * 1000000000ULL + (uint64_t)frac_rem_ns;
+        const size_t step_pcm_frames = (size_t)pkt_frames * (size_t)spf;
+        uint64_t total_ns = (uint64_t)step_pcm_frames * 1000000000ULL + (uint64_t)frac_rem_ns;
         uint64_t step_ns  = total_ns / (uint64_t)srate;
         frac_rem_ns       = (uint32_t)(total_ns % (uint64_t)srate);
         next_deadline_us += (int64_t)(step_ns / 1000ULL);
@@ -3016,127 +3314,77 @@ static void stream_worker_task(void *arg)
             /* Sub-microsecond residual is < 0.01% */
         }
 
-        uint16_t sbc_total_bytes = 0u;
-        /* A speaker that took SetAbsoluteVolume sets the level itself and gets the samples at full scale; for any
-         * other the samples are scaled here. */
-        const int32_t gain_q15 = btc_upper_peer_sets_volume(&rt->upper)
-                                     ? 32767 : (int32_t)s_soft_gain_q15.load(std::memory_order_relaxed);
-
-        /* The ring is read only once it holds its target. A packet it cannot fill goes out as silence and the
-         * ring fills up again first; what is left when the writer has stopped goes out followed by silence. */
-        size_t take = 0u;
-        {
-            std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-            const bool writer_gone = now_us - rt->pcm_last_write_us > 60000;
-            if (rt->pcm_avail >= needed_pcm_frames && (rt->pcm_primed || rt->pcm_avail >= kPcmTargetFrames)) {
-                rt->pcm_primed = true;
-                take = needed_pcm_frames;
-            } else {
-                if (rt->pcm_primed && !writer_gone) {
-                    s_pcm_underruns.fetch_add(1u, std::memory_order_relaxed);
+        if (kAhead && action == BTC_MEDIA_DEADLINE_INSERT_SILENCE) {
+            const uint16_t need = (uint16_t)(1u + (btc_media_queue_has_open(rt->media_q) ? 1u : 0u));
+            if (btc_media_queue_room(rt->media_q) < need) {
+                (void)drop_oldest_due_for_room(rt, spf);
+            }
+            btc_media_pkt_t *dst = btc_media_queue_insert_due(rt->media_q);
+            if (dst) {
+                const uint16_t len = silent_packet(rt, dst, pkt_frames);
+                dst->len    = len;
+                dst->frames = pkt_frames;
+                made_pkt    = len > 0u;
+            }
+        } else if (action == BTC_MEDIA_DEADLINE_BUILD_TAIL) {
+            if (btc_media_queue_room(rt->media_q) == 0u) {
+                (void)drop_oldest_due_for_room(rt, spf);
+            }
+            if (btc_media_queue_room(rt->media_q) > 0u) {
+                btc_media_pkt_t *dst        = btc_media_queue_tail(rt->media_q);
+                uint16_t         len        = open_len;
+                const bool       took_audio = (take > 0u) || (already > 0u);
+                bool             clear_abort = false;
+                for (uint8_t f = already; f < pkt_frames; f++) {
+                    bool cleared = false;
+                    const size_t enc_b = encode_one_frame(rt, frame_pcm, spf, gain_q15, &take, &last_from_sbc,
+                                                          &dst->data[len], BTC_MEDIA_PKT_MAX - len,
+                                                          false, nullptr, &cleared);
+                    if (kAhead && (cleared || (took_audio &&
+                                               rt->ahead_clear_req.load(std::memory_order_acquire) != gen_start))) {
+                        clear_abort = true;
+                        break;
+                    }
+                    len = (uint16_t)(len + enc_b);
                 }
-                rt->pcm_primed = false;
-                take = writer_gone ? std::min(rt->pcm_avail, needed_pcm_frames) : 0u;
+                if (kAhead && !clear_abort && took_audio &&
+                    rt->ahead_clear_req.load(std::memory_order_acquire) != gen_start) {
+                    clear_abort = true;
+                }
+                if (kAhead && clear_abort) {
+                    (void)stream_sync_clear(rt);
+                    len = silent_packet(rt, dst, pkt_frames);
+                }
+                if (len > 0u) {
+                    dst->len    = len;
+                    dst->frames = pkt_frames;
+                    btc_media_queue_commit(rt->media_q);
+                    made_pkt    = true;
+                } else if (already > 0u) {
+                    btc_media_queue_open_discard(rt->media_q);
+                }
             }
         }
 
-        for (uint8_t f = 0u; f < frames_per_pkt; f++) {
-            size_t enc_b = 0u;
-            /* Stored frames: one is re-encoded at the stream's bitpool (sbc_transcode_frame), out of the PCM frame's
-             * buffer. One that cannot be goes out as silence, counted as dropped. */
-            uint8_t *stored = reinterpret_cast<uint8_t *>(frame_pcm);
-            uint16_t stored_len = 0u;
-            bool     from_sbc = false;
-            {
-                std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-                from_sbc = ring_is_sbc(rt);
-                if (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc && take >= spf) {
-                    stored_len = sbc_ring_take(rt, stored);
-                    take -= spf;
-                }
-            }
-            if (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc != last_from_sbc) {
-                /* The filter's history is of the other kind of sound: what is encoded from PCM next starts afresh. */
-                memset(rt->sbc.x, 0, sizeof(rt->sbc.x));
-                rt->sbc.x1_from_x0 = false;
-                last_from_sbc = from_sbc;
-            }
-            if (SOFTBR_WITH_SBC_INPUT != 0 && from_sbc) {
-                if (stored_len != 0u) {
-                    BTC_PROF_START();
-                    enc_b = sbc_transcode_frame(&rt->sbc, stored, stored_len, gain_q15, &sbc_pkt[sbc_total_bytes],
-                                                sizeof(sbc_pkt) - sbc_total_bytes);
-                    BTC_PROF_ADD(s_prof_enc_us);
-                    if (enc_b == 0u) {
-                        s_pcm_dropped.fetch_add(spf, std::memory_order_relaxed);
-                    }
-                }
-                if (enc_b == 0u) {
-                    memset(frame_pcm, 0, sizeof(frame_pcm));
-                }
-            } else {
-                std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-                for (uint16_t s = 0u; s < spf; s++) {
-                    if (take > 0u && rt->pcm_avail > 0u) {
-                        take--;
-                        int32_t l = rt->pcm_ring[rt->pcm_r * 2u];
-                        int32_t r = rt->pcm_ring[rt->pcm_r * 2u + 1u];
-                        rt->pcm_r = (rt->pcm_r + 1u) % kPcmRingFrames;
-                        rt->pcm_avail--;
-                        if (gain_q15 < 32767) {
-                            l = (l * gain_q15) >> 15;
-                            r = (r * gain_q15) >> 15;
-                        }
-                        frame_pcm[s * 2u]     = (int16_t)l;
-                        frame_pcm[s * 2u + 1u] = (int16_t)r;
-                    } else {
-                        frame_pcm[s * 2u]     = 0;
-                        frame_pcm[s * 2u + 1u] = 0;
-                    }
-                }
-            }
-
-            if (enc_b == 0u) {
-                BTC_PROF_START();
-                enc_b = sbc_encode_frame(&rt->sbc, frame_pcm, 2,
-                                         &sbc_pkt[sbc_total_bytes], sizeof(sbc_pkt) - sbc_total_bytes);
-                BTC_PROF_ADD(s_prof_enc_us);
-            }
-#ifdef BTC_PROFILE
-            s_prof_frames.fetch_add(1u, std::memory_order_relaxed);
-#endif
-            sbc_total_bytes = (uint16_t)(sbc_total_bytes + enc_b);
-        }
-
-        if (sbc_total_bytes > 0u) {
-            /* The packet waits for its turn; one is lost only when the queue is full (then the oldest) or when it
-             * does not fit a queue slot at all. The receiver is shown the loss. */
-            const uint32_t lost_before = rt->media_q->dropped;
-            const bool taken = btc_media_queue_push(rt->media_q, sbc_pkt, sbc_total_bytes, frames_per_pkt);
-            if (!taken || rt->media_q->dropped != lost_before) {
-                rt->status.tx_drops++;
-                s_media_lost.fetch_add(1u, std::memory_order_relaxed);
-                const ProtoLock pl(rt, kStreamProtoWait); /* local change; not held: the timestamp runs on late */
-                if (pl.held()) {
-                    btc_upper_skip_media_packet(&rt->upper, frames_per_pkt, spf);
-                }
-            }
-            if (rt->media_q->count > s_media_most.load(std::memory_order_relaxed)) {
-                s_media_most.store(rt->media_q->count, std::memory_order_relaxed);
+        if (made_pkt) {
+            const uint16_t due_before = btc_media_queue_due(rt->media_q);
+            if (due_before > s_media_most.load(std::memory_order_relaxed)) {
+                s_media_most.store(due_before, std::memory_order_relaxed);
             }
             send_waiting_media(rt, spf, &rate);
             /* Local change: a link that falls behind takes the bitpool down before the queue overflows, and at the start
              * before the speaker has played what it holds. */
-            const int held = kMaxFlightCreds - std::clamp(rt->acl_credits.load(std::memory_order_relaxed), 0, kMaxFlightCreds);
-            const int made = rt->media_q->count + held;
+            const uint16_t due_now  = btc_media_queue_due(rt->media_q);
+            const int held          = kMaxFlightCreds - std::clamp(rt->acl_credits.load(std::memory_order_relaxed), 0, kMaxFlightCreds);
+            const int made          = (int)due_now + held;
             const uint16_t waiting  = (uint16_t)(made > 0 ? made - 1 : 0);
             const uint32_t frame_us = (uint32_t)spf * 1000000u / srate;
             if (stood) {
-                btc_rate_stood_still(&rate, esp_timer_get_time(), waiting, rt->media_q->count, frames_per_pkt, frame_us);
+                btc_rate_stood_still(&rate, esp_timer_get_time(), waiting, due_now, pkt_frames, frame_us);
             } else {
-                (void)btc_rate_start_watch(&rate, esp_timer_get_time(), waiting, frames_per_pkt, frame_us);
-                (void)btc_rate_queue(&rate, esp_timer_get_time(), rt->media_q->count, BTC_MEDIA_QUEUE_DEPTH,
-                                     frames_per_pkt, frame_us);
+                (void)btc_rate_start_watch(&rate, esp_timer_get_time(), waiting, pkt_frames, frame_us);
+                (void)btc_rate_queue(&rate, esp_timer_get_time(), due_now, BTC_MEDIA_QUEUE_DEPTH,
+                                     pkt_frames, frame_us);
             }
         }
     }
@@ -4275,7 +4523,7 @@ static bool wait_for_room(BtcRuntime *rt, int timeout_ms, uint32_t *stops)
             std::lock_guard<std::mutex> wl(rt->pcm_mtx);
             rt->pcm_paced         = true;
             rt->pcm_last_write_us = now_us; /* the writer is there */
-            if (rt->pcm_avail <= kPcmTargetFrames) {
+            if (rt->pcm_avail <= kRingPaceTarget) {
                 return true;
             }
 #if SOFTBR_WITH_AAC
@@ -4347,8 +4595,9 @@ static size_t write_pcm_lowpass(BtcRuntime *rt, const int16_t *pcm, size_t frame
 {
     uint32_t step_q16 = (uint32_t)(((uint64_t)input_sample_rate << 16) / (uint64_t)out_rate);
     if (rt->pcm_primed) {
-        const int32_t off = ((int32_t)rt->pcm_avail - (int32_t)kPcmTargetFrames) / 64;
-        const int32_t lim = (int32_t)(step_q16 / 1000u);
+        const size_t level = rt->pcm_avail + (size_t)ahead_samples_now(rt);
+        const int32_t off  = ((int32_t)level - (int32_t)kPcmTargetFrames) / 64;
+        const int32_t lim  = (int32_t)(step_q16 / 1000u);
         step_q16 = (uint32_t)((int32_t)step_q16 + std::clamp(off, -lim, lim));
     }
     if (!rt->resamp_has_prev) {
@@ -4439,8 +4688,9 @@ extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32
      * far above what two clocks differ by. */
     uint32_t step_q16 = (uint32_t)(((uint64_t)input_sample_rate << 16) / (uint64_t)out_rate);
     if (rt->pcm_primed) {
-        const int32_t off = ((int32_t)rt->pcm_avail - (int32_t)kPcmTargetFrames) / 64;
-        const int32_t lim = (int32_t)(step_q16 / 1000u);
+        const size_t level = rt->pcm_avail + (size_t)ahead_samples_now(rt);
+        const int32_t off  = ((int32_t)level - (int32_t)kPcmTargetFrames) / 64;
+        const int32_t lim  = (int32_t)(step_q16 / 1000u);
         step_q16 = (uint32_t)((int32_t)step_q16 + std::clamp(off, -lim, lim));
     }
     size_t in_idx = 0u;
@@ -4712,7 +4962,7 @@ extern "C" void bt_classic_get_diag(bt_classic_diag_t *out)
     out->hop_channels       = s_hop_channels.load(std::memory_order_relaxed);
     out->hop_changes        = s_hop_changes.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-    out->pcm_fill_frames = (uint16_t)std::min(rt->pcm_avail, (size_t)UINT16_MAX);
+    out->pcm_fill_frames = (uint16_t)std::min(rt->pcm_avail + (size_t)ahead_samples_now(rt), (size_t)UINT16_MAX);
 }
 
 extern "C" void bt_classic_set_prefer_32k(bool on)
