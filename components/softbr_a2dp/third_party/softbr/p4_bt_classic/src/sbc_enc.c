@@ -11,92 +11,56 @@
 
 /* SBC_ENC_IN_IRAM=1 runs the encoder from internal RAM: on a chip whose code runs from a small flash cache shared
  * with the radio and the application, cache misses can cost the encoder several times its own work. */
-#if defined(SBC_ENC_IN_IRAM) && SBC_ENC_IN_IRAM
+#if defined(ESP_PLATFORM) || (defined(SBC_ENC_IN_IRAM) && SBC_ENC_IN_IRAM)
 #include "esp_attr.h"
+#endif
+
+#if defined(SBC_ENC_IN_IRAM) && SBC_ENC_IN_IRAM
 #define SBC_HOT IRAM_ATTR
 #else
 #define SBC_HOT
+#endif
+
+#if defined(ESP_PLATFORM)
+#define SBC_RAM_TABLE DRAM_ATTR
+#else
+#define SBC_RAM_TABLE
 #endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
-/* A2DP Spec v1.3.2 Appendix B Table 12.2: 8-subband 80-tap prototype filter C[0..40].
- * Indices [41..79] follow exact polyphase QMF symmetry:
- *   h[n] = (-1)^(n/16) * C[n], h[80 - n] = h[n], C[n] = (-1)^(n/16) * h[n]. */
-static const float kProto8Half[41] = {
-     0.00000000e+00f,  1.56575398e-04f,  3.43256425e-04f,  5.54620202e-04f,
-     8.23919506e-04f,  1.13992507e-03f,  1.47640169e-03f,  1.78371725e-03f,
-     2.01182542e-03f,  2.10371989e-03f,  1.99454554e-03f,  1.61656283e-03f,
-     9.02154502e-04f, -1.78805361e-04f, -1.64973098e-03f, -3.49717454e-03f,
-     5.65949473e-03f,  8.02941163e-03f,  1.04584443e-02f,  1.27472335e-02f,
-     1.46525263e-02f,  1.59045603e-02f,  1.62208471e-02f,  1.53184106e-02f,
-     1.29371806e-02f,  8.85757540e-03f,  2.92408442e-03f, -4.91578024e-03f,
-    -1.46404076e-02f, -2.61098752e-02f, -3.90751381e-02f, -5.31873032e-02f,
-     6.79989431e-02f,  8.29847578e-02f,  9.75753918e-02f,  1.11196689e-01f,
-     1.23264548e-01f,  1.33264415e-01f,  1.40753505e-01f,  1.45389847e-01f,
-     1.46955068e-01f,
-};
-
-static float s_proto_c80[80];
-static bool  s_proto_ready = false;
-#if SBC_ENC_FIXED
-static int32_t s_proto_q31[80]; /* s_proto_c80 in Q31 (|c| <= 0.147) */
-#endif
-
-static SBC_HOT void ensure_proto_table(void)
-{
-    if (s_proto_ready) {
-        return;
-    }
-    for (int n = 0; n <= 40; n++) {
-        s_proto_c80[n] = kProto8Half[n];
-    }
-    for (int n = 41; n < 80; n++) {
-        int m_src = (80 - n) / 16;
-        int m_dst = n / 16;
-        float sign = (((m_src ^ m_dst) & 1) != 0) ? -1.0f : 1.0f;
-        s_proto_c80[n] = sign * kProto8Half[80 - n];
-    }
-#if SBC_ENC_FIXED
-    for (int n = 0; n < 80; n++) {
-        s_proto_q31[n] = (int32_t)lround((double)s_proto_c80[n] * 2147483648.0);
-    }
-#endif
-    s_proto_ready = true;
-}
-
 /* A2DP Spec Appendix B Table 12.6: Loudness offset table for 8 subbands */
-static const int8_t kOffset8[4][8] = {
+static const int8_t SBC_RAM_TABLE kOffset8[4][8] = {
     { -2, 0, 0, 0, 0, 0, 0, 1 }, /* 16 kHz */
     { -3, 0, 0, 0, 0, 0, 1, 2 }, /* 32 kHz */
     { -4, 0, 0, 0, 0, 0, 1, 2 }, /* 44.1 kHz */
     { -4, 0, 0, 0, 0, 0, 1, 2 }, /* 48 kHz */
 };
 
-/* A2DP Spec Appendix B §12.5.1: CRC-8 polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x1D), init 0x0F, MSB-first */
-static SBC_HOT uint8_t sbc_crc8_bits(const uint8_t *data, size_t total_bits)
+/* A2DP Spec Appendix B 12.5.1: CRC-8 polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x1D), init 0x0F, MSB-first.
+ * Nibble lookup table keeps RAM cost to 16 bytes while processing 4 bits per step. */
+static const uint8_t SBC_RAM_TABLE kCrc8Nibble[16] = {
+    0x00u, 0x1Du, 0x3Au, 0x27u, 0x74u, 0x69u, 0x4Eu, 0x53u,
+    0xE8u, 0xF5u, 0xD2u, 0xCFu, 0x9Cu, 0x81u, 0xA6u, 0xBBu,
+};
+
+static inline uint8_t crc8_byte(uint8_t crc, uint8_t b)
+{
+    crc = (uint8_t)((crc << 4) ^ kCrc8Nibble[(crc >> 4) ^ (b >> 4)]);
+    crc = (uint8_t)((crc << 4) ^ kCrc8Nibble[(crc >> 4) ^ (b & 0x0Fu)]);
+    return crc;
+}
+
+/* Header CRC over bytes [1], [2] and [4..pos-1] (8 subbands are always whole bytes). */
+static SBC_HOT uint8_t sbc_header_crc(const uint8_t *frame, size_t pos)
 {
     uint8_t crc = 0x0Fu;
-    size_t full_bytes = total_bits >> 3;
-    for (size_t i = 0; i < full_bytes; i++) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; b++) {
-            crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 0x1Du) : (uint8_t)(crc << 1);
-        }
-    }
-    size_t rem_bits = total_bits & 7u;
-    if (rem_bits > 0u) {
-        uint8_t byte = data[full_bytes];
-        for (size_t b = 0; b < rem_bits; b++) {
-            uint8_t in_bit = (uint8_t)((byte >> (7u - b)) & 1u);
-            uint8_t top    = (uint8_t)((crc >> 7) & 1u);
-            crc = (uint8_t)(crc << 1);
-            if (in_bit ^ top) {
-                crc ^= 0x1Du;
-            }
-        }
+    crc = crc8_byte(crc, frame[1]);
+    crc = crc8_byte(crc, frame[2]);
+    for (size_t i = 4u; i < pos; i++) {
+        crc = crc8_byte(crc, frame[i]);
     }
     return crc;
 }
@@ -117,7 +81,7 @@ uint16_t sbc_pcm_samples_per_frame(const sbc_params_t *params)
     if (!params) {
         return 128u;
     }
-    return (uint16_t)params->blocks * (uint16_t)params->subbands;
+    return (uint16_t)((uint16_t)params->blocks * (uint16_t)params->subbands);
 }
 
 /* Local change: the bitpools a frame can have (A2DP Appendix B 12.5): 2 .. 16 * subbands per channel for mono and dual
@@ -182,206 +146,214 @@ uint16_t sbc_parse_header(const uint8_t *in, size_t in_len, sbc_params_t *params
     return len;
 }
 
-/* Arithmetic floor division by 2 matching A2DP spec `loudness div 2` for negative integers:
- * In C99+, `-1 / 2 == 0`, whereas `(-1) >> 1 == -1` (`div 2` toward -infinity).
- * Wait: let's check both `loudness < 0`: in A2DP Appendix B §12.7.3.1:
- *   if (loudness < 0) bitneed = loudness / 2; (integer division truncating toward 0 in C!).
- * Note: for offset8 at 44.1/48kHz, offset is {-4, 0, 0, 0, 0, 0, 1, 2}:
- *   when sf == 0 -> bitneed = -5 directly!
- *   when sf >= 1 -> loudness = sf - offset >= 1 - 2 = -1 -> `-1 / 2 == 0` in C (exact match to BlueZ & FFmpeg!). */
-static SBC_HOT void sbc_calculate_bits(const sbc_params_t *p, const uint8_t sf[2][8], int bits[2][8])
+static inline int hist_at(const uint8_t cnt[23], int v)
 {
-    const int subbands = 8;
-    const int f_idx = ((int)p->freq) & 3;
+    return (unsigned)(v + 7) < 23u ? (int)cnt[v + 7] : 0;
+}
 
-    memset(bits, 0, sizeof(int) * 2 * 8);
+/* Allocates `bitpool` bits across `n` subbands (8 for mono/dual channel, 16 interleaved ch0/ch1 for stereo/joint).
+ * Uses a count per bitneed value (-7..15) so each slice step is O(1) instead of scanning all subbands. */
+static inline __attribute__((always_inline)) void alloc_bits_group(const int8_t *bn, int n, int bitpool, int max_bn,
+                                                                   uint8_t *out)
+{
+    uint8_t cnt[23];
+    memset(cnt, 0, sizeof(cnt));
+    for (int i = 0; i < n; i++) {
+        cnt[bn[i] + 7]++;
+    }
+
+    int bitcount   = 0;
+    int slicecount = 0;
+    int active     = 0; /* subbands with bitslice + 1 < bn < bitslice + 16 */
+    int bitslice   = max_bn + 1;
+    do {
+        bitslice--;
+        bitcount += slicecount;
+        active += hist_at(cnt, bitslice + 2) - hist_at(cnt, bitslice + 16);
+        slicecount = active + 2 * hist_at(cnt, bitslice + 1);
+    } while (bitcount + slicecount < bitpool && bitslice > -32);
+
+    if (bitcount + slicecount == bitpool) {
+        bitcount += slicecount;
+        bitslice--;
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (bn[i] < bitslice + 2) {
+            out[i] = 0u;
+        } else {
+            int b = (int)bn[i] - bitslice;
+            out[i] = (uint8_t)(b > 16 ? 16 : b);
+        }
+    }
+
+    for (int i = 0; bitcount < bitpool && i < n; i++) {
+        if (out[i] >= 2u && out[i] < 16u) {
+            out[i]++;
+            bitcount++;
+        } else if (bn[i] == bitslice + 1 && bitpool > bitcount + 1) {
+            out[i] = 2u;
+            bitcount += 2;
+        }
+    }
+    for (int i = 0; bitcount < bitpool && i < n; i++) {
+        if (out[i] < 16u) {
+            out[i]++;
+            bitcount++;
+        }
+    }
+}
+
+/* A2DP Spec Appendix B 12.7.3 bit allocation; bitneed sits in [-5, 15] for all 4-bit scale factors. */
+static SBC_HOT void sbc_calculate_bits(const sbc_params_t *p, const uint8_t sf[2][8], uint8_t bits[2][8])
+{
+    const int f_idx   = ((int)p->freq) & 3;
+    const int bitpool = (int)p->bitpool;
+
+    memset(bits, 0, sizeof(uint8_t) * 2u * 8u);
 
     if (p->mode == SBC_MODE_MONO || p->mode == SBC_MODE_DUAL_CHANNEL) {
-        int channels = (p->mode == SBC_MODE_MONO) ? 1 : 2;
+        const int channels = (p->mode == SBC_MODE_MONO) ? 1 : 2;
         for (int ch = 0; ch < channels; ch++) {
-            int bitneed[8];
-            int max_bitneed = 0;
+            int8_t bn[8];
+            int max_bn = 0;
             if (p->alloc == SBC_ALLOC_SNR) {
-                for (int sb = 0; sb < subbands; sb++) {
-                    bitneed[sb] = (int)sf[ch][sb];
-                    if (bitneed[sb] > max_bitneed) max_bitneed = bitneed[sb];
+                for (int sb = 0; sb < 8; sb++) {
+                    const int v = (int)sf[ch][sb];
+                    bn[sb] = (int8_t)v;
+                    if (v > max_bn) {
+                        max_bn = v;
+                    }
                 }
             } else {
-                for (int sb = 0; sb < subbands; sb++) {
+                for (int sb = 0; sb < 8; sb++) {
+                    int v;
                     if (sf[ch][sb] == 0u) {
-                        bitneed[sb] = -5;
+                        v = -5;
                     } else {
                         int loudness = (int)sf[ch][sb] - (int)kOffset8[f_idx][sb];
-                        bitneed[sb] = (loudness > 0) ? (loudness / 2) : loudness;
+                        v = (loudness > 0) ? (loudness / 2) : loudness;
                     }
-                    if (bitneed[sb] > max_bitneed) max_bitneed = bitneed[sb];
-                }
-            }
-
-            int bitcount = 0;
-            int slicecount = 0;
-            int bitslice = max_bitneed + 1;
-            do {
-                bitslice--;
-                bitcount += slicecount;
-                slicecount = 0;
-                for (int sb = 0; sb < subbands; sb++) {
-                    if (bitneed[sb] > bitslice + 1 && bitneed[sb] < bitslice + 16) {
-                        slicecount++;
-                    } else if (bitneed[sb] == bitslice + 1) {
-                        slicecount += 2;
+                    bn[sb] = (int8_t)v;
+                    if (v > max_bn) {
+                        max_bn = v;
                     }
                 }
-            } while (bitcount + slicecount < (int)p->bitpool && bitslice > -32); /* local change: it ends */
-
-            if (bitcount + slicecount == (int)p->bitpool) {
-                bitcount += slicecount;
-                bitslice--;
             }
-
-            for (int sb = 0; sb < subbands; sb++) {
-                if (bitneed[sb] < bitslice + 2) {
-                    bits[ch][sb] = 0;
-                } else {
-                    int b = bitneed[sb] - bitslice;
-                    bits[ch][sb] = (b > 16) ? 16 : b;
-                }
-            }
-
-            int sb = 0;
-            while (bitcount < (int)p->bitpool && sb < subbands) {
-                if (bits[ch][sb] >= 2 && bits[ch][sb] < 16) {
-                    bits[ch][sb]++;
-                    bitcount++;
-                } else if (bitneed[sb] == bitslice + 1 && (int)p->bitpool > bitcount + 1) {
-                    bits[ch][sb] = 2;
-                    bitcount += 2;
-                }
-                sb++;
-            }
-            sb = 0;
-            while (bitcount < (int)p->bitpool && sb < subbands) {
-                if (bits[ch][sb] < 16) {
-                    bits[ch][sb]++;
-                    bitcount++;
-                }
-                sb++;
-            }
+            alloc_bits_group(bn, 8, bitpool, max_bn, bits[ch]);
         }
     } else {
-        /* STEREO or JOINT_STEREO */
-        int bitneed[2][8];
-        int max_bitneed = 0;
+        /* Interleave (ch=0, sb) and (ch=1, sb) to match A2DP's tie-breaking walk order. */
+        int8_t  bn[16];
+        uint8_t out[16];
+        int max_bn = 0;
         if (p->alloc == SBC_ALLOC_SNR) {
-            for (int ch = 0; ch < 2; ch++) {
-                for (int sb = 0; sb < subbands; sb++) {
-                    bitneed[ch][sb] = (int)sf[ch][sb];
-                    if (bitneed[ch][sb] > max_bitneed) max_bitneed = bitneed[ch][sb];
+            for (int sb = 0; sb < 8; sb++) {
+                for (int ch = 0; ch < 2; ch++) {
+                    const int v = (int)sf[ch][sb];
+                    bn[sb * 2 + ch] = (int8_t)v;
+                    if (v > max_bn) {
+                        max_bn = v;
+                    }
                 }
             }
         } else {
-            for (int ch = 0; ch < 2; ch++) {
-                for (int sb = 0; sb < subbands; sb++) {
+            for (int sb = 0; sb < 8; sb++) {
+                for (int ch = 0; ch < 2; ch++) {
+                    int v;
                     if (sf[ch][sb] == 0u) {
-                        bitneed[ch][sb] = -5;
+                        v = -5;
                     } else {
                         int loudness = (int)sf[ch][sb] - (int)kOffset8[f_idx][sb];
-                        bitneed[ch][sb] = (loudness > 0) ? (loudness / 2) : loudness;
+                        v = (loudness > 0) ? (loudness / 2) : loudness;
                     }
-                    if (bitneed[ch][sb] > max_bitneed) max_bitneed = bitneed[ch][sb];
-                }
-            }
-        }
-
-        int bitcount = 0;
-        int slicecount = 0;
-        int bitslice = max_bitneed + 1;
-        do {
-            bitslice--;
-            bitcount += slicecount;
-            slicecount = 0;
-            for (int ch = 0; ch < 2; ch++) {
-                for (int sb = 0; sb < subbands; sb++) {
-                    if (bitneed[ch][sb] > bitslice + 1 && bitneed[ch][sb] < bitslice + 16) {
-                        slicecount++;
-                    } else if (bitneed[ch][sb] == bitslice + 1) {
-                        slicecount += 2;
+                    bn[sb * 2 + ch] = (int8_t)v;
+                    if (v > max_bn) {
+                        max_bn = v;
                     }
                 }
             }
-        } while (bitcount + slicecount < (int)p->bitpool && bitslice > -32);
-
-        if (bitcount + slicecount == (int)p->bitpool) {
-            bitcount += slicecount;
-            bitslice--;
         }
-
-        for (int ch = 0; ch < 2; ch++) {
-            for (int sb = 0; sb < subbands; sb++) {
-                if (bitneed[ch][sb] < bitslice + 2) {
-                    bits[ch][sb] = 0;
-                } else {
-                    int b = bitneed[ch][sb] - bitslice;
-                    bits[ch][sb] = (b > 16) ? 16 : b;
-                }
-            }
-        }
-
-        int ch = 0;
-        int sb = 0;
-        while (bitcount < (int)p->bitpool && sb < subbands) {
-            if (bits[ch][sb] >= 2 && bits[ch][sb] < 16) {
-                bits[ch][sb]++;
-                bitcount++;
-            } else if (bitneed[ch][sb] == bitslice + 1 && (int)p->bitpool > bitcount + 1) {
-                bits[ch][sb] = 2;
-                bitcount += 2;
-            }
-            if (ch == 1) {
-                ch = 0;
-                sb++;
-            } else {
-                ch = 1;
-            }
-        }
-
-        ch = 0;
-        sb = 0;
-        while (bitcount < (int)p->bitpool && sb < subbands) {
-            if (bits[ch][sb] < 16) {
-                bits[ch][sb]++;
-                bitcount++;
-            }
-            if (ch == 1) {
-                ch = 0;
-                sb++;
-            } else {
-                ch = 1;
-            }
+        alloc_bits_group(bn, 16, bitpool, max_bn, out);
+        for (int sb = 0; sb < 8; sb++) {
+            bits[0][sb] = out[sb * 2];
+            bits[1][sb] = out[sb * 2 + 1];
         }
     }
 }
 
-#if !SBC_ENC_FIXED
-static uint8_t calc_scale_factor(float max_abs)
+/* 32-bit accumulator bit writer: writes whole bytes instead of bit by bit. */
+typedef struct {
+    uint8_t *p;
+    uint8_t *end;
+    uint32_t acc;
+    int      n; /* valid bits held in low n bits of acc (0..7 between calls) */
+} bit_writer_t;
+
+static inline void bw_put(bit_writer_t *bw, uint32_t val, int nbits)
 {
-    /* Find smallest sf in 0..15 such that max_abs < 2^(sf + 1). */
-    uint8_t sf = 0u;
-    float thr = 2.0f;
-    while (sf < 15u && max_abs >= thr) {
-        thr *= 2.0f;
-        sf++;
+    bw->acc = (bw->acc << nbits) | val;
+    bw->n += nbits;
+    while (bw->n >= 8) {
+        bw->n -= 8;
+        if (bw->p < bw->end) {
+            *bw->p++ = (uint8_t)(bw->acc >> bw->n);
+        }
     }
-    return sf;
 }
-#endif
+
+static inline void bw_flush(bit_writer_t *bw)
+{
+    if (bw->n > 0 && bw->p < bw->end) {
+        *bw->p++ = (uint8_t)(bw->acc << (8 - bw->n));
+        bw->n = 0;
+    }
+    while (bw->p < bw->end) {
+        *bw->p++ = 0u;
+    }
+}
+
+/* Float prototype table: kept out of the integer encoder's path so the linker drops it when the float decoder
+ * and float encoder are not linked. */
+static const float kProto8Half[41] = {
+     0.00000000e+00f,  1.56575398e-04f,  3.43256425e-04f,  5.54620202e-04f,
+     8.23919506e-04f,  1.13992507e-03f,  1.47640169e-03f,  1.78371725e-03f,
+     2.01182542e-03f,  2.10371989e-03f,  1.99454554e-03f,  1.61656283e-03f,
+     9.02154502e-04f, -1.78805361e-04f, -1.64973098e-03f, -3.49717454e-03f,
+     5.65949473e-03f,  8.02941163e-03f,  1.04584443e-02f,  1.27472335e-02f,
+     1.46525263e-02f,  1.59045603e-02f,  1.62208471e-02f,  1.53184106e-02f,
+     1.29371806e-02f,  8.85757540e-03f,  2.92408442e-03f, -4.91578024e-03f,
+    -1.46404076e-02f, -2.61098752e-02f, -3.90751381e-02f, -5.31873032e-02f,
+     6.79989431e-02f,  8.29847578e-02f,  9.75753918e-02f,  1.11196689e-01f,
+     1.23264548e-01f,  1.33264415e-01f,  1.40753505e-01f,  1.45389847e-01f,
+     1.46955068e-01f,
+};
+
+static float s_proto_c80[80];
+static bool  s_proto_ready = false;
+
+static void ensure_proto_table(void)
+{
+    if (s_proto_ready) {
+        return;
+    }
+    for (int n = 0; n <= 40; n++) {
+        s_proto_c80[n] = kProto8Half[n];
+    }
+    for (int n = 41; n < 80; n++) {
+        int m_src = (80 - n) / 16;
+        int m_dst = n / 16;
+        float sign = (((m_src ^ m_dst) & 1) != 0) ? -1.0f : 1.0f;
+        s_proto_c80[n] = sign * kProto8Half[80 - n];
+    }
+    s_proto_ready = true;
+}
 
 void sbc_enc_init(sbc_enc_t *enc, const sbc_params_t *params)
 {
     if (!enc) {
         return;
     }
-    ensure_proto_table();
     memset(enc, 0, sizeof(*enc));
     if (params) {
         enc->params = *params;
@@ -400,70 +372,65 @@ void sbc_enc_init(sbc_enc_t *enc, const sbc_params_t *params)
     enc->params.subbands = 8u;
     bitpool_into_range(&enc->params);
 
+#if !SBC_ENC_FIXED
+    ensure_proto_table();
     for (int sb = 0; sb < 8; sb++) {
         for (int k = 0; k < 16; k++) {
-#if SBC_ENC_FIXED
-            enc->ana_cos[sb][k] =
-                (int32_t)lround(cos(((double)sb + 0.5) * ((double)k - 4.0) * (M_PI / 8.0)) * 1073741824.0);
-#else
             enc->ana_cos[sb][k] = (float)cos(((double)sb + 0.5) * ((double)k - 4.0) * (M_PI / 8.0));
+        }
+    }
 #endif
-        }
-    }
-}
-
-typedef struct {
-    uint8_t *buf;
-    size_t   cap;
-    size_t   byte_pos;
-    uint8_t  bit_used; /* 0..7 in current byte (MSB first) */
-} bit_writer_t;
-
-static SBC_HOT void bw_put(bit_writer_t *bw, uint32_t val, int nbits)
-{
-    for (int i = nbits - 1; i >= 0; i--) {
-        if (bw->byte_pos >= bw->cap) {
-            return;
-        }
-        if (bw->bit_used == 0u) {
-            bw->buf[bw->byte_pos] = 0u;
-        }
-        uint8_t bit = (uint8_t)((val >> i) & 1u);
-        bw->buf[bw->byte_pos] |= (uint8_t)(bit << (7u - bw->bit_used));
-        bw->bit_used++;
-        if (bw->bit_used == 8u) {
-            bw->bit_used = 0u;
-            bw->byte_pos++;
-        }
-    }
 }
 
 #if SBC_ENC_FIXED
-/* ==== Integer encoder (single-chip build) ====
- * The same steps and decisions as the float encoder below, in integers:
- *  - samples enter the shift state in Q31 (int16 << 16; a stereo-to-mono mix is (L + R) << 15);
- *  - windowing: y = sum of proto(Q31) * x(Q31) >> 32, Q30 (|y| < 1);
- *  - matrixing: S = sum of cos(Q30) * y(Q30) >> 32, Q28 (|S| < 8), i.e. the float encoder's subband value
- *    (in int16 sample units) times 2^13;
- *  - scale factor: smallest sf with max|S| < 2^(sf + 1) in sample units, i.e. max < 2^(sf + 14);
- *  - quantisation: floor((S / 2^(sf+1) + 1) / 2 * levels) = ((S + 2^(sf+14)) * levels) >> (sf + 15).
- * Each multiply-accumulate is one mulh and one add on RV32IM. Truncation error is about 2^-13 of one int16 step,
- * far below any SBC quantisation step. Host test of this encoder as built here: the component's
- * test/test_sbc_transcode.c. */
+/* ==== Integer encoder (single-chip build, RV32IMC) ====
+ *
+ * Precomputed 80-tap analysis prototype C[0..79] in Q33 (round(C[n] * 2^33)):
+ *   C[0..40] from A2DP Spec v1.3.2 Appendix B Table 12.2;
+ *   C[41..79] = (-1)^(((80 - n) / 16) ^ (n / 16)) * C[80 - n].
+ * Why Q33 instead of Q17 int16_t: Q17 prototype rounding (max 19262) adds ~1 sample of error at full scale,
+ * which loses up to 0.67 dB on pure sines (100 Hz) and 2.76 dB near subband edges (3 kHz, bp=28), failing the
+ * 0.05 dB SNR limit. Scaling C[n] to Q33 fits int32_t (max 0.147 * 2^33 = 1,262,334,422 < 2^31) and
+ * mulh32(C_q33, x << 16) produces y[i] in exact Q17 with 0.0007-sample accuracy.
+ * Worst-case window sum over i = 0..15 is at i = 8: sum |C[8 + 16*j]| = 0.17686,
+ * giving |y[8]| <= 0.17686 * 32768 * 2^17 = 759,607,484 (0.354 * 2^31).
+ */
+static const int32_t SBC_RAM_TABLE kProto8Q33[80] = {
+              0,     1344972,     2948550,     4764151,     7077415,     9791882,    12682194,    15322015,
+       17281449,    18070816,    17133016,    13886169,     7749448,    -1535926,   -14171081,   -30040501,
+       48614690,    68972121,    89837352,   109497902,   125864243,   136619133,   139336016,   131584145,
+      111129535,    76085993,    25117694,   -42226231,  -125760144,  -224282120,  -335652880,  -456875456,
+      584106474,   712833642,   838166233,   955172285,  1058834405,  1144732608,  1209063402,  1248889276,
+     1262334422,  1248889276,  1209063402,  1144732608,  1058834405,   955172285,   838166233,   712833642,
+     -584106474,  -456875456,  -335652880,  -224282120,  -125760144,   -42226231,    25117694,    76085993,
+      111129535,   131584145,   139336016,   136619133,   125864243,   109497902,    89837352,    68972121,
+      -48614690,   -30040501,   -14171081,    -1535926,     7749448,    13886169,    17133016,    18070816,
+       17281449,    15322015,    12682194,     9791882,     7077415,     4764151,     2948550,     1344972,
+};
+
+/* DCT-III constants: C_k = cos(k * pi / 16), rounded to Q30 (or Q31 for C4). */
+enum {
+    DCT_C4_Q30   =  759250125, /* C4       * 2^30 */
+    DCT_C4_Q31   = 1518500250, /* C4       * 2^31 */
+    DCT_C6_Q30   =  410903207, /* C6       * 2^30 */
+    DCT_C2M6_Q30 =  581104888, /* (C2-C6)  * 2^30 */
+    DCT_C2P6_Q30 = 1402911301, /* (C2+C6)  * 2^30 */
+    DCT_C7_Q30   =  209476638, /* C7       * 2^30 */
+    DCT_C1M7_Q30 =  843633538, /* (C1-C7)  * 2^30 */
+    DCT_C1P7_Q30 = 1262586814, /* (C1+C7)  * 2^30 */
+    DCT_C5_Q30   =  596538995, /* C5       * 2^30 */
+    DCT_C3M5_Q30 =  296244703, /* (C3-C5)  * 2^30 */
+    DCT_C3P5_Q30 = 1489322693, /* (C3+C5)  * 2^30 */
+};
+
 static inline int32_t mulh32(int32_t a, int32_t b)
 {
     return (int32_t)(((int64_t)a * (int64_t)b) >> 32);
 }
 
-static SBC_HOT uint8_t calc_scale_factor_q13(uint32_t max_abs_q13)
+static inline uint32_t mulhu32(uint32_t a, uint32_t b)
 {
-    uint8_t sf = 0u;
-    uint32_t thr = 1u << 14;
-    while (sf < 15u && max_abs_q13 >= thr) {
-        thr <<= 1;
-        sf++;
-    }
-    return sf;
+    return (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32);
 }
 
 static inline uint32_t abs_u32(int32_t v)
@@ -471,36 +438,137 @@ static inline uint32_t abs_u32(int32_t v)
     return v < 0 ? (uint32_t)0 - (uint32_t)v : (uint32_t)v;
 }
 
+/* 12-mul even/odd 8-point DCT-III on windowed y[0..15] in Q17 (y[12] unused). Output S[0..7] is in Q13.
+ *
+ * Worst-case headroom over all int16_t inputs (L1 norm of filter taps):
+ *   max |y[i]|       <= 759,607,484   (0.354 * 2^31) at i = 8
+ *   max |y[0]+y[8]|  <= 1,392,340,780 (0.648 * 2^31) before >> 1 to Q16
+ *   max |t3 + t5|    <= 1,379,990,260 (0.643 * 2^31) in Q16
+ *   max |da +- db|   <= 610,807,600   (0.284 * 2^31) in Q14
+ *   max |S[sb]|      <= 1.5992 * 32768 * 2^13 = 429,274,011 (0.800 * 2^29 < 2^29)
+ * No intermediate can overflow int32_t for any int16_t input.
+ */
+static SBC_HOT __attribute__((noinline)) void sbc_dct3_8(const int32_t y[16], int32_t out[8])
+{
+    const int32_t t0 = y[4] >> 3;            /* Q14 */
+    const int32_t t1 = (y[3]  + y[5])  >> 1; /* Q16 */
+    const int32_t t2 = (y[2]  + y[6])  >> 1; /* Q16 */
+    const int32_t t3 = (y[1]  + y[7])  >> 1; /* Q16 */
+    const int32_t t4 = (y[0]  + y[8])  >> 1; /* Q16 */
+    const int32_t t5 = (y[9]  - y[15]) >> 1; /* Q16 */
+    const int32_t t6 = (y[10] - y[14]) >> 1; /* Q16 */
+    const int32_t t7 = (y[11] - y[13]) >> 1; /* Q16 */
+
+    /* Even part (4 mulh): Q16 * Q30 >> 32 -> Q14, then >> 1 to Q13 */
+    const int32_t t4c4 = mulh32(t4, DCT_C4_Q30);
+    const int32_t e0   = t0 + t4c4;
+    const int32_t e1   = t0 - t4c4;
+    const int32_t z26  = mulh32(t2 + t6, DCT_C6_Q30);
+    const int32_t u2   = mulh32(t2, DCT_C2M6_Q30) + z26;
+    const int32_t u6   = z26 - mulh32(t6, DCT_C2P6_Q30);
+    const int32_t E0   = (e0 + u2) >> 1;
+    const int32_t E3   = (e0 - u2) >> 1;
+    const int32_t E1   = (e1 + u6) >> 1;
+    const int32_t E2   = (e1 - u6) >> 1;
+
+    /* Odd part (8 mulh): r1, r7, r3, r5 in Q14; O0..O3 in Q13 */
+    const int32_t z17 = mulh32(t1 + t7, DCT_C7_Q30);
+    const int32_t r1  = mulh32(t1, DCT_C1M7_Q30) + z17;
+    const int32_t r7  = z17 - mulh32(t7, DCT_C1P7_Q30);
+    const int32_t z35 = mulh32(t3 + t5, DCT_C5_Q30);
+    const int32_t r3  = mulh32(t3, DCT_C3M5_Q30) + z35;
+    const int32_t r5  = z35 - mulh32(t5, DCT_C3P5_Q30);
+    const int32_t O0  = (r1 + r3) >> 1;
+    const int32_t O3  = (r7 - r5) >> 1;
+    const int32_t da  = r1 - r3;
+    const int32_t db  = r7 + r5;
+    const int32_t O1  = mulh32(da + db, DCT_C4_Q31);
+    const int32_t O2  = mulh32(da - db, DCT_C4_Q31);
+
+    out[0] = E0 + O0;
+    out[1] = E1 + O1;
+    out[2] = E2 + O2;
+    out[3] = E3 + O3;
+    out[4] = E3 - O3;
+    out[5] = E2 - O2;
+    out[6] = E1 - O1;
+    out[7] = E0 - O0;
+}
+
+/* The five products of one window output; X(k) is history sample k scaled by 2^16. */
+#define WINDOW(i, X)                                                                                               \
+    (mulh32(kProto8Q33[i], X(i)) + mulh32(kProto8Q33[(i) + 16], X((i) + 16)) + mulh32(kProto8Q33[(i) + 32], X((i) + 32)) + \
+     mulh32(kProto8Q33[(i) + 48], X((i) + 48)) + mulh32(kProto8Q33[(i) + 64], X((i) + 64)))
+#define ONE(k) ((int32_t)((uint32_t)(int32_t)x[k] << 16))
+#define MIX(k) ((int32_t)((uint32_t)((int32_t)x0[k] + (int32_t)x1[k]) << 15))
+
+/* y[12] is left out: its cosine, cos((2 sb + 1) (12 - 4) pi / 16), is 0 for every subband. */
+static SBC_HOT void sbc_analyze_8(const int16_t *x, int32_t out[8])
+{
+    int32_t y[16];
+    for (int i = 0; i < 16; i += (i == 11) ? 2 : 1) {
+        y[i] = WINDOW(i, ONE);
+    }
+    sbc_dct3_8(y, out);
+}
+
+/* Two channels mixed to one: with both histories kept, (L + R) << 15 keeps the half bit that (L + R) / 2 drops. */
+static SBC_HOT void sbc_analyze_8_mix(const int16_t *x0, const int16_t *x1, int32_t out[8])
+{
+    int32_t y[16];
+    for (int i = 0; i < 16; i += (i == 11) ? 2 : 1) {
+        y[i] = WINDOW(i, MIX);
+    }
+    sbc_dct3_8(y, out);
+}
+
+/* sf = max(0, bit_length(or_abs_q13) - 14), capped at 15.
+ * 4-step binary search avoids a libgcc __clzsi2 call on RV32IMC (no clz instruction). */
+static inline uint8_t calc_scale_factor_q13(uint32_t or_abs_q13)
+{
+    uint32_t v = or_abs_q13 >> 14;
+    if (v == 0u) {
+        return 0u;
+    }
+    if (v >= (1u << 14)) {
+        return 15u;
+    }
+    uint32_t sf = 1u;
+    if (v >= (1u << 8)) { v >>= 8; sf += 8u; }
+    if (v >= (1u << 4)) { v >>= 4; sf += 4u; }
+    if (v >= (1u << 2)) { v >>= 2; sf += 2u; }
+    if (v >= (1u << 1)) { sf += 1u; }
+    return (uint8_t)sf;
+}
+
 /* Steps 2 to 5 of the encoder on subband samples in Q13 sample units (|S| < 2^29): joint stereo, scale factors,
  * bit allocation, header and quantised samples. Inlined into both callers, so that neither needs more stack than
  * the encoder did as one function. */
 static inline __attribute__((always_inline)) size_t encode_subbands(const sbc_params_t *p, int32_t sb_sample[16][2][8],
-                                                                   uint8_t *out_buf, uint16_t frame_len)
+                                                                    uint8_t *out_buf, uint16_t frame_len)
 {
     const int n_blocks = (int)p->blocks;
     const int n_ch     = (p->mode == SBC_MODE_MONO) ? 1 : 2;
 
-    /* 2. Joint stereo and scale factors */
+    /* 2. Joint stereo and scale factors (bitwise OR has the same highest set bit as max) */
     uint8_t join_byte = 0u;
     uint8_t sf[2][8];
     memset(sf, 0, sizeof(sf));
     if (p->mode == SBC_MODE_JOINT_STEREO) {
         for (int sb = 0; sb < 7; sb++) { /* sb = 7 is never joined */
-            uint32_t max_l = 0u, max_r = 0u, max_m = 0u, max_s = 0u;
+            uint32_t or_l = 0u, or_r = 0u, or_m = 0u, or_s = 0u;
             for (int blk = 0; blk < n_blocks; blk++) {
                 const int32_t l = sb_sample[blk][0][sb];
                 const int32_t r = sb_sample[blk][1][sb];
-                const uint32_t al = abs_u32(l), ar = abs_u32(r);
-                const uint32_t am = abs_u32((l + r) / 2), as = abs_u32((l - r) / 2);
-                if (al > max_l) max_l = al;
-                if (ar > max_r) max_r = ar;
-                if (am > max_m) max_m = am;
-                if (as > max_s) max_s = as;
+                or_l |= abs_u32(l);
+                or_r |= abs_u32(r);
+                or_m |= abs_u32((l + r) >> 1);
+                or_s |= abs_u32((l - r) >> 1);
             }
-            const uint8_t sf_l = calc_scale_factor_q13(max_l);
-            const uint8_t sf_r = calc_scale_factor_q13(max_r);
-            const uint8_t sf_m = calc_scale_factor_q13(max_m);
-            const uint8_t sf_s = calc_scale_factor_q13(max_s);
+            const uint8_t sf_l = calc_scale_factor_q13(or_l);
+            const uint8_t sf_r = calc_scale_factor_q13(or_r);
+            const uint8_t sf_m = calc_scale_factor_q13(or_m);
+            const uint8_t sf_s = calc_scale_factor_q13(or_s);
             if ((uint16_t)sf_m + (uint16_t)sf_s < (uint16_t)sf_l + (uint16_t)sf_r) {
                 join_byte |= (uint8_t)(1u << (7 - sb));
                 sf[0][sb] = sf_m;
@@ -508,94 +576,108 @@ static inline __attribute__((always_inline)) size_t encode_subbands(const sbc_pa
                 for (int blk = 0; blk < n_blocks; blk++) {
                     const int32_t l = sb_sample[blk][0][sb];
                     const int32_t r = sb_sample[blk][1][sb];
-                    sb_sample[blk][0][sb] = (l + r) / 2;
-                    sb_sample[blk][1][sb] = (l - r) / 2;
+                    sb_sample[blk][0][sb] = (l + r) >> 1;
+                    sb_sample[blk][1][sb] = (l - r) >> 1;
                 }
             } else {
                 sf[0][sb] = sf_l;
                 sf[1][sb] = sf_r;
             }
         }
-        uint32_t max_l = 0u, max_r = 0u;
+        uint32_t or_l = 0u, or_r = 0u;
         for (int blk = 0; blk < n_blocks; blk++) {
-            const uint32_t al = abs_u32(sb_sample[blk][0][7]);
-            const uint32_t ar = abs_u32(sb_sample[blk][1][7]);
-            if (al > max_l) max_l = al;
-            if (ar > max_r) max_r = ar;
+            or_l |= abs_u32(sb_sample[blk][0][7]);
+            or_r |= abs_u32(sb_sample[blk][1][7]);
         }
-        sf[0][7] = calc_scale_factor_q13(max_l);
-        sf[1][7] = calc_scale_factor_q13(max_r);
+        sf[0][7] = calc_scale_factor_q13(or_l);
+        sf[1][7] = calc_scale_factor_q13(or_r);
     } else {
         for (int ch = 0; ch < n_ch; ch++) {
             for (int sb = 0; sb < 8; sb++) {
-                uint32_t mx = 0u;
+                uint32_t or_a = 0u;
                 for (int blk = 0; blk < n_blocks; blk++) {
-                    const uint32_t a = abs_u32(sb_sample[blk][ch][sb]);
-                    if (a > mx) mx = a;
+                    or_a |= abs_u32(sb_sample[blk][ch][sb]);
                 }
-                sf[ch][sb] = calc_scale_factor_q13(mx);
+                sf[ch][sb] = calc_scale_factor_q13(or_a);
             }
         }
     }
 
     /* 3. Bit allocation */
-    int bits[2][8];
+    uint8_t bits[2][8];
     sbc_calculate_bits(p, sf, bits);
 
-    /* 4. Header, join flags, scale factors, CRC-8 (same as the float encoder) */
-    memset(out_buf, 0, frame_len);
+    /* 4. Header, join flags, scale factors, CRC-8 */
     uint8_t blk_code = (uint8_t)((p->blocks / 4u) - 1u) & 0x03u;
     out_buf[0] = SBC_SYNCWORD;
-    out_buf[1] = (uint8_t)((((uint8_t)p->freq & 0x03u) << 6) |
-                           (blk_code << 4) |
-                           (((uint8_t)p->mode & 0x03u) << 2) |
-                           (((uint8_t)p->alloc & 0x01u) << 1) |
+    out_buf[1] = (uint8_t)((((unsigned)p->freq & 0x03u) << 6) |
+                           ((unsigned)blk_code << 4) |
+                           (((unsigned)p->mode & 0x03u) << 2) |
+                           (((unsigned)p->alloc & 0x01u) << 1) |
                            0x01u);
     out_buf[2] = p->bitpool;
     size_t pos = 4u;
-    uint8_t crc_input[2 + 1 + 8];
-    size_t  crc_bytes = 0u;
-    crc_input[crc_bytes++] = out_buf[1];
-    crc_input[crc_bytes++] = out_buf[2];
     if (p->mode == SBC_MODE_JOINT_STEREO) {
         out_buf[pos++] = join_byte;
-        crc_input[crc_bytes++] = join_byte;
     }
     for (int ch = 0; ch < n_ch; ch++) {
         for (int sb = 0; sb < 8; sb += 2) {
-            uint8_t packed_sf = (uint8_t)((sf[ch][sb] << 4) | (sf[ch][sb + 1] & 0x0Fu));
-            out_buf[pos++] = packed_sf;
-            crc_input[crc_bytes++] = packed_sf;
+            out_buf[pos++] = (uint8_t)(((unsigned)sf[ch][sb] << 4) | ((unsigned)sf[ch][sb + 1] & 0x0Fu));
         }
     }
-    out_buf[3] = sbc_crc8_bits(crc_input, crc_bytes * 8u);
+    out_buf[3] = sbc_header_crc(out_buf, pos);
 
-    /* 5. Quantise and pack */
+    /* 5. Quantise and pack: precompute level and shift for active subbands (skip bits == 0).
+     * For sf < 15, |S| < 2^(sf+14) so u = S + 2^(sf+14) shifted left by (17 - sf) equals
+     * ((uint32_t)S << (17 - sf)) + 0x80000000u and mulhu(..., levels) is exact in 0..levels-1.
+     * Only sf == 15 can have |S| >= 2^29, so clamp that rare case before the hot loop. */
+    uint16_t q_levels[16];
+    uint8_t  q_shift[16];
+    uint8_t  q_bits[16];
+    uint8_t  q_idx[16];
+    int n_active = 0;
+    for (int ch = 0; ch < n_ch; ch++) {
+        for (int sb = 0; sb < 8; sb++) {
+            const uint8_t b = bits[ch][sb];
+            if (b == 0u) {
+                continue;
+            }
+            if (sf[ch][sb] == 15u) {
+                const int32_t lo = -(1 << 29);
+                const int32_t hi = (1 << 29) - 1;
+                for (int blk = 0; blk < n_blocks; blk++) {
+                    int32_t v = sb_sample[blk][ch][sb];
+                    if (v < lo) {
+                        sb_sample[blk][ch][sb] = lo;
+                    } else if (v > hi) {
+                        sb_sample[blk][ch][sb] = hi;
+                    }
+                }
+            }
+            q_levels[n_active] = (uint16_t)((1u << b) - 1u);
+            q_shift[n_active]  = (uint8_t)(17u - sf[ch][sb]);
+            q_bits[n_active]   = b;
+            q_idx[n_active]    = (uint8_t)((ch << 3) | sb);
+            n_active++;
+        }
+    }
+
     bit_writer_t bw = {
-        .buf      = out_buf,
-        .cap      = frame_len,
-        .byte_pos = pos,
-        .bit_used = 0u,
+        .p   = &out_buf[pos],
+        .end = &out_buf[frame_len],
+        .acc = 0u,
+        .n   = 0,
     };
     for (int blk = 0; blk < n_blocks; blk++) {
-        for (int ch = 0; ch < n_ch; ch++) {
-            for (int sb = 0; sb < 8; sb++) {
-                const int b = bits[ch][sb];
-                if (b <= 0) {
-                    continue;
-                }
-                const uint32_t levels = (1u << b) - 1u;
-                const unsigned sh = (unsigned)sf[ch][sb] + 14u;
-                const int64_t u = (int64_t)sb_sample[blk][ch][sb] + ((int64_t)1 << sh);
-                uint32_t q = 0u;
-                if (u > 0) {
-                    const uint64_t v = ((uint64_t)u * levels) >> (sh + 1u);
-                    q = v >= levels ? levels - 1u : (uint32_t)v;
-                }
-                bw_put(&bw, q, b);
-            }
+        for (int i = 0; i < n_active; i++) {
+            const uint8_t  idx  = q_idx[i];
+            const int32_t  s    = sb_sample[blk][idx >> 3][idx & 7u];
+            const uint32_t u_sh = ((uint32_t)s << q_shift[i]) + 0x80000000u;
+            const uint32_t q    = mulhu32(u_sh, (uint32_t)q_levels[i]);
+            bw_put(&bw, q, (int)q_bits[i]);
         }
     }
+    bw_flush(&bw);
     return frame_len;
 }
 
@@ -605,74 +687,104 @@ SBC_HOT size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_chan
     if (!enc || !pcm || !out_buf || pcm_channels < 1) {
         return 0u;
     }
-    ensure_proto_table();
 
     bitpool_into_range(&enc->params); /* local change: the caller changes it from frame to frame */
     const sbc_params_t *p = &enc->params;
+    const int n_blocks = (int)p->blocks;
+    if (n_blocks < 1 || n_blocks > 16) {
+        return 0u;
+    }
     const uint16_t frame_len = sbc_frame_length(p);
     if (out_cap < frame_len) {
         return 0u;
     }
 
-    const int n_blocks = (int)p->blocks;
-    const int n_ch     = (p->mode == SBC_MODE_MONO) ? 1 : 2;
+    const int n_samples = n_blocks * 8;
+    const int n_ch      = (p->mode == SBC_MODE_MONO) ? 1 : 2;
     int32_t sb_sample[16][2][8];
 
     /* A frame whose two channels are identical (a mono source on a stereo stream) is analysed once and its
      * subband samples copied: the second channel's filter state then equals the first's, and is copied from it
      * when the channels next differ. */
-    bool same = pcm_channels == 2 && n_ch == 2;
-    for (int i = 0; same && i < n_blocks * 8; i++) {
-        same = pcm[i * 2] == pcm[i * 2 + 1];
+    bool same = (pcm_channels == 2 && n_ch == 2);
+    for (int i = 0; same && i < n_samples; i++) {
+        same = (pcm[i * 2] == pcm[i * 2 + 1]);
     }
     if (!same && enc->x1_from_x0) {
-        memcpy(enc->x[1], enc->x[0], sizeof(enc->x[0]));
+        memcpy(enc->x[1], enc->x[0], 72u * sizeof(int16_t));
         enc->x1_from_x0 = false;
     }
-    const int n_analysed = same ? 1 : n_ch;
-
-    /* 1. Analysis filterbank */
-    for (int blk = 0; blk < n_blocks; blk++) {
-        for (int ch = 0; ch < n_analysed; ch++) {
-            int32_t *x = enc->x[ch];
-            memmove(&x[8], &x[0], 72u * sizeof(int32_t));
-            for (int k = 0; k < 8; k++) {
-                int sample_idx = blk * 8 + k;
-                int32_t s;
-                if (pcm_channels == 1) {
-                    s = (int32_t)((uint32_t)(int32_t)pcm[sample_idx] << 16);
-                } else if (n_ch == 1) {
-                    s = (int32_t)((uint32_t)((int32_t)pcm[sample_idx * 2] + (int32_t)pcm[sample_idx * 2 + 1]) << 15);
-                } else {
-                    s = (int32_t)((uint32_t)(int32_t)pcm[sample_idx * 2 + ch] << 16);
-                }
-                x[7 - k] = s;
+    /* 1. Move the 72 newest history samples once per frame, write this frame reversed below them, then analyse. */
+    if (pcm_channels == 1) {
+        for (int ch = 0; ch < n_ch; ch++) {
+            int16_t *x = enc->x[ch];
+            memmove(&x[n_samples], &x[0], 72u * sizeof(int16_t));
+            for (int i = 0; i < n_samples; i++) {
+                x[n_samples - 1 - i] = pcm[i];
             }
-
-            int32_t y[16];
-            for (int i = 0; i < 16; i++) {
-                y[i] = mulh32(s_proto_q31[i], x[i]) + mulh32(s_proto_q31[i + 16], x[i + 16]) +
-                       mulh32(s_proto_q31[i + 32], x[i + 32]) + mulh32(s_proto_q31[i + 48], x[i + 48]) +
-                       mulh32(s_proto_q31[i + 64], x[i + 64]);
-            }
-            for (int sb = 0; sb < 8; sb++) {
-                const int32_t *cm = enc->ana_cos[sb];
-                int32_t acc = 0;
-                for (int k = 0; k < 16; k++) {
-                    acc += mulh32(cm[k], y[k]);
-                }
-                sb_sample[blk][ch][sb] = acc;
+            for (int blk = 0; blk < n_blocks; blk++) {
+                sbc_analyze_8(&x[(n_blocks - 1 - blk) * 8], sb_sample[blk][ch]);
             }
         }
-        if (same) {
+    } else if (n_ch == 1) {
+        /* Stereo-to-mono mix: keep L in x[0] and R in x[1] so (L + R) << 15 retains the exact half bit. */
+        int16_t *x0 = enc->x[0];
+        int16_t *x1 = enc->x[1];
+        memmove(&x0[n_samples], &x0[0], 72u * sizeof(int16_t));
+        memmove(&x1[n_samples], &x1[0], 72u * sizeof(int16_t));
+        for (int i = 0; i < n_samples; i++) {
+            x0[n_samples - 1 - i] = pcm[i * 2];
+            x1[n_samples - 1 - i] = pcm[i * 2 + 1];
+        }
+        for (int blk = 0; blk < n_blocks; blk++) {
+            const int off = (n_blocks - 1 - blk) * 8;
+            sbc_analyze_8_mix(&x0[off], &x1[off], sb_sample[blk][0]);
+        }
+    } else if (same) {
+        int16_t *x0 = enc->x[0];
+        memmove(&x0[n_samples], &x0[0], 72u * sizeof(int16_t));
+        for (int i = 0; i < n_samples; i++) {
+            x0[n_samples - 1 - i] = pcm[i * 2];
+        }
+        for (int blk = 0; blk < n_blocks; blk++) {
+            sbc_analyze_8(&x0[(n_blocks - 1 - blk) * 8], sb_sample[blk][0]);
             memcpy(sb_sample[blk][1], sb_sample[blk][0], sizeof(sb_sample[blk][0]));
         }
-    }
-    if (same) {
         enc->x1_from_x0 = true;
+    } else {
+        int16_t *x0 = enc->x[0];
+        int16_t *x1 = enc->x[1];
+        memmove(&x0[n_samples], &x0[0], 72u * sizeof(int16_t));
+        memmove(&x1[n_samples], &x1[0], 72u * sizeof(int16_t));
+        for (int i = 0; i < n_samples; i++) {
+            x0[n_samples - 1 - i] = pcm[i * 2];
+            x1[n_samples - 1 - i] = pcm[i * 2 + 1];
+        }
+        for (int blk = 0; blk < n_blocks; blk++) {
+            const int off = (n_blocks - 1 - blk) * 8;
+            sbc_analyze_8(&x0[off], sb_sample[blk][0]);
+            sbc_analyze_8(&x1[off], sb_sample[blk][1]);
+        }
     }
 
     return encode_subbands(p, sb_sample, out_buf, frame_len);
+}
+
+size_t sbc_encode_silence(sbc_enc_t *enc, uint8_t *out_buf, size_t out_cap)
+{
+    static const int16_t none[128 * 2];
+    int16_t    heard[2][72];
+    const bool x1_from_x0 = enc->x1_from_x0;
+    for (int ch = 0; ch < 2; ch++) {
+        memcpy(heard[ch], enc->x[ch], sizeof(heard[ch]));
+        memset(enc->x[ch], 0, sizeof(heard[ch]));
+    }
+    enc->x1_from_x0  = false;
+    const size_t len = sbc_encode_frame(enc, none, 2, out_buf, out_cap);
+    memcpy(enc->x[0], heard[0], sizeof(heard[0]));
+    memcpy(enc->x[1], heard[1], sizeof(heard[1]));
+    enc->x1_from_x0 = x1_from_x0;
+    return len;
 }
 
 /* Reads bits MSB first, a byte at a time: the stored frames are read once per frame sent, so this is on the stream's
@@ -723,29 +835,23 @@ SBC_HOT size_t sbc_transcode_frame(sbc_enc_t *enc, const uint8_t *in, size_t in_
     {
         /* Header, join flags and scale factors, checked against the frame's CRC as the reference decoder does. */
         size_t pos = 4u;
-        uint8_t crc_input[2 + 1 + 8];
-        size_t  crc_bytes = 0u;
-        crc_input[crc_bytes++] = in[1];
-        crc_input[crc_bytes++] = in[2];
         uint8_t join_byte = 0u;
         if (src.mode == SBC_MODE_JOINT_STEREO) {
             join_byte = in[pos++];
-            crc_input[crc_bytes++] = join_byte;
         }
         uint8_t sf[2][8];
         memset(sf, 0, sizeof(sf));
         for (int ch = 0; ch < src_ch; ch++) {
             for (int sb = 0; sb < 8; sb += 2) {
                 const uint8_t b = in[pos++];
-                crc_input[crc_bytes++] = b;
                 sf[ch][sb]     = (uint8_t)(b >> 4);
                 sf[ch][sb + 1] = (uint8_t)(b & 0x0Fu);
             }
         }
-        if (sbc_crc8_bits(crc_input, crc_bytes * 8u) != in[3]) {
+        if (sbc_header_crc(in, pos) != in[3]) {
             return 0u;
         }
-        int bits[2][8];
+        uint8_t bits[2][8];
         sbc_calculate_bits(&src, sf, bits);
 
         /* S = 2^(sf + 1) * ((2q + 1) / levels - 1) samples (A2DP Appendix B 12.6.2), here in Q13 and with one 32-bit
@@ -754,20 +860,20 @@ SBC_HOT size_t sbc_transcode_frame(sbc_enc_t *enc, const uint8_t *in, size_t in_
         uint32_t recip[2][8];
         for (int ch = 0; ch < src_ch; ch++) {
             for (int sb = 0; sb < 8; sb++) {
-                recip[ch][sb] = bits[ch][sb] > 0 ? (uint32_t)((1u << 31) / ((1u << bits[ch][sb]) - 1u)) : 0u;
+                recip[ch][sb] = bits[ch][sb] > 0u ? (uint32_t)((1u << 31) / ((1u << bits[ch][sb]) - 1u)) : 0u;
             }
         }
         bit_in_t bi = { .p = &in[pos], .end = &in[src_len], .acc = 0u, .n = 0 };
         for (int blk = 0; blk < n_blocks; blk++) {
             for (int ch = 0; ch < src_ch; ch++) {
                 for (int sb = 0; sb < 8; sb++) {
-                    const int b = bits[ch][sb];
+                    const int b = (int)bits[ch][sb];
                     if (b <= 0) {
                         sb_sample[blk][ch][sb] = 0;
                         continue;
                     }
                     const int32_t n = (int32_t)(bit_in_get(&bi, b) * 2u + 1u) - (int32_t)((1u << b) - 1u);
-                    sb_sample[blk][ch][sb] = (int32_t)(((int64_t)n * recip[ch][sb]) >> (17 - sf[ch][sb]));
+                    sb_sample[blk][ch][sb] = (int32_t)(((int64_t)n * (int64_t)recip[ch][sb]) >> (17 - (int)sf[ch][sb]));
                 }
             }
             if (src.mode == SBC_MODE_JOINT_STEREO) {
@@ -805,6 +911,18 @@ SBC_HOT size_t sbc_transcode_frame(sbc_enc_t *enc, const uint8_t *in, size_t in_
 
 #else /* !SBC_ENC_FIXED: upstream float encoder */
 
+static uint8_t calc_scale_factor(float max_abs)
+{
+    /* Find smallest sf in 0..15 such that max_abs < 2^(sf + 1). */
+    uint8_t sf = 0u;
+    float thr = 2.0f;
+    while (sf < 15u && max_abs >= thr) {
+        thr *= 2.0f;
+        sf++;
+    }
+    return sf;
+}
+
 size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_channels,
                         uint8_t *out_buf, size_t out_cap)
 {
@@ -824,7 +942,7 @@ size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_channels,
     const int n_ch     = (p->mode == SBC_MODE_MONO) ? 1 : 2;
     float sb_sample[16][2][8];
 
-    /* 1. Polyphase Analysis Filterbank (A2DP Appendix B §12.6.1) */
+    /* 1. Polyphase Analysis Filterbank (A2DP Appendix B 12.6.1) */
     for (int blk = 0; blk < n_blocks; blk++) {
         for (int ch = 0; ch < n_ch; ch++) {
             float *x = enc->x[ch];
@@ -862,7 +980,7 @@ size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_channels,
         }
     }
 
-    /* 2. Joint Stereo Coupling & Scale Factors (A2DP Appendix B §12.7.1 & §12.7.2) */
+    /* 2. Joint Stereo Coupling & Scale Factors (A2DP Appendix B 12.7.1 & 12.7.2) */
     uint8_t join_byte = 0u;
     uint8_t sf[2][8];
     memset(sf, 0, sizeof(sf));
@@ -924,53 +1042,44 @@ size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_channels,
         }
     }
 
-    /* 3. Bit Allocation (A2DP Appendix B §12.7.3) */
-    int bits[2][8];
+    /* 3. Bit Allocation (A2DP Appendix B 12.7.3) */
+    uint8_t bits[2][8];
     sbc_calculate_bits(p, sf, bits);
 
-    /* 4. Pack Header, Join Flags, Scale Factors, and CRC-8 (A2DP Appendix B §12.5) */
-    memset(out_buf, 0, frame_len);
+    /* 4. Pack Header, Join Flags, Scale Factors, and CRC-8 (A2DP Appendix B 12.5) */
     uint8_t blk_code = (uint8_t)((p->blocks / 4u) - 1u) & 0x03u;
     out_buf[0] = SBC_SYNCWORD;
-    out_buf[1] = (uint8_t)((((uint8_t)p->freq & 0x03u) << 6) |
-                           (blk_code << 4) |
-                           (((uint8_t)p->mode & 0x03u) << 2) |
-                           (((uint8_t)p->alloc & 0x01u) << 1) |
+    out_buf[1] = (uint8_t)((((unsigned)p->freq & 0x03u) << 6) |
+                           ((unsigned)blk_code << 4) |
+                           (((unsigned)p->mode & 0x03u) << 2) |
+                           (((unsigned)p->alloc & 0x01u) << 1) |
                            0x01u); /* subbands = 8 */
     out_buf[2] = p->bitpool;
 
     size_t pos = 4u;
-    uint8_t crc_input[2 + 1 + 8];
-    size_t  crc_bytes = 0u;
-    crc_input[crc_bytes++] = out_buf[1];
-    crc_input[crc_bytes++] = out_buf[2];
-
     if (p->mode == SBC_MODE_JOINT_STEREO) {
         out_buf[pos++] = join_byte;
-        crc_input[crc_bytes++] = join_byte;
     }
 
     for (int ch = 0; ch < n_ch; ch++) {
         for (int sb = 0; sb < 8; sb += 2) {
-            uint8_t packed_sf = (uint8_t)((sf[ch][sb] << 4) | (sf[ch][sb + 1] & 0x0Fu));
-            out_buf[pos++] = packed_sf;
-            crc_input[crc_bytes++] = packed_sf;
+            out_buf[pos++] = (uint8_t)(((unsigned)sf[ch][sb] << 4) | ((unsigned)sf[ch][sb + 1] & 0x0Fu));
         }
     }
-    out_buf[3] = sbc_crc8_bits(crc_input, crc_bytes * 8u);
+    out_buf[3] = sbc_header_crc(out_buf, pos);
 
-    /* 5. Quantize & Bit-Pack Subband Samples (A2DP Appendix B §12.7.4) */
+    /* 5. Quantize & Bit-Pack Subband Samples (A2DP Appendix B 12.7.4) */
     bit_writer_t bw = {
-        .buf      = out_buf,
-        .cap      = frame_len,
-        .byte_pos = pos,
-        .bit_used = 0u,
+        .p   = &out_buf[pos],
+        .end = &out_buf[frame_len],
+        .acc = 0u,
+        .n   = 0,
     };
 
     for (int blk = 0; blk < n_blocks; blk++) {
         for (int ch = 0; ch < n_ch; ch++) {
             for (int sb = 0; sb < 8; sb++) {
-                int b = bits[ch][sb];
+                int b = (int)bits[ch][sb];
                 if (b <= 0) {
                     continue;
                 }
@@ -985,12 +1094,13 @@ size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_channels,
             }
         }
     }
+    bw_flush(&bw);
     return frame_len;
 }
 
 #endif /* SBC_ENC_FIXED */
 
-/* ==== Reference Synthesis Decoder (A2DP Appendix B §12.8) ==== */
+/* ==== Reference Synthesis Decoder (A2DP Appendix B 12.8) ==== */
 void sbc_dec_init(sbc_dec_t *dec)
 {
     if (!dec) {
@@ -1058,15 +1168,9 @@ size_t sbc_decode_frame(sbc_dec_t *dec, const uint8_t *in_buf, size_t in_len,
 
     const int n_ch = (p.mode == SBC_MODE_MONO) ? 1 : 2;
     size_t pos = 4u;
-    uint8_t crc_input[2 + 1 + 8];
-    size_t  crc_bytes = 0u;
-    crc_input[crc_bytes++] = in_buf[1];
-    crc_input[crc_bytes++] = in_buf[2];
-
     uint8_t join_byte = 0u;
     if (p.mode == SBC_MODE_JOINT_STEREO) {
         join_byte = in_buf[pos++];
-        crc_input[crc_bytes++] = join_byte;
     }
 
     uint8_t sf[2][8];
@@ -1074,17 +1178,16 @@ size_t sbc_decode_frame(sbc_dec_t *dec, const uint8_t *in_buf, size_t in_len,
     for (int ch = 0; ch < n_ch; ch++) {
         for (int sb = 0; sb < 8; sb += 2) {
             uint8_t b = in_buf[pos++];
-            crc_input[crc_bytes++] = b;
             sf[ch][sb]     = (uint8_t)((b >> 4) & 0x0Fu);
             sf[ch][sb + 1] = (uint8_t)(b & 0x0Fu);
         }
     }
 
-    if (sbc_crc8_bits(crc_input, crc_bytes * 8u) != in_buf[3]) {
+    if (sbc_header_crc(in_buf, pos) != in_buf[3]) {
         return 0u; /* CRC mismatch */
     }
 
-    int bits[2][8];
+    uint8_t bits[2][8];
     sbc_calculate_bits(&p, sf, bits);
 
     bit_reader_t br = {
@@ -1100,7 +1203,7 @@ size_t sbc_decode_frame(sbc_dec_t *dec, const uint8_t *in_buf, size_t in_len,
     for (int blk = 0; blk < (int)p.blocks; blk++) {
         for (int ch = 0; ch < n_ch; ch++) {
             for (int sb = 0; sb < 8; sb++) {
-                int b = bits[ch][sb];
+                int b = (int)bits[ch][sb];
                 if (b <= 0) {
                     sb_sample[blk][ch][sb] = 0.0f;
                 } else {

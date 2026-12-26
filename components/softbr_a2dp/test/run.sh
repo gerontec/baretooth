@@ -13,5 +13,7 @@ python3 "$T/check_features.py"
 CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 cc $CFLAGS -DSBC_ENC_FIXED=1 -I"$S" -o "$B/test_sbc_transcode" "$T/test_sbc_transcode.c" "$S/sbc_enc.c" -lm
 "$B/test_sbc_transcode"
+cc $CFLAGS -Wconversion -Wshadow -DSBC_ENC_FIXED=1 -I"$S" -o "$B/test_sbc_enc" "$T/test_sbc_enc.c" -lm
+"$B/test_sbc_enc"
 cc $CFLAGS -I"$S" -o "$B/afh_test" "$T/afh_test.c"
 "$B/afh_test"

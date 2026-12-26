@@ -55,8 +55,7 @@ typedef struct {
 typedef struct {
     sbc_params_t params;
 #if SBC_ENC_FIXED
-    int32_t      x[2][80];       /* Per-channel analysis shift state: samples in Q31 (int16 << 16) */
-    int32_t      ana_cos[8][16]; /* cos((sb + 0.5) * (k - 4) * pi / 8) in Q30 */
+    int16_t      x[2][72 + 128]; /* Per-channel analysis history (newest at lowest index) */
     bool         x1_from_x0;     /* x[1] is stale and equals x[0]: frames with identical channels skip it */
 #else
     float        x[2][80];       /* Per-channel polyphase analysis ring/shift state */
@@ -79,6 +78,12 @@ uint16_t sbc_pcm_samples_per_frame(const sbc_params_t *params); /* blocks * subb
  * Writes exact `sbc_frame_length(&enc->params)` bytes to `out_buf` and returns bytes written (0 on error). */
 size_t sbc_encode_frame(sbc_enc_t *enc, const int16_t *pcm, int pcm_channels,
                         uint8_t *out_buf, size_t out_cap);
+
+#if SBC_ENC_FIXED
+/* A frame of silence at the encoder's parameters, as an encoder makes it that has heard nothing yet. The encoder's filter
+ * state stays as it was: for silence that goes out before sound that is encoded already. */
+size_t sbc_encode_silence(sbc_enc_t *enc, uint8_t *out_buf, size_t out_cap);
+#endif
 
 /* The SBC frame at `in` (8 subbands): its length in bytes and its parameters, or 0 if `in` does not hold a whole
  * frame with a valid header. */
