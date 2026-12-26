@@ -9,6 +9,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Features can be left out to save flash**: options under "Soft-BR A2DP" > "Features", or `SOFTBR_WITH_...` macros
   with PlatformIO. What each one saves is in the [component's README](components/softbr_a2dp/README.md#features).
 - **Memory sizes** standard, low or custom, with what each one trades.
+- **Sound that waits can be kept encoded**, at a sixth of the memory (`BTC_MEDIA_AHEAD_MS`, off by default): the
+  application may be away for longer between two writes with a smaller buffer. The low memory setting uses it: 7 KB less
+  heap, and 100 ms instead of 75.
 - **AAC files as they are** (`softbr_a2dp_use_aac`, `softbr_a2dp_write_aac`, `examples/a2dp_aac`), for headphones that
   take AAC; off by default.
 - `softbr_a2dp_diag_text` shows how many frames the other side has confirmed.
@@ -73,9 +76,15 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   encrypts as before with the rest. It has run between our own boards only.
 
 ### Changed
-- **ESP32-C3 and S3: about 22 KB more free memory.** The parts of Espressif's Bluetooth controller that only BLE needs run
+- **ESP32-C3 and S3: about 24 KB more free memory.** The parts of Espressif's Bluetooth controller that only BLE needs run
   from flash (`SOFTBR_BLE_CODE_IN_FLASH`, on by default; with PlatformIO `tools/pio_ble_to_flash.py`), and the controller
-  gets room for one BLE activity instead of six.
+  gets room for one BLE activity instead of six, and none for BLE 5 and mesh.
+- **The SBC encoder takes a third of the time**: 47,000 instead of 129,000 cycles for a stereo frame on an ESP32-C3, 37,000
+  instead of 97,000 on a C6, for the same bytes.
+- **A stream reaches its bitpool sooner**: after the first six seconds it goes to what the link has room for at once, not a
+  step at a time.
+- The packets that the radio part holds for the link are a memory setting (`BR_ACL_TX_CREDITS`); 8 instead of 12 in the low
+  setting, 2.7 KB less.
 - **What the radio receives waits in a ring of bytes instead of a queue of whole packets** (`BTC_RX_RING_BYTES` instead of
   `BTC_RX_QUEUE_DEPTH`): less memory for the same packets.
 - The task that writes pairings to flash exists only while there is something to write.

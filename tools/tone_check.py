@@ -62,6 +62,16 @@ def main():
     amp = np.sqrt(2) * np.sqrt(np.mean(sig ** 2))
     print(f'amplitude {amp:.0f} of 32767, SINAD {sinad:.1f} dB')
 
+    # the same per 100 ms, against a sine fitted to each: breaks and the sink's clock correction do not count here
+    m = rate // 10
+    blocks = sig[:len(sig) // m * m].reshape(-1, m)
+    t = 2 * np.pi * f_peak * np.arange(m) / rate
+    basis = np.stack([np.sin(t), np.cos(t), np.ones(m), t * np.sin(t), t * np.cos(t)], axis=1)
+    fit = basis @ np.linalg.lstsq(basis, blocks.T, rcond=None)[0]
+    rest = np.mean((blocks.T - fit) ** 2, axis=0)
+    each = 10 * np.log10(np.mean(fit ** 2, axis=0) / np.maximum(rest, 1e-3) + 1e-12)
+    print(f'per 100 ms: SINAD {np.median(each):.1f} dB in the middle, {np.percentile(each, 10):.1f} dB in the worst tenth')
+
     # breaks: fit a sine at f_peak to each 5 ms block; silent or badly fitting blocks are breaks
     blk = int(0.005 * rate)
     t = np.arange(blk) / rate

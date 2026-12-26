@@ -43,6 +43,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [62. Browsing in the gaps of the music](#62-browsing-in-the-gaps-of-the-music)
   - [63. The bitrate of a stream's first seconds](#63-the-bitrate-of-a-streams-first-seconds)
   - [65. A link that stands still is not a slow link](#65-a-link-that-stands-still-is-not-a-slow-link)
+  - [68. Sound that waits is kept encoded (BTC_MEDIA_AHEAD_MS)](#68-sound-that-waits-is-kept-encoded-btc_media_ahead_ms)
 - [Sink buffering and output](#sink-buffering-and-output)
   - [28. Sink jitter buffer with linear-interpolation drift correction](#28-sink-jitter-buffer-with-linear-interpolation-drift-correction)
   - [29. Split decode/output locking and I2S DMA buffering in the sink runtime](#29-split-decodeoutput-locking-and-i2s-dma-buffering-in-the-sink-runtime)
@@ -285,12 +286,33 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 20. Fixed-point integer SBC encoder (SBC_ENC_FIXED) and optional IRAM placement
 - **Chips**: all (especially FPU-less C3 and C6)
-- **Cost before**: The upstream floating-point SBC encoder used software floating-point emulation on ESP32-C3 and ESP32-C6 (neither has an FPU), and running hot encoder loops from a small flash cache shared with the radio and application risks cache-miss slowdowns.
-- **What was done**: Implemented an integer SBC encoder (`SBC_ENC_FIXED=1`, enabled unconditionally in `CMakeLists.txt` and `library.json`): Q31 samples and prototype filter (`s_proto_q31[80]`), Q30 windowed values, Q28/Q13 matrixed subband outputs, and integer quantisation. Each multiply-accumulate compiles to one `mulh` and one `add` on RV32IM (`mulh32()`), with truncation error ~2^-13 of one `int16_t` step. `encode_subbands()` is marked `always_inline` so callers (`sbc_encode_frame`, `sbc_transcode_frame`) do not increase stack depth. An optional compile-time flag `SBC_ENC_IN_IRAM=1` puts hot encoder functions (`SBC_HOT`) into `IRAM_ATTR`.
-- **Effect**: Streams real-time 44.1 kHz joint stereo SBC alongside the software link layer on 160 MHz C3 and C6 boards (bitpool 34 = 223 kbit/s SBC on C3-to-C6; bitpool 28 = ~200 kbit/s on C6-to-C3; bitpool 20..35 on headsets). Isolated float-vs-fixed CPU timing and `SBC_ENC_IN_IRAM=1` speedup are not measured in the sources.
-- **Evidence**: **hardware measured** (`SBC_ENC_FIXED=1`, all hardware runs); `SBC_ENC_IN_IRAM=1` not measured; `components/softbr_a2dp/README.md`.
-- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/sbc_enc.c` `SBC_ENC_IN_IRAM`, `SBC_HOT`, `SBC_ENC_FIXED`, `s_proto_q31`, `ensure_proto_table()`, `mulh32()`, `encode_subbands()`, `sbc_encode_frame()`, `components/softbr_a2dp/CMakeLists.txt`
-- **Status**: in use (`SBC_ENC_FIXED=1`); off by default (`SBC_ENC_IN_IRAM=0`)
+- **Cost before**: The upstream encoder worked in floating point, which the C3 and C6 have to emulate. The first integer
+  version (0.2.0) still took 128,801 cycles for a stereo frame of bitpool 28 on a C3, 28 % of the processor at 44.1 kHz.
+- **What was done**: `SBC_ENC_FIXED=1` (always on): the analysis works on 16-bit history that moves once per frame instead of
+  once per block, with a window table in Q33 and one `mulh` per tap, then a folded 8-point DCT with 12 multiplications in
+  place of 8 x 16. Scale factors come from the OR of the magnitudes, the bit allocation from a histogram over the bits
+  needed instead of repeated passes over all subbands, and the quantiser is one 32 x 32 multiplication per sample. Bits are
+  written in bytes, the CRC goes four bits at a time. `SBC_ENC_IN_IRAM=1` puts the hot functions (`SBC_HOT`) into RAM.
+- **Effect**: cycles for one stereo frame of 16 blocks, code in flash, 160 MHz:
+
+  | Chip | Bitpool | 0.2.0 | now |
+  |---|---|---|---|
+  | C3 | 28, stereo | 128,801 | 47,382 |
+  | C3 | 28, joint stereo | 134,637 | 50,159 |
+  | C3 | 28, mono | 73,647 | 31,407 |
+  | C6 | 28, stereo | 97,388 | 36,877 |
+  | C6 | 28, joint stereo | 102,203 | 39,788 |
+  | C6 | 28, mono | 58,128 | 25,677 |
+
+  At 44.1 kHz stereo that is 10 % of a C3 instead of 28 %. The frames are the same bytes as before in all 15 settings
+  compared on the chips. The encoder's state takes 824 bytes instead of 1,176 and the image 672 bytes less zeroed RAM, for
+  368 bytes of tables in RAM and 1.8 KB more flash.
+- **Evidence**: **hardware measured** (cycle counter, C3 and C6); `test_sbc_enc.c` compares the filterbank with one in
+  double precision (at most 6 steps of 2^-13 off), the bit allocation with the specification's on 212,032 sets, and the
+  noise of decoded frames with fixed floors.
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/sbc_enc.c`, `components/softbr_a2dp/test/test_sbc_enc.c`,
+  `components/softbr_a2dp/CMakeLists.txt`
+- **Status**: in use (`SBC_ENC_FIXED=1`); `SBC_ENC_IN_IRAM=1` off by default and not measured
 
 ### 21. Mono-on-stereo single-channel analysis filterbank shortcut
 - **Chips**: all
@@ -304,7 +326,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 22. DH3-aligned SBC frame packing and adaptive top-of-step bitpool control
 - **Chips**: all
 - **Cost before**: Packing arbitrary SBC frame sizes into L2CAP media packets left 3-slot packets (`BR_DEFAULT_DH3_CAP = 168 B`, chosen to keep > 180 us PLL turnaround margin) partially empty, wasting air time. A fixed bitpool either dropped packets when headsets scanned away (~30% of the time in sound trials 11 and 12) or underused clean links.
-- **What was done**: `btc_rate_packing()` searches 1..3 DH3 packets (`BTC_RATE_MAX_DH3`) and 1..15 SBC frames (`BTC_RATE_MAX_FRAMES`) within `mtu` and `dh3_cap` (accounting for 17 B of L2CAP + RTP + SBC payload headers) to maximise frames per DH3 (`k / m`). Because several consecutive bitpools require the exact same DH3 count per frame, `btc_rate_top_of_step()` always picks the highest bitpool on that step ("it is free"). `btc_rate_end_window()` measures controller busy fraction `busy_pct`, steps up after 3 windows (`BTC_RATE_UP_WINDOWS`) when projected next-step load stays under `BTC_RATE_UP_PCT = 85%`, and steps down immediately on any packet loss or `busy_pct > 95%` (`BTC_RATE_DOWN_PCT`), holding for 10 windows (`BTC_RATE_HOLD_WINDOWS`). After 0.2.0 it also answers between windows: one step every 2 s was too slow for a stream that starts well above what the link carries (0.2.0, an ESP32-C6 to headphones: 162 packets lost in the first 15 s). `btc_rate_sent()` measures what the link carries over 0.4 to 2 s, and when more than 200 ms of sound wait (`btc_rate_queue()`, `BTC_RATE_CROWD_US`; one absence of the headphones explains 60 to 120 ms), the bitpool goes at once to 90 % of that rate (`BTC_RATE_CARRY_PCT`) and stays there until the queue is empty again.
+- **What was done**: `btc_rate_packing()` searches 1..3 DH3 packets (`BTC_RATE_MAX_DH3`) and 1..15 SBC frames (`BTC_RATE_MAX_FRAMES`) within `mtu` and `dh3_cap` (accounting for 17 B of L2CAP + RTP + SBC payload headers) to maximise frames per DH3 (`k / m`). Because several consecutive bitpools require the exact same DH3 count per frame, `btc_rate_top_of_step()` always picks the highest bitpool on that step ("it is free"). `btc_rate_end_window()` measures controller busy fraction `busy_pct`, steps up after 3 windows (`BTC_RATE_UP_WINDOWS`) when projected next-step load stays under `BTC_RATE_UP_PCT = 85%`, and steps down immediately on any packet loss or `busy_pct > 95%` (`BTC_RATE_DOWN_PCT`), holding for 10 windows (`BTC_RATE_HOLD_WINDOWS`). After 0.2.0 it also answers between windows: one step every 2 s was too slow for a stream that starts well above what the link carries (0.2.0, an ESP32-C6 to headphones: 162 packets lost in the first 15 s). `btc_rate_sent()` measures what the link carries over 0.4 to 2 s, and when more than 200 ms of sound wait (`btc_rate_queue()`, `BTC_RATE_CROWD_US`; one absence of the headphones explains 60 to 120 ms), the bitpool goes at once to 90 % of that rate (`BTC_RATE_CARRY_PCT`) and stays there until the queue is empty again. The bitpool a stream starts with is a guess too, so the first way up is not one step but as many as three good windows leave room for (`glimpse`): a careful start on a C3 went from 17 to 28 in 30 s, now in 11 to 14.
 - **Effect**: Hardware measured across all chips: C3-to-C6 holds bitpool 34 (6 x 81 B frames = 503 B in 3 DH3, 223 kbit/s SBC / 231 kbit/s L2CAP, 0 dropped in 10 min); C6-to-C3 holds bitpool 28 (~200 kbit/s SBC, 0 dropped in 5 min); a pair of commercial headphones adapts cleanly (bitpool 17..34 on C6, 20..35 on C3, 23 on S3).
 - **Evidence**: **hardware measured**; `components/softbr_a2dp/README.md`; `docs/peripheral-role.md` ("3-slot packets into the C6", "3-slot packets into the C3").
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` `btc_rate_packing()`, `btc_rate_top_of_step()`, `btc_rate_end_window()`, `BTC_RATE_UP_PCT`, `BTC_RATE_DOWN_PCT`, `BTC_RATE_HOLD_WINDOWS`, `BTC_RATE_MAX_DH3`, `BTC_RATE_MAX_FRAMES`, `btc_rate_sent()`, `btc_rate_queue()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` `stream_worker_task()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_proto.h` `BR_DEFAULT_DH3_CAP`
@@ -453,6 +475,31 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_done`),
   `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_busy`), `btc_host.cpp` (`ask_load`)
 - **Status**: in use
+
+### 68. Sound that waits is kept encoded (BTC_MEDIA_AHEAD_MS)
+- **Chips**: all, as a source
+- **Cost before**: The encoder waited until each packet's deadline to encode 2 to 15 SBC frames at once, so the PCM ring
+  had to hold the full cushion for stalls of the writer at 176 bytes per ms (32 KB standard, 13 KB low for only 75 ms),
+  and the stream task kept a 512-byte packet buffer on its stack.
+- **What was done**: `btc_media_queue_t` tracks `ahead` packets at the tail of the queue whose deadline has not arrived,
+  plus an open packet filled one SBC frame at a time between deadlines when `BTC_MEDIA_AHEAD_MS` is non-zero (coded SBC
+  takes about 29 bytes per ms). Deadlines release an ahead packet once primed, or insert a silence packet before the
+  ahead/open packets with `btc_media_queue_insert_due` while priming (made by `sbc_encode_silence`, apart from the filter
+  state, which belongs to sound that goes out later); packets are built directly in their queue slot,
+  removing the 512-byte `sbc_pkt` stack buffer. Rate control, diagnostics and wake-ups count due packets only, while
+  priming, drift control and `pcm_fill_frames` count ring plus open plus ahead samples. `ring_clear` drops ahead and
+  open packets through an atomic generation handshake without losing samples written after the clear.
+- **Effect**: In `SOFTBR_MEMORY_LOW` (without AAC), the PCM ring drops from 3328 frames (13.3 KB) to 1024 frames (4.1 KB)
+  and the media queue goes from 12 to 16 slots (+2.1 KB) with 100 ms encoded ahead: about 7.0 KB less heap while
+  surviving a 110 ms writer stall without a gap (previously 75 ms), plus 512 B less stack on `btc_sbc`. With
+  `BTC_MEDIA_AHEAD_MS` at its default 0, the ahead path compiles out.
+- **Evidence**: **hardware measured**: C3 to C6 and C6 to C3 in the low setting, four runs of a minute with nothing lost and no
+  gap; a C3 application with 250 ms encoded ahead that also reads an SD card and refreshes a display, 90 s at a time without
+  a gap. `test_media_ahead.cpp` (random operations against a model of the queue, stalls on a simulated clock).
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_media_queue.h`,
+  `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (`stream_worker_task`, `encode_one_frame`,
+  `ring_clear`, `wait_for_room`), `components/softbr_a2dp/third_party/softbr/br_ll/softbr_memory.h`
+- **Status**: in use (default off; on in `SOFTBR_MEMORY_LOW`)
 
 ---
 
@@ -623,8 +670,9 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **What was done**: `port/rwbt/linker.lf` places the eight objects concerned (`lld_con`, `lld_adv`, `lld_scan`,
   `lld_per_adv`, `lld_sync`, `lld_test`, `llm_scan`, `llc_con_upd`) in flash (`SOFTBR_BLE_CODE_IN_FLASH`).
   `tools/pio_ble_to_flash.py` does the same to the linker script of a PlatformIO build. `softbr_port_start` starts the
-  controller with `ble_max_act = 1` and `normal_adv_size = 10`.
-- **Effect**: IRAM code of a C3 source 96,472 to 79,484 bytes. 5.8 KB less heap taken by the controller.
+  controller with `ble_max_act = 1` and `normal_adv_size = 10`, without the filter for mesh advertisers and without BLE 5.
+- **Effect**: IRAM code of a C3 source 96,472 to 79,484 bytes. 7.5 KB less heap taken by the controller than with ESP-IDF's
+  default settings, 9 KB less with Arduino's.
 - **Evidence**: **hardware measured** on the C3: music as before, searches, calls and music in both roles.
 - **Where**: `components/softbr_a2dp/port/rwbt/linker.lf`, `port.cmake` (`PORT_LDF`), `softbr_port_rw.c`,
   `components/softbr_a2dp/CMakeLists.txt`, `Kconfig`, `tools/pio_ble_to_flash.py`
