@@ -22,16 +22,16 @@ and the library has no per-link mutable statics (only one-time constant table se
   notifications, attributes, metadata continuation, keys and absolute volume.
 - `fuzz_pair` (`fuzz_pair.cpp`): `btc_lmp.cpp`, two sides that pair while PDUs between them are lost, repeated, changed and
   made up, and their users say yes or no: never a key without the yes that was asked for.
-  Some have data of each other that was passed another way, right or wrong: never a key against wrong data.
+  Some have data from each other passed out of band, right or wrong: never a key when the data is wrong.
 - `fuzz_oob` (`fuzz_oob.cpp`): `btc_oob.cpp`, the block that such data travels in, as another device or an NFC tag gives it.
-- `fuzz_browse` (`fuzz_browse.cpp`): `btc_browse.cpp` and `btc_ertm.cpp`: a source whose library is browsed, searched and
-  added from, and a sink that does so, over a channel in retransmission mode, frames with the right checksum and numbers or
-  nearly so.
+- `fuzz_browse` (`fuzz_browse.cpp`): `btc_browse.cpp` and `btc_ertm.cpp`. Tests a source whose library is browsed,
+  searched and added from, and a sink doing the same, over a channel in retransmission mode. Frames have the right
+  checksum and numbers, or nearly so.
 - `fuzz_cover` (`fuzz_cover.cpp`): `btc_cover.cpp` over the same: a source with a picture that is replaced now and then, and
   a sink that searches a source's service record for the channel and asks for the pictures. `ertm_fuzz.h` is the peer's
   side of the channel for both.
 - `fuzz_browse_cover` and `fuzz_cover_items` (the same two files with both options): items with pictures in the lists, and
-  those pictures, asked for one at a time between the ones of the tracks.
+  those pictures, requested one at a time between track pictures.
 - `fuzz_eir` (`fuzz_eir.cpp`): `btc_eir.h`, the name and services in a device's answer to a search.
 - `fuzz_media` (`fuzz_media.cpp`): `btc_media_rx.cpp`, `src/sink_media.c`, `src/sink_jbuf.c`, `src/sbc_dec.c` and
   `third_party/oi_sbc`. RTP, SBC payload header, fragmented frames, SBC and mSBC decoding, jitter buffer.
@@ -43,9 +43,9 @@ components/softbr_a2dp/test/fuzz/host/run.sh [seconds per target, default 60] [t
 ```
 
 `run.sh` builds each target with `clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all`
-(C with `-std=c11`, C++ with `-std=c++17`, defines and includes from the test scripts), writes the seeds from
-`seeds.py` into `build/seeds/<target>/`, and runs libFuzzer with `-max_total_time`, `-timeout=10`, `-max_len`,
-`-print_final_stats=1`, a corpus in `build/corpus/<target>/`, logs in `build/logs/<target>.log` and artifacts in
+(C with `-std=c11`, C++ with `-std=c++17`, and defines and includes from the test scripts), and writes the seeds from
+`seeds.py` into `build/seeds/<target>/`. It then runs libFuzzer with `-max_total_time`, `-timeout=10`, `-max_len`,
+`-print_final_stats=1`, using a corpus in `build/corpus/<target>/`, logs in `build/logs/<target>.log` and artifacts in
 `build/crashes/<target>/`. It prints one summary line per target (`OK` or `CRASH <file>`, runs, coverage),
 continues with the next target after a crash, and exits non-zero if any target crashed. Paths are relative to
 this directory, and `build/` is ignored by git.

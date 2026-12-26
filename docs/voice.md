@@ -1,8 +1,8 @@
 # Voice: HFP and HSP
 
-Bluetooth Classic voice in softbr-a2dp: the Hands-Free Profile 1.8 (Audio Gateway and Hands-Free unit) and the
+Bluetooth Classic voice in softbr-a2dp covers the Hands-Free Profile 1.8 (Audio Gateway and Hands-Free unit) and the
 Headset Profile 1.2 (Audio Gateway and Headset), over RFCOMM, with SCO and eSCO links on the Soft-BR engine and the
-CVSD and mSBC codecs. This file is the design and the state of the work; it is kept current as the work goes on.
+CVSD and mSBC codecs.
 
 ## Layers
 
@@ -15,10 +15,9 @@ CVSD and mSBC codecs. This file is the design and the state of the work; it is k
 | Voice link | `src/voice_link.[ch]` | SDP question, RFCOMM, the profile on the DLC; L2CAP, SDP and audio are the caller's |
 | L2CAP, SDP | `third_party/softbr/p4_bt_classic/src/btc_l2cap_avdtp.*` | Local change: voice records, PSM 0x0003, an SDP client for one UUID |
 
-The host and the controller are one program here (LMP runs in the host, `btc_lmp.cpp`, and talks to the engine
-with vendor commands), so the synchronous link is set up by an internal path, not by the HCI synchronous
-connection commands: LMP negotiates it, then a vendor command (`BR_VS_SCO_ADD`) gives the engine the reserved
-slots.
+The host and controller run in one program here: LMP runs in the host (`btc_lmp.cpp`) and talks to the engine via
+vendor commands. Instead of HCI synchronous connection commands, LMP negotiates the synchronous link and a vendor
+command (`BR_VS_SCO_ADD`) gives the engine the reserved slots.
 
 ## Records and channels
 
@@ -33,13 +32,13 @@ Our SDP records, AG side or HF side (both at once would not fit one SDP answer o
 
 Wide band speech (0x0020) is in both only with `cfg.wide_band` and a build that has mSBC.
 
-AT+BRSF features: AG 0x7E1 (three-way calling, reject, enhanced call status and control, extended errors, codec
-negotiation, HF indicators) and, when the application says it has them, 0x02 (echo cancelling), 0x04 (voice recognition),
-0x3000 (its status and texts), 0x08 (in-band ring tone) and 0x10 (voice tags); HF 0xDFE (three-way calling, CLI, voice recognition with its
-status and texts, remote volume, enhanced call status and control, codec negotiation, HF indicators) and 0x01 with echo
-cancelling. No S4 or T2 settings (they need EDR eSCO
-packets, which these radios cannot send). Without `SOFTBR_VOICE_CALL_OPTIONS` the AG says 0x360, the HF 0xB4, and the SDP
-records 0x0020 and 0x0034.
+AT+BRSF features for the AG are 0x7E1 (three-way calling, reject, enhanced call status and control, extended errors,
+codec negotiation, HF indicators), plus optional bits when the application enables them: 0x02 (echo cancelling),
+0x04 (voice recognition), 0x3000 (its status and texts), 0x08 (in-band ring tone) and 0x10 (voice tags). For the HF
+they are 0xDFE (three-way calling, CLI, voice recognition with its status and texts, remote volume, enhanced call
+status and control, codec negotiation, HF indicators), plus 0x01 for echo cancelling. S4 and T2 settings are omitted
+because they need EDR eSCO packets, which these radios cannot send. Without `SOFTBR_VOICE_CALL_OPTIONS`, the AG
+reports 0x360, the HF 0xB4, and the SDP records 0x0020 and 0x0034.
 
 ## Two calls, tones and the rest of HFP's options
 
@@ -69,23 +68,24 @@ make of phone. Three of its rules are worth knowing:
   unit waits up to a second before it says that there is no active call.
 - The indicators do not say which of two calls is left when one ends. If this unit asked for it, it knows whose number
   stays; otherwise it says no number rather than the wrong one.
-- What no indicator shows, it asks for: the phone's list of calls (`AT+CLCC`) after every change, for the numbers of
-  dialled calls and of calls that ran before it came, and to learn that two calls were joined. While they are joined it
-  asks again every 5 s, since nothing tells it when one of them ends. A phone needs "enhanced call status" for this.
+- For details that no indicator shows, it queries the phone's list of calls (`AT+CLCC`) after every change. This gives
+  the numbers of dialled calls and of calls already active when it connected, and shows when two calls are joined.
+  While they are joined it asks again every 5 s, since nothing tells it when one of them ends. A phone needs "enhanced
+  call status" for this.
 - For the indicators a call that was put on hold instead of answered is an active one. `+BTRH: 0` makes the difference,
   and since it is said only once, the unit asks (`AT+BTRH?`) when it connects while a call is on.
 
 ## Audio follows the call
 
-The gateway keeps apart whether audio is wanted and whether it is up, because setting it up and releasing it both take
-time (codec negotiation, then LMP). A call that ends while its audio is still being set up has it released as soon as it is
-up, or not set up at all when the codec is not agreed yet; a call that begins while the last one's audio is being
-released gets its own after that. Audio that the other side releases is not set up again by itself. A ringing call has audio
-only when the ring tone comes over it; the audio of a held call stays.
+The gateway tracks separately whether audio is wanted and whether it is up, because setting it up and releasing it both
+take time (codec negotiation, then LMP). If a call ends while its audio is still being set up, the gateway releases the
+audio as soon as it comes up, or cancels setup if the codec is not yet agreed. If a new call begins while the previous
+one's audio is still releasing, it gets its own audio once that finishes. Audio that the other side releases is not set
+up again by itself. A ringing call has audio only when the ring tone comes over it; the audio of a held call stays.
 
-A hands-free unit has one command under way at a time and room for six more. A caller's command is refused when they are
-taken. Our own (volume, battery, the questions above) wait apart and go once with their latest value. The answer to a
-codec offer and hanging up go next whatever waits.
+A hands-free unit has one command in flight at a time and room for six more; a caller's command is refused when those
+slots are full. Internal updates (volume, battery, and the queries above) wait separately and go once with their latest
+value. Codec offer replies and hang-ups go next ahead of anything waiting.
 
 The connection counts as up for the gateway when the unit has asked its last question of the set-up: `AT+CMER`, then
 `AT+CHLD=?` with three-way calling, and `AT+BIND?` with HF indicators. A unit that leaves the last ones out gets 2 s.
@@ -95,26 +95,26 @@ as the central that takes about 0.65 s for each, because it gives the ACL only s
 
 ## Music on the same connection
 
-`softbr_voice_init` after `softbr_a2dp_sink_init` or `softbr_a2dp_init` adds calls to the host that runs, before there is a
-link: then it serves the records of both, takes AVDTP, AVCTP and RFCOMM next to each other, and its class of device and the
-services in its answer to a search name both. After no other init the host has calls only, as before. The sides go with the
-music's: a source is the gateway, a sink the hands-free unit, as phones and headphones are; anything else is refused with
-`ESP_ERR_INVALID_ARG`.
+Calling `softbr_voice_init` after `softbr_a2dp_sink_init` or `softbr_a2dp_init` adds calls to the running host before a
+link exists. The host then serves the records for both, accepts AVDTP, AVCTP and RFCOMM alongside each other, and names
+both in its class of device and inquiry response. Called on its own, it runs a voice-only host as before. The voice role
+must match the audio role (a source is the gateway, a sink the hands-free unit, as phones and headphones are); anything
+else is refused with `ESP_ERR_INVALID_ARG`.
 
 - **The set-up goes one after the other**, because the two share the channel for service questions and because other stacks
-  open the music first as well. On a link we opened the music begins, and the calls when the stream is configured, or
-  after 4 s without one. On a link the other side opened the calls wait 2 s for it to begin. With a device that has calls
-  only, `softbr_a2dp_connect_addr` returns once the service level connection is up and 6 s have passed since the link was
+  open the music first as well. On an outgoing link, music begins first; calls follow once the stream is configured, or
+  after 4 s without one. On an incoming link, calls wait 2 s for the peer to begin. With a device that has calls only,
+  `softbr_a2dp_connect_addr` returns once the service level connection is up and 6 s have passed since the link was
   set up.
 - **A call goes before the music.** The radio has the slots for one of them: an eSCO link at T 6 leaves the ACL one packet
-  in 3.75 ms, less than a stream needs. When audio for a call is asked for, by either side, a source sends SUSPEND for its
-  stream, and START again when the audio has been gone for a second, so that a call right after another one, or a codec
-  tried anew, does not start music for a moment. `softbr_a2dp_start` and `_stop` during a call set what happens after it.
+  in 3.75 ms, less than a stream needs. When either side asks for call audio, a source sends SUSPEND for its stream. It
+  sends START again once the audio has been gone for a second, so that back-to-back calls or a codec retry do not
+  briefly restart music. `softbr_a2dp_start` and `_stop` during a call set what happens after it.
   What counts is where the stream is going, not where it is (`btc_l2cap_avdtp.cpp:stream_will_run`): a START or SUSPEND
   that waits is withdrawn when the opposite is asked for, and one on its way is followed by the opposite. So a call in the
   moment the music starts suspends it too, a stop just before a call is not undone after it, and a stop followed at once by
   a start leaves the stream running. A headset that starts the stream in the middle of a call has it suspended until the
-  call is over; a sink leaves a phone that does so to it.
+  call is over; if a phone does the same, a sink leaves it alone.
 - **A sink** that the source does not suspend throws the music away while the audio of a call is up. With I2S it lends its
   channel to the call: the voice task sets the rate to 8 or 16 kHz and writes, the sink's task takes the channel back
   when the audio goes. One lock goes around both uses (`softbr_a2dp_sink.c:i2s_mtx`).
@@ -126,10 +126,10 @@ music's: a source is the gateway, a sink the hands-free unit, as phones and head
 
 ## Connection
 
-`voice_link_connect` starts from this side: an SDP question for the peer's HFP record (AG side: 0x111E; HF side:
-0x111F), then its HSP record when there is none (0x1108, 0x1112), on the same SDP channel; then the RFCOMM L2CAP
-channel, the multiplexer, PN with credits (7), SABM, MSC, and the profile on the DLC. A peer that connects to one of
-our channels gets the profile of that channel.
+`voice_link_connect` starts from this side. It first queries the peer's HFP SDP record (AG side: 0x111E; HF side:
+0x111F), falling back to its HSP record (0x1108, 0x1112) on the same SDP channel if none is found. It then opens the
+RFCOMM L2CAP channel, the multiplexer, PN with credits (7), SABM, MSC, and the profile on the DLC. A peer that
+connects to one of our channels gets the profile of that channel.
 
 Both sides connecting at once:
 - L2CAP: the two requests for PSM 0x0003 cross. The hands-free side's channel is kept: the AG side takes the
@@ -178,23 +178,23 @@ ours while its own is refused could still fail both, and then the retry runs.
   The host sends one packet for each it gets (and two at the start); an empty queue sends the idle byte, a full one
   drops the oldest.
 - Scheduling: the central queues an instance's voice items, then one ACL pair in the first free central slot after
-  them (after the window), then the next instance; the peripheral listens there, worked out from the reservation
-  alone (not from what it queued), so a central of another make that sends ACL in the first free slot is heard.
+  them (after the window), then the next instance. The peripheral works out that listening slot from the reservation
+  alone (not from what it queued), so it hears a third-party central that sends ACL in the first free slot.
   ACL packets are capped to what fits before the next reserved slot (3 slots where 8 ticks are left), the window's
   slots are never used for ACL. Details: `docs/hardware-hacks.md` 84 and 85, `docs/optimisations.md` 49 and 50.
 - eSCO window: the central sends its packet again in every window it queues (NAK: the report of the reserved pair
   comes too late), the peripheral sends again unless acknowledged; the first good packet of an instance counts. A
   central with 4 pairs (C6) queues it always.
 - The C3/S3 central (`rx_holds_next_slot`): its radio cannot start anything in the slot after a reception, so it
-  queues no window (and refuses a link with one or with T other than 6; LMP offers W 0 and holds the peer to 1-slot
-  packets while the link is up) and gives the ACL a whole instance now and then instead: one in 4 at most while the
-  ACL has something to do, one in 128 for its polls otherwise. Such an instance is a lost packet both ways (an mSBC
+  queues no window and refuses a link with one or with T other than 6 (LMP offers W 0 and holds the peer to 1-slot
+  packets while the link is up). Instead, it gives the ACL a whole instance now and then: one in 4 at most while the
+  ACL has traffic, or one in 128 for its polls otherwise. Such an instance is a lost packet both ways (an mSBC
   frame). `docs/hardware-hacks.md` 88.
 - The peripheral keeps one pair of its pool for answers still on the air, so it needs 3 pairs or more (the C6 has 4;
   the C3 has fewer, and sends no voice as the peripheral).
-- The second free central slot: the peripheral arms its exchange in the first free central slot of every instance
-  and, when nothing came there, again in the second (slot 4 at Tsco 6), worked out from the reservation alone; on the
-  C6 the report of an empty window comes early enough for that (below, "ACL in the second free slot"). After it
+- The second free central slot: the peripheral arms its exchange in the first free central slot of every instance.
+  When nothing arrives there, it arms again in the second (slot 4 at Tsco 6), worked out from the reservation alone;
+  on the C6 the report of an empty window comes early enough for that (below, "ACL in the second free slot"). After it
   answered a packet in the first, its report comes about 200 us before the second, short of its lead (about 700 us),
   so a central that sends in both free slots of one instance has its second packet answered an instance later.
   `BR_SCO_FLAG_ACL_SECOND` (flags bit 7 of `BR_VS_SCO_ADD`, a test, default off) makes our central send its ACL in
@@ -203,20 +203,21 @@ ours while its own is refused could still fail both, and then the retry runs.
   slot (no window, or a C3/S3 central; `test_acl_second` in the counters says whether it is on): at Tsco 6 with a
   window the slot after it is the only free one. Where the ACL went is counted
   (`br_sco_diag_t` `acl_first`, `acl_second`, `acl_heard_first`, `acl_heard_second`).
-- The hop map during a call: each slot hops on the map in force at its own clock (`br_i_afh_at`), the reserved slots
-  included (Core Spec Vol 2 Part B 2.6.1: the same channel mechanism holds for them), so both sides change maps at
-  the instant of LMP_set_AFH even where items are not queued in time order (the peripheral's exchange next to voice,
-  an ACL pair before an instance queued ahead); a map whose instant is already past when it comes takes effect at once
-  (Part C 4.1.4); the central refuses a new map before the last one's instant (`BR_VS_SET_AFH` 0x0C, Part C 4.1). The
-  central's voice pairs count in the channel statistics (`BR_VS_GET_CHAN_WINDOW`) as its ACL pairs do, so the
-  adaptive map has something to judge while the ACL is quiet. `docs/hardware-hacks.md` 91.
+- The hop map during a call: each slot hops on the map in force at its own clock (`br_i_afh_at`), including the
+  reserved slots (Core Spec Vol 2 Part B 2.6.1: the same channel mechanism holds for them). Both sides therefore
+  change maps at the instant of LMP_set_AFH even where items are not queued in time order (such as the peripheral's
+  exchange next to voice, or an ACL pair ahead of a queued instance). A map whose instant has already passed takes
+  effect at once (Part C 4.1.4), and the central refuses a new map before the last one's instant (`BR_VS_SET_AFH`
+  0x0C, Part C 4.1). The central's voice pairs count in the channel statistics (`BR_VS_GET_CHAN_WINDOW`) as its ACL
+  pairs do, so the adaptive map has something to judge while the ACL is quiet. `docs/hardware-hacks.md` 91.
 
-Tests (`host/Makefile`, `make test`): `sim_duplex --voice sco | esco | esco-w [--pool N]`, both roles on both nodes,
-encrypted, voice alone, voice with L2CAP frames both ways, voice alone again, a pause of encryption (silent packets
-while it is off, and no frame), removed, frames at 3 slots after; one run on a link that never was encrypted. The
-simulator holds the engine to its radio pool in these runs (an RX with its answer counts two; the peripheral gets 8
-items, the C6's). Checks: one packet per instance (3 %), a good share that depends on the loss, nothing twice, the
-frames all arrive, and with the window at 8 items retransmissions both ways and packets recovered in the window.
+Tests (`host/Makefile`, `make test`): `sim_duplex --voice sco | esco | esco-w [--pool N]` runs both roles on both
+nodes over an encrypted link through these phases: voice alone, voice with L2CAP frames both ways, voice alone again,
+an encryption pause (silent packets and no frames while off), voice removal, and 3-slot frames afterwards. One extra
+run uses a link that was never encrypted. The simulator holds the engine to its radio pool in these runs (an RX with
+its answer counts two; the peripheral gets 8 items, the C6's). Checks: one packet per instance (3 %), a good share
+that depends on the loss, nothing twice, the frames all arrive, and with the window at 8 items retransmissions both
+ways and packets recovered in the window.
 
 | Run (1 % loss, 30 ppm unless said) | Voice good, lowest node | ACL next to voice, each way at once |
 |---|---|---|
@@ -229,12 +230,13 @@ frames all arrive, and with the window at 8 items retransmissions both ways and 
 | eSCO no window, 5 % loss, 40 ppm | 87.6 % | 86 to 90 kbit/s |
 | SCO, C3 receiver model, 3 % loss, 40 ppm | 89.6 % | 96 kbit/s |
 
-`sim_duplex --voice MODE --afh-change`: after the usual phases, 6 s of voice without loss and without map changes,
-then 6 s with six hop map changes (every channel, 20 to 58 left out, the 40 even channels, in turn), each from an
-instant 200 ms ahead: no packet lost beyond the first phase's (the instances a C3 central yields aside: to the
-peripheral only those in which the central's own packet did not go out) on either node, and no transmission off the map in force from 10 ms after each instant on; a second map before the last one's
-instant is refused. In `make test` for SCO, eSCO with a window (8 items), the C3 central and the C6 receiver, both
-roles on both nodes: 0 packets lost in both phases, 2 530 to 5 690 transmissions checked, none off the map.
+`sim_duplex --voice MODE --afh-change`: after the usual phases, runs 6 s of lossless voice with no map changes, then
+6 s with six hop map changes (every channel, 20 to 58 left out, and the 40 even channels, in turn), each from an
+instant 200 ms ahead. Neither node loses any packet beyond the first phase (aside from instances a C3 central yields,
+where the peripheral misses only those in which the central's own packet did not go out), and no transmission falls
+off the active map from 10 ms after each instant on. A second map before the last one's instant is refused. In
+`make test` for SCO, eSCO with a window (8 items), the C3 central and the C6 receiver, both roles on both nodes:
+0 packets lost in both phases, 2 530 to 5 690 transmissions checked, none off the map.
 
 `sim_duplex --voice esco --acl-second`: the central sends its ACL in the second free central slot only (checked: no
 pair in the first, 90 % of them heard by the peripheral; with a window the test is declined and the first slot used:
@@ -249,8 +251,8 @@ entry 93 of `docs/hardware-hacks.md`); the peripheral heard 114 to 116 of its 11
 
 `src/voice_audio.[ch]`: `voice_audio_tx_need` / `voice_audio_tx` make the 30-byte packet of the next instance from
 PCM (CVSD: 30 samples at 8 kHz; mSBC: a 120-sample frame at 16 kHz for the first packet of the frame, nothing for
-the second); `voice_audio_rx` takes a packet with its status (0 good, 1 an EV3 whose CRC failed, 2 nothing) and
-gives the PCM out (CVSD 30 samples; mSBC 0, 120 or 240).
+the second). `voice_audio_rx` takes a packet with its status (0 good, 1 an EV3 whose CRC failed, 2 nothing) and
+outputs PCM (CVSD 30 samples; mSBC 0, 120 or 240).
 - mSBC: the library's integer SBC encoder (`sbc_enc.c`, `SBC_ENC_FIXED`) at 16 kHz mono, 8 subbands, loudness,
   bitpool 26 and 15 blocks (set after `sbc_enc_init`, which offers 4 to 16 in steps of 4), with the mSBC header
   (0xAD, two reserved bytes, the CRC over them and the scale factors); `msbc_wrap` adds H2 and the pad byte. The
@@ -294,8 +296,8 @@ frames of 60 samples a packet; 400 packets of random bytes give no more output t
 
 End to end in the simulator (`sim_duplex --voice MODE --audio cvsd|msbc`, built with `SIM_VOICE_AUDIO=1` in
 `host/Makefile`): each node sends a tone through `voice_audio_tx`, the H4 SCO path, the engine and the air (with
-the simulator's loss, bit errors and drift), the other's engine and `voice_audio_rx`; the received tone is fitted
-and its SNR and level checked, both ways, each node as the central once. Node 0 sends 1 kHz; node 1 sends 440 Hz
+the simulator's loss, bit errors and drift) to the peer's engine and `voice_audio_rx`. The received tone is fitted
+and its SNR and level checked both ways, with each node as central once. Node 0 sends 1 kHz; node 1 sends 440 Hz
 (CVSD) or 5 kHz (mSBC, which narrow band speech would not carry). About 7 s of audio each way per role:
 
 | Run | SNR, four directions | Concealed |
@@ -309,7 +311,7 @@ and its SNR and level checked, both ways, each node as the central once. Node 0 
 
 mSBC loses a whole frame (two packets) for one lost packet, so its concealed share is about twice the packet loss;
 with the window it is near zero. The C3 central runs give the ACL (L2CAP frames both ways in these runs) about one
-instance in 5; since 0.2.0 the central's packet still goes out in such an instance (`docs/hardware-hacks.md` 93), so
+instance in 5. Since 0.2.0 the central's packet still goes out in such an instance (`docs/hardware-hacks.md` 93), so
 only the central's own reception loses it (before: 7.1 to 8.3 % concealed both ways with CVSD, 24.2 to 30.7 % of mSBC
 frames). Checks: 28 dB (CVSD) or 45 dB (mSBC) where under 1 % is concealed, 20 dB where more, 18 dB past 30 %; the
 level within 15 %.
@@ -318,9 +320,10 @@ level within 15 %.
 
 `btc_lmp_set_voice(lmp, true)` puts SCO, HV3, EV3, CVSD and transparent data in the feature page (nothing of HV2,
 u-law, A-law, EV4, EV5 or EDR eSCO). `btc_lmp_sync_open2(lmp, types, air_mode)` asks for a link: `BTC_SYNC_EV3`
-(eSCO: EV3, Tesco 6, Wesco 2 or 0, 30 bytes) and/or `BTC_SYNC_HV3` (SCO: HV3, CVSD only); with both, eSCO first when
-the peer's features have EV3 and SCO when that fails, the host told only of the last (HFP's D1 after the S settings).
-`btc_lmp_sync_open(lmp, esco, air_mode)` asks for one type, `btc_lmp_sync_close` removes the link. The ops:
+(eSCO: EV3, Tesco 6, Wesco 2 or 0, 30 bytes) and/or `BTC_SYNC_HV3` (SCO: HV3, CVSD only). With both set, it tries
+eSCO first when the peer's features include EV3, falling back to SCO if that fails, and reports only the final
+outcome to the host (HFP's D1 after the S settings). `btc_lmp_sync_open(lmp, esco, air_mode)` asks for one type,
+and `btc_lmp_sync_close` removes the link. The ops:
 `sync_request` (the peer asks; false refuses with 0x0D), `sync_add` (agreed: give the engine the slots,
 `BR_VS_SCO_ADD`; false refuses with 0x0D), `sync_remove`, `on_sync` (the outcome of a request of either side),
 `on_sync_removed`.
@@ -332,17 +335,18 @@ the peer's features have EV3 and SCO when that fails, the host told only of the 
 - PDUs: LMP_SCO_link_req (43), LMP_remove_SCO_link_req (44), LMP_eSCO_link_req and LMP_remove_eSCO_link_req
   (escape 4, 12 and 13), LMP_accepted(_ext) and LMP_not_accepted(_ext). The transaction's TID is the initiator's, in
   every PDU of it; an LMP_accepted(_ext) with another TID is not taken for ours.
-- eSCO negotiation (Core Spec Vol 2 Part C 4.6.2): a proposal we can take is accepted, the engine first; one we cannot
-  take is answered with our set, the peer's values kept where we can take them (its window when we take one, its D as
-  the peripheral, its air mode), negotiation state 4 (the set received had values we do not support); three of ours in
-  a transaction (each transaction of either side has its own three), then LMP_not_accepted_ext with the reason of the
-  value we could not take (0x20 packet type, length or window; 0x1C interval; 0x1B offset). The air mode is the
-  host's and is not negotiated: 0x1D at once; transparent data on SCO (no CRC for mSBC) is refused with 0x1D too.
-- As the central: handle 1, eSCO LT_ADDR 2 (the ACL's is 1), Dsco/Desco 2, initialization 1. A peripheral's request is
-  answered with our request (negotiation state 0 when only the handle, LT_ADDR and D were ours to fill in, 1 when we
-  changed a value it could have had, 4 when it asked for one we do not support; its D and timing control flags are not
-  checked, they are the central's to fill in); its counter proposal keeps our handle, LT_ADDR and timing control (it
-  may not negotiate them).
+- eSCO negotiation (Core Spec Vol 2 Part C 4.6.2): if we can accept a proposal, we configure the engine first and
+  accept it. Otherwise we reply with our own set using negotiation state 4 (the received set had unsupported values),
+  keeping the peer's values where we support them (its window when we take one, its D as the peripheral, its air
+  mode). Each transaction allows up to three counter-proposals from us (each side's transaction has its own three),
+  after which we send LMP_not_accepted_ext with the reason for the unsupported field (0x20 packet type, length or
+  window; 0x1C interval; 0x1B offset). The air mode is the host's and is not negotiated: 0x1D at once; transparent
+  data on SCO (no CRC for mSBC) is refused with 0x1D too.
+- As the central: handle 1, eSCO LT_ADDR 2 (the ACL's is 1), Dsco/Desco 2, initialization 1. We answer a peripheral's
+  request with our own request: negotiation state 0 when we only fill in handle, LT_ADDR and D, state 1 when we
+  change a value it could have had, and state 4 when it asks for one we do not support. Its D and timing control
+  flags are not checked since the central fills them in, and its counter-proposal must keep our handle, LT_ADDR and
+  timing control (it may not negotiate them).
 - As the peripheral: a central's request we can take is accepted (the engine first, then LMP_accepted); a SCO request
   we cannot take is refused (SCO has no counter proposals: 0x20 for HV1 or HV2, 0x1C, 0x1B, 0x1D). Our own request
   carries no handle and no LT_ADDR.
@@ -360,33 +364,34 @@ the peer's features have EV3 and SCO when that fails, the host told only of the 
   between (a role switch, the link going); it has not been seen.
 
 Tests: `test_lmp_voice_links` and `test_lmp_voice_negotiation` (`p4_bt_classic/test/host`, built twice, with and
-without `BTC_RX_HOLDS_NEXT_SLOT`): a peripheral that insists on a 2-slot window against a central that holds the slot
-after a reception (three counter proposals with W 0 and state 4, 0x20, then SCO for CVSD; mSBC told 0x20), the same
-against a central that takes a window, and asked first by the peripheral; a central that offers 2-EV3 at Tesco 12
-and then EV5 (countered with EV3, Tesco 6), a peripheral that does; a peer that refuses eSCO (SCO next for CVSD, from
-either role; eSCO alone told 0x1A; no eSCO in its features: SCO at once, nothing for mSBC); crossing requests from
-either role and from two of ours with SCO allowed (one eSCO link, no SCO tried); the controller refusing after LMP
-agreed; a role switch under way. `test_lmp_voice_review`: a phone that asks 2-EV3 first on five calls in
-a row (countered each time), a peripheral's D 0 and an odd one (state 0), SCO with transparent data from either side
-(0x1D), a stray LMP_accepted_ext during an SCO request, 0x2A and 0x23 (asked again, no SCO), the controller refusing a
-counter proposal we took (no SCO after it).
+without `BTC_RX_HOLDS_NEXT_SLOT`) cover a peripheral that insists on a 2-slot window against a central that holds the
+slot after a reception (three counter-proposals with W 0 and state 4, 0x20, then SCO for CVSD; mSBC receives 0x20),
+the same against a central that takes a window, and the same initiated by the peripheral. They also cover a central
+or peripheral offering 2-EV3 at Tesco 12 then EV5 (countered with EV3, Tesco 6), and a peer refusing eSCO (falling
+back to SCO for CVSD from either role, reporting 0x1A for eSCO alone, or going straight to SCO with nothing for mSBC
+when the peer lacks eSCO in its features). Further cases test crossing requests from either role and between two of
+our hosts with SCO allowed (yielding one eSCO link, no SCO tried), controller refusal after LMP agreement, and a role
+switch under way. `test_lmp_voice_review`: a phone that asks 2-EV3 first on five calls in a row (countered each
+time), a peripheral's D 0 and an odd one (state 0), SCO with transparent data from either side (0x1D), a stray
+LMP_accepted_ext during an SCO request, 0x2A and 0x23 (asked again, no SCO), and the controller refusing a
+counter-proposal we took (no SCO after it).
 
 `sim_duplex --voice esco --lmp-peer CASE` (`make test`, with and without the C3 central at 3 % loss): node 0 runs our
-LMP through the engines and the air, node 1 a scripted peer that insists on a window (`insist-w2`), asks 2-EV3 then
-EV5 at Tesco 12 (`offer-t12`), refuses eSCO (`refuse-esco`) or asks at the same moment as we do (`race`); our node as
-the central and as the peripheral (with the C3 central: the central only); then the voice phases on what was agreed,
-the link removed by LMP. Outcomes: insist-w2 eSCO W 2 (C3 central: SCO after three counters), offer-t12 eSCO Tesco 6
-W 2 (C3 central: W 0), refuse-esco SCO, race the central's request; with `--audio msbc` mSBC refused goes to CVSD
-(the tones checked), in both roles (the second run used to start with CVSD left over from the first).
+LMP through the engines and the air, while node 1 runs a scripted peer that insists on a window (`insist-w2`), offers
+2-EV3 then EV5 at Tesco 12 (`offer-t12`), refuses eSCO (`refuse-esco`) or asks at the same moment as we do (`race`).
+Our node runs as central and as peripheral (with the C3 central: central only), followed by the voice phases on the
+agreed link and LMP removal. Outcomes: insist-w2 eSCO W 2 (C3 central: SCO after three counters), offer-t12 eSCO
+Tesco 6 W 2 (C3 central: W 0), refuse-esco SCO, race the central's request; with `--audio msbc` mSBC refused goes to
+CVSD (the tones checked), in both roles (the second run used to start with CVSD left over from the first).
 
-**The end of a call with a C3 central** (`sim_duplex --voice esco --c3 --voice-end`, 2026-12-24): the peripheral lets go of
-the voice slots when it accepts `LMP_remove_eSCO_link_req`, and its answer waits for a poll of the central. That still
-kept the slots for voice nobody sent, with one instance in 128 for its polls: the answer took up to 0.46 s from a C6 and
-3.6 s from a C3, and 3.4 s once on the boards, in which the application sees every packet lost and the next call cannot
-begin. A central that has not heard voice for 32 instances (120 ms) now gives every second one to the ACL, until it hears
-voice again: 0.13 s from a C6, 0.15 s on average and 0.31 s at most from a C3, the same with SCO and with 5 to 10 % loss.
-On the boards (2026-12-24, a C3 gateway and a C6, ten calls and a ring tone each time) the gateway's audio ended at most
-0.18 s after the other side's, 3.4 s before.
+The end of a call with a C3 central (`sim_duplex --voice esco --c3 --voice-end`, 2026-12-24): the peripheral lets go of
+the voice slots when it accepts `LMP_remove_eSCO_link_req`, and its answer waits for a poll from the central. The
+central still kept the slots for silent voice, giving ACL one instance in 128 for polls. As a result, the answer took
+up to 0.46 s from a C6, 3.6 s from a C3, and 3.4 s once on the boards, during which the application saw every packet
+lost and could not begin the next call. A central that has not heard voice for 32 instances (120 ms) now gives every
+second one to the ACL until it hears voice again: 0.13 s from a C6, 0.15 s on average and 0.31 s at most from a C3,
+the same with SCO and with 5 to 10 % loss. On the boards (2026-12-24, a C3 gateway and a C6, ten calls and a ring tone
+each time) the gateway's audio ended at most 0.18 s after the other side's, 3.4 s before.
 
 ## On the boards
 
@@ -411,7 +416,7 @@ On the boards (2026-12-24, a C3 gateway and a C6, ten calls and a ring tone each
   features) runs codec negotiation again without mSBC (`hfp_ag_codec_failed`: +BCS: 1, CVSD, for the rest of the
   service level connection). The status has where the ACL went next to voice, the tests' counters and LMP's fallbacks.
 - Radio ports: EV3 receptions (`docs/hardware-hacks.md` 87); the C3/S3 central gives the ACL whole instances (88);
-  the C6 peripheral tries an instance its radio has no slot for yet again (89).
+  the C6 peripheral retries an instance when its radio has no slot free yet (89).
 - Example: `examples/voice_bench` (a tone each way, fitted in 20 ms blocks; see its README).
 
 ## Hardware
@@ -440,14 +445,14 @@ each is the Audio Gateway once per codec. 5 minutes a run, tones both ways at -1
   64-bit form took the whole C6 as an SCO Audio Gateway (the task watchdog 5 s into the audio, then the link lost on a
   supervision timeout). The 32-bit form ran, at about 1.4 to 1.5 ms for a packet each way; with the loop's state and
   the eight sums in registers, 0.73 ms (C6) and 0.80 ms (C3) at least (`docs/optimisations.md` 52). The C6's share
-  moves with the radio's interruptions (22 to 30 %).
+  varies with radio interrupts (22 to 30 %).
 - Overload test (`VOICE_BENCH_BURN_US=3000`: the C6 Audio Gateway's speaker callback spins 3 ms of every 3.75 ms):
   the link and the call stayed up for 90 s, the idle task kept 2 %, a fifth of the packets were dropped.
 - Two boards of ours: no headset, phone or computer has been tried on the other side yet.
 
 2026-12-22 (voice2), the same boards and tones, the C3 always the central. Each call's link was negotiated by the new
-LMP (eSCO EV3 T 6 W 0 every time: two of ours agree at once), and the C3 changed the hop map every 20 s while audio
-was up (`VOICE_BENCH_HOP_FLIP=20`: every channel, 20 to 58 left out, the 40 even ones, in turn; 15 changes a call,
+LMP (eSCO EV3 T 6 W 0 every time: two of ours agree at once). While audio was up, the C3 changed the hop map every
+20 s (`VOICE_BENCH_HOP_FLIP=20`: every channel, 20 to 58 left out, and the 40 even ones, in turn; 15 changes a call,
 each from an instant 200 ms ahead, followed by the C6 peripheral). 5 minutes a run; v2-m1 and v2-m2 ran before entry
 93 of `docs/hardware-hacks.md` (the C3's own packet in the instances it gives to the ACL), the others with it.
 
@@ -470,11 +475,11 @@ each from an instant 200 ms ahead, followed by the C6 peripheral). 5 minutes a r
   73.5 to 74.5 dB (no frame concealed), CVSD at its codec's 34.2 and 37.5 dB. The C3's own reception still loses
   them (0.79 %).
 - No crash, assert or reboot; LMP's SCO fallback and the controller's refusal path were not needed (counted: 0).
-- CPU: the C6's CVSD took 1 168 us for a packet each way at least in the voice2 builds of v2-f3 against 738 to 757 on
-  2026-12-19, the same code 2 KB further on in flash (90 s A/B runs of both builds: 756 and 1 174 us); with the loops
-  and taps in RAM (`docs/optimisations.md` 56) 668 to 675 us on the C6 and 682 us on the C3 (v2-g3, v2-g4). mSBC on
-  the C6 took 25 to 33 % in these calls against 18 % in 2026-12-19's 70 s run; its encoder and decoder still run from
-  flash.
+- CPU: in the voice2 build of v2-f3, the C6's CVSD took at least 1 168 us per packet pair, up from 738 to 757 on
+  2026-12-19 with the same code 2 KB further on in flash (90 s A/B runs of both builds: 756 and 1 174 us). With the
+  loops and taps in RAM (`docs/optimisations.md` 56) it dropped to 668 to 675 us on the C6 and 682 us on the C3
+  (v2-g3, v2-g4). mSBC on the C6 took 25 to 33 % in these calls against 18 % in 2026-12-19's 70 s run; its encoder
+  and decoder still run from flash.
 
 ACL in the second free slot (`VOICE_BENCH_ECHO=60`, L2CAP echo requests of 60 bytes, two in flight, from the C3
 central; mSBC, C6 AG; 2 minutes each):
@@ -485,8 +490,8 @@ central; mSBC, C6 AG; 2 minutes each):
 | v2-e2 second free slot (`VOICE_BENCH_ACL_SECOND`) | 8.4 to 8.6 a second (504 to 516 bytes) | 4 848, 98.8 % | 94 % | 30.0 % (two for each pair) | 70.0 / 70.0 % | 19.4 / 28.6 dB |
 
 - The C6 peripheral hears a central that sends its ACL in the second free slot only: it armed an exchange there in 94
-  % of the instances and heard 98.8 % of the C3's pairs, and the echo load got through at 90 % of the first slot's
-  rate (the C3's pairs are fewer: it gives the ACL one instance in 4 at most, and each of its pairs there takes two).
+  % of the instances and heard 98.8 % of the C3's pairs. The echo load got through at 90 % of the first slot's rate
+  (the C3's pairs are fewer because it gives the ACL one instance in 4 at most, and each pair there takes two).
 - Voice in v2-e2 is the test's cost on a C3 central (two instances lost both ways for each pair) and not a
   peripheral's: its SCO queue also ran under and over (3 314 and 3 299 packets in 2 minutes, not looked into further:
   the test mode only), which the C6's tone figure includes.
@@ -494,12 +499,12 @@ central; mSBC, C6 AG; 2 minutes each):
 A2DP next to it (`rowa`, 180 s, the C3 a source and central, the C6 a USB sink, voice2's images): v2-a2 sent 10 361
 packets, 0 dropped, 0 underruns, 0 breaks (86 losses on the USB side). v2-a1, right after the voice sessions, had one
 link restart on the C6 5 s into the stream (its supervision timeout; the source went on without noticing) and one
-broken 5 ms block there; the integration branch's first board check had the same. Found since: the bench
-reset the C3 under the link. Each serial port opened on an ESP32-C3 resets it, and the scripts open it twice after
-flashing (the 2 s check of `flash.sh`, then the logger): an instance that had paged the C6 in between was gone a
-second later, the C6 kept the dead link for its 5 s supervision timeout, and the logged instance got in at once
-after. With the C3 booted once (`rowf.sh`: flashed without a reset, started by the port its logger opens) row A ran
-one link (`docs/peripheral-role.md`, "A sink's own page and a source that pages it").
+broken 5 ms block there; the integration branch's first board check had the same. Found since: the bench reset the C3
+under the link. Each serial port opened on an ESP32-C3 resets it, and the scripts open it twice after flashing (the 2 s
+check of `flash.sh`, then the logger). An instance that had paged the C6 in between was gone a second later, the C6
+kept the dead link for its 5 s supervision timeout, and the logged instance got in right after. With the C3 booted once
+(`rowf.sh`: flashed without a reset, started by the port its logger opens) row A ran one link
+(`docs/peripheral-role.md`, "A sink's own page and a source that pages it").
 
 ## Two calls on the boards
 
@@ -573,17 +578,18 @@ Done:
 - On the boards: the host glue, `softbr_voice.h`, `examples/voice_bench`, the C3 central's yields, the C6
   peripheral's retry, CVSD in 32 bits; C6 and C3, both as either side, CVSD (SCO and eSCO) and mSBC, 5 minutes each,
   tones both ways (above).
-- Devices that are not ours: LMP negotiates within what the engine takes and falls back from eSCO to SCO
-  (CVSD) and from mSBC to CVSD; a link the controller refuses is removed at LMP level and the host told; the hop map
-  changes during a call on both sides at the instant, and the voice host updates it; the peripheral's listening in
-  the second free central slot measured, with a test central that sends its ACL only there; the C3/S3 central's own
-  packet still goes out in an instance it gives to the ACL. Simulator only: the negotiation against the scripted peers
-  (insist-w2, offer-t12, refuse-esco, race), the controller's refusal path, the adaptive map's judging of a call's
+- Devices that are not ours: LMP negotiates within what the engine takes and falls back from eSCO to SCO (CVSD) and
+  from mSBC to CVSD. A link the controller refuses is removed at LMP level and reported to the host. Both sides change
+  the hop map during a call at the instant, and the voice host updates it. The peripheral's listening in the second
+  free central slot was measured with a test central that sends its ACL only there, and the C3/S3 central's own packet
+  still goes out in an instance it gives to the ACL. Simulator only: the negotiation against the scripted peers
+  (insist-w2, offer-t12, refuse-esco, race), the controller's refusal path, and the adaptive map's judging of a call's
   channels (the forced maps ran on hardware). Hardware: the calls and tests below.
-- A review of that: LMP's counter proposals counted per transaction, a peripheral's D not
-  checked, no transparent data on SCO, acceptances matched by type, collisions asked again instead of SCO, no SCO
-  after the controller refused; `BR_SCO_FLAG_ACL_SECOND` only where a second free slot exists; simulator checks that
-  check what they say (`test_lmp_voice_review`, `sim_duplex --acl-second`, `--afh-change`, `--lmp-peer`).
+- A review of that: LMP's counter-proposals are counted per transaction, a peripheral's D is not checked, transparent
+  data on SCO is refused, acceptances are matched by type, collisions are retried instead of falling back to SCO, and
+  no SCO follows a controller refusal. `BR_SCO_FLAG_ACL_SECOND` applies only where a second free slot exists, and
+  simulator checks verify what they claim (`test_lmp_voice_review`, `sim_duplex --acl-second`, `--afh-change`,
+  `--lmp-peer`).
 
 Open:
 - A second call, tones and voice recognition with a phone or a headset of another make: the orders of the indicators
@@ -605,8 +611,8 @@ Open:
 - The central sends a new hop map once the last one's instant has passed, without also waiting for the baseband
   acknowledgement of the last LMP_set_AFH (maps come 10 s apart at the least). A new set of parameters for a link
   that is up is refused (0x20), not negotiated.
-- CPU: CVSD takes about 0.68 ms of every 3.75 ms on the C6 and C3 since its loops run from RAM (a lost packet about
-  twice that, the concealment runs the encoder), mSBC 17 to 33 % (from flash, and its share moved with the build on the
-  C6: it may want the same as CVSD); a shorter interpolator (two stages) would be the next step if a chip runs short.
-  The idle task keeps 22 to 38 % in every run above.
+- CPU: CVSD takes about 0.68 ms of every 3.75 ms on the C6 and C3 now that its loops run from RAM (about twice that
+  on a lost packet, because concealment runs the encoder). mSBC takes 17 to 33 % from flash, and its share moved with
+  the build on the C6, so it may want the same as CVSD. A shorter interpolator (two stages) would be the next step if
+  a chip runs short. The idle task keeps 22 to 38 % in every run above.
 - The C3 prints `BLE_ERR_x_84_x_144` once or twice a session; not from `port/rwbt`, not traced (no effect seen).

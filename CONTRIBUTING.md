@@ -39,9 +39,8 @@ beside the constant.
 ## Changes to vendored code
 
 Mark every modification inside `components/softbr_a2dp/third_party/softbr/` with a `Local change` comment and record
-it in [`UPSTREAM.txt`](components/softbr_a2dp/third_party/softbr/UPSTREAM.txt). Any change inside
-`components/softbr_a2dp/third_party/oi_sbc/` should be noted in its
-[`README.md`](components/softbr_a2dp/third_party/oi_sbc/README.md).
+it in [`UPSTREAM.txt`](components/softbr_a2dp/third_party/softbr/UPSTREAM.txt). Note any change inside
+`components/softbr_a2dp/third_party/oi_sbc/` in its [`README.md`](components/softbr_a2dp/third_party/oi_sbc/README.md).
 
 ## Licence
 

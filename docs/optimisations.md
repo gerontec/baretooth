@@ -1,6 +1,6 @@
 # Optimisations
 
-This document records the optimisations made in `softbr-a2dp` to run Bluetooth Classic Basic Rate (BR) audio (A2DP source and sink, AVRCP) on BLE-only ESP32-C3, ESP32-S3, and ESP32-C6 radios with less CPU time, memory, air time, or latency, and with greater link robustness. It is the companion to `docs/hardware-hacks.md`, which records chip, controller, and protocol workarounds; entries that also appear there as workarounds are included here for their performance or capacity side and linked by number and title. Measurements come from the repository's documentation, source comments, commit history, and measurements made in earlier versions of the code; where sources disagree, both figures are given.
+This document records the optimisations made in `softbr-a2dp` to run Bluetooth Classic Basic Rate (BR) audio (A2DP source and sink, AVRCP) on BLE-only ESP32-C3, ESP32-S3, and ESP32-C6 radios. They cut CPU time, memory, air time, or latency, or make the link more reliable. It is the companion to `docs/hardware-hacks.md`, which records chip, controller, and protocol workarounds; entries that also appear there as workarounds are included here for their performance or capacity side and linked by number and title. Measurements come from the repository's documentation, source comments, commit history, and measurements made in earlier versions of the code; where sources disagree, both figures are given.
 
 Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **hardware measured**: observed directly on real boards or SDR captures (ESP-SDR was used solely as an external over-the-air capture tool).
@@ -21,6 +21,9 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [9. Byte-at-a-time CRC-16 and whitening lookup tables](#9-byte-at-a-time-crc-16-and-whitening-lookup-tables)
   - [10. Adaptive slot-build allowance and ready-keystream fast slot pick (fast_pick, M3)](#10-adaptive-slot-build-allowance-and-ready-keystream-fast-slot-pick-fast_pick-m3)
   - [11. Central quick-polling after peripheral data and idle POLL sleep](#11-central-quick-polling-after-peripheral-data-and-idle-poll-sleep)
+  - [70. The radio path's code in RAM (BR_HOT_IN_IRAM)](#70-the-radio-paths-code-in-ram-br_hot_in_iram)
+  - [72. C3/S3 central: the next packet planned 290 us ahead instead of 872](#72-c3s3-central-the-next-packet-planned-290-us-ahead-instead-of-872)
+  - [74. Short answers read without the general decoder](#74-short-answers-read-without-the-general-decoder)
 - [Receive throughput](#receive-throughput)
   - [12. Derived BD_ADDR with two length bytes in the LAP for 3-slot reception](#12-derived-bd_addr-with-two-length-bytes-in-the-lap-for-3-slot-reception)
   - [13. Per-central access-address offset selection and byte-wise reframing](#13-per-central-access-address-offset-selection-and-byte-wise-reframing)
@@ -30,11 +33,15 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [16. Byte-at-a-time 32-bit E0 stream cipher with two-step combiner table](#16-byte-at-a-time-32-bit-e0-stream-cipher-with-two-step-combiner-table)
   - [17. IRAM local-variable E0 keystream loop with bit-spread table (e0_run)](#17-iram-local-variable-e0-keystream-loop-with-bit-spread-table-e0_run)
   - [18. TX and RX E0 keystream precomputation while a pair is on air (ks_ahead, M1)](#18-tx-and-rx-e0-keystream-precomputation-while-a-pair-is-on-air-ks_ahead-m1)
+  - [73. The key stream made ahead is for a packet that did not have to wait](#73-the-key-stream-made-ahead-is-for-a-packet-that-did-not-have-to-wait)
+  - [75. E0 with 1.6 KB of tables, always in RAM](#75-e0-with-16-kb-of-tables-always-in-ram)
   - [19. Single E0 keystream shared across both prebuilt peripheral replies](#19-single-e0-keystream-shared-across-both-prebuilt-peripheral-replies)
 - [Audio coding](#audio-coding)
   - [20. Fixed-point integer SBC encoder (SBC_ENC_FIXED) and optional IRAM placement](#20-fixed-point-integer-sbc-encoder-sbc_enc_fixed-and-optional-iram-placement)
   - [21. Mono-on-stereo single-channel analysis filterbank shortcut](#21-mono-on-stereo-single-channel-analysis-filterbank-shortcut)
   - [22. DH3-aligned SBC frame packing and adaptive top-of-step bitpool control](#22-dh3-aligned-sbc-frame-packing-and-adaptive-top-of-step-bitpool-control)
+  - [71. 3-slot packets filled to the last byte (183 instead of 168)](#71-3-slot-packets-filled-to-the-last-byte-183-instead-of-168)
+  - [76. The last step of the bitrate: a limit of 88 % instead of 85](#76-the-last-step-of-the-bitrate-a-limit-of-88--instead-of-85)
   - [23. Host-side A2DP source media queue for peer absences](#23-host-side-a2dp-source-media-queue-for-peer-absences)
   - [24. Subband-domain stored-SBC transcoding (sbc_transcode_frame)](#24-subband-domain-stored-sbc-transcoding-sbc_transcode_frame)
   - [25. 32 kHz streaming option with symmetric Q15 anti-aliasing low-pass](#25-32-khz-streaming-option-with-symmetric-q15-anti-aliasing-low-pass)
@@ -43,6 +50,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [62. Browsing in the gaps of the music](#62-browsing-in-the-gaps-of-the-music)
   - [63. The bitrate of a stream's first seconds](#63-the-bitrate-of-a-streams-first-seconds)
   - [65. A link that stands still is not a slow link](#65-a-link-that-stands-still-is-not-a-slow-link)
+  - [67. A source that is the peripheral asks how many of its answers were empty](#67-a-source-that-is-the-peripheral-asks-how-many-of-its-answers-were-empty)
   - [68. Sound that waits is kept encoded (BTC_MEDIA_AHEAD_MS)](#68-sound-that-waits-is-kept-encoded-btc_media_ahead_ms)
 - [Sink buffering and output](#sink-buffering-and-output)
   - [28. Sink jitter buffer with linear-interpolation drift correction](#28-sink-jitter-buffer-with-linear-interpolation-drift-correction)
@@ -96,9 +104,9 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 1. Interrupt-time packet decode and prebuilt peripheral replies
 - **Chips**: all (engine); C6 (hardware radio path)
-- **Cost before**: A Classic peripheral must transmit its answer 625 us after the start of the central's packet (about 250 us after a full 1-slot packet ends, and 176 us after a C6 reception ends at L = 46), with ARQN depending on the received CRC. Building, whitening, and ciphering a full reply packet takes longer than that budget, and waking the link-layer task adds further delay.
-- **What was done**: Before every receive slot, `sl_link_arm()` prebuilds every candidate reply (in-flight data, NULL, and next data, for both 1-slot and 3-slot answer positions) and `br_fast_rx_prepare()` precomputes `hdr_white` (18 bits), `crc_init`, and `mask[BR_FAST_BODY_MAX]` (whitening XOR E0 keystream). Inside the radio END interrupt (`phy_hook` -> `reply_on_end`), `br_engine_pick_reply()` calls `br_fast_rx_decode()` (in `IRAM_ATTR` using `DRAM_ATTR` nibble CRC table `s_crc_nibble[16]`, mirrored HEC `fast_hec()`, and table-driven (15,10) 2/3 FEC syndrome tables `s_fec_lo`/`s_fec_hi`/`s_fec_fix`) and picks the prebuilt reply, overwriting only its 8 header bytes via `br_fast_tx_set_header()` (`BR_FAST_HDR_BYTES = 8`). On C6, the reply TX item is already queued behind RX with `ls[5]` bit 26 clear and armed in place (see hardware-hacks.md #65 "C6 END interrupt from the first hook of the controller's radio interrupt" and #66 "C6 answer items queued without the TX-ready bit and armed from the END interrupt").
-- **Effect**: On an ESP32-C6 peripheral against an ESP32-C3 central, the longest END interrupt was 18 us for 1-slot packets in a 280 s run (48,362 packets heard and answered, 0 late, answers on air at 625 + 0.28 us, sd 0.74 us across 136 exchanges) and 22 us (1-slot) / 50 us (3-slot) in a 10-minute audio run (107,113 of 107,114 answered, 1 late, 3-slot answers at 1875 + 0.06 us, sd 0.85 us across 20 exchanges). Host `test_fast_paths` checked equivalence with `br_air_extract_rx` and `br_air_build_packet_tx` over 20,000 random packets.
+- **Cost before**: A Classic peripheral must transmit its answer 625 us after the start of the central's packet (about 250 us after a full 1-slot packet ends, and 176 us after a C6 reception ends at L = 46). ARQN depends on the received CRC. Building, whitening, and ciphering a full reply packet takes longer than that budget, and waking the link-layer task adds further delay.
+- **What was done**: Before every receive slot, `sl_link_arm()` prebuilds every candidate reply (in-flight data, NULL, and next data, for both 1-slot and 3-slot answer positions) and `br_fast_rx_prepare()` precomputes `hdr_white` (18 bits), `crc_init`, and `mask[BR_FAST_BODY_MAX]` (whitening XOR E0 keystream). Inside the radio END interrupt (`phy_hook` -> `reply_on_end`), `br_engine_pick_reply()` decodes the packet with `br_fast_rx_decode()`, picks the prebuilt reply, and overwrites only its 8 header bytes via `br_fast_tx_set_header()` (`BR_FAST_HDR_BYTES = 8`). That decoder runs in `IRAM_ATTR` using the `DRAM_ATTR` nibble CRC table `s_crc_nibble[16]`, mirrored HEC `fast_hec()`, and table-driven (15,10) 2/3 FEC syndrome tables `s_fec_lo`/`s_fec_hi`/`s_fec_fix`. On C6, the reply TX item is already queued behind RX with `ls[5]` bit 26 clear and armed in place (see hardware-hacks.md #65 "C6 END interrupt from the first hook of the controller's radio interrupt" and #66 "C6 answer items queued without the TX-ready bit and armed from the END interrupt").
+- **Effect**: On an ESP32-C6 peripheral against an ESP32-C3 central, the longest END interrupt was 18 us for 1-slot packets in a 280 s run (48,362 packets heard and answered, 0 late, answers on air at 625 + 0.28 us, sd 0.74 us across 136 exchanges). In a 10-minute audio run, the longest END interrupt was 22 us (1-slot) and 50 us (3-slot), with 107,113 of 107,114 answered, 1 late, and 3-slot answers at 1875 + 0.06 us (sd 0.85 us across 20 exchanges). Host `test_fast_paths` checked equivalence with `br_air_extract_rx` and `br_air_build_packet_tx` over 20,000 random packets.
 - **Evidence**: **hardware measured** (C6) and **simulator only** (`sim_duplex`, `test_fast_paths`); `docs/peripheral-role.md` ("The timing problem", "On the ESP32-C6", "3-slot packets into the C6").
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` `BR_ISR_CODE`, `BR_ISR_TABLE`, `br_fast_has_crc()`, `br_fast_slot_count()`, `br_fast_rx_prepare()`, `br_fast_rx_header()`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `BR_FAST_BODY_MAX`, `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.c` `s_crc_nibble`, `s_fec_lo`, `s_fec_hi`, `s_fec_fix`, `fast_hec()`, `br_fast_rx_prepare()`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `sl_link_arm()`, `br_engine_pick_reply()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `reply_on_end()`, `phy_hook()`, `br_c6_schedule_rx_reply()`
 - **Status**: in use
@@ -115,7 +123,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 3. C6 TX-ready bit armed from header peek before full decode
 - **Chips**: C6 (radio); all (engine helper)
 - **Cost before**: After a 3-slot packet ends on the C6 (P + 1657 to P + 1713 us for L2 = 196..203), the answer TX item's word 2 reads `ls[5]` bit 26 (TX ready) at P + 1774 us, leaving 61 to 117 us. Full DH3/DM3 decode (header, 2/3 FEC, E0 mask, CRC) took up to 50 us, leaving little margin before word 2.
-- **What was done**: Probe P3 established that the baseband reads `ls[5]` bit 26 at word 2 (41 us before the frame) while reading length and payload bytes as it transmits (even 40 us after frame start). `reply_on_end()` now calls `br_engine_peek()` first, which calls `br_fast_rx_header()` only to check sync word, HEC, `lt_addr`, and slot count; if an answer is due at the queued time, it sets `BR_LS5_TX_READY` immediately, then runs full `br_engine_pick_reply()` and `load_tx_packet()` (clearing the bit back if full decode declines to answer). See hardware-hacks.md #75 "C6 peripheral: the TX-ready bit set from the header, the packet written later".
+- **What was done**: Probe P3 established that the baseband reads `ls[5]` bit 26 at word 2 (41 us before the frame) while reading length and payload bytes as it transmits (even 40 us after frame start). `reply_on_end()` now calls `br_engine_peek()` first, which uses `br_fast_rx_header()` only to check sync word, HEC, `lt_addr`, and slot count. If an answer is due at the queued time, it sets `BR_LS5_TX_READY` immediately, then runs full `br_engine_pick_reply()` and `load_tx_packet()` (clearing the bit back if full decode declines to answer). See hardware-hacks.md #75 "C6 peripheral: the TX-ready bit set from the header, the packet written later".
 - **Effect**: Header peek sets the TX-ready bit in 4 to 10 us instead of waiting up to 50 us. In a 10-minute C3-to-C6 audio run, 107,112 of 107,113 answers were armed in time (1 late).
 - **Evidence**: **hardware measured**; `docs/hardware-hacks.md` #75; `docs/peripheral-role.md` ("3-slot packets into the C6"); `docs/re/c6-slave-timing.md` section 12 (P3).
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `br_engine_peek()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `reply_on_end()`
@@ -124,7 +132,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 4. C6 early-look timer and receive cut for mixed and oversized windows
 - **Chips**: C6
 - **Cost before**: A 3-slot receive window stays open until P + 1700 us (or later when a foreign central's length byte exceeds 203), which passes a 1-slot packet's P + 625 us answer deadline and forces costly short/long window switches (one retransmission per switch). For oversized 3-slot windows (L > 203), restarting the timeline at the 3-slot answer was too late (1,040 late out of about 2,700 packets).
-- **What was done**: A `gptimer` at radio-interrupt priority (`early_arm()` / `early_look()`, requiring `CONFIG_GPTIMER_ISR_IRAM_SAFE`) fires at `BR_EARLY_US = 385 us` after the expected start and reads bytes already landing in HP SRAM (probe P11: 5 us after each byte's last air bit), inferring packet start `early_ts` to ~1 us from the byte arrival edge. For a 1-slot packet (or an oversized 1-slot window), it runs `br_engine_pick_reply()` and restarts the timeline at the answer (`reply_move()`), ending reception early; advertising `caps.answers_early` lets `br_slave.c` stay in long windows without switching. For an oversized 3-slot window (`s->cut`, L > 203), `early_look()` sets `BR_LS5_TX_READY` from the header peek and arms `cut_arm()` for `BR_CUT_US + BR_CUT_LAND_US + shift` (P + 1626 + 16 + k us); `cut_now()` then picks and loads the reply while the baseband preempts the running reception at the TX item (probe P14). See hardware-hacks.md #76 "C6 peripheral: the early look, for 1-slot packets in a 3-slot window" and #82 "Peripheral: the access address at an offset chosen for each central, and the cut".
+- **What was done**: A `gptimer` at radio-interrupt priority (`early_arm()` / `early_look()`, requiring `CONFIG_GPTIMER_ISR_IRAM_SAFE`) fires at `BR_EARLY_US = 385 us` after the expected start and reads bytes already landing in HP SRAM (probe P11: 5 us after each byte's last air bit). From the byte arrival edge, it infers the packet start `early_ts` to ~1 us. For a 1-slot packet (or an oversized 1-slot window), it runs `br_engine_pick_reply()` and restarts the timeline at the answer (`reply_move()`), ending reception early. Advertising `caps.answers_early` lets `br_slave.c` stay in long windows without switching. For an oversized 3-slot window (`s->cut`, L > 203), `early_look()` sets `BR_LS5_TX_READY` from the header peek and arms `cut_arm()` for `BR_CUT_US + BR_CUT_LAND_US + shift` (P + 1626 + 16 + k us). `cut_now()` then picks and loads the reply while the baseband preempts the running reception at the TX item (probe P14). See hardware-hacks.md #76 "C6 peripheral: the early look, for 1-slot packets in a 3-slot window" and #82 "Peripheral: the access address at an offset chosen for each central, and the cut".
 - **Effect**: Early look ran in at most 31 to 32 us (answering both 1-slot packets seen in the 10-minute C3-to-C6 run without mode switches). The receive cut answered 2,051 of 2,051 3-slot packets with 0 late (max 81 us ISR work, 0 source drops over 16 s at forced k = 11 or 12) and 51,644 of 51,644 3-slot packets (1 late, 0 dropped/lost) in a 300 s foreign-LAP stream.
 - **Evidence**: **hardware measured** and **simulator only** (`sim_duplex --c6 --foreign`); `docs/re/c6-slave-timing.md` ("Offsets of the access address and the cut"); `docs/peripheral-role.md` ("3-slot packets into the C6", "3-slot packets from any central").
 - **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `BR_LAND_BASE_US`, `BR_CUT_US`, `BR_EARLY_US`, `br_c6_radio_caps()`, `early_arm()`, `early_look()`, `cut_arm()`, `cut_now()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `sl_link_done()`
@@ -132,7 +140,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 5. C6 immediate retirement of unused answer items
 - **Chips**: C6
-- **Cost before**: After a long window with no answer (NULL, empty window, wrong address), the queued unarmed TX item waited at P + 1875 us across the next central slot, causing controller assertions within 25 s (`r_ble_lll_sched_check_remaining_entries` line 1714). After a 1-slot window whose reply item was sized for a 3-slot DH3 answer, leaving the unused TX item queued blocked the next central slot so the C6 heard only every second central slot, causing stalls of 0.5 s or more during C6-to-C3 streaming.
+- **Cost before**: After a long window with no answer (NULL, empty window, wrong address), the queued unarmed TX item waited at P + 1875 us across the next central slot, causing controller assertions within 25 s (`r_ble_lll_sched_check_remaining_entries` line 1714). After a 1-slot window whose reply item was sized for a 3-slot DH3 answer, leaving the unused TX item queued blocked the next central slot, so the C6 heard only every second central slot, which led to stalls of 0.5 s or more during C6-to-C3 streaming.
 - **What was done**: In `reply_on_end()` (and `early_look()` / `cut_now()`), whenever no answer was armed after a long window or a > 625 us answer item, the ISR calls `reply_move(x, NULL, now + BR_REPLY_RETIRE_US)` (`BR_REPLY_RETIRE_US = 20 us`) to restart the timeline at the item as a brief empty item that finishes immediately. See hardware-hacks.md #77 "C6 peripheral: an answer item that is not needed is retired at once".
 - **Effect**: Eliminated assertions (0 in 15 minutes of streaming vs 2 in 25 s before) and eliminated half-slot-skipping stalls (C6-to-C3 5-minute run: 60,176 central packets heard, all answered, 0 late).
 - **Evidence**: **hardware measured**; `docs/hardware-hacks.md` #77; `docs/peripheral-role.md` ("3-slot packets into the C3").
@@ -150,16 +158,16 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 7. C3/S3 arbiter lead shortened from 1587 us to 872 us (rwip_prog_delay = 1)
 - **Chips**: C3, S3 (hardware measured on C3 only)
-- **Cost before**: RivieraWaves `r_sch_arb_insert()` refuses fixed-time items earlier than `now + rwip_prog_delay` half-slots + 500 us. At the default `rwip_prog_delay = 3` (1437.5 us) plus 150 us adapter margin (1587 us total), exchanges carrying a 3-slot peripheral answer stretched to 12 to 14 slots (~120 exchanges/s), causing the source to drop to bitpool 10 and lose 109 packets at the sink.
-- **What was done**: `br_c3_radio_init()` sets `rwip_prog_delay = 1u` (its other consumers are BLE connection events, which do not run) and reduces `C3_ARB_MARGIN_US` from 150 us to 60 us, giving a minimum lead of 812.5 + 60 = 872 us (leaving 312.5 us for the arbiter start callback to push the ET entry, which requires 175 us). See hardware-hacks.md #81 "C3/S3 arbiter lead 872 us instead of 1587 (`rwip_prog_delay` = 1)".
-- **Effect**: On an ESP32-C3 central receiving 3-slot packets from an ESP32-C6 peripheral, exchanges tightened to 8 slots (5 ms: next master packet 7 slots after the answer in 59,215 of 59,266 pairs over 5 minutes), supporting ~290 kbit/s max DH3 payload (~200 kbit/s SBC at bitpool 28) with 0 refused items, 0 skipped items, and 0 baseband errors in 59,420 pairs.
+- **Cost before**: RivieraWaves `r_sch_arb_insert()` refuses fixed-time items earlier than `now + rwip_prog_delay` half-slots + 500 us. At the default `rwip_prog_delay = 3` (1437.5 us) plus 150 us adapter margin (1587 us total), exchanges carrying a 3-slot peripheral answer stretched to 12 to 14 slots (~120 exchanges/s), so the source dropped to bitpool 10 and the sink lost 109 packets.
+- **What was done**: `br_c3_radio_init()` sets `rwip_prog_delay = 1u` (its other consumers are BLE connection events, which do not run) and reduces `C3_ARB_MARGIN_US` from 150 us to 60 us. That gives a minimum lead of 812.5 + 60 = 872 us, leaving 312.5 us for the arbiter start callback to push the ET entry (which requires 175 us). See hardware-hacks.md #81 "C3/S3 arbiter lead 872 us instead of 1587 (`rwip_prog_delay` = 1)".
+- **Effect**: On an ESP32-C3 central receiving 3-slot packets from an ESP32-C6 peripheral, exchanges tightened to 8 slots (5 ms: the next master packet went 7 slots after the answer in 59,215 of 59,266 pairs over 5 minutes). That supported ~290 kbit/s max DH3 payload (~200 kbit/s SBC at bitpool 28) with 0 refused items, 0 skipped items, and 0 baseband errors in 59,420 pairs.
 - **Evidence**: **hardware measured** (C3); `docs/peripheral-role.md` ("3-slot packets into the C3").
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `C3_ARB_MARGIN_US`, `rwip_prog_delay`, `br_c3_radio_init()`
-- **Status**: in use
+- **Status**: in use; a connection's packets go past the arbiter where that is too much (entry 72)
 
 ### 8. C3/S3 immediate abort on RX interrupt and short RXWINSZ search
 - **Chips**: C3, S3 (hardware measured on C3 only)
-- **Cost before**: A RivieraWaves format-29 RX item does not end when its packet finishes or when `RXWINSZ` expires: it stayed on air until aborted 40 us after the planned window end, and on empty windows the abort took effect only after the running `RXWINSZ` search finished (with `RXWINSZ = 1880 us`, an empty 3-slot window ended at 3,737 us, 1,897 us after the abort), delaying the next master packet.
+- **Cost before**: A RivieraWaves format-29 RX item does not end when its packet finishes or when `RXWINSZ` expires; it stayed on air until aborted 40 us after the planned window end. On empty windows, the abort took effect only after the running `RXWINSZ` search finished (with `RXWINSZ = 1880 us`, an empty 3-slot window ended at 3,737 us, 1,897 us after the abort), which delayed the next master packet.
 - **What was done**: In `c3_frm_cbk()` on `irq_type == 2` (RX packet in), the ISR pushes the received packet event to the engine immediately when >= 2 pool pairs are active (`s_pool_pairs >= 2 && s_alloc_pairs >= 2`) and triggers `end_tmr_now(slot_id)` instead of waiting for window end. In `setup_rx_slot_locked()`, connection answer windows (`max_len != 0 && !id_only`) program a short `CS_W_RXWINSZDEF` covering only the arrival uncertainty around the slot (`(C3_RX_EARLY_US + rx_sync_win_us + C3_RX_SYNC_TAIL_US + rx_shift + 1) / 2`, ~119 us for 1-slot/offset-8). See hardware-hacks.md #80 "C3/S3 receptions aborted when the packet is in, short searches".
 - **Effect**: After a packet arrives (at P + 1724 us for a 3-slot packet), the format-29 item ends 34 us later (vs waiting for full window end). On empty 3-slot windows, shortening `RXWINSZ` from 1,880 us to 119 us reduced post-abort finish time from 1,897 us to 285 us (over at 2,125 us instead of 3,737 us, n = 1,798), while still receiving all 5,531 matched multi-slot packets whole.
 - **Evidence**: **hardware measured** (C3); `docs/re/c3-slave-timing.md` section 9.
@@ -177,8 +185,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 10. Adaptive slot-build allowance and ready-keystream fast slot pick (fast_pick, M3)
 - **Chips**: all
-- **Cost before**: In central mode, a single slow encrypted build (when the precomputed keystream missed) pushed the packet to a later master slot; because the next keystream prediction used the last slot's distance, the link stayed stuck on the slower cadence. In peripheral mode, prebuilding all slot answers with E0 exceeded the fixed margin on C6, causing every window to arrive too late (0 of 0 inquiry IDs heard).
-- **What was done**: `pair_built_in_time()` tracks build durations in three separate adaptive allowances `build_allow_us[3]` (raising immediately to `1.25x` measured build time, decaying 15/16 per pair). With `fast_pick` (M3, default on, requires `ks_ahead`), `build_class = 2` lets a pair with a ready keystream pick the earliest slot its shorter allowance permits (`fast_clk`), taking `ks_clk` when 0 to 4 ticks ahead and predicting the next keystream from `fast_clk` rather than the fallback slot. On the peripheral side, `sl_built()` tracks answer-build time into `s->build_us` (fading by 1/16 per slot, capped at `SL_BUILD_MAX_US = 1100 us` in code; note conflict below) and adds it in `sl_lead()`. See hardware-hacks.md #24 and #73 "Peripheral lead allows for the time to build the answers".
+- **Cost before**: In central mode, a single slow encrypted build (when the precomputed keystream missed) pushed the packet to a later master slot; because the next keystream prediction used the last slot's distance, the link stayed stuck on the slower cadence. In peripheral mode, prebuilding all slot answers with E0 exceeded the fixed margin on C6, causing every window to arrive too late (no inquiry ID heard).
+- **What was done**: `pair_built_in_time()` tracks build durations in three separate adaptive allowances `build_allow_us[3]` (raising immediately to `1.25x` measured build time, decaying 15/16 per pair). With `fast_pick` (M3, default on, requires `ks_ahead`), `build_class = 2` lets a pair with a ready keystream pick the earliest slot its shorter allowance permits (`fast_clk`). It takes `ks_clk` when 0 to 4 ticks ahead and predicts the next keystream from `fast_clk` rather than the fallback slot. On the peripheral side, `sl_built()` tracks answer-build time into `s->build_us` (fading by 1/16 per slot, capped at `SL_BUILD_MAX_US = 1100 us` in code; note conflict below) and adds it in `sl_lead()`. See hardware-hacks.md #24 and #73 "Peripheral lead allows for the time to build the answers".
 - **Effect**: Peripheral `sl_built()` took C6 inquiry from 0 heard to 52 heard and 51 answered in 45 s (2026-12-16). Central `fast_pick` is verified in `host/sim_c3.c`; per `components/softbr_a2dp/README.md`, `fast_pick` has not yet been benchmarked on hardware in this version. The peripheral build-time cap `SL_BUILD_MAX_US` (`br_slave.c` `SL_BUILD_MAX_US`) was 600 us during the inquiry measurement and is 1100 us now.
 - **Evidence**: **hardware measured** (`sl_built` on C6); **simulator only** (`fast_pick` in `sim_c3.c`); `UPSTREAM.txt`; `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_engine_init()`, `pick_next_master_clk()`, `pair_built_in_time()`, `br_i_schedule_next_step()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `sl_lead()`, `sl_built()`
@@ -193,6 +201,50 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine_int.h` `BR_PEER_DATA_HOLD_US`, `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_i_schedule_next_step()`
 - **Status**: in use
 
+### 70. The radio path's code in RAM (BR_HOT_IN_IRAM)
+- **Chips**: C3, S3 (measured on the C3)
+- **Cost before**: Between an answer and the next packet about 5 KB of code runs once. On a chip that does other work in
+  between (an e-paper reader that draws and reads its card while it plays) none of it is in the flash cache by then. Each
+  line of 32 bytes costs 1 to 2 us, and the next slot was picked about 850 us after the answer's slot began, too late for
+  most of the early ones.
+- **What was done**: `BR_HOT` marks 18 functions on that way: reading a short answer (entry 74), the acknowledgement,
+  picking the slot, putting the packet together, its CRC, whitening and cipher. With `BR_HOT_IN_IRAM=1` they are in RAM.
+  Marking 20 KB, everything the profile showed, brought more (the last row), but few applications can spare that.
+- **Effect**: a C3 with a C6 as the receiver, both encrypted, no packet lost in any of the runs:
+
+  | In RAM | Slot picked after | Bitpool | Air time |
+  |---|---|---|---|
+  | nothing | about 850 us | 37 | 87 % |
+  | 5.1 KB (`BR_HOT_IN_IRAM=1`) | about 700 us | 37 | 72 to 78 % |
+  | 20 KB (trial) | about 600 us | 46 | 84 % |
+
+- **Evidence**: **hardware measured** (2026-12-26); `tools/check_iram.py` checks where the functions end up.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` (`BR_HOT`), `softbr_memory.h` (`BR_HOT_IN_IRAM`)
+- **Status**: in use; on by default on a C3 and S3, off with the low memory setting
+
+### 72. C3/S3 central: the next packet planned 290 us ahead instead of 872
+- **Chips**: C3, S3 (measured on the C3)
+- **Cost before**: The ROM's scheduler wants 872 us of notice on top of the 0.4 to 0.9 ms in which a packet is built, so
+  the air stood still for a slot pair or two after every answer.
+- **What was done**: A connection's packet goes straight into the ring that the scheduler feeds, when nothing else of ours
+  is there (`docs/hardware-hacks.md` 121).
+- **Effect**: bitpool 31 to 37 on the way from a C3 to a C6, with the code still in flash.
+- **Evidence**: **hardware measured** (2026-12-26)
+- **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_sched_tx_rx`)
+- **Status**: in use
+
+### 74. Short answers read without the general decoder
+- **Chips**: all, as the central
+- **Cost before**: Most answers of headphones to a stream are NULL packets of 126 us. They went through the decoder for
+  every kind of packet, 3 KB of code with searches for lost bits and FHS seeds.
+- **What was done**: `short_answer()` looks for a NULL or POLL with its bits in place: at most 3 errors in the part of the
+  sync word it sees, the header by majority of three, a right HEC. Anything else goes to the general decoder as before.
+- **Effect**: only this small one has to be in RAM (entry 70). The two agree on 20,000 damaged packets.
+- **Evidence**: **simulator only** for the comparison (`test_air_hop.c`, `test_short_answers`); in all runs of entry 70's
+  second row from 2026-12-26 on.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` (`short_answer`, `br_air_extract_rx`)
+- **Status**: in use
+
 ---
 
 ## Receive throughput
@@ -200,7 +252,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 12. Derived BD_ADDR with two length bytes in the LAP for 3-slot reception
 - **Chips**: all (used by C6 peripheral and C3/S3 central)
 - **Cost before**: Correlating sync-word bits 0..31 made the BLE modem read `LAP[13:6] = 46` as the packet length byte (1-slot only). Streaming audio into a C6 peripheral or C3 central was limited to ~57 kbit/s (265 exchanges/s x 27 B DH1), below the ~80 kbit/s needed even at bitpool 10, dropping 1,741 of 3,714 media packets in a 150 s C3-to-C6 run.
-- **What was done**: `br_derive_c6_bdaddr()` sets both `LAP[13:6] = 46` (offset 0, 1-slot packets) and `LAP[21:14] = 196..203` (`BR_LONG_LEN_MIN..BR_LONG_LEN_MAX`, offset 8, full 196-byte DH3/DM3 packets ending at P + 1657..1713 us, in time for C6's P + 1774 us answer), requiring both 32-bit windows to satisfy `br_access_addr_quality_ok()` (1,295 of 2,048 choices of the remaining 11 hashed LAP bits pass). Long windows correlate sync bits 8..39 and restore framing with zero bit shifts (`br_long_window_frame()`). Because both directions of a link use the central's access code, a C3/S3 central with a derived LAP receives 3-slot packets from any peripheral. See hardware-hacks.md #12, #74, and #79.
+- **What was done**: `br_derive_c6_bdaddr()` sets both `LAP[13:6] = 46` (offset 0, 1-slot packets) and `LAP[21:14] = 196..203` (`BR_LONG_LEN_MIN..BR_LONG_LEN_MAX`, offset 8, full 196-byte DH3/DM3 packets ending at P + 1657..1713 us, in time for C6's P + 1774 us answer). Both 32-bit windows must satisfy `br_access_addr_quality_ok()`; 1,295 of 2,048 choices of the remaining 11 hashed LAP bits pass. Long windows correlate sync bits 8..39 and restore framing with zero bit shifts (`br_long_window_frame()`). Because both directions of a link use the central's access code, a C3/S3 central with a derived LAP receives 3-slot packets from any peripheral. See hardware-hacks.md #12, #74, and #79.
 - **Effect**: C3-to-C6 throughput jumped from ~57 kbit/s (half of media packets dropped) to 223 kbit/s SBC / 231 kbit/s L2CAP at bitpool 34 (10-minute run: 106,940 3-slot packets heard and answered out of 107,114, 0 media packets dropped, 0 lost). C6-to-C3 reached ~200 kbit/s SBC at bitpool 28 (5-minute run: 59,258 3-slot packets, 0 dropped, 0 lost).
 - **Evidence**: **hardware measured**; `docs/peripheral-role.md` ("First audio into a C6 sink", "3-slot packets into the C6", "3-slot packets into the C3").
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.h` `br_derive_c6_bdaddr()`, `BR_LONG_LEN_MIN`, `BR_LONG_LEN_MAX`, `br_lap_takes_3slot()`, `br_long_window_frame`, `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` `br_lap_takes_3slot()`, `br_derive_c6_bdaddr()`, `components/softbr_a2dp/port/esp32c6/port.cmake`, `components/softbr_a2dp/port/rwbt/port.cmake`
@@ -209,7 +261,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 13. Per-central access-address offset selection and byte-wise reframing
 - **Chips**: C6 (peripheral), C3/S3 (central); engine helper for all
 - **Cost before**: Relying on offset 8 limited 3-slot peripheral reception to boards carrying the derived LAP (only 6.1% of arbitrary LAPs have a suitable length byte at offset 8), leaving foreign centrals stuck at 1-slot packets (57 kbit/s). In the C3 probe, bit-by-bit reframing (`reframe_bits`) added about 1 us per byte (~200 us per DH3) to the RX interrupt.
-- **What was done**: At link setup, `br_pick_offsets()` scans all 21 offsets `k = 0..20` (`BR_OFFSET_MAX`) of the central's sync word (including the 4-bit trailer for `k > 16` via `br_offset_len()`), preferring offset 8 (3-slot) and offset 0 (1-slot) so our own addresses stay unchanged, then rule-passing offsets in range (`196..203` or `40..50`), then the shortest longer offset (handled by the C6 receive cut or early look, entry 4), falling back to non-rule-passing offsets only if needed. `offsets_of()` caches the result per sync word. `br_frame_from_offset()` realigns received bytes byte-wise (two shifts per byte) instead of bit-by-bit. Both `BTC_PERIPHERAL_RX_BY_LAP` and `BTC_CENTRAL_RX_BY_LAP` allow 3-slot packets in LMP whenever `of.has_long` is true. See hardware-hacks.md #82 "Peripheral: the access address at an offset chosen for each central, and the cut".
+- **What was done**: At link setup, `br_pick_offsets()` scans all 21 offsets `k = 0..20` (`BR_OFFSET_MAX`) of the central's sync word, including the 4-bit trailer for `k > 16` via `br_offset_len()`. It prefers offset 8 (3-slot) and offset 0 (1-slot) so our own addresses stay unchanged, then rule-passing offsets in range (`196..203` or `40..50`), then the shortest longer offset (handled by the C6 receive cut or early look, entry 4), and falls back to non-rule-passing offsets only if needed. `offsets_of()` caches the result per sync word. `br_frame_from_offset()` realigns received bytes byte-wise (two shifts per byte) instead of bit-by-bit. Both `BTC_PERIPHERAL_RX_BY_LAP` and `BTC_CENTRAL_RX_BY_LAP` allow 3-slot packets in LMP whenever `of.has_long` is true. See hardware-hacks.md #82 "Peripheral: the access address at an offset chosen for each central, and the cut".
 - **Effect**: Exhaustive sweep over all 2^24 LAPs (`host/lap_share.c`): 95.44% of centrals obtain 3-slot reception (45.66% via the cut) and 100% obtain a full-DH1 1-slot offset (61.03% via early look). On hardware with a synthetic foreign LAP (`-DSOFTBR_TEST_LAP`, chosen offset 4, length 210): 300 s C3-to-C6 streamed at bitpool 34 with 51,644/51,644 3-slot packets answered (1 late, 0 dropped/lost), and 300 s C6-to-C3 streamed at bitpool 28 with 59,213 packets (0 dropped/lost).
 - **Evidence**: **hardware measured** and **simulator only** (`lap_share`, `test_air_hop`, `sim_duplex --foreign`); `docs/re/c3-slave-timing.md` section 10; `docs/re/c6-slave-timing.md` ("Offsets of the access address and the cut"); `docs/peripheral-role.md` ("3-slot packets from any central").
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.h` `BR_OFFSET_MAX`, `BR_SHORT_LEN_MIN`, `BR_SHORT_LEN_MAX`, `br_offsets_t`, `br_pick_offsets()`, `br_offset_len()`, `br_frame_from_offset()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` `pick_one()`, `pick_shortest()`, `br_pick_offsets()`, `br_frame_from_offset()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `offsets_of()`, `br_c6_schedule_rx_reply()`, `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `drain_rx_descs_isr()`, `setup_rx_slot_locked()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` `evt_worker_task()`, `connect_internal()`
@@ -234,7 +286,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 15. Adaptive Frequency Hopping channel avoidance (btc_afh.h)
 - **Chips**: all
 - **Cost before**: A nearby Wi-Fi network overlapping ~20 contiguous Bluetooth channels reduces answer rates on those channels to 0..40% (vs 70..90% on clear channels), wasting air time on retransmissions.
-- **What was done**: Every 10 s while streaming, the host reads per-channel pair/answer counts via `BR_VS_GET_CHAN_WINDOW` (counts halve together at 255 to preserve ratios). `btc_afh_window()` finds the 90th-percentile reference channel (requiring >= 20 judged channels with >= 6 pairs each and reference >= `BTC_AFH_MIN_REF_PCT = 65%`), marks channels below half the reference as low, and removes channels that are low alongside a low or already-excluded neighbour in two consecutive windows (or one on repeat failure). It keeps at least `BTC_AFH_MIN_USED = 20` channels and retries removed channels after `BTC_AFH_OUT_WINDOWS = 6` windows (1 minute), doubling hold-out time up to 8 minutes (`BTC_AFH_MAX_STRIKES = 3`). `BR_VS_SET_AFH` sets the AFH instant 320 slots ahead (was 160).
+- **What was done**: Every 10 s while streaming, the host reads per-channel pair/answer counts via `BR_VS_GET_CHAN_WINDOW` (counts halve together at 255 to preserve ratios). `btc_afh_window()` finds the 90th-percentile reference channel (requiring >= 20 judged channels with >= 6 pairs each and reference >= `BTC_AFH_MIN_REF_PCT = 65%`) and marks channels below half the reference as low. It removes a channel that is low alongside a low or already-excluded neighbour in two consecutive windows, or in one window on repeat failure. It keeps at least `BTC_AFH_MIN_USED = 20` channels and retries removed channels after `BTC_AFH_OUT_WINDOWS = 6` windows (1 minute), doubling hold-out time up to 8 minutes (`BTC_AFH_MAX_STRIKES = 3`). `BR_VS_SET_AFH` sets the AFH instant 320 slots ahead (was 160).
 - **Effect**: In host tests (`components/softbr_a2dp/test/afh_test.c`), drops a simulated Wi-Fi band (20% answer rate vs 85% clear) while causing at most 4 spurious map changes in 1,000 windows on uniform 30..90% links. Not yet run on hardware in this version (`components/softbr_a2dp/README.md`).
 - **Evidence**: **simulator only** (`components/softbr_a2dp/test/afh_test.c`); `UPSTREAM.txt`; `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_afh.h` `btc_afh_t`, `btc_afh_window()`, `BTC_AFH_MIN_REF_PCT`, `BTC_AFH_MIN_USED`, `BTC_AFH_OUT_WINDOWS`, `BTC_AFH_MAX_STRIKES`, `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `handle_vendor_brc6()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_proto.h` `BR_VS_GET_CHAN_WINDOW`
@@ -247,11 +299,11 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 16. Byte-at-a-time 32-bit E0 stream cipher with two-step combiner table
 - **Chips**: all
 - **Cost before**: The initial bit-serial E0 implementation kept the ESP32-C6 link-layer task so busy on an encrypted link that it stopped serving its host. A second byte-at-a-time version using 64-bit variables and 56 serial startup ticks still took 310 us to initialise and 2 us per byte on C6 (368 us for a 30-byte packet, 640 us for a 3-slot packet).
-- **What was done**: `br_crypto.c` splits the 33-bit and 39-bit LFSRs into 32-bit `lo`/`hi` halves for 32-bit RISC-V/Xtensa registers, replaces ticks 0..24 (before any feedback switch closes) with direct parallel load `e0_first_25()` so only 15 serial ticks (t = 25..39) run bit-by-bit, steps LFSR1/2 by 8 bits and LFSR3/4 by two 4-bit nibbles per byte, and folds two steps of the summation combiner into a 4,096-byte lookup table `g_e0_fsm2[4096]` (alongside 256-byte `g_e0_fsm[256]`).
+- **What was done**: `br_crypto.c` splits the 33-bit and 39-bit LFSRs into 32-bit `lo`/`hi` halves for 32-bit RISC-V/Xtensa registers, and replaces ticks 0..24 (before any feedback switch closes) with direct parallel load `e0_first_25()` so only 15 serial ticks (t = 25..39) run bit-by-bit. It steps LFSR1/2 by 8 bits and LFSR3/4 by two 4-bit nibbles per byte, and folds two steps of the summation combiner into a 4,096-byte lookup table `g_e0_fsm2[4096]` (alongside 256-byte `g_e0_fsm[256]`).
 - **Effect**: Removed the 64-bit register overhead and 25 serial startup ticks; verified against Core Spec Vol 2 Part G sample data (`test_crypto.c`), 400 random keys against the prior version (`test_fast_paths.c`), and 5,000 random cases (467,522 bytes) against independent Python reference `host/e0_ref.py`. Exact isolated timing before `e0_run` (entry 17) is not separately recorded beyond the 2 us/byte figure.
 - **Evidence**: **hardware measured** (active on all encrypted links on C6, C3, S3) and **simulator only** (`test_crypto.c`, `test_fast_paths.c`, `host/e0_ref.py`); `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `g_e0_fsm`, `g_e0_fsm2`, `e0_init_fsm()`, `e0_first_25()`, `e0_byte()`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `g_e0_fsm`, `g_e0_fsm2`, `e0_init_fsm()`, `e0_taps_now()`, `e0_spread()`, `e0_rev8()`, `e0_byte()`, `e0_first_25()`, `br_crypto_e0_keystream()`
-- **Status**: in use
+- **Status**: the 32-bit registers are in use; `g_e0_fsm` and `g_e0_fsm2` are gone since 2026-12-26 (entry 75)
 
 ### 17. IRAM local-variable E0 keystream loop with bit-spread table (e0_run)
 - **Chips**: all (measured on C6)
@@ -260,16 +312,45 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: Cut 192-byte E0 keystream generation on C6 from 445 us to 237 us (~1.2 us/byte, nearly 2x faster).
 - **Evidence**: **hardware measured** (C6, 2026-12-16); `docs/hardware-hacks.md` #78; `docs/peripheral-role.md` ("3-slot packets into the C6").
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `e0_run()`, `g_e0_spread`, `br_crypto_e0_keystream()`
-- **Status**: in use
+- **Status**: in use, with the tables of entry 75 since 2026-12-26
 
 ### 18. TX and RX E0 keystream precomputation while a pair is on air (ks_ahead, M1)
 - **Chips**: all (hardware measured on C3)
 - **Cost before**: On an ESP32-C3, E0 keystream generation accounted for about 440 us of a ~650 us DH3 build (~2/3 of total build time), sitting directly inside the turnaround gap between an RX report and the next TX slot. In C3 latency tests, streaming fell below 240 kbit/s once controller latency reached +300 us.
-- **What was done**: After `queue_pair()` hands a pair to the radio (`pair_in_flight`), `br_engine.c` uses the air-time window to precompute (1) the incoming answer's E0 keystream (`ks_rx_buf`, 32 B for 1-slot or `BR_KS_BYTES = 192 B` for 3-slot) first, since it is needed first on RX decode, and (2) the next master TX packet's E0 keystream (`ks_buf`, 192 B) for the predicted slot `rx_clk + ks_delta`. When the answer arrives and the next packet is built, E0 reduces to a byte-wise XOR (`br_i_e0_cipher()`). Controlled by knob `ks_ahead` (default on).
+- **What was done**: While a pair is in flight (`pair_in_flight`) after `queue_pair()`, `br_engine.c` precomputes (1) the incoming answer's E0 keystream (`ks_rx_buf`, 32 B for 1-slot or `BR_KS_BYTES = 192 B` for 3-slot) first, because RX decode needs it first. It then precomputes (2) the next master TX packet's E0 keystream (`ks_buf`, 192 B) for the predicted slot `rx_clk + ks_delta`. When the answer arrives and the next packet is built, E0 reduces to a byte-wise XOR (`br_i_e0_cipher()`). Controlled by knob `ks_ahead` (default on).
 - **Effect**: On an ESP32-C3 board (2026-12-04), TX `ks_ahead` kept streaming at 274 kbit/s even with +600 us added controller latency (vs dropping below 240 kbit/s at +300 us without it). Adding RX keystream precomputation contributed to reaching 8-slot (5 ms) exchanges on a C3 central receiving 3-slot packets (5 minutes clean, 0 dropped, 0 lost).
 - **Evidence**: **hardware measured** (C3: TX latency test in an earlier version of the code; RX keystream on the current one) and **simulator only** (`sim_c3.c`); `docs/peripheral-role.md` ("3-slot packets into the C3"); `UPSTREAM.txt`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine_int.h` `BR_KS_BYTES`, `br_engine`, `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_i_e0_cipher()`, `br_engine_init()`, `br_i_schedule_next_step()`, `handle_connected_rx()`
 - **Status**: in use
+
+### 73. The key stream made ahead is for a packet that did not have to wait
+- **Chips**: all, as the central
+- **Cost before**: The key stream of the next packet is made for the slot that the last distance between two packets
+  suggests (entry 18). After a pause, when the queue had been empty, that distance was the length of the pause. The next
+  key stream was then for a slot two or three too late, and the packet waited for it or was ciphered anew.
+- **What was done**: The distance is only learned from a packet that was ready when its turn came (`ks_waited`).
+- **Effect**: key streams that fitted, on a C3 playing music with entries 70 and 72 in place: 24 and 41 % of the packets in
+  two runs before; after it 58 and 66 % to a C6 and 79 % to a C3.
+- **Evidence**: **hardware measured** (2026-12-26, "keystream ahead" in the diagnostics)
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` (`schedule_step`)
+- **Status**: in use
+
+### 75. E0 with 1.6 KB of tables, always in RAM
+- **Chips**: all (measured on the C3)
+- **Cost before**: The key stream loop (entry 17) looked up two steps of the combiner at a time in a table of 4 KB. With
+  the tables in flash (entry 39) that is one random read after another: on a C3 that played, drew and read its card at the
+  same time nearly every one missed the cache, and the key stream took 10 % of the processor.
+- **What was done**: The combiner only asks how many of the four registers' output bits are set, 0 to 4. `g_e0_spread`
+  (1,024 bytes) moves bit k of a byte to bit 3k, so adding four of its entries gives eight such numbers in one word.
+  `g_e0_pair` (592 bytes) takes two of them at once. Both are small enough to stay in RAM whatever `BR_CONST_TABLES` says.
+  The start no longer goes bit by bit: ticks 24 to 55, in which the registers' feedback switches close one after another,
+  run eight at a time as well (`e0_shift_in`).
+- **Effect**: 5.4 % of the processor instead of 10.4 % in the same playback. 3.7 KB less RAM with the standard memory
+  setting, 0.6 KB more with the low one, which had the large table in flash.
+- **Evidence**: **hardware measured** (2026-12-26), the test vectors of the specification and 400 keys against the second
+  version (`test_crypto.c`, `test_fast_paths.c`).
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` (`e0_run`, `e0_shift_in`, `e0_init_tables`)
+- **Status**: in use, instead of the tables of entries 16 and 17
 
 ### 19. Single E0 keystream shared across both prebuilt peripheral replies
 - **Chips**: all (hardware measured on C6)
@@ -317,7 +398,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 21. Mono-on-stereo single-channel analysis filterbank shortcut
 - **Chips**: all
 - **Cost before**: Encoding stereo PCM whose left and right channels are identical (for example mono audio or the 440 Hz test tone on a stereo A2DP stream) ran the 80-tap polyphase analysis filterbank and 8x16 cosine matrixing twice per block.
-- **What was done**: `sbc_encode_frame()` checks whether `pcm[2*i] == pcm[2*i + 1]` across the frame; if so, it sets `n_analysed = 1`, analyses only channel 0, copies `sb_sample[blk][0]` to `sb_sample[blk][1]`, and records `enc->x1_from_x0 = true` so channel 1's filter history `enc->x[1]` is lazily synced from `enc->x[0]` only when channels next differ.
+- **What was done**: `sbc_encode_frame()` checks whether `pcm[2*i] == pcm[2*i + 1]` across the frame. If so, it sets `n_analysed = 1`, analyses only channel 0, copies `sb_sample[blk][0]` to `sb_sample[blk][1]`, and records `enc->x1_from_x0 = true` so channel 1's filter history `enc->x[1]` is synced from `enc->x[0]` only when channels next differ.
 - **Effect**: Halves analysis filterbank computation on identical-channel stereo frames; isolated CPU time savings not measured.
 - **Evidence**: **hardware measured** (active during `a2dp_tone` streaming) and **simulator only** (`test_sbc_transcode.c`, `test_sbc_dec.c`).
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/sbc_enc.c` `sbc_encode_frame()`
@@ -325,8 +406,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 22. DH3-aligned SBC frame packing and adaptive top-of-step bitpool control
 - **Chips**: all
-- **Cost before**: Packing arbitrary SBC frame sizes into L2CAP media packets left 3-slot packets (`BR_DEFAULT_DH3_CAP = 168 B`, chosen to keep > 180 us PLL turnaround margin) partially empty, wasting air time. A fixed bitpool either dropped packets when headsets scanned away (~30% of the time in sound trials 11 and 12) or underused clean links.
-- **What was done**: `btc_rate_packing()` searches 1..3 DH3 packets (`BTC_RATE_MAX_DH3`) and 1..15 SBC frames (`BTC_RATE_MAX_FRAMES`) within `mtu` and `dh3_cap` (accounting for 17 B of L2CAP + RTP + SBC payload headers) to maximise frames per DH3 (`k / m`). Because several consecutive bitpools require the exact same DH3 count per frame, `btc_rate_top_of_step()` always picks the highest bitpool on that step ("it is free"). `btc_rate_end_window()` measures controller busy fraction `busy_pct`, steps up after 3 windows (`BTC_RATE_UP_WINDOWS`) when projected next-step load stays under `BTC_RATE_UP_PCT = 85%`, and steps down immediately on any packet loss or `busy_pct > 95%` (`BTC_RATE_DOWN_PCT`), holding for 10 windows (`BTC_RATE_HOLD_WINDOWS`). After 0.2.0 it also answers between windows: one step every 2 s was too slow for a stream that starts well above what the link carries (0.2.0, an ESP32-C6 to headphones: 162 packets lost in the first 15 s). `btc_rate_sent()` measures what the link carries over 0.4 to 2 s, and when more than 200 ms of sound wait (`btc_rate_queue()`, `BTC_RATE_CROWD_US`; one absence of the headphones explains 60 to 120 ms), the bitpool goes at once to 90 % of that rate (`BTC_RATE_CARRY_PCT`) and stays there until the queue is empty again. The bitpool a stream starts with is a guess too, so the first way up is not one step but as many as three good windows leave room for (`glimpse`): a careful start on a C3 went from 17 to 28 in 30 s, now in 11 to 14.
+- **Cost before**: Packing arbitrary SBC frame sizes into L2CAP media packets left 3-slot packets (`BR_DEFAULT_DH3_CAP`, then 168 B to keep > 180 us PLL turnaround margin; 183 since entry 71) partially empty, wasting air time. A fixed bitpool either dropped packets when headsets scanned away (~30% of the time in sound trials 11 and 12) or underused clean links.
+- **What was done**: `btc_rate_packing()` searches 1..3 DH3 packets (`BTC_RATE_MAX_DH3`) and 1..15 SBC frames (`BTC_RATE_MAX_FRAMES`) within `mtu` and `dh3_cap` (accounting for 17 B of L2CAP + RTP + SBC payload headers) to maximise frames per DH3 (`k / m`). Because several consecutive bitpools require the exact same DH3 count per frame, `btc_rate_top_of_step()` always picks the highest bitpool on that step ("it is free"). `btc_rate_end_window()` measures the controller busy fraction `busy_pct`. It steps up after 3 windows (`BTC_RATE_UP_WINDOWS`) when projected next-step load stays under `BTC_RATE_UP_PCT = 85%`, and steps down immediately on any packet loss or `busy_pct > 95%` (`BTC_RATE_DOWN_PCT`), holding for 10 windows (`BTC_RATE_HOLD_WINDOWS`). After 0.2.0 it also answers between windows: one step every 2 s was too slow for a stream that starts well above what the link carries (0.2.0, an ESP32-C6 to headphones: 162 packets lost in the first 15 s). `btc_rate_sent()` measures what the link carries over 0.4 to 2 s. When more than 200 ms of sound wait (`btc_rate_queue()`, `BTC_RATE_CROWD_US`; one absence of the headphones explains 60 to 120 ms), the bitpool goes at once to 90 % of that rate (`BTC_RATE_CARRY_PCT`) and stays there until the queue is empty again. The bitpool a stream starts with is a guess too, so the first way up is not one step but as many as three good windows leave room for (`glimpse`): a careful start on a C3 went from 17 to 28 in 30 s, now in 11 to 14.
 - **After a bad moment**: a queue that fills up once, in the middle of a stream, says little about the link: five bad seconds
   took a C3's stream from bitpool 42 to 13, held it there for 20 s and then let it up a step every 6 s. Now the way up is as
   far as three good windows leave room for, as after a start; when the queue fills up again within a minute, the old careful way.
@@ -337,10 +418,35 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` `btc_rate_packing()`, `btc_rate_top_of_step()`, `btc_rate_end_window()`, `BTC_RATE_UP_PCT`, `BTC_RATE_DOWN_PCT`, `BTC_RATE_HOLD_WINDOWS`, `BTC_RATE_MAX_DH3`, `BTC_RATE_MAX_FRAMES`, `btc_rate_sent()`, `btc_rate_queue()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` `stream_worker_task()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_proto.h` `BR_DEFAULT_DH3_CAP`
 - **Status**: in use
 
+### 71. 3-slot packets filled to the last byte (183 instead of 168)
+- **Chips**: all, as a source
+- **Cost before**: 3-slot packets were kept to 168 bytes, a margin for the radio's change from sending to receiving that
+  was chosen before anything had been measured. Every packet left 8 % of its slots unused.
+- **What was done**: `BR_DEFAULT_DH3_CAP` is 183, all that a DH3 holds. A media packet may then have 532 bytes
+  (`BTC_MEDIA_PKT_MAX`, 512 before): with the old limit the queue refused the longest ones, and the music broke off.
+- **Effect**: from a C3 to a C6 bitpool 28 became 31 at the same air time. The steps are now 17, 20, 23, 26, 28, 31, 37 and
+  46.
+- **Evidence**: **hardware measured** (2026-12-26), C3 source to C6 and C3 sinks; **simulator** (`sim_duplex`)
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_proto.h`,
+  `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_media_queue.h`
+- **Status**: in use
+
+### 76. The last step of the bitrate: a limit of 88 % instead of 85
+- **Chips**: all, as a source (measured on the C3)
+- **Cost before**: The control goes up a step when the load it expects from it stays below 85 % of the air time
+  (`BTC_RATE_UP_PCT`). From bitpool 37 at 71 to 73 % the next step (46) comes to 86 to 88 %, so a good link stayed at 37.
+- **What was done**: `BTC_RATE_UP_PCT` can be set from the build. A player with a large reserve of coded sound (entry 68,
+  400 ms) sets it to 88; the way down (95 %, or a packet lost) is unchanged.
+- **Effect**: bitpool 46 (290 kbit/s) instead of 37 (240) from a C3 to a C6, at 83 to 87 % of the air time, for a whole song
+  of 227 s without a packet lost. The recording is 24.6 dB above its difference from the original, 21.4 dB before.
+- **Evidence**: **hardware measured** (2026-12-26)
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h`
+- **Status**: off by default (85)
+
 ### 23. Host-side A2DP source media queue for peer absences
 - **Chips**: all
 - **Cost before**: Commercial speakers stop answering for 60 to 120 ms several times per second while scanning for other devices (sound trial 11, 2026-11-11: runs of 9 to 20 unanswered pairs every second). The controller's 8-packet flight budget held only ~70 ms of audio, causing the host to discard 1.3 media packets per second even when average link capacity sufficed.
-- **What was done**: Added a lock-free single-task ring buffer `btc_media_queue_t` (`BTC_MEDIA_QUEUE_DEPTH = 32` packets, ~279 ms at 3 frames/packet and 44.1 kHz, or more at higher frame counts) in the stream task so packets wait until the link catches up (at nearly twice stream rate), dropping the oldest packet only if the queue fills completely to bound latency.
+- **What was done**: Added a lock-free single-task ring buffer `btc_media_queue_t` (`BTC_MEDIA_QUEUE_DEPTH = 32` packets, ~279 ms at 3 frames/packet and 44.1 kHz, or more at higher frame counts) in the stream task so packets wait until the link catches up (at nearly twice stream rate). When the queue is full it drops the oldest packet, which bounds the latency.
 - **Effect**: Eliminated routine media drops during peer scan absences (hardware measured: 0 drops after initial startup from the C6 to headphones over 76,000+ packets and from the C3 after the first 10 s; 0 drops over 10 min C3->C6 and 5 min C6->C3).
 - **Evidence**: **hardware measured**; `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_media_queue.h` `btc_media_queue_t`; `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_media_queue.h` `BTC_MEDIA_QUEUE_DEPTH`, `BTC_MEDIA_PKT_MAX`, `btc_media_queue_push()`, `btc_media_queue_front()`, `btc_media_queue_pop()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` `BtcRuntime`, `stream_worker_task()`
@@ -349,7 +455,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 24. Subband-domain stored-SBC transcoding (sbc_transcode_frame)
 - **Chips**: all
 - **Cost before**: Playing pre-encoded bitpool-53 `.sbc` files over a link running at a lower adaptive bitpool (or with software volume attenuation) via full decode-to-PCM and re-encode would run both the synthesis and analysis filterbanks on every frame.
-- **What was done**: `sbc_transcode_frame()` unpacks bits byte-at-a-time (`bit_in_get()`, faster than the reference decoder's bit-by-bit reader), dequantises directly into Q13 subband samples using one precomputed 32-bit reciprocal per subband (`recip[ch][sb]`, replacing per-sample division), applies linear volume scaling (`gain_q15`) directly in the subband domain, and re-encodes with `encode_subbands()` at the link's current bitpool. Stored frames share the existing `pcm_ring` and the 128-stereo-sample PCM scratch buffer (`kSbcStoredMax = 512 B`).
+- **What was done**: `sbc_transcode_frame()` unpacks bits byte-at-a-time (`bit_in_get()`, faster than the reference decoder's bit-by-bit reader) and dequantises directly into Q13 subband samples using one precomputed 32-bit reciprocal per subband (`recip[ch][sb]`, replacing per-sample division). It then applies linear volume scaling (`gain_q15`) in the subband domain and re-encodes with `encode_subbands()` at the link's current bitpool. Stored frames share the existing `pcm_ring` and the 128-stereo-sample PCM scratch buffer (`kSbcStoredMax = 512 B`).
 - **Effect**: Host-tested (`components/softbr_a2dp/test/test_sbc_transcode.c`), not yet run on hardware in this version (`components/softbr_a2dp/README.md`); CPU time savings not measured.
 - **Evidence**: **simulator only** (`components/softbr_a2dp/test/test_sbc_transcode.c`); `UPSTREAM.txt`; `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/sbc_enc.c` `bit_in_get()`, `sbc_transcode_frame()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` `kSbcStoredMax`, `stream_worker_task()`
@@ -358,7 +464,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 25. 32 kHz streaming option with symmetric Q15 anti-aliasing low-pass
 - **Chips**: all
 - **Cost before**: Streaming at 44.1 or 48 kHz spends limited Soft-BR air capacity on frequencies above 15 kHz; downsampling to 32 kHz with linear interpolation alone aliases content above 16 kHz, while a naive 31-tap stereo FIR takes 62 multiplications per stereo frame.
-- **What was done**: `softbr_a2dp_set_sample_rate(32000)` (`prefer_32k`) negotiates 32 kHz SBC when the sink offers it, yielding higher bitpool per unit of air time (bandwidth to ~15 kHz). `btc_lowpass.h` implements a symmetric 31-tap Kaiser-windowed sinc FIR (`beta = 4.55`, cut at 15 kHz for 44.1 kHz input, -40 dB at 17 kHz, -60 dB from 18 kHz) in Q15 (`kBtcLowpassQ15[16]`), folding symmetric sample pairs (`hist[newer] + hist[older]`) before multiplying so each stereo frame needs only 16 multiplications per channel (~32 total), with accumulators guaranteed to fit `int32_t` (sum of tap magnitudes 61,492, max 2.02e9).
+- **What was done**: `softbr_a2dp_set_sample_rate(32000)` (`prefer_32k`) negotiates 32 kHz SBC when the sink offers it, yielding higher bitpool per unit of air time (bandwidth to ~15 kHz). `btc_lowpass.h` implements a symmetric 31-tap Kaiser-windowed sinc FIR (`beta = 4.55`, cut at 15 kHz for 44.1 kHz input, -40 dB at 17 kHz, -60 dB from 18 kHz) in Q15 (`kBtcLowpassQ15[16]`). It folds symmetric sample pairs (`hist[newer] + hist[older]`) before multiplying so each stereo frame needs only 16 multiplications per channel (~32 total), and its accumulators are guaranteed to fit `int32_t` (sum of tap magnitudes 61,492, max 2.02e9).
 - **Effect**: Host-tested; not yet run on hardware in this version (`components/softbr_a2dp/README.md`); isolated CPU timing not measured.
 - **Evidence**: **simulator only**; `UPSTREAM.txt`; `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_lowpass.h` `BTC_LOWPASS_TAPS`, `kBtcLowpassQ15`, `btc_lowpass_reset()`, `btc_lowpass_step()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_l2cap_avdtp.cpp` `select_sbc_from_caps()`, `btc_upper_set_prefer_32k()`
@@ -397,8 +503,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   it and holds the rule to it. To take browsing's share off the bitpool instead was worse on the boards: with the room
   it got, browsing went three times as fast and the bitpool fell from 42 to 10.
 - **A gap that nobody sees**: with the longest wait at 1 s the list of 215 took 39 s from a C3. Its link ran empty 45 to 50
-  times a second, and the acknowledgement woke the browsing task each time; but the encoder, which has the higher
-  priority, was already making the next packet, for 5 ms, and by the time browsing looked that packet was on its way: in
+  times a second, and the acknowledgement woke the browsing task each time. The encoder, which has the higher
+  priority, was already making the next packet for 5 ms, and by the time browsing looked that packet was on its way: in
   no look of about 220 every 2 s was the link idle, and every answer went by the longest wait. So the host's event notes
   that the link ran empty, and one packet on its way after that still counts as idle (`btc_gap_idle`). The C6's encoder
   is quicker, and there browsing found some of the gaps before as well.
@@ -440,7 +546,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   each make it fail).
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_rate.h` (`btc_rate_start_watch`,
   `btc_rate_resume`), `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (the stream task)
-- **Status**: in use
+- **Status**: in use. Since 2026-12-26 the windows of the start count towards the first way up as long as no sound has stayed
+  behind, so it comes about 6 s after the start: a C3 that begins at bitpool 26 is at 37 after 10 s on a good link
 
 ### 65. A link that stands still is not a slow link
 - **Chips**: all, as a source
@@ -483,20 +590,20 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 68. Sound that waits is kept encoded (BTC_MEDIA_AHEAD_MS)
 - **Chips**: all, as a source
-- **Cost before**: The encoder waited until each packet's deadline to encode 2 to 15 SBC frames at once, so the PCM ring
-  had to hold the full cushion for stalls of the writer at 176 bytes per ms (32 KB standard, 13 KB low for only 75 ms),
-  and the stream task kept a 512-byte packet buffer on its stack.
+- **Cost before**: The encoder waited until each packet's deadline to encode 2 to 15 SBC frames at once. The PCM ring
+  therefore had to hold the full cushion for writer stalls at 176 bytes per ms (32 KB standard, 13 KB low for only
+  75 ms), and the stream task kept a 512-byte packet buffer on its stack.
 - **What was done**: `btc_media_queue_t` tracks `ahead` packets at the tail of the queue whose deadline has not arrived,
   plus an open packet filled one SBC frame at a time between deadlines when `BTC_MEDIA_AHEAD_MS` is non-zero (coded SBC
   takes about 29 bytes per ms). Deadlines release an ahead packet once primed, or insert a silence packet before the
   ahead/open packets with `btc_media_queue_insert_due` while priming (made by `sbc_encode_silence`, apart from the filter
-  state, which belongs to sound that goes out later); packets are built directly in their queue slot,
+  state, which belongs to sound that goes out later). Packets are built directly in their queue slot,
   removing the 512-byte `sbc_pkt` stack buffer. Rate control, diagnostics and wake-ups count due packets only, while
   priming, drift control and `pcm_fill_frames` count ring plus open plus ahead samples. `ring_clear` drops ahead and
   open packets through an atomic generation handshake without losing samples written after the clear.
 - **Effect**: In `SOFTBR_MEMORY_LOW` (without AAC), the PCM ring drops from 3328 frames (13.3 KB) to 1024 frames (4.1 KB)
   and the media queue goes from 12 to 16 slots (+2.1 KB) with 100 ms encoded ahead: about 7.0 KB less heap while
-  surviving a 110 ms writer stall without a gap (previously 75 ms), plus 512 B less stack on `btc_sbc`. With
+  surviving a 110 ms writer stall without a gap (previously 75 ms). It also uses 512 B less stack on `btc_sbc`. With
   `BTC_MEDIA_AHEAD_MS` at its default 0, the ahead path compiles out.
 - **Evidence**: **hardware measured**: C3 to C6 and C6 to C3 in the low setting, four runs of a minute with nothing lost and no
   gap; a C3 application with 250 ms encoded ahead that also reads an SD card and refreshes a display, 90 s at a time without
@@ -514,7 +621,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Chips**: all
 - **Cost before**: Crystal frequency mismatch between source and sink (20 to 100 ppm on typical crystals, up to several hundred ppm on phones) drains or overflows an uncorrected buffer within minutes to hours; dropping or duplicating whole samples creates audible clicks. In the initial implementation, pausing the drift accumulator during an active slew capped effective correction at ~940 ppm for a 1,000 ppm limit, letting a 950 ppm skew drift 37 ms from target.
 - **What was done**: `sink_jbuf.c` primes to `target_ms` (default 150 ms) with a 64-frame fade-in (`SINK_JBUF_FADE`), tracks average fill with a 2,000 ms time constant (`SINK_JBUF_AVG_MS`), and applies proportional drift steering (`SINK_JBUF_BAND_MS = 20 ms`, `SINK_JBUF_DEADBAND_MS = 1 ms`, default `max_ppm = 1000`). Rather than dropping or repeating samples abruptly, it inserts or removes one frame across `SINK_JBUF_SLEW = 64` output frames using Q15 linear interpolation. The accumulator counts drift on every frame, including during active slews.
-- **Effect**: In host tests (`test_sink_jbuf.c`), a source 300 ppm fast or slow with packets delayed up to 80 ms streams for 1 simulated hour with 0 underruns and average fill within 9 ms of target; at 950 ppm skew, average fill stays within 22 ms of target (vs 37 ms when it did not). On hardware, 0 sink underruns in 10-minute C3-to-C6 and 5-minute C6-to-C3 streams.
+- **Effect**: In host tests (`test_sink_jbuf.c`), a source 300 ppm fast or slow with packets delayed up to 80 ms streams for 1 simulated hour with 0 underruns and average fill within 9 ms of target. At 950 ppm skew, average fill stays within 22 ms of target (vs 37 ms when the accumulator paused during slews). On hardware, 0 sink underruns in 10-minute C3-to-C6 and 5-minute C6-to-C3 streams.
 - **Evidence**: **hardware measured** (C6, C3) and **simulator only** (`test_sink_jbuf.c`); `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/src/sink_jbuf.h` `SINK_JBUF_PACKET_MAX`, `SINK_JBUF_SLEW`, `SINK_JBUF_BAND_MS`, `SINK_JBUF_DEADBAND_MS`, `SINK_JBUF_AVG_MS`, `SINK_JBUF_FADE`, `SINK_JBUF_PPM_MAX`, `sink_jbuf_t`, `components/softbr_a2dp/src/sink_jbuf.c` `sink_jbuf_init()`, `sink_jbuf_read()`, `steer()`, `track()`
 - **Status**: in use
@@ -522,7 +629,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 29. Split decode/output locking and I2S DMA buffering in the sink runtime
 - **Chips**: all
 - **Cost before**: Sharing one mutex across SBC frame decoding and output reads would stall the output task (due every ~5 ms) whenever a media packet took several milliseconds to decode; small I2S buffers would underrun when radio interrupts or the engine task preempted the output task.
-- **What was done**: `softbr_a2dp_sink.c` separates `rx_mtx` (media parser, SBC decoder, format state) from `jb_mtx` (jitter buffer ring); the output task runs at priority 18 (`OUT_PRIO`, below the radio engine but above the priority-10 host event task) and acquires only `jb_mtx` for the block copy. I2S uses 4 DMA descriptors of 240 frames (`I2S_DESC = 4`, `I2S_FRAMES = 240`, 20 ms at 48 kHz / 22 ms at 44.1 kHz, 3.8 KB RAM) to ride out radio bursts.
+- **What was done**: `softbr_a2dp_sink.c` separates `rx_mtx` (media parser, SBC decoder, format state) from `jb_mtx` (jitter buffer ring). The output task runs at priority 18 (`OUT_PRIO`, below the radio engine but above the priority-10 host event task) and acquires only `jb_mtx` for the block copy. I2S uses 4 DMA descriptors of 240 frames (`I2S_DESC = 4`, `I2S_FRAMES = 240`, 20 ms at 48 kHz / 22 ms at 44.1 kHz, 3.8 KB RAM) to ride out radio bursts.
 - **Effect**: Hardware measured on C6 (I2S and USB) and C3 (USB): 0 sink buffer underruns across 10-minute and 5-minute streams (isolated lock-wait latency not separately measured).
 - **Evidence**: **hardware measured**; `docs/peripheral-role.md`.
 - **Where**: `components/softbr_a2dp/src/softbr_a2dp_sink.c` `rx_mtx`, `jb_mtx`, `OUT_PRIO`, `I2S_DESC`, `I2S_FRAMES`
@@ -579,7 +686,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 
 ### 35. Speculative-FHS alias detection and suspension (spec_suspended, M5)
 - **Chips**: all
-- **Cost before**: A page-scanning peer that answered the speculative FHS's access code as if it were an ID looked identical to an FHS ACK (because the N = 1 response channel of X equals the page channel of X + 1), stealing every real ID answer and causing permanent paging failure (`FAIL` in `sim_c3 --alias --n1`, `docs/stage3-sweep.md`).
+- **Cost before**: A page-scanning peer that answered the speculative FHS's access code as if it were an ID looked identical to an FHS ACK (because the N = 1 response channel of X equals the page channel of X + 1). That stole every real ID answer and caused permanent paging failure (`FAIL` in `sim_c3 --alias --n1`, `docs/stage3-sweep.md`).
 - **What was done**: An unconfirmed speculative hit (no ID answer heard first) sets `blind_unconfirmed` and runs a 16-POLL blind round; if unanswered, it returns to paging instead of failing the connection. After `BR_SPEC_ALIAS_LIMIT = 2` unanswered blind rounds in one page attempt, `spec_suspended` disables the speculative FHS for the remainder of the attempt.
 - **Effect**: In `host/sim_c3.c --alias --n1`, paging changed from permanent failure to connecting in 502 ms.
 - **Evidence**: **simulator only** (`host/sim_c3.c`, `host/Makefile`; originally measured in an earlier version of the code); `UPSTREAM.txt`.
@@ -607,7 +714,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 38. Peripheral ID-window early end at length byte and slot-grid fallback
 - **Chips**: C6 (ID length limit); all (engine slot-grid fallback)
 - **Cost before**: On C6, a peripheral scan window receiving an ID packet stayed on air until P + 433..449 us (length byte 44 for GIAC, 46 for derived LAPs), leaving too little time to retune and restart the timeline for the 625 us answer. On slower radios unable to meet 625 us scan turnaround, every scan answer would be missed.
-- **What was done**: `br_c6_schedule_rx_reply()` sets `ls[2]` length cap to `BR_RX_REPLY_ID_LEN = 1` on `id_only` scan windows; because C6 drops packets whose length byte exceeds the cap right after the length byte (probe P13), reception ends at P + 57 us with the access address plus one sync-word byte, and `sl_sync_ok()` checks those 40 of 64 sync bits. In `br_slave.c`, if any radio reports an ID answer skipped/late, `sl_answer_late()` switches scanning to the central's learned 1.25 ms slot grid (`SL_GRID_US = 1.28 s`, `SL_GRID_WIN_US = 40 us`) so the next arrival can be answered with a pre-queued TX item. See hardware-hacks.md #16 and #68.
+- **What was done**: `br_c6_schedule_rx_reply()` sets `ls[2]` length cap to `BR_RX_REPLY_ID_LEN = 1` on `id_only` scan windows. Because C6 drops packets whose length byte exceeds the cap right after the length byte (probe P13), reception ends at P + 57 us with the access address plus one sync-word byte, and `sl_sync_ok()` checks those 40 of 64 sync bits. In `br_slave.c`, if any radio reports an ID answer skipped/late, `sl_answer_late()` switches scanning to the central's learned 1.25 ms slot grid (`SL_GRID_US = 1.28 s`, `SL_GRID_WIN_US = 40 us`) so the next arrival can be answered with a pre-queued TX item. See hardware-hacks.md #16 and #68.
 - **Effect**: On C6 hardware, an ESP32-C3 central found the C6 in 4 of 4 inquiries (52 IDs heard, 51 answered in 45 s) and established 27 of 27 paged links (15/15 page IDs answered and 15/15 FHS acknowledged in the 280 s run). Slot-grid fallback is verified in `sim_duplex`.
 - **Evidence**: **hardware measured** (C6 early ID end) and **simulator only** (slot-grid fallback); `docs/peripheral-role.md` ("On the ESP32-C6"); `docs/re/c6-slave-timing.md` section 12 (P13).
 - **Where**: `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `BR_RX_REPLY_ID_LEN`, `br_c6_schedule_rx_reply()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `SL_GRID_US`, `SL_GRID_WIN_US`, `sl_sync_ok()`, `sl_scan_arm()`, `sl_answer_late()`
@@ -656,13 +763,13 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: Saves 5,888 B (~5.9 KB) of internal RAM; flash-cache impact on packet build speed is not separately measured in the sources.
 - **Evidence**: **static analysis only** (exact table sizes in source and `components/softbr_a2dp/README.md`).
 - **Where**: `components/softbr_a2dp/tools/gen_br_tables.c` `print_u8()`, `print_u16()`, `main()`, `components/softbr_a2dp/tools/gen_br_tables.sh`, `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `crc16_bit_by_bit()`, `byte_tables_init()`, `g_crc_step`, `g_rev8`, `g_whiten_bits8`, `g_whiten_next`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `init_saferp_tables()`, `e0_init_fsm()`, `g_exp45`, `g_log45`, `g_e0_fsm`, `g_e0_fsm2`, `components/softbr_a2dp/third_party/softbr/br_ll/br_air_tables.h`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto_tables.h`
-- **Status**: off by default (`BR_CONST_TABLES=0`; recommended in `README.md` for low-RAM builds)
+- **Status**: off by default (`BR_CONST_TABLES=0`; recommended in `README.md` for low-RAM builds). Since 2026-12-26 it saves 1.5 KB: the E0 tables are smaller and stay in RAM (entry 75)
 
 ### 40. IRAM placement of hot radio code, interrupts, and earlier C3 linker-fragment trial
 - **Chips**: C3, S3, C6
 - **Cost before**: On an ESP32-C3, a full DH3 build from flash took ~650 us (`br_engine.c` `br_i_schedule_next_step()`), and running radio or `gptimer` interrupt handlers from flash caused cache-disabled crashes during NVS bond writes (hardware-hacks.md #60 and #72).
 - **What was done**: (1) In the current codebase, hot interrupt and cipher paths are placed in RAM with `IRAM_ATTR` / `DRAM_ATTR`: `br_fast.h`/`br_fast.c` (`BR_ISR_CODE`, `BR_ISR_TABLE`, `always_inline` `br_fast_has_crc` and `br_fast_slot_count`), `br_slave.c` (`sl_sync_ok`, `br_engine_peek`, `br_engine_pick_reply`), `br_crypto.c` (`e0_run`), C6 `br_c6_radio.c` (`phy_hook`, `reply_on_end`, `early_look`, `cut_arm`, `cut_now`, `reply_move`) and `br_c6_core.c` (`br_c6_reply_kick_isr` calling `r_npl_funcs` directly instead of flash-resident `r_ble_ll_event_send`), and C3/S3 `br_c3_radio.c` ISRs with compile-time enforced `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y` and `CONFIG_GPTIMER_ISR_IRAM_SAFE=y`. `sbc_enc.c` also provides opt-in `SBC_ENC_IN_IRAM=1` (entry 20). (2) In an earlier version of the code, a C3 linker-fragment IRAM trial (labelled `M3` in those earlier notes) placed engine code in IRAM; no `.lf` linker fragment is present in the current repository. See hardware-hacks.md #60 and #72 "C6 radio interrupt path kept in RAM".
-- **Effect**: In that earlier version of the code, the C3 IRAM linker-fragment build measured a 466 us DH3 build on hardware (vs ~650 us baseline in `br_engine.c` `br_i_schedule_next_step()`, though no like-for-like flash figure from that trial was recorded). On C6, `e0_run` in IRAM (with locals and spread table, entry 17) measured 237 us for 192 B, and keeping the C6 interrupt path in RAM eliminated cache errors on bond writes (2026-12-16). Note that `M3` denoted the IRAM linker-fragment trial in that earlier version, whereas `M3` denotes `fast_pick` in `UPSTREAM.txt` and `br_engine.c` (entry 10).
+- **Effect**: In that earlier version of the code, the C3 IRAM linker-fragment build measured a 466 us DH3 build on hardware (vs ~650 us baseline in `br_engine.c` `br_i_schedule_next_step()`, though no like-for-like flash figure from that trial was recorded). On C6, `e0_run` in IRAM (with locals and spread table, entry 17) measured 237 us for 192 B, and keeping the C6 interrupt path in RAM eliminated cache errors on bond writes (2026-12-16). In that earlier version, `M3` denoted the IRAM linker-fragment trial, whereas `M3` denotes `fast_pick` in `UPSTREAM.txt` and `br_engine.c` (entry 10).
 - **Evidence**: **hardware measured** (C3 linker-fragment trial measured in an earlier version of the code); `docs/hardware-hacks.md` #60, #72.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` `BR_ISR_CODE`, `BR_ISR_TABLE`, `br_fast_has_crc()`, `br_fast_slot_count()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.c` `s_crc_nibble`, `s_fec_lo`, `s_fec_hi`, `s_fec_fix`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `e0_run()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `BR_C6_ISR_CODE`, `reply_move()`, `reply_on_end()`, `early_look()`, `cut_arm()`, `cut_now()`, `phy_hook()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_core.c` `br_c6_engine_isr()`, `br_c6_reply_kick_isr()`, `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM`, `CONFIG_GPTIMER_ISR_IRAM_SAFE`, `c3_frm_cbk()`, `end_tmr_cb()`, `drain_rx_descs_isr()`, `err_filter()`, `arb_start_cb()`
 - **Status**: in use (`IRAM_ATTR` on radio ISRs and `e0_run`); tried and dropped (whole-engine C3 linker fragment absent from current repo)
@@ -865,7 +972,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   10 s (`docs/hardware-hacks.md` 91).
 - **Effect**: about 2 670 pairs in a 10 s window at Tsco 6, some 34 a channel over 79: past `BTC_AFH_MIN_TRIED` (6) on
   every channel, at no air time.
-- **Evidence**: **simulator only** for the counts (`sim_duplex`); the map changes themselves ran on hardware (entry 91).
+- **Evidence**: **simulator only** for the counts (`sim_duplex`); the map changes themselves ran on hardware (`docs/hardware-hacks.md` 91).
 - **Where**: `br_ll/br_engine.c` (`br_i_chan_count`), `br_ll/br_sco.c` (`central_rx`), `btc_host.cpp` (`voice_work`)
 - **Status**: in use
 
@@ -886,7 +993,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 56. The CVSD loops and taps in RAM
 - **Chips**: all (most for the C6)
 - **Cost before**: The CVSD encoder and decoder (`cvsd_encode_order`, `cvsd_decode_order`, 289 taps each way) ran from
-  flash through the cache, and their time moved with where the linker put them: on the C6 as an Audio Gateway with
+  flash through the cache, and their time moved with where the linker put them. On the C6 as an Audio Gateway with
   CVSD, the same code took 756 us for a packet each way at least in one build (2026-12-19's) and 1 174 us in the
   next (voice2, 2 KB further on), the codecs 30.4 and 32.3 % of the chip, the idle task 27.7 and 23.8 %.
 - **What was done**: Both functions in IRAM and both tap tables in DRAM on the chips (`CVSD_HOT`, `CVSD_TAPS`; empty
@@ -911,8 +1018,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **What was done**: A timer looks into the receive buffer (8 us a byte); once the header is in, the answer item is
   pushed at priority 31 with a stand-in of the right slot, channel and length; the picked packet's bytes go over it when
   the packet is in, up to 30 us before the answer starts (`docs/hardware-hacks.md` 94).
-- **Effect**: every packet of the central that is heard is answered in its slot: 106 931 of the 106 932 packets of a C6
-  central the C3 heard in 10 minutes of streaming (106 812 of them 3-slot; run f1c1, the final code); the push is 230 us
+- **Effect**: of the 106 932 packets of a C6 central that the C3 heard in 10 minutes of streaming, it answered all but one
+  in their slot (106 812 of them 3-slot; run f1c1, the final code). The push is 230 us
   or more ahead in every case (no late push), the look takes at most 139 us and the pick 92 us of interrupt time (142
   and 94 in run m2, 139 and 92 in rc3).
 - **Evidence**: **hardware measured** (`docs/peripheral-role.md` "The ESP32-C3 as peripheral").
@@ -987,6 +1094,6 @@ Items explicitly recorded in the sources as open, untested, or future work:
 - **Re-testing 3 and 4 radio pool pairs on C3/S3 hardware**: Simulation shows `--pipe 3` substantially improves default-policy R1 paging (`20/38 -> 37/38` at 1,587 us lead), but 3 and 4 pairs have not been re-tested on hardware since the re-abort and prefetch-gap fixes (`components/softbr_a2dp/Kconfig`; `docs/stage3-paging.md`).
 - **Hardware testing of host-tested features and optional flags**: `fast_pick` (M3), `spec_adaptive` (not enabled in `softbr_port_rw.c`), adaptive AFH (`btc_afh.h`), 32 kHz streaming with `btc_lowpass.h`, stored-SBC transcoding (`sbc_transcode_frame`), `SBC_ENC_IN_IRAM=1`, and fewer than 6 `CONFIG_BT_LE_MAX_CONNECTIONS` on C6 (`components/softbr_a2dp/README.md`; `docs/hardware-hacks.md` #56).
 - **ESP32-S3 hardware run of 3-slot central RX and of the peripheral role**: S3 shares `port/rwbt` and builds cleanly, but 3-slot central RX and the peripheral role (entries 57, 58) have only been run on C3.
-- **Real phone/computer centrals into the C6 peripheral and remaining 4.56% of LAPs**: Offset selection and the receive cut have been tested on hardware with a synthetic foreign LAP on a C3 central, not yet with a commercial phone or computer; 4.56% of LAPs lack a 3-slot offset and remain at 1-slot, and the 18% of long offsets that break BLE access-address rules have not been individually probed on air (`docs/peripheral-role.md`).
+- **Real phone/computer centrals into the C6 peripheral and remaining 4.56% of LAPs**: Offset selection and the receive cut have been tested on hardware with a synthetic foreign LAP on a C3 central, not yet with a commercial phone or computer. Of all LAPs, 4.56% lack a 3-slot offset and remain at 1-slot, and the 18% of long offsets that break BLE access-address rules have not been individually probed on air (`docs/peripheral-role.md`).
 - **Restarting the C6 timeline after central overrun `r_ble_phy_disable()`**: Implemented for the peripheral role (`reply_service`) after probe P12, still open in central `collect_rx_slot()` (`docs/hardware-hacks.md` #28).
 - **Direct nRF52-style fixed-length RX on C6**: Blocked on reproducing the PHY test library's synthesizer/clock setup (`xtal_freq_rx_cal`, `phy_set_clk_conf(2)`, `rfpll_cal_track_set`) without disturbing the controller; not pursued further (`docs/peripheral-role.md`; `docs/re/c6-slave-timing.md`).

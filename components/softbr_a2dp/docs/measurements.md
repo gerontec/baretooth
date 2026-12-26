@@ -2,10 +2,9 @@
 
 > From the upstream project [esp32-p4-c6-le-audio](https://github.com/ernimen7/esp32-p4-c6-le-audio) (v0.2.1, MIT), kept for background. It describes upstream's ESP32-P4 + ESP32-C6 setup (LE Audio and Bluetooth Classic over esp-hosted), not this library's single-chip build; paths and tools it names may not exist here. The product names are left out.
 
-All windows were recorded **on the device** with the recorder of the original firmware (vendor diag `le_audio_rec`,
-not part of this repository). It stores
-samples in PSRAM, writes JSONL to the SD card and downloads after the window, so network dropouts do not corrupt
-measurements. Music played during every window.
+All windows were recorded on the device with the recorder of the original firmware (vendor diag `le_audio_rec`, not
+part of this repository). It stores samples in PSRAM, writes JSONL to the SD card and downloads after the window, so
+network dropouts do not corrupt measurements. Music played during every window.
 
 | Condition | Duration | Earbuds | SDU lost on air (L / R) | Host-side drops |
 |---|---|---|---|---|

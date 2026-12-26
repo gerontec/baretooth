@@ -40,8 +40,8 @@ CX150, Sony SBH20, AirPods 2, Sennheiser Momentum 2).
    trials again.
 2. **160 kHz deviation.** BBC transmits within Classic's range; we transmit at BLE's. Headsets accept ours, but their
    receivers are built for h about 0.32, so range and PER may be better at 160 kHz. The C6 pair (`0x600A200C[11:8]`,
-   `0x600A20EC[31:24]`) gives h about 0.33 without touching the receiver; the C3 needs the same found. `br_sniff`
-   reports h for every burst, so an A/B at 1, 5 and 10 m with the same headset is cheap.
+   `0x600A20EC[31:24]`) gives h about 0.33 without touching the receiver; we still need to find the equivalent for the
+   C3. `br_sniff` reports h for every burst, so an A/B at 1, 5 and 10 m with the same headset is cheap.
 3. **E0 beyond the test vectors.** BBC reports an open-source E0 that passes the specification's test vectors yet is
    wrong for most addresses. Ours passes the four sample sets of Vol 2 Part G and works with every headset tried,
    but those links all used our own few central addresses. As a peripheral the keystream uses the phone's address,

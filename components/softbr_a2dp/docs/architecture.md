@@ -28,7 +28,7 @@ in [`UPSTREAM.txt`](../third_party/softbr/UPSTREAM.txt).
   controller's LL task, inserting raw 1 Msym/s GFSK items into the scheduler, with a radio-interrupt hook for peripheral
   replies. Non-Soft-BR HCI packets pass through VHCI. A crash fuse (`br_c6_crash.c`) disables Soft-BR until the next
   boot after two panics (`BR_CRASH_LIMIT = 2`) and clears the count after 180 s (`BR_CRASH_FORGIVE_SECS`) without a
-  crash; `-Wl,--wrap=esp_panic_handler` records panic details and `shim/cis_c6_shim.c` keeps a 32-entry trace ring in
+  crash. `-Wl,--wrap=esp_panic_handler` records panic details and `shim/cis_c6_shim.c` keeps a 32-entry trace ring in
   RAM for a debugger. Details: [`port/esp32c6/PORT.md`](../port/esp32c6/PORT.md).
 - **ESP32-C3 and ESP32-S3 (`port/rwbt`)**: targets the RivieraWaves BLE controller (`libbtdm_app.a` and ROM).
   `br_c3_radio.c` submits TX and RX items through the controller's arbiter using Exchange Memory control structures and

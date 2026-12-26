@@ -36,7 +36,7 @@ Notation:
 
 ## 0. Summary for the adapter
 
-1. **Scheduler lead.** `ble_lll_sched_env` byte 0 is 41 (ramp-up) + 50 (padding) = **91 us** [code]. It is 111 with
+1. **Scheduler lead.** `ble_lll_sched_env` byte 0 is 41 (ramp-up) + 50 (padding) = 91 us [code]. It is 111 with
    CCA, or 91 + w with a CCA window w. The adapter's fallback of 192 should be 91.
 2. **Insert deadline.** The scheduler refuses an item when `sch[11] - now <= 100` [code].
    - 100 us is `priv_config_opts+44`. It becomes 500 when `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY` is set.
@@ -46,16 +46,16 @@ Notation:
 3. **Hardware trigger.** The hardware starts an item at word 2 (`sch+8`) = `sch[11] + 50 + sch[52]` [code].
    - It fetches the item 35 us earlier (`0x600a1908` byte 1 = 0x23) [code].
    - The first TX bit goes on air at `sch[11] + 95` [likely].
-   - Item words, link-state words and the TX descriptor must be final by **word2 - 41** [likely].
+   - Item words, link-state words and the TX descriptor must be final by word2 - 41 [likely].
 4. **Fast reply path.** `ble_single_tx_rx_transition` shows the fastest path Espressif uses itself:
    `r_ble_phy_disable()`, then `*(0x600a18fc) = next & 0xFFFFF`, then `r_ble_lll_sched_run()`, with at least
-   **58 us** before the new item's word 2 [code]. This gives a reply deadline of **P + 518**. The normal insert path
-   gives **P + 426** (section 3.6).
+   58 us before the new item's word 2 [code]. This gives a reply deadline of P + 518. The normal insert path
+   gives P + 426 (section 3.6).
 5. **Interrupt at packet end.** Call
    `ble_status_check_phy_info_enable(1, word6_default, BIT(3), save_cb, NULL)`, clear bit 3 in the item's `sch[6]`, and
    set bit 3 of `0x600a1304` again after every `r_ble_lll_sched_run()` [code for the API; likely that bit 3 is END for
    timeline items].
-6. **RX end time.** A BLE-format reception ends at **P + 80 + 8L** [likely]. A reply driven from the END interrupt works
+6. **RX end time.** A BLE-format reception ends at P + 80 + 8L [likely]. A reply driven from the END interrupt works
    for L up to about 40 (normal path) or 52 (fast path). The adapter can move the length byte by picking which 32 bits
    of the 64-bit sync word serve as the access address (section 3.6).
 7. **Back-to-back items.** Espressif's own rule is `prev.sch[12] <= next.sch[11]`, which is RX hardware end at least
@@ -69,7 +69,7 @@ Notation:
    lead found towards a fixed-length receive regardless of the length byte (LFLEN = 0, STATLEN = N), and towards a
    hardware RX-to-TX turnaround (TIFS, DISABLED_TXEN) [probe P9, P10].
 10. **Sample recorder.** It is driven by `0x600a9004` (control), `0x600a9008` (source and count) and `0x600a9014`
-    (lane fields). It writes 32-bit words (I bits 0..9, Q bits 10..19) to HP SRAM bank 2 at **0x40840000**, which is
+    (lane fields). It writes 32-bit words (I bits 0..9, Q bits 10..19) to HP SRAM bank 2 at 0x40840000, which is
     handed over through `0x60095004` bits 8..11 = 4 [code].
     - Its BT source (8) starts a BLE receive itself, so Espressif records I/Q while the BLE receiver runs [code].
     - The controller never touches the recorder's registers [code].
@@ -264,7 +264,7 @@ So while an item runs, the hardware works on copies of these link-state words [l
 - `ble_ll_env[40]` is `r_ble_lll_calc_us_convert_tick_unit()` = 1.
 - opts16 is 40 in `priv_config_opts_ro`. `r_ble_controller_init+0xa4` raises it to 41.
 - opts18 = 50.
-- The lead is therefore **91** [code].
+- The lead is therefore 91 [code].
 - `r_esp_ble_set_cca_enable(1)` sets opts16 = 61, giving 111. `r_esp_ble_set_cca_window(us)` sets opts16 = 41 + us
   (us <= 108) [code].
 
@@ -275,7 +275,7 @@ What the parts mean:
   write-back estimate of `r_ble_lll_sched_get_write_back_time` (50, or 55 + 5 per further queued item) [likely].
 
 Smallest safe value. The lead is only arithmetic that turns an air time into `sch[11]`; the hardware never reads it. Two
-things actually limit the adapter:
+things limit the adapter:
 
 - The insert deadline (3.3).
 - The ramp-up. The RF test code uses ramps of 50 and 70 (`rftest phy_test.o:phy_check_rssi_1m+0x44..0x66`), and
@@ -293,7 +293,7 @@ things actually limit the adapter:
   - word 9 = `sch[11]`.
 - DTM is the exception: it writes word 2 = `sch[11]` directly and leaves word 3 alone (`dtm_hal.c.o:dtm_hal_schedEvent+0x154`)
   [code].
-- The radio turns on at word 2. The first TX bit is on air at word 2 + 41 (ramp) + txdelay (4 at 1M) = **`sch[11] + 95`**
+- The radio turns on at word 2. The first TX bit is on air at word 2 + 41 (ramp) + txdelay (4 at 1M) = `sch[11] + 95`
   for an item with byte +52 = 0 [likely, P1].
 - The adapter puts `sch[11] = air - lead`, so its packets would go out about 4 us after the intended air time [likely,
   P1].
@@ -304,16 +304,16 @@ things actually limit the adapter:
 Insert. The scheduler refuses an item (-2) when `now + opts44 >= sch[11]` [code]:
 
 - Evidence: `r_ble_lll_sched_check_overlap+0x24..0x40` and `remove_overtime_entries+0x10..0x2e`.
-- opts44 is **100** by default. `bt.c` calls `esp_ble_controller_flash_only_param_config()` under
+- opts44 is 100 by default. `bt.c` calls `esp_ble_controller_flash_only_param_config()` under
   `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY`, which sets it to 500.
 - `r_priv_sdk_config_insert_proc_time_set(uint16_t us)` stores at opts+44 (`controller_config.c.o`, 4 instructions).
 - Behind a running item (`insertion_begin` rc 2) the item also needs `now + write_back_time < sch[11]`.
-- Latest insert for a first TX bit at T: **T - 195** with the defaults [likely].
+- Latest insert for a first TX bit at T: T - 195 with the defaults [likely].
 
 Changing an inserted item. The hardware fetches it at word 2 - 35. `r_ble_lll_sched_unlock_safely` busy-waits when
 `word2 - 35 - now` is in (0, 6] and asserts (line 821) once that point has passed [code]. So:
 
-- Item words, `ls` words and the TX buffer header must be final by **word2 - 41 = T - 86** [likely].
+- Item words, `ls` words and the TX buffer header must be final by word2 - 41 = T - 86 [likely].
 - Once the item has started, `ls[0]` and `ls[2]` live in `0x600a1960/1964` and are written back at its end, so a write
   to them during the item can be lost [likely].
 - How late the TX payload bytes themselves may change (the DMA reads them on air) is [probe P3].
@@ -338,7 +338,7 @@ Two places in the code wait forever:
   timeout (1502 polls, an ECB dummy, then again) [code].
 
 The adapter saw a hang with a 3-slot TX item inserted 1000 us late. It fits the second path: an item whose word 2 has
-passed never lets the lock clear. Which of the two it is, is [probe P4].
+passed never lets the lock clear. Which of the two occurs is [probe P4].
 
 ### 3.5 How the BLE peripheral gets its 150 us
 
@@ -366,7 +366,7 @@ passed never lets the lock clear. Which of the two it is, is [probe P4].
 ### 3.6 Reply budget for a Classic slave (1M, DIRECT_AA, normal priority)
 
 A BLE-format reception reads a header byte, the length byte L, L bytes and a 3-byte CRC after the access address. It
-therefore ends at **END = P + 36 + 8 (5 + L) + 4 = P + 80 + 8L** [likely].
+therefore ends at END = P + 36 + 8 (5 + L) + 4 = P + 80 + 8L [likely].
 
 | Event | Time |
 |---|---|
@@ -443,12 +443,12 @@ Getting an interrupt for our own items:
 
 - The sync window is item word 7: `0x000F0000 | N` = N us, N <= 65535. Longer windows use a divider of (16 << n) - 1
   [code for the encoding in `r_ble_lll_conn_slave_new+0x1aa..0x2d6`, likely for its meaning].
-- **11.25 ms in one item: `sch[7] = 0x000F2BF2`**, with `sch[12] = sch[11] + 11250 + margin` [likely, P8].
+- 11.25 ms in one item: `sch[7] = 0x000F2BF2`, with `sch[12] = sch[11] + 11250 + margin` [likely, P8].
 - The adapter's `sch[7] = 255` (high half 0) is a search of 255 cycles at 16 MHz, about 16 us, not 255 us [likely]. This
   fits the adapter's own runs, where only the full-window recipe heard packets.
 - The hardware end is word 3 = `sch[12]`. Bit 22 makes the receive open-ended, and `ls+44` is 0 in DTM RX [code].
 - Chaining windows: `check_overlap` needs `next.sch[11] >= prev.sch[12]` [code]. The receiver of the next window is on
-  at `next.sch[11] + 91`, so the smallest listening gap between two chained windows is about **91 us** [likely].
+  at `next.sch[11] + 91`, so the smallest listening gap between two chained windows is about 91 us [likely].
 - If the hardware goes idle while entries are still pending, `r_ble_lll_sched_check_remaining_entries` asserts (lines
   1714/1726), unless sdkconfig byte 107 is set [code]. A window that overruns past its successor can trigger this.
 
@@ -495,7 +495,7 @@ Getting an interrupt for our own items:
 ### 7.2 Hardware preemption
 
 `ble_random_mode.c.o:ble_random_nxt_tl_abort_cur_tl_check` is Espressif's software model of the hardware rule [code for
-the model; likely that the hardware does this, P14]: when `now >= cur.word3` and `now + ramp > next.word2`, the next
+the model; likely that the hardware does this, P14]. When `now >= cur.word3` and `now + ramp > next.word2`, the next
 item aborts the running one if `next.word5[7:4] < next.word5[3:0]`. The adapter's 0x7F (7 < 15) qualifies.
 
 ---
@@ -546,7 +546,7 @@ It does not re-enable interrupts and does not restart the queue [code]. Restart 
 - A lighter abort, STOP alone and then a poll of `0x600a1900` bit 31, is used only in `ble_hw_rst_link_info_get+0x7a..0x94`.
   There it is followed by a full baseband reset when the stop does not complete within 4097 polls [code]. Use
   `r_ble_phy_disable`.
-- After the restart the first TX bit can be on air about 58 + 45 = **103 us** later. The 58 us is Espressif's own
+- After the restart the first TX bit can be on air about 58 + 45 = 103 us later. The 58 us is Espressif's own
   minimum in `ble_single` [likely, P12].
 - Without software in the loop, the preemption rule in 7.2 does the same.
 
@@ -591,7 +591,7 @@ Values written to `0x600a9008` bits 15..18 for each source [code]:
 
 Buffer and sample format [code]:
 
-- `phy_test.o:print_dump_data+0x36..0x76` reads 32-bit words from **0x40840000**: I in bits 0..9 and Q in bits 10..19,
+- `phy_test.o:print_dump_data+0x36..0x76` reads 32-bit words from 0x40840000: I in bits 0..9 and Q in bits 10..19,
   both 10-bit two's complement.
 - `dactrig` writes test words to the same address.
 - Bank 2 of HP SRAM is 0x40840000..0x4085FFFF (128 KB). The 15-bit count of 4-byte words fills exactly 128 KB [likely].
@@ -603,7 +603,7 @@ Source 8 is the Bluetooth path (`adctrig+0x41e..0x4ac`) [code]. It:
 3. clears `0x600a210c` bits 14..15 and 8..11 and sets its bits 28..31 = 4;
 4. sets the source field to 0;
 5. clears `0x600a9004` bit 17;
-6. calls **`ble_rx_start()`** (direct-mode RXEN with SHORTS 0x13);
+6. calls `ble_rx_start()` (direct-mode RXEN with SHORTS 0x13);
 7. waits 200 us;
 8. sets `0x600a210c` bit 7.
 
@@ -772,8 +772,8 @@ the packet and S the RX time stamp, as in the notes above. "In time" for a TX it
 
 ### P8 and the start of an RX item
 
-- With word 0 bit 22 set (the adapter's items until now) the item listens as soon as it is loaded, whatever word 2
-  says: an item inserted 3 ms early received an ID 875 us before its word 2, and the search of `sch[7]` us ends 112 us
+- With word 0 bit 22 set (the adapter's items until now), the item listens as soon as it is loaded, whatever word 2
+  says. An item inserted 3 ms early received an ID 875 us before its word 2, and the search of `sch[7]` us ends 112 us
   + search after the insert.
 - With bit 22 clear it starts in time: an empty window ends at `sch[11] + 139 + search` for leads of 200, 800 and
   2800 us and searches of 1.2 and 5.2 ms (18 of 18). Nothing sent before the window was received.
@@ -788,8 +788,8 @@ the packet and S the RX time stamp, as in the notes above. "In time" for a TX it
 ### P12, restart of the timeline from the END interrupt
 
 - `r_ble_phy_disable()` takes 2 to 3 us there, the write of `0x600a18fc` and `r_ble_lll_sched_run()` 1 to 2.
-- A queued TX item with new times (`sch[2]`, `[3]`, `[9]`, `[11]`, `[12]`) that the timeline is restarted at goes out
-  in time: 120 of 120, restarted 79 us or more before its word 2. Shorter leads were not tried.
+- If the timeline is restarted at a queued TX item with new times (`sch[2]`, `[3]`, `[9]`, `[11]`, `[12]`), it goes out
+  in time: 120 of 120 when restarted 79 us or more before its word 2. Shorter leads were not tried.
 - A TX item that is in no queue goes out the same way (40 of 40), but the controller never reports it.
 - `r_ble_lll_sched_insert()` from the interrupt also worked (40 of 40, 11 us). It is not used: nothing keeps the link
   layer task out of the queue at that moment.
@@ -798,7 +798,7 @@ the packet and S the RX time stamp, as in the notes above. "In time" for a TX it
 
 - With the limit in `ls[2]` at or above the length byte L, END = S + 41 + 8 L = P + 81 + 8 L, as predicted (S + 393 for
   L = 44, S + 219 for L = 22, S + 593 for L = 69). About a third of the ends come 4 to 5 us later.
-- With a limit below L the modem **gives up** at the length byte: END = S + 17 = P + 57, the first byte is in the
+- With a limit below L the modem gives up at the length byte: END = S + 17 = P + 57, the first byte is in the
   buffer, the length reads 0 and the status word ends in 4 instead of 10. The limit does not cut a packet off. It was
   the same for limits of 1, 2, 4, 8, 20 and 40.
 - So a limit of 1 makes an ID packet known at P + 57, and no limit can shorten the reception of a packet whose bytes
@@ -841,20 +841,20 @@ and without a received packet:
 
 Found while the role ran, not one of the probes. `r_ble_lll_sched_pop_executed_sch` gives an executed item back through
 a spare block when the baseband still points at it, and keeps the original block as its next spare. The adapter's hook
-holds its own items back, but decided before the original function ran; a radio interrupt in between renews the
-scheduler's copies of the current and next item (`env + 8`, `env + 12`), and the original took the swap. Its next swap
-then wrote into the item the adapter had built in that block, the queue linked back to itself, and
-`r_ble_lll_sched_check_remaining_entries` walked it for ever from the interrupt (interrupt watchdog, 3 of 3 runs within
-5 s at 800 windows a second). Decision and call now run with interrupts masked; see `SOFTBR_C6_QCHECK` in
+holds its own items back, but it made that decision before the original function ran. A radio interrupt in between
+renewed the scheduler's copies of the current and next item (`env + 8`, `env + 12`), so the original function took the
+swap. Its next swap then wrote into the item the adapter had built in that block, and the queue linked back to itself.
+`r_ble_lll_sched_check_remaining_entries` then walked it for ever from the interrupt (interrupt watchdog, 3 of 3 runs
+within 5 s at 800 windows a second). Decision and call now run with interrupts masked; see `SOFTBR_C6_QCHECK` in
 `br_c6_radio.c` for the check that found it.
 
 ### The design these lead to, and its result on the air
 
 `br_c6_schedule_rx_reply` (`docs/peripheral-role.md`, "On the ESP32-C6") queues the answer item behind the reception
 without its TX-ready bit and sets the bit from the END interrupt, or restarts the timeline at the item when the answer
-belongs at another time. In a link with an ESP32-C3 central the answers started 625 + 0.28 us after the central's
-packets (sd 0.74 us, 136 exchanges seen by the sniffer, all within 2 us), after the RX stamp was taken as P + 43
-instead of P + 40 (which gave +3.10 us).
+belongs at another time. In a link with an ESP32-C3 central, the answers started 625 + 0.28 us after the central's
+packets (sd 0.74 us, 136 exchanges seen by the sniffer, all within 2 us). That result came after taking the RX stamp as
+P + 43 instead of P + 40 (which had given +3.10 us).
 
 ### The window one byte on (2026-12-16)
 
@@ -872,10 +872,11 @@ P15 (sample recorder). P9 and P10: see the next section.
 The question: can the C6 receive a set number of bytes whatever length byte the sync word implies, through the
 registers of section 1.1 (PCNF0 LFLEN = 0, PCNF1 STATLEN = N), and answer by hardware (TIFS, SHORTS DISABLED_TXEN)?
 Bench: `-DSOFTBR_C6_PROBE=512` (`br_c6_probe.c` phase 512, `pr_direct` in `br_c6_radio.c`) on the C6, an ESP32-C3 in
-inquiry sending ID packets on the GIAC access code. Each try: the timeline stopped (`r_ble_phy_disable()`), INT0/INT1
-masked, the registers written as `ble_select_phy_speed` writes them (MODE 3, PCNF0/1, BASE0/PREFIX0 from the access
-address, TXADDRESS 0, RXADDRESSES 1, CRCCNF 0, FREQUENCY, DATAWHITEIV 0x40), the RX pointer `0x600A1834`, SHORTS, then
-TASKS_RXEN; a wait of 12 ms on one of the 32 inquiry frequencies, the events polled; everything put back.
+inquiry sending ID packets on the GIAC access code. Each try stopped the timeline (`r_ble_phy_disable()`), masked
+INT0/INT1, and wrote the registers as `ble_select_phy_speed` does (MODE 3, PCNF0/1, BASE0/PREFIX0 from the access
+address, TXADDRESS 0, RXADDRESSES 1, CRCCNF 0, FREQUENCY, DATAWHITEIV 0x40), followed by the RX pointer `0x600A1834`,
+SHORTS, and TASKS_RXEN. It then waited 12 ms on one of the 32 inquiry frequencies, polled the events, and restored
+everything.
 
 | Finding | Numbers |
 |---|---|
@@ -890,9 +891,9 @@ TASKS_RXEN; a wait of 12 ms on one of the 32 inquiry frequencies, the events pol
   `rfpll_cal_track_set` (all three in `librftest.a`, linked only with `CONFIG_ESP_PHY_ENABLE_CERT_TEST`), then
   `bt_track_pll_cap()` after RXEN. Without the first three the radio ramps up but matches nothing; the likely missing
   part is the RF synthesizer and clock setup, which timeline items get from the controller per item. [not probed further]
-- Two traps for the next try, both met here: the probe's wait keeps the LL task busy, so the probe sequence has to pause
-  between tries or the idle task starves (task watchdog); and INT1 bit 3 (timeline idle) stays asserted while nothing
-  runs, so its enable must not be put back after `r_ble_phy_disable()` unless an item follows.
+- Two traps for the next try, both met here. The probe's wait keeps the LL task busy, so the probe sequence has to
+  pause between tries or the idle task starves (task watchdog). Also, INT1 bit 3 (timeline idle) stays asserted while
+  nothing runs, so its enable must not be put back after `r_ble_phy_disable()` unless an item follows.
 - So, as found: no fixed-length receive and no hardware turnaround through this face without the PHY test library.
   Linking `librftest.a` (cert test mode) and switching the PHY's clock configuration while the controller owns the
   radio is a larger step with unknown side effects on the controller.
@@ -902,7 +903,7 @@ What the C6 can do with timeline items, for a central of any address (from P13 a
 - The length of a reception is a byte of the central's sync word, chosen by where the access address sits in it (bits
   0..31, or 8..39 as now; the correlator also locked on bits 4..35, and the C3 locks on every offset from 0 to 20,
   `c3-slave-timing.md` 10).
-- Unlike the C3, the C6 can end a reception early: restarting the timeline at the answer item ends it (entries 67 and
+- Unlike the C3, the C6 can end a reception early. Restarting the timeline at the answer item ends it (entries 67 and
   76 of `docs/hardware-hacks.md`: the early look does this for 1-slot packets in long windows), and the bytes land in
   the buffer as they arrive (P11). So a window whose length byte is at least a full 3-slot packet (L >= 197) serves both
   1-slot packets (early look) and 3-slot ones, if the reception of a 3-slot packet is also cut at its real end (known
@@ -914,7 +915,7 @@ Bench: the C6 as peripheral sink (`examples/a2dp_sink -DSOFTBR_C6_OFFSET_PROBE=8
 central streaming DH3 packets. Every fourth window for 3-slot packets took its access address at a forced offset k of
 the central's sync word, 8 s for each k; then all windows at k = 11 and 12. "In": the early look found the expected
 length byte and bytes landing (it runs about 385 us after the packet's start, so receptions that are over before it
-are not counted here, they end at the END interrupt instead).
+are not counted here; they end at the END interrupt instead).
 
 | k | 0 | 4 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -925,7 +926,7 @@ are not counted here, they end at the END interrupt instead).
 
 - The correlator locks at every offset tried, and the bytes moved back (`br_frame_from_offset`, byte-wise) decode:
   every reception the early look saw had a header that read.
-- k = 1, 2, 3, 6 (length 23, 11, 5, 32) end before the early look and are not in the table; 17 to 20 were
+- k = 1, 2, 3, 6 (length 23, 11, 5, 32) end before the early look and are not in the table. Offsets 17 to 20 were
   counted against a wrong length (the trailer after the sync word was left out of `br_offset_len`, fixed since).
 - **The cut**: with a length byte past 203 the reception still runs when the answer's TX item is due. The early look
   sets the TX-ready bit from the 3-slot header, a timer comes again when the packet is over (P + 1626 + 16 + k), the

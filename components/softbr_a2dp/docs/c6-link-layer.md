@@ -3,7 +3,7 @@
 > From the upstream project [esp32-p4-c6-le-audio](https://github.com/ernimen7/esp32-p4-c6-le-audio) (v0.2.1, MIT), kept for background. It describes upstream's ESP32-P4 + ESP32-C6 setup (LE Audio and Bluetooth Classic over esp-hosted), not this library's single-chip build; paths and tools it names may not exist here.
 
 The stock ESP32-C6 BLE controller (ESP-IDF v5.5.5, `libble_app.a`) implements BLE 5.x connections, but its
-feature table marks **LE Connected Isochronous Streams as unsupported**: there is no ISO code in the library.
+feature table marks LE Connected Isochronous Streams as unsupported: there is no ISO code in the library.
 This project adds CIS without replacing the controller.
 
 ## How
@@ -18,8 +18,8 @@ This project adds CIS without replacing the controller.
 - **Portable engine (`cis_ll/`).** All protocol logic is in plain C with a platform interface (`cis_platform.h`)
   and is unit-tested on the host, including clock drift, host jitter and NSE 2 scenarios in a simulator. The
   C6-specific part is only the adapter (`c6_firmware/main/cis_c6_*.c`).
-- **HCI.** Standard HCI ISO commands (Set CIG Parameters, Create CIS, Setup ISO Data Path, ...) and ISO data
-  packets from the host are handled by the engine. Everything else goes to the stock controller unchanged.
+- **HCI.** The engine handles standard HCI ISO commands (Set CIG Parameters, Create CIS, Setup ISO Data Path, ...)
+  and ISO data packets from the host. Everything else goes to the stock controller unchanged.
 
 ## What it is not
 - It is not a Bluetooth-qualified controller. Interoperability is tested with real earbuds (see the README).

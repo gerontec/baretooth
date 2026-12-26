@@ -23,7 +23,7 @@ Compared with the upstream C6 firmware (`third_party/softbr/c6/cmake` keeps upst
 
 ## Checking the hook
 
-The build prints `softbr hooks: libble_app -> .../ble_hooked/libble_app.a` and writes `patch_ble_lib.log` beside the copy. To check the linked image, run `verify_hooks.py` after a build, from the repository root (an ESP-IDF v5.5.5 environment, with the RISC-V tools on `PATH`), for example after `examples/a2dp_tone/build.sh esp32c6`:
+The build prints `softbr hooks: libble_app -> .../ble_hooked/libble_app.a` and writes `patch_ble_lib.log` beside the copy. To check the linked image after a build (for example after `examples/a2dp_tone/build.sh esp32c6`), run `verify_hooks.py` from the repository root in an ESP-IDF v5.5.5 environment with the RISC-V tools on `PATH`:
 
 ```
 python components/softbr_a2dp/port/esp32c6/cmake/verify_hooks.py \

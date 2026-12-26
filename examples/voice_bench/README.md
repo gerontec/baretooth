@@ -1,7 +1,7 @@
 # voice_bench
 
-A bench for the voice side of the library (`softbr_voice.h`, HFP 1.8 and HSP 1.2): the board is an Audio Gateway
-(the part a phone plays) or a Hands-Free unit (a headset's part), sends a test tone as its microphone and measures
+A bench for the voice side of the library (`softbr_voice.h`, HFP 1.8 and HSP 1.2). The board acts as an Audio Gateway
+(the part a phone plays) or a Hands-Free unit (a headset's part), sends a test tone as its microphone, and measures
 the tone it receives. Two boards, one of each side, check both directions at once; against a headset or a phone
 only the direction towards the board is measured.
 
@@ -25,7 +25,7 @@ Options (each `-DNAME=value`, in `VOICE_BENCH_OPTS` or on an `idf.py` line of yo
 | `VOICE_BENCH_HSP=1` | HSP only |
 | `VOICE_BENCH_RING_TONE=1` | an AG's ring tone comes over the audio connection |
 | `VOICE_BENCH_ECHO_CANCELLING=1` | says that its audio callbacks cancel echo (they do not): with it on both sides the HF asks the AG to leave its own off |
-| `VOICE_BENCH_MUSIC=1` | music on the same link: an AG is an A2DP source too and plays a 440 Hz tone, a Hands-Free unit a sink too that counts breaks in it |
+| `VOICE_BENCH_MUSIC=1` | music on the same link: an AG is also an A2DP source playing a 440 Hz tone, and a Hands-Free unit is also a sink counting breaks in it |
 | `VOICE_BENCH_MUSIC_MS=N` | with it, the sink's jitter buffer in ms |
 | `VOICE_BENCH_USB=1` | the received audio over USB too (`tools/sink_capture.py`, `tools/tone_check.py`) |
 | `VOICE_BENCH_MANUAL=1` | no call by itself: console commands only |
@@ -52,13 +52,14 @@ The tones, at -12 dBFS: the AG sends 1000 Hz, the HF 440 Hz with CVSD (8 kHz) an
 
 ## What it prints
 
-Every 5 s: the link, the service level connection, the codec, the call state and the packets received, lost and
-concealed; the controller's counters of the audio link (`air:`: instances, good packets, nothing heard, missed and
-why, instances given to the ACL by an ESP32-C3/S3 central, the peripheral's lead); the share of the time spent on the
-packets (codec and concealment) and in the idle task, and the packets dropped because the chip was short of time
-(`cpu:`); where the ACL went next to voice, the echo load and the hop maps of the tests, and whether LMP fell back
-to SCO (`acl:`); and the received tone, fitted in 20 ms blocks: its SNR over the last 5 s and since the audio went up, the worst block, the level, and the blocks that
-are broken (below 20 dB) or silent.
+Every 5 s, it prints the link, the service level connection, the codec, the call state, and the packets received, lost
+and concealed. Under `air:`, it prints the controller's counters for the audio link (instances, good packets, nothing
+heard, missed and why, instances given to the ACL by an ESP32-C3/S3 central, and the peripheral's lead). Under `cpu:`,
+it shows the share of time spent on the packets (codec and concealment) and in the idle task, plus packets dropped
+because the chip was short of time. Under `acl:`, it reports where the ACL went next to voice, the echo load, the hop
+maps of the tests, and whether LMP fell back to SCO. It also prints the received tone, fitted in 20 ms blocks: its SNR
+over the last 5 s and since the audio went up, the worst block, the level, and the blocks that are broken (below 20 dB)
+or silent.
 
 ## Measured
 

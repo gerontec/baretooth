@@ -1,7 +1,7 @@
 # softbr-a2dp
 
-Bluetooth Classic A2DP audio (SBC) on ESP32 chips that only have a Bluetooth LE radio: the **ESP32-C3**, **ESP32-S3**
-and **ESP32-C6**. As a source, pair a board with ordinary Bluetooth headphones or a speaker and stream PCM or stored
+Bluetooth Classic A2DP audio (SBC) on ESP32 chips that only have a Bluetooth LE radio: the ESP32-C3, ESP32-S3
+and ESP32-C6. As a source, pair a board with ordinary Bluetooth headphones or a speaker and stream PCM or stored
 SBC to it, with AVRCP volume and media keys. As a sink, the board is the speaker: a phone or another board streams to
 it, and it plays on an I2S DAC or hands the PCM on. For calls, it is a hands-free unit or a gateway (HFP and HSP, CVSD
 and mSBC).
@@ -31,8 +31,8 @@ one. What is missing is the link layer, though, not the radio, and a link layer 
   radio also tunes to the ones in between.
 - **A Classic packet fits inside an LE packet.** With LE's own whitening switched off, the radio sends the payload bits
   as they are. The library puts a complete Classic packet there and starts early, so that the Classic part begins on
-  its time slot. The other device ignores what comes before it. To receive, the radio is told to look for a piece of
-  Classic's sync word where it would look for an LE address.
+  its time slot. The other device ignores what comes before it. To receive, the library tells the radio to look for a
+  piece of Classic's sync word where it would look for an LE address.
 - **The CPU does the rest.** Paging, frequency hopping, the 625 us time slots, checksums, retransmission, pairing and
   encryption all run as code on the chip, next to the audio codec.
 
@@ -85,10 +85,10 @@ Sources (read on 2026-12-23):
     1-slot packets.
   - **ESP32-C3** (since 2026-12-22; the S3 shares the port: built, not run): an ESP32-C6 central paged it and streamed
     to it in 3-slot packets, 10 minutes at bitpool 34 from a clean start with the first page making the link, no packet
-    lost and no underrun. Before a fix of its listening grid the same row lost links in their first seconds and up to
-    258 packets at the start of a stream; with the fix, the start is better but not yet reliable: of two later
+    lost and no underrun. Before a fix of its listening grid, the same row lost links in their first seconds and up to
+    258 packets at the start of a stream. With the fix, the start is better but not yet reliable. Of two later
     10-minute runs, one lost its first link after 14 s (starting at bitpool 34 and ending at 28) and the other lost 41
-    packets in its first minute (bitpool 28 throughout), and neither lost a packet after that.
+    packets in its first minute (bitpool 28 throughout); neither lost a packet after that.
   - **ESP32-C3 as a source that a device connects to**: bitpool 34 with no packet lost to a central that takes 3-slot
     packets, as the C6 does. The C3 listens to every second central slot (every fourth 625 us slot, 2.5 ms) at best, so
     with a central that takes 1-slot packets only it stays near 86 kbit/s (bitpool 10 with gaps, not supported).
@@ -123,9 +123,9 @@ versions, so they give no names.
 
 - One link, no LE Audio, not Bluetooth-qualified. A2DP encodes SBC; AAC-LC files can go out as they are to headphones
   that take AAC (`examples/a2dp_aac`, off by default). Voice uses CVSD and mSBC.
-- What you do not need can be left out to save flash, and the buffers made smaller
+- You can leave out what you do not need to save flash, and make the buffers smaller
   ([Features and Memory](components/softbr_a2dp/README.md#features)).
-- Tied to **ESP-IDF v5.5.5** (the C6 hook and the C3/S3 ROM offsets are checked against it).
+- Tied to ESP-IDF v5.5.5 (the C6 hook and the C3/S3 ROM offsets are checked against it).
 - The library owns the LE controller, so the application cannot use BLE at the same time.
 
 ## Use it
@@ -182,14 +182,14 @@ softbr_a2dp_sink_connect_last();                   /* or the board pages the sou
 
 Any device in range can pair while the board is discoverable, so a product turns that on for a pairing window (a button
 press) and then calls `softbr_a2dp_sink_set_scan(false, true)`: known devices still connect, strangers cannot. A board
-with a button, a display or keys can also ask before each new pairing, with the six digits that the phone shows as well
-(`softbr_a2dp_set_pairing`), or take what an NFC tag says (`softbr_a2dp_oob_accept`), and refuse devices that can do
-neither (`softbr_a2dp_set_security`). See [SECURITY.md](SECURITY.md).
+with a button, a display or keys can ask before each new pairing, using the six digits that the phone shows
+(`softbr_a2dp_set_pairing`), or take what an NFC tag says (`softbr_a2dp_oob_accept`). With `softbr_a2dp_set_security`, it
+can refuse devices that can do neither. See [SECURITY.md](SECURITY.md).
 
 The library is a source or a sink for a boot, not both; calls go with either ([below](#for-calls)). A sink:
 
-- plays on an **I2S** DAC or amplifier (pins of your choice, an optional enable pin for the amplifier), hands every
-  block of PCM to a **callback**, or sends it over the board's **USB** port, where
+- plays on an I2S DAC or amplifier (pins of your choice, an optional enable pin for the amplifier), hands every
+  block of PCM to a callback, or sends it over the board's USB port, where
   [`tools/sink_capture.py`](tools/sink_capture.py) writes it to a WAV file;
 - keeps a jitter buffer of 150 ms (`buffer_ms`) and holds it there with a drift correction of single samples, so it
   neither runs dry nor fills up when the source's clock and the output's differ; the source is told the delay
@@ -207,10 +207,11 @@ PCM ring, media queue and encoder task. The full API is in
 ### For calls
 
 [`softbr_voice.h`](components/softbr_a2dp/include/softbr_voice.h) has the API (answer, hang up, dial, volumes, PCM in
-and out by callbacks; a second call, touch tones, voice recognition and battery levels), [`docs/voice.md`](docs/voice.md) how it works and what was measured, and
+and out by callbacks; a second call, touch tones, voice recognition and battery levels).
+[`docs/voice.md`](docs/voice.md) describes how it works and what was measured, and
 [`examples/voice_bench`](examples/voice_bench) is a complete program for both sides of a call.
 
-**Music and calls on the same connection**, as headphones and car kits have them: start the sink first, then the calls.
+Music and calls on the same connection, as headphones and car kits have them: start the sink first, then the calls.
 A call interrupts the music and comes out of the same DAC; the music goes on after it.
 
 ```c
@@ -313,8 +314,8 @@ Copyright 2026 the softbr-a2dp authors. GNU Affero General Public License, versi
 an additional permission for Espressif's binary libraries ([ADDITIONAL-PERMISSION.md](ADDITIONAL-PERMISSION.md)).
 
 In short (the licence text is what counts): use it for anything, and what you only use yourself you need not share. A
-firmware with this library in it is one work with it, so whoever passes that firmware on, on a device or as a file, also
-provides the complete source of all of it, the application and build scripts included, under the AGPL. With a consumer
+firmware that includes this library forms one work with it. Whoever passes that firmware on, on a device or as a file,
+also provides the complete source of all of it (application and build scripts included) under the AGPL. With a consumer
 product comes what its owner needs to install a changed version. If other people use the firmware over a network, for
 example through a web page it serves, it has to offer them that source too, even when nobody receives a copy. The binary
 libraries in ESP-IDF and the chips' ROM code are excepted. If you publish your project's source with this library in it,

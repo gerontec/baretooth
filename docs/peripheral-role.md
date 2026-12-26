@@ -6,12 +6,12 @@ and the connection as the peripheral (Core Spec Vol 2 Part B 8.3 to 8.5). A2DP r
 can be the sink and a peripheral the source), but a phone or another board can only open a link to a board that
 scans.
 
-Status: runs in the two-engine simulator (`br_ll/sim/sim_duplex.c`) in both directions, on the ESP32-C6 (2026-12-16,
-see "On the ESP32-C6" below): an ESP32-C3 central finds it, pages it, pairs, encrypts and runs L2CAP and SDP with it,
-and on the ESP32-C3 since 2026-12-22 ("The ESP32-C3 as peripheral" below): an ESP32-C6 central pages it and streams
-to it. The S3 shares the C3's port: built, not run. As the central the C3 takes 3-slot packets from any peripheral
-since 2026-12-18 ("3-slot packets into the C3"). `softbr_a2dp_set_scan(discoverable, connectable)` turns it on from the
-public API.
+Status: runs in the two-engine simulator (`br_ll/sim/sim_duplex.c`) in both directions. It runs on the ESP32-C6
+(2026-12-16, see "On the ESP32-C6" below), where an ESP32-C3 central finds it, pages it, pairs, encrypts and runs L2CAP
+and SDP with it. It also runs on the ESP32-C3 since 2026-12-22 ("The ESP32-C3 as peripheral" below), where an
+ESP32-C6 central pages it and streams to it. The S3 shares the C3's port: built, not run. As the central the C3 takes
+3-slot packets from any peripheral since 2026-12-18 ("3-slot packets into the C3").
+`softbr_a2dp_set_scan(discoverable, connectable)` turns it on from the public API.
 
 ## The timing problem
 
@@ -22,8 +22,8 @@ path) to 199 us (an ordinary scheduler insert) (docs/re/c3-slave-timing.md, docs
 and ciphering a packet takes longer than that, so:
 
 - every answer is built before the slot: the data packet in flight (or the next one), a NULL, and the packet after
-  the one in flight for when the central acknowledges it, each for an answer after a 1-slot packet and, when the
-  central sends 3-slot packets, after a 3-slot one. Without that last one the answer to an acknowledgement is a
+  the one in flight for when the central acknowledges it. Each is built for an answer after a 1-slot packet and, when
+  the central sends 3-slot packets, after a 3-slot one. Without that last one the answer to an acknowledgement is a
   NULL, and a central with nothing to send then waits its POLL interval: 157 kbit/s from the peripheral with
   3-slot packets, 304 with it;
 - the radio interrupt decodes the central's packet with masks worked out before the slot (`br_fast.c`: header, HEC,
@@ -130,16 +130,16 @@ Results with an ESP32-C3 board as the central (`examples/a2dp_tone`, `-DA2DP_TON
 | Robustness (280 s run) | 48 362 packets of the central heard and answered, 0 late, 1 skipped by the radio, 0 windows without an END interrupt, at most 18 us from END to the answer on its way; the central heard 44 874 answers with a good header, 313 payloads with a good CRC, 350 acknowledgements and 0 NAKs; no crash in the three runs |
 
 The answer timing was taken with the central's POLLs every 4 slots and AFH on 20 channels (2432 to 2451 MHz,
-`-DA2DP_TONE_DENSE=1` on the C3), so that the packet and its answer are on one frequency inside the sniffer's 15 MHz,
-and the sniffer centred on 2439 MHz (`tools/br_sniff.py --addr <central> --lt-addr 1`). Before the stamp was
-calibrated (`BR_STAMP_US`, 40 to 43) the same measurement gave +3.10 us (sd 0.82, 72 exchanges).
+`-DA2DP_TONE_DENSE=1` on the C3) and the sniffer centred on 2439 MHz (`tools/br_sniff.py --addr <central> --lt-addr 1`),
+so that the packet and its answer are on one frequency inside the sniffer's 15 MHz. Before the stamp was calibrated
+(`BR_STAMP_US`, 40 to 43) the same measurement gave +3.10 us (sd 0.82, 72 exchanges).
 
 The C6 heard 80 % of the central's POLLs (48 362 of 60 448): its next window is queued only once the last one is
 reported, with a lead that includes the time to build the answers (up to 600 us in this run; 1600 us now), and so it misses some central slots.
 
-The ladder stops at AVDTP: the C6 runs the A2DP source runtime, whose SDP server has no A2DP sink record and whose
-AVDTP endpoint is a source, so the C3 finds no audio sink and closes the link after 12 s (`the device did not open
-the audio channel`, reason 0x16; the C6 then ends its side by supervision timeout, 0x08). The sink runtime is separate
+The ladder stops at AVDTP. The C6 runs the A2DP source runtime, whose SDP server has no A2DP sink record and whose
+AVDTP endpoint is a source. The C3 finds no audio sink and closes the link after 12 s (`the device did not open the
+audio channel`, reason 0x16); the C6 then ends its side by supervision timeout (0x08). The sink runtime is separate
 work.
 
 The C6's host accepts the central's LMP_max_slot_req for 3 slots (seen in every link): the C3 only sent 1-slot packets
@@ -154,11 +154,11 @@ longer than the answer allows; a shifted 32-bit window of the sync word as the a
 ## The ESP32-C3 as peripheral (2026-12-22)
 
 The rwbt port (`port/rwbt/br_c3_radio.c`, "Peripheral role") now has `schedule_rx_reply`. The static notes
-(`docs/re/c3-slave-timing.md` 1 to 10) expected the C3 to fail the slot: a reception runs to the end of the length
+(`docs/re/c3-slave-timing.md` 1 to 10) expected the C3 to fail the slot. A reception runs to the end of the length
 byte's bytes (P + 125 + k + 8 L), an item's control structure and length are read at its pre-fetch 150 us before it,
-and a push straight into the ROM ring needs about 220 us; with the C6's sync word (L = 46 at offset 0, 201 at offset 8)
-the window is still on the air at the answer's pre-fetch for 1-slot and for 3-slot packets. The probes of section 11
-of that note showed what the hardware does instead:
+and a push straight into the ROM ring needs about 220 us. With the C6's sync word (L = 46 at offset 0, 201 at
+offset 8), the window is still on the air at the answer's pre-fetch for 1-slot and for 3-slot packets. The probes of
+section 11 of that note showed what the hardware does instead:
 
 - **priority decides**: an item at priority 31 starts on time even when the item before it, at the arbiter's priority
   5, is still on the air at its pre-fetch (an item at priority 0, as the old direct pushes had, is always skipped);
@@ -167,16 +167,17 @@ of that note showed what the hardware does instead:
 
 So the answer is queued from the central's header, not from its whole packet:
 
-1. The window is an RX item through the arbiter, or straight into the ROM ring when it starts in less than the 872 us the
-   arbiter wants and nothing else of ours is queued (`docs/hardware-hacks.md` 114), at the offset `br_pick_offsets` gives for the central's sync word
-   (1-slot windows: a length byte of 40 or more; 3-slot windows: 196 or more), as for the C6.
+1. The window is an RX item queued through the arbiter, or pushed straight into the ROM ring when it starts in less
+   than the 872 us the arbiter wants and nothing else of ours is queued (`docs/hardware-hacks.md` 114). It uses the
+   offset `br_pick_offsets` gives for the central's sync word (1-slot windows: a length byte of 40 or more; 3-slot
+   windows: 196 or more), as for the C6.
 2. A timer looks into the buffer the packet lands in (marked with a fill byte when the item starts; 8 us a byte). Once
-   the header is in, the packet's start is read off the next byte to land (within 0 to 3 us of the RX descriptor's time
-   stamp, which only comes at the end), `br_engine_reply_guess` gives the answer's channel, slot and packet (the one the
-   pick will take: data, the next packet or a NULL, from the header's ARQN and FLOW; its ARQN a NAK until the pick), and
-   the answer item is pushed into the ROM ring at priority 31, at least 230 us before it, with that packet as a stand-in:
-   one slot after a 1-slot packet, three after a 3-slot one, so a 1-slot packet in a long window is answered too
-   (`answers_early`).
+   the header is in, it reads the packet's start off the next byte to land (within 0 to 3 us of the RX descriptor's
+   time stamp, which only comes at the end). Then `br_engine_reply_guess` gives the answer's channel, slot and packet
+   (the one the pick will take: data, the next packet or a NULL, from the header's ARQN and FLOW; its ARQN is a NAK
+   until the pick). The answer item is pushed into the ROM ring at priority 31, at least 230 us before it, with that
+   packet as a stand-in: one slot after a 1-slot packet, three after a 3-slot one, so a 1-slot packet in a long window
+   is answered too (`answers_early`).
 3. When the packet is in (a second look, or the RX interrupt, whichever comes first), `br_engine_pick_reply` picks the
    real answer and its ARQN, and its bytes are written over the stand-in up to 30 us before it starts. Answers have the
    access address on sync word bits 0..31 and are padded to the length byte there (46 bytes for our addresses), so all
@@ -194,10 +195,10 @@ Five things only the link showed:
 - An answer goes on the air 9 us after its item's start (`0x60031090[6:0]` = 8): the sniffer saw the answers 8.4 us late
   before that was taken off.
 - A TX item (format 2, an LE central's connection event) listens after its packet (IFS 150 us and a search). After a
-  padded answer that search lies on the central's next slot: while a C6 streamed it took the central's next packet after
-  1 277 of 1 283 answers, the LE event went on at priority 31, the windows behind it were skipped, and links went deaf
-  until their supervision timeout. The answer's CS now has `RXMAXBUF` 0 and a one-slot maximum event time: the item is
-  over just after the central's access address (682 us after its start).
+  padded answer that search lies on the central's next slot. While a C6 streamed, it took the central's next packet
+  after 1 277 of 1 283 answers, the LE event went on at priority 31, the windows behind it were skipped, and links went
+  deaf until their supervision timeout. The answer's CS now has `RXMAXBUF` 0 and a one-slot maximum event time: the item
+  is over just after the central's access address (682 us after its start).
 - An empty format-29 window searches again and again until its abort takes effect, and caught the central's packet of
   a later slot; taken as this slot's, it moved the engine's clock by a slot pair. Receptions that start outside the
   window are not taken now.
@@ -212,12 +213,13 @@ Five things only the link showed:
 
 ### Results, ESP32-C6 central to ESP32-C3 peripheral
 
-Answer timing, with `examples/a2dp_tone -DA2DP_TONE_PEER=<C3> -DA2DP_TONE_DENSE=1` on the C6 (POLLs every 4 slots, AFH on
-20 channels) and the S3 sniffer on 2441 MHz, 150 s with the C6 paging the C3 again and again (each link closed after 12 s:
-both run the source): **189 POLL/answer pairs seen whole, the answer 625 - 1.20 us after the POLL (sd 0.54 us, -1.89 to
-+1.60), 189 of 189 within 10 us** (run t2, the final code; run t1 before the last two changes: 218 pairs, +1.15 us, sd
-0.31). The C3 put 64 868 landing estimates within 0 to 3 us of their RX stamps (t1). Paging in t2: 13 page IDs heard and
-answered, 9 FHS, 9 links (before IDs kept the sync word in the payload: 14, 7, 1).
+Answer timing was measured with `examples/a2dp_tone -DA2DP_TONE_PEER=<C3> -DA2DP_TONE_DENSE=1` on the C6 (POLLs every
+4 slots, AFH on 20 channels) and the S3 sniffer on 2441 MHz, over 150 s with the C6 paging the C3 again and again (each
+link closed after 12 s: both run the source). In run t2 (the final code), 189 POLL/answer pairs were seen whole: the
+answer was 625 - 1.20 us after the POLL (sd 0.54 us, -1.89 to +1.60), and 189 of 189 were within 10 us. Run t1 (before
+the last two changes) saw 218 pairs at +1.15 us (sd 0.31). The C3 put 64 868 landing estimates within 0 to 3 us of
+their RX stamps (t1). Paging in t2: 13 page IDs heard and answered, 9 FHS, 9 links (before IDs kept the sync word in
+the payload: 14, 7, 1).
 
 Row C of the test matrix: `examples/a2dp_tone -DA2DP_TONE_PEER=<C3>` on the C6 (source, central) to `examples/a2dp_sink
 -DA2DP_SINK_USB=1 -DA2DP_SINK_WAIT=1` on the C3 (sink, peripheral, PCM over USB to the bench computer), the C6 pages
@@ -236,13 +238,13 @@ the C3 (no inquiry), 600 s (run rc3):
 | Recorded tone (`tools/tone_check.py`) | 440.017 Hz; 570 breaks, 3.77 s in all, against 772 blocks of 5.8 ms (4.5 s) that the board's USB writer gave up while the sink's buffer never ran dry; `sink_capture.py` saw no gap in the block numbers, so it could not mark them |
 
 Again with the code merged then (the ID framing and the pre-fetch abort of the last two items above), 600 s (run rc4):
-one link, no disconnect, 34 176 media packets sent at bitpool 34 (28 at first), 34 625 at the sink (its log runs about
-8 s longer than the source's); but 88 dropped at the source and 258 lost at the sink, with 2 buffer underruns, all in the
-first 5 s of the stream; 104 080 central packets heard (103 969 of them 3-slot), 1 answered late. rc3 had no such start,
-and a run after the merge (m2) lost two links by supervision timeout in its first 45 s. The cause was the peripheral's
-listening grid ("The listening grid and the review" below). The answer counts of these runs were taken before the RX and
-end interrupts stopped handing every reception to the port twice: the landing estimates (64 868 in t1) and the IDs heard
-were counted twice.
+one link, no disconnect, 34 176 media packets sent at bitpool 34 (28 at first), and 34 625 at the sink (its log runs
+about 8 s longer than the source's). However, 88 were dropped at the source and 258 lost at the sink, with 2 buffer
+underruns, all in the first 5 s of the stream. The C3 heard 104 080 central packets (103 969 of them 3-slot), with 1
+answered late. rc3 had no such start, and a run after the merge (m2) lost two links by supervision timeout in its first
+45 s. The cause was the peripheral's listening grid ("The listening grid and the review" below). The answer counts of
+these runs were taken before the RX and end interrupts stopped handing every reception to the port twice: the landing
+estimates (64 868 in t1) and the IDs heard were counted twice.
 
 Before the fixes above, the same rows lost links by supervision timeout in their first seconds (5 of 13 links, runs c3
 and t1) and one 10-minute attempt ran at bitpool 10 with 403 packets lost (rc2).
@@ -254,27 +256,29 @@ first (about 700 us); after an empty window its next window is the central slot 
 13). So it listens to every second central slot at best, on the same half of the pairs for as long as it hears nothing.
 Our C6 central, with work to do, also sends every second slot (and an idle central polls every 24 slots, a multiple of
 two): once the two were on different halves, neither heard the other until the supervision timeout. Run ns1 (the merged
-code with the counters below, the S3 sniffer on 2434 to 2448 MHz) showed it: six new connections in a row whose central
-POLLs were never heard (16 empty windows each, then newconnectionTO), then a link whose windows stood on one half (1 057
-of 1 154) while every central packet the sniffer caught for 5.3 s (18, one LMP PDU sent again and again with SEQN 0 and
-no acknowledgement) was on the other: 1 134 empty windows in a row before the grid moved by chance. It also explains
-the page responses of m2 (FHS acknowledged, no link) and rd4 (one packet heard, then nothing). The bench order was not the
-cause: ns1 started from a clean state (the C6 silent in its ROM loader while the C3 booted, `rowc.sh`).
+code with the counters below, the S3 sniffer on 2434 to 2448 MHz) showed it. Six new connections in a row never heard
+the central's POLLs (16 empty windows each, then newconnectionTO). Next came a link whose windows stood on one half
+(1 057 of 1 154) while every central packet the sniffer caught for 5.3 s (18, one LMP PDU sent again and again with
+SEQN 0 and no acknowledgement) was on the other. That left 1 134 empty windows in a row before the grid moved by
+chance. It also explains the page responses of m2 (FHS acknowledged, no link) and rd4 (one packet heard, then nothing).
+The bench order was not the cause: ns1 started from a clean state (the C6 silent in its ROM loader while the C3 booted,
+`rowc.sh`).
 
 **The fix** (`br_slave.c`, `docs/hardware-hacks.md` 99): when the earliest slot the radio can make is not the central's
 next one and the window before was empty, one central slot more at random. On a link only after three empty windows in a
 row: after every one (run ph1) the grid also left a streaming central's own rhythm, 38 % of the windows heard, bitpool 15
 and 111 packets dropped at the start. In a new connection after one (newconnectionTO is 32 slots). `sim_duplex
---c3-periph` (peripheral lead 1300 us, central 1000 us, an idle link of 8 s, then the streams) reproduces it: before the
-fix no frame of a 1-slot stream arrived in 5 s (or, with a central lead of 1400 us, no LMP PDU after the page); after it
-the streams run (75 kbit/s each way with 1-slot packets, 300 kbit/s central to peripheral with 3-slot ones) and the idle
-link holds. Counters per exchange (`softbr_port_rw.c`): windows and packets heard by half of the pairs, the longest run of
-empty windows, the phase steps, and the gaps between windows and between packets in central slots.
+--c3-periph` (peripheral lead 1300 us, central 1000 us, an idle link of 8 s, then the streams) reproduces it. Before
+the fix, no frame of a 1-slot stream arrived in 5 s (or, with a central lead of 1400 us, no LMP PDU after the page).
+After it, the streams run (75 kbit/s each way with 1-slot packets, 300 kbit/s central to peripheral with 3-slot ones)
+and the idle link holds. Counters per exchange (`softbr_port_rw.c`): windows and packets heard by half of the pairs,
+the longest run of empty windows, the phase steps, and the gaps between windows and between packets in central slots.
 
 **Row C with the fixes**, from a clean start (`rowc.sh`: `examples/a2dp_tone -DA2DP_TONE_PEER=<C3>` on the C6,
-`examples/a2dp_sink -DA2DP_SINK_USB=1 -DA2DP_SINK_DIAG=1 -DA2DP_SINK_WAIT=1` on the C3), run f1c1 (the code before the
-last change, which only moved the report of a reaped answer item to the poll task; none was reaped), and before it ph3
-(150 s: one link from the first page, bitpool 34, 9 707 packets, none lost, no underrun, longest run of empty windows 22).
+`examples/a2dp_sink -DA2DP_SINK_USB=1 -DA2DP_SINK_DIAG=1 -DA2DP_SINK_WAIT=1` on the C3). Run f1c1 used the code before
+the last change (which only moved the report of a reaped answer item to the poll task; none was reaped). Before it,
+ph3 ran for 150 s: one link from the first page, bitpool 34, 9 707 packets, none lost, no underrun, longest run of
+empty windows 22.
 Two more 600 s runs from a clean start with all the fixes (i3 and i4, after the merge with the voice fixes) did not
 repeat the clean start of f1c1:
 
@@ -305,11 +309,11 @@ the C3 follows it there (the next window 3 central slots on after 96 235 of 106 
 **The review.** An independent review of the peripheral code listed eight defects. Each was checked; what was found and
 changed:
 
-1. `br_engine_reply_guess` took the data packet (or a NULL) whatever the header's ARQN and FLOW, while the pick takes the
-   next packet after an acknowledgement, or a NULL: a 1-slot stand-in for a 3-slot answer, or a 3-slot one around a NULL
-   that would have run into the central's next slot. `sim_duplex` now checks the guess's slots, length and packet against
-   the pick: 7 disagreements in slots and 3 033 in packet in the default script before, none after. The guess now
-   takes the packet the pick will (`sl_which`).
+1. `br_engine_reply_guess` took the data packet (or a NULL) whatever the header's ARQN and FLOW, while the pick takes
+   the next packet after an acknowledgement, or a NULL. That gave a 1-slot stand-in for a 3-slot answer, or a 3-slot
+   one around a NULL that would have run into the central's next slot. `sim_duplex` now checks the guess's slots,
+   length and packet against the pick: 7 disagreements in slots and 3 033 in packet in the default script before, none
+   after. The guess now takes the packet the pick will (`sl_which`).
 2. An FHS whose CRC failed was acknowledged all the same (its ID was pre-fetched before the FHS was in): now cancelled
    through the payload bytes (`docs/hardware-hacks.md` 100). Not met in the runs (counter `broken late` 0).
 3. The answer item's slot was also the pool's fourth TX slot (pool pairs 4), its buffer EM offset 0 when the controller
@@ -322,36 +326,36 @@ changed:
    look's `+ k` is the landing offset, not a mistake; answers padded to a byte of 64 to 66 end 21 us before the next
    slot, inside it. Measured on hardware with our own central (`-DSOFTBR_C3_IN_PAYLOAD=1`) at the 165 us abort instant:
    5,070 answers pushed, 5,069 sent, 0 late, 0 lost.
-6. The arbiter's start callback now takes `s_mux` (on one core the look's interrupt cannot enter it: same core, lower or
-   equal level); the window's buffer is marked again when the answer item's receive phase frees its descriptor (46 391
-   times in f1c1; the start callback, later, did it before); the look is armed from the start callback when the buffer
-   showed up only then. A look that gives up leaves the reception to the RX interrupt by design.
+6. The arbiter's start callback now takes `s_mux` (on one core the look's interrupt cannot enter it: same core, lower
+   or equal level). The window's buffer is marked again when the answer item's receive phase frees its descriptor
+   (46 391 times in f1c1; the start callback, later, did it before). The look is armed from the start callback when the
+   buffer showed up only then. A look that gives up leaves the reception to the RX interrupt by design.
 7. The RX and end interrupts both handed every reception to the port: counts doubled (above). Once now.
 8. The README quoted rc3 while rc4 lost 258 packets: this section and the README give the runs of the final code.
 
 Answer timing: not measured again. The attempt with a streaming central in its measurement mode (`-DA2DP_TONE_DENSE=1`:
 POLLs every 4 slots, AFH on 20 channels, DH3s of 168 bytes, run f1t) caught only 2 packet/answer pairs (+0.09 us on
 average): a DH3 and its answer 1875 us later do not fit one 1 ms capture. It also streamed badly (14 % of the windows
-heard, bitpool 10, 2 725 packets lost): the C3 had a data packet in nearly every answer, its answers took 1 093 us to
-build and its window after each DH3 came one central slot after the central's next packet. Not looked into further; the
+heard, bitpool 10, 2 725 packets lost). The C3 had a data packet in nearly every answer, its answers took 1 093 us to
+build, and its window after each DH3 came one central slot after the central's next packet. Not looked into further; the
 row C setup without that mode is the one above. The method of run t2 (both boards sources, POLL/NULL pairs) is the one
 to repeat.
 
 ### What this does not cover
 
-- The C3 arms one exchange at a time and builds its answers first, so it hears at most
-  every fourth slot of the central: with 1-slot packets from the C3 (row D: a C6 central took nothing longer then) that is a
-  DH1 every 2.5 ms, about 86 kbit/s of payload. Measured in row D (`examples/a2dp_sink -DA2DP_SINK_PEER=<C3>` on the
-  C6, sink and central, to `examples/a2dp_tone -DA2DP_TONE_SCAN=1` on the C3, 600 s, run rd4): the C3 heard 212 330
-  packets of the central (92 % of its windows, one every 2.6 ms) and answered every one, 212 223 of them with data (82
-  kbit/s of DH1 payload); the source's rate control went from bitpool 28 to 10, and the sink got 11 822 media packets
-  and lost 1 865 (4 buffer underruns, 60 s of breaks in the recording). Four links dropped by supervision timeout in the
-  first minute before one held for the rest (the listening grid of "The listening grid and the review", before its fix;
-  row D was not run again). Two runs of half a minute with entries 113 and 114 (2026-12-25, a C6 central of before, which
-  takes 1-slot packets only) brought 617 and 628 media packets to the sink with 8 and 0 lost, where the code before brought
-  205 and 207 with 460 lost; still at bitpool 10, and with 22 buffer underruns. **So the C3 as a peripheral source is not
-  supported for audio with a central that takes 1-slot packets only**: the workaround is the C3 as the central (row A, or a
-  role switch), where it sends 3-slot packets.
+- The C3 arms one exchange at a time and builds its answers first, so it hears at most every fourth slot of the
+  central: with 1-slot packets from the C3 (row D: a C6 central took nothing longer then) that is a DH1 every 2.5 ms,
+  about 86 kbit/s of payload. This was measured in row D (`examples/a2dp_sink -DA2DP_SINK_PEER=<C3>` on the C6, sink
+  and central, to `examples/a2dp_tone -DA2DP_TONE_SCAN=1` on the C3, 600 s, run rd4). The C3 heard 212 330 packets of
+  the central (92 % of its windows, one every 2.6 ms) and answered every one, 212 223 of them with data (82 kbit/s of
+  DH1 payload). The source's rate control went from bitpool 28 to 10, and the sink got 11 822 media packets and lost
+  1 865 (4 buffer underruns, 60 s of breaks in the recording). Four links dropped by supervision timeout in the first
+  minute before one held for the rest (the listening grid of "The listening grid and the review", before its fix; row D
+  was not run again). Two runs of half a minute with entries 113 and 114 (2026-12-25, a C6 central of before, which
+  takes 1-slot packets only) brought 617 and 628 media packets to the sink with 8 and 0 lost, where the code before
+  brought 205 and 207 with 460 lost; still at bitpool 10, and with 22 buffer underruns. So the C3 as a peripheral
+  source is not supported for audio with a central that takes 1-slot packets only: the workaround is the C3 as the
+  central (row A, or a role switch), where it sends 3-slot packets.
 - To a central that takes 3-slot packets the C3 is a good source as the peripheral (2026-12-25, the C6 takes them now): row
   D again, 50 s, ran at bitpool 42 for the first 7 s and 34 from then on, 2,655 packets sent, none dropped. It
   hears a packet in 96 % of its windows, one in 3.75 ms, and two thirds of its answers carry data. Before it got
@@ -463,10 +467,10 @@ an NFC tag, a phone.
 
 By default a link needs encryption and nothing else, so two devices of which one has no display and no keys pair without
 anybody looking. `softbr_a2dp_set_security` asks for more: a pairing that was checked (level 3 of the specification), or
-the same with Secure Connections (level 4). Which devices can do it shows early. The messages in which the two tell each
-other what they have (display, keys, a block of data) are the first of a pairing, so a device that cannot is refused there,
-before a key is made or anybody is asked: with `0x18` when it began the pairing, with `0x05` when this board did. A PIN is
-never enough, as nobody knows how it was come by.
+the same with Secure Connections (level 4). Which devices can do it shows early. The messages in which the two tell
+each other what they have (display, keys, a block of data) are the first of a pairing, so a device that cannot is
+refused there, before a key is made or anybody is asked. The refusal is `0x18` when it began the pairing, and `0x05`
+when this board did. A PIN is never enough, as nobody knows how it was come by.
 
 A stored key says nothing about how it was made, so each bond now remembers it: checked or not, and with which curve. A bond
 that is worth less than the level counts as none, and the two pair again. The other way round, a key that is gone needs a
@@ -548,8 +552,8 @@ instead of 40 and a 3-slot packet needs 4 more bytes as well:
   one.
 - **Offer rule** (`lmp_offer_secure` in `btc_host.cpp`): the library does not offer Secure Connections to a device that
   connects to it when 3-slot packets from that device's address fit without a MIC but not with one (95.5 % less 89.2 %,
-  about one central in sixteen), unless the security level is `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made
-  with P-256.
+  about one central in sixteen). It still offers them if the security level is `SOFTBR_A2DP_SECURITY_SECURE` or the
+  stored key was made with P-256.
 - **ESP32-C3 and S3 with `SOFTBR_INCOMING`** (`secure_as_peripheral` in `btc_host.cpp`, `br_answers_direct` in `br_hop.h`,
   `BTC_PERIPHERAL_SECURE_DIRECT`): offered only to a device whose sync word has a length byte of 40 to 66 at bits 40..47,
   about one in ten. The rule holds in both roles: a key made with P-256 is refused on a link without Secure Connections,
@@ -593,10 +597,10 @@ meet at anchor points only, one slot pair every 500 ms for example. Between them
   leave room for six meetings within the supervision timeout; a longer or shorter one is answered with ours.
 - **Asked by us**: off until `softbr_a2dp_set_sniff(after_ms, interval_ms)`; then after that much time without a word.
   A refusal is taken for 10 s, then 20, 40 and so on; one that says "unsupported" for good.
-- **Left** before music starts, before a call's slots are put on the link (a request of ours for them waits until then,
-  one of the other device is answered and Sniff mode left at once), before a role switch of ours and a disconnection, when
-  a new supervision timeout leaves no room for the interval, and when more than two frames go out within half a second: a
-  volume or a key waits for the next meeting, a conversation does not.
+- **Left** before music starts, before a call's slots are put on the link (a request of ours for them waits until then;
+  one of the other device is answered and Sniff mode left at once), before a role switch of ours and a disconnection,
+  when a new supervision timeout leaves no room for the interval, and when more than two frames go out within half a
+  second. A volume or a key waits for the next meeting; a conversation does not.
 
 What a key or a volume costs in Sniff mode is up to one interval of delay each way.
 
@@ -616,10 +620,10 @@ No media packet was dropped or lost in the 5 s of music in each. With `examples/
 Sniff mode as well, with either board as the gateway: the ring is heard after 0.3 to 0.4 s, sound is up 0.4 to 0.9 s after
 one side asks for voice recognition, and Sniff mode is back 1 to 2 s after the call.
 
-The simulator runs both sides through 1,200 links of 12 to 1344 slots with windows of 1 to 100 slots, up to 10 % loss and
-clocks that are 250 ppm apart (`sim_duplex --sniff`): every packet of the central begins in a slot in which the peripheral
-listens, by the rules of the specification written down a second time in the test, an idle link meets once an interval,
-and five lost meetings in a row do not end it.
+The simulator runs both sides through 1,200 links of 12 to 1344 slots with windows of 1 to 100 slots, up to 10 % loss
+and clocks that are 250 ppm apart (`sim_duplex --sniff`). Every packet of the central begins in a slot in which the
+peripheral listens, by the rules of the specification written down a second time in the test; an idle link meets once
+an interval, and five lost meetings in a row do not end it.
 
 How much current this saves was not measured, and no phone or headphones have asked our boards for it yet.
 `SOFTBR_SNIFF` off leaves it out: requests are refused as before.
@@ -654,37 +658,37 @@ is connectable. Two things were seen on the bench (C6 sink, C3 source that pages
   within 25 to 75 ms, its log showing one continuous stream. With the engines' state logged every 200 ms on both
   boards: the central of the first link was a C3 that had been reset under it. The bench scripts boot the C3 three
   times after flashing it (esptool's reset, then the 2 s check of `flash.sh`, then the logger: opening the C3's USB
-  serial port resets the chip every time, `rst:0x15`), and an instance that paged the C6 in its first second or two
-  was gone a second later; the C6 held the dead link for its supervision timeout (5 s, as any device does), and the
-  instance that is logged (the third) paged it all that time and got in as soon as it scanned again. Nothing of
-  this is in the host or the engine: no timer of the outgoing attempt is left over (`connect_internal` returns at
-  the link's loss), and with the C3 booted once (flashed without a reset, started by the one port opened for its log)
-  the same sequence gives one link (below). The "15 s" was the C3's flashing time.
-- **A source that pages the sink while the sink pages** was kept out until the sink's attempt ended: the engine does
+  serial port resets the chip every time, `rst:0x15`). An instance that paged the C6 in its first second or two was
+  gone a second later. The C6 held the dead link for its supervision timeout (5 s, as any device does), and the
+  instance that is logged (the third) paged it all that time and got in as soon as it scanned again. Nothing of this is
+  in the host or the engine. No timer of the outgoing attempt is left over (`connect_internal` returns at the link's
+  loss), and with the C3 booted once (flashed without a reset, started by the one port opened for its log) the same
+  sequence gives one link (below). The "15 s" was the C3's flashing time.
+- **A source that pages the sink while the sink pages** was kept out until the sink's attempt ended. The engine does
   not scan while it pages, and three pages of 5.5 s follow each other at once, so a phone that connects to a sink in
   its first 16.5 s waits for that (rows with the source paging from its start: its link came at 16.9 s every time).
-  `connect_internal` now leaves 5.2 s between two pages while connectable (the four subtrains of our own pager at
-  R1, 1.28 s each; twice both trains of a pager of the Core Spec), and a link a device opens to us in that time, or
-  before the attempt, ends the attempt with `ESP_ERR_INVALID_STATE` and stays: the attempt never closes a link it did
-  not open (it used to close one that was up and page). This holds for any device that pages us; it is the host's
-  rule, not a trick with our own addresses. A first try with 1.6 s was too short: the C3's page was answered at the
-  end of each window (page heard 3, FHS 1) and the next page cut its FHS; in `sim_duplex` the other side's pages got
-  in 1.64 to 2.12 s into the window (its subtrain had to come round). The cost: a sink whose source does not answer
-  gives up after 27 s instead of 16.5 s.
+  `connect_internal` now leaves 5.2 s between two pages while connectable (the four subtrains of our own pager at R1,
+  1.28 s each; twice both trains of a pager of the Core Spec). A link a device opens to us in that time, or before the
+  attempt, ends the attempt with `ESP_ERR_INVALID_STATE` and stays: the attempt never closes a link it did not open (it
+  used to close one that was up and page). This holds for any device that pages us; it is the host's rule, not a trick
+  with our own addresses. A first try with 1.6 s was too short: the C3's page was answered at the end of each window
+  (page heard 3, FHS 1) and the next page cut its FHS. In `sim_duplex` the other side's pages got in 1.64 to 2.12 s
+  into the window (its subtrain had to come round). The cost: a sink whose source does not answer gives up after 27 s
+  instead of 16.5 s.
 
-Tests: `sim_duplex` (every default run, "pages in vain, then node 0 pages it"): a node that scans pages a node that
-does not answer (page timeout), pages it again and is answered, the other side is gone at once (0x08 on both after
-5.2 s); both then page each other, the first one's page ends and the other's pages get it in the window (1.64 to 2.12
-s in 8 runs); the link stays, with frames both ways, until 30 s after the failed attempt began (past its three pages
-and its 12 s of setup). The host's attempt (`connect_internal`) runs on the boards only (FreeRTOS, the HCI
-transport): checked on hardware (`rowf.sh` on the bench, 180 s each, C6 sink and C3 tone source, the C3 booted once):
+Tests: `sim_duplex` (every default run, "pages in vain, then node 0 pages it"). A node that scans pages a node that
+does not answer (page timeout), pages it again and is answered, and the other side is gone at once (0x08 on both after
+5.2 s). Both then page each other, the first one's page ends, and the other's pages get it in the window (1.64 to 2.12
+s in 8 runs). The link stays, with frames both ways, until 30 s after the failed attempt began (past its three pages
+and its 12 s of setup). The host's attempt (`connect_internal`) runs on the boards only (FreeRTOS, the HCI transport):
+checked on hardware (`rowf.sh` on the bench, 180 s each, C6 sink and C3 tone source, the C3 booted once):
 
 - f1 (1.6 s windows, the C3 first on an idle image so the sink's pages go unanswered): the C3 paged from 9.2 s; its
   ID was answered in the second window at its end and the next page cut the FHS (page heard 3, answered 3, FHS 1);
   it got in 0.27 s after the sink's third page, at 20.5 s. Then one link to the end: 10 361 packets sent, 0 dropped,
   0 underruns, 0 breaks (72 losses on the USB side), the C3 booted once.
-- i1 and i2, on the branch with both review fixes merged (5.2 s windows): i1 with the C3 first on an idle image (the
-  sink's page unanswered, the C3 in at 9.2 s, the attempt ended with "that link stays"), i2 with the C3 first on a
+- i1 and i2, on the branch with both review fixes merged (5.2 s windows). In i1 the C3 was first on an idle image (the
+  sink's page unanswered, the C3 in at 9.2 s, the attempt ended with "that link stays"). In i2 the C3 was first on a
   sink image that answers the sink's page (that link ended with 0x08 at 7.3 s when the C3 was flashed, the C3 in at
   9.1 s). Both: one link to the end, 10 361 packets sent, 0 dropped, 0 underruns, 0 breaks (89 and 92 losses on the
   USB side); i2 is the case that had the restart at 16.9 s before.
@@ -721,8 +725,8 @@ is sync word bit 34 + n. So:
 - `br_derive_c6_bdaddr` now sets both: LAP[13:6] = 46 and LAP[21:14] = 196..203 (202..203 in builds with
   `SOFTBR_WITH_SECURE_CONNECTIONS`), with both 32-bit windows passing the
   BLE access address rules (1295 of the 2048 choices of the other 11 LAP bits do), the inquiry LAPs left out (their
-  LAP[21:14] is 122). The other LAP bits come from a hash of the whole MAC. **Every board's address changes with this,
-  so bonds made before are void: pair again.** An ESP32-C3 central uses the same second length for 3-slot packets of
+  LAP[21:14] is 122). The other LAP bits come from a hash of the whole MAC. Every board's address changes with this,
+  so bonds made before are void: pair again. An ESP32-C3 central uses the same second length for 3-slot packets of
   its peripherals: see "3-slot packets into the C3" below.
 
 How the port uses it (`c6/main/br_c6_radio.c`; `docs/hardware-hacks.md` 12, 74 to 78):
@@ -828,7 +832,7 @@ Results, 120 s (run m1h) and 300 s (run m1i), the C6 at about 30 cm:
 | Recorded tone (`tools/tone_check.py`) | 440.012 Hz, 0 breaks | 440.002 Hz, 0 breaks |
 
 The recordings have breaks only where the capture lost blocks between the board and the computer (122 of 20 550 in 120
-s, 220 of 51 460 in 300 s; `sink_capture.py --marks`, `tone_check.py --marks`): the board's USB writer gives a block up
+s, 220 of 51 460 in 300 s; `sink_capture.py --marks`, `tone_check.py --marks`). The board's USB writer gives a block up
 when its buffer is full, a limit of the recording path, not of the link (the sink's own counters show no loss and no
 underrun). The silence the capture puts in their place also keeps the SINAD that `tone_check.py` prints at about 25 dB.
 
@@ -844,7 +848,7 @@ Not run on the ESP32-S3 (it shares the port and builds without warnings).
 
 A regression run of the C3-to-C6 direction on the merged code: the C3 (`a2dp_tone`, central) streamed to the C6
 (`a2dp_sink` with PCM over USB, peripheral) for 240 s, 13,806 media packets, none dropped, bitpool 34, no source
-underruns; the C6 answered 40,937 of 40,938 central packets (40,861 of them 3-slot), one late. The recorded tone:
+underruns. The C6 answered 40,937 of 40,938 central packets (40,861 of them 3-slot), one late. The recorded tone:
 440.03 Hz, no breaks apart from 98 blocks lost on the USB path to the computer (`tools/tone_check.py --marks`).
 
 ## A peripheral for any central (probes, 2026-12-19)
@@ -877,7 +881,7 @@ Recommendation:
   values, 21 offsets, not independent). A central without one is held to 1-slot packets as today. Probes still to run:
   the correlator on every offset on the C6 (as on the C3), and the timeline restart cutting a 3-slot reception.
 - **ESP32-C3 only for 1-slot packets, if at all.** It cannot end a reception early, and the answer's prefetch (150 us
-  before it) must find the reception over: for a 1-slot window that leaves a length byte from about 10 to 39, which a
+  before it) must find the reception over. For a 1-slot window that leaves a length byte from about 10 to 39, which a
   random central has at some offset with a chance of about 93 %, enough for POLL, NULL and short DM1 packets but not a
   full DH1 (40 bytes). 3-slot packets do not fit even with our own addresses unless the prefetch can be shortened
   (probe P1). The answer has to be queued before the window ends and chosen after it (probes P2 and P3). Worth it only
@@ -941,9 +945,9 @@ now ask to become the central, and answers a peer that asks it to switch (Core S
   Switch Failed and the roles as before).
 - Old traffic stops 6 slots before the instant (a 3-slot packet and a 3-slot answer).
 - TDD switch: the new central sends an FHS in its own slots, which start the slot offset after the old central's (it
-  puts its clock on exactly the offset it sent, so the drift since LMP_slot_offset does not count), on the old piconet's
-  channel for the old central slot it starts in, with the old access code and whitening and the old central's UAP.
-  Header LT_ADDR: its own old one; payload: its address, its clock, LT_ADDR 1 for the new peripheral.
+  puts its clock on exactly the offset it sent, so the drift since LMP_slot_offset does not count). It sends on the
+  old piconet's channel for the old central slot it starts in, with the old access code and whitening and the old
+  central's UAP. Header LT_ADDR: its own old one; payload: its address, its clock, LT_ADDR 1 for the new peripheral.
 - The new peripheral listens there each slot (window of +-50 us), answers the FHS with an ID 625 us after it (old access
   code; the channel of the slot after, or the same one under AFH), and goes to the new piconet as after a page.
 - The new central, once it has the ID, polls on the new piconet (its access code and hop sequence, no AFH) until the new
@@ -1001,15 +1005,16 @@ answers and was found there: the window after such an answer started 5 us too so
 
 ### Simulator
 
-`sim_duplex --switch`: node 1 pages node 0, then (a) the peripheral asks and becomes the central, (b) the central asks and
-the peripheral accepts, (c) the responder goes deaf once the switch is agreed, and the new peripheral goes deaf once it
-has taken the FHS (both sides back on the old piconet each time, which goes on), (d) encryption on, a pause and a stop
-that are refused, stopped by the central, the switch, started again by the new central, with frames that wait meanwhile and
-arrive encrypted afterwards, (e) AFH on 40 channels, the switch on them, then the new
-central's map of 26 channels. Streams both ways in 1-slot and 3-slot packets after each step. `--switch-no-reply`:
-(f) the central has no peripheral role (as the C3); the peripheral asks, the central's controller refuses (0x11), the
-peripheral's FHS go unanswered and it falls back (0x35). The simulator's `--c6` receiver is the peripheral's; as the
-central either node takes 3-slot packets, as both chips do.
+`sim_duplex --switch`: node 1 pages node 0, then runs five cases. In (a) the peripheral asks and becomes the central;
+in (b) the central asks and the peripheral accepts. In (c) the responder goes deaf once the switch is agreed, and the
+new peripheral goes deaf once it has taken the FHS (both sides return to the old piconet each time, which goes on). In
+(d) encryption is on, a pause and a stop are refused, encryption is stopped by the central, the switch runs, and
+encryption is started again by the new central, with frames that wait meanwhile and arrive encrypted afterwards. In (e)
+AFH is on 40 channels, the switch runs on them, then the new central's map of 26 channels takes over. Streams both ways
+in 1-slot and 3-slot packets after each step. `--switch-no-reply`: (f) the central has no peripheral role (as the C3);
+the peripheral asks, the central's controller refuses (0x11), the peripheral's FHS go unanswered and it falls back
+(0x35). The simulator's `--c6` receiver is the peripheral's; as the central either node takes 3-slot packets, as both
+chips do.
 
 | | Result |
 |---|---|
@@ -1021,18 +1026,19 @@ central either node takes 3-slot packets, as both chips do.
 | Also | 5 % loss and 40 ppm, the C6's and the C3's receivers, random LAPs, clocks crossing 2^31 and 2^32 us, 107 us turnaround |
 | Sweep of 80 seeds (0 to 6 % loss, 0 to 50 ppm, three receivers) | no failure; 9 of 320 switches needed a second try |
 
-`host/Makefile` runs six of these. The LMP side has its own host test (`test_lmp_role_switch`: asked by either side,
-encryption paused and resumed, or stopped and started again, refused by a peer that cannot, a failed switch with encryption back and a second
-request, two requests at once, where the central's wins with 0x23, and a central whose controller cannot (0x11): the
-peripheral's second request is refused with 0x21 and encryption comes back each time).
+`host/Makefile` runs six of these. The LMP side has its own host test (`test_lmp_role_switch`). It covers a switch asked
+by either side, encryption paused and resumed or stopped and started again, refusal by a peer that cannot, and a failed
+switch with encryption back and a second request. It also tests two requests at once (where the central's wins with
+0x23) and a central whose controller cannot (0x11): the peripheral's second request is refused with 0x21 and encryption
+comes back each time.
 
 ### Hardware (C3 source, C6 sink)
 
 In runs R1 to R3 the C6 was the one radio on the bench that could be a peripheral, so no switch could go through: the new
 peripheral would have had to be the C3. What they show is the C6's half of a switch and the way both sides come back from
-one that cannot happen. With the C3's peripheral role switches complete: R4 to R7 below. In each of R1 to R3 the C3 pages the C6 with a LAP that is not one of ours (`-DSOFTBR_TEST_LAP`), streams the
-test tone for 300 s, and the C6 sends what it decodes over USB to the bench computer (`tools/sink_capture.py`,
-`tools/tone_check.py`).
+one that cannot happen. With the C3's peripheral role, switches complete: R4 to R7 below. In each of R1 to R3 the C3
+pages the C6 with a LAP that is not one of ours (`-DSOFTBR_TEST_LAP`), streams the test tone for 300 s, and the C6 sends
+what it decodes over USB to the bench computer (`tools/sink_capture.py`, `tools/tone_check.py`).
 
 | Run | C3 | C6 | What happened | Audio |
 |---|---|---|---|---|

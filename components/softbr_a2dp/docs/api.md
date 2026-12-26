@@ -92,7 +92,7 @@ Event identifier passed to `softbr_a2dp_event_cb_t`.
 | `SOFTBR_A2DP_EVT_MEDIA_KEY` | `1` | Remote-control key cast from `softbr_a2dp_key_t`. |
 | `SOFTBR_A2DP_EVT_VOLUME` | `2` | Updated volume in `0..127`. |
 | `SOFTBR_A2DP_EVT_PLAYER_MODE` | `3` | The device wants another mode: `mode << 8 \| value` (`softbr_a2dp_mode_t`). Nothing has changed until the application calls `softbr_a2dp_set_player_mode`. |
-| `SOFTBR_A2DP_EVT_BATTERY` | `4` | The device told its battery, a `softbr_a2dp_battery_t`. |
+| `SOFTBR_A2DP_EVT_BATTERY` | `4` | The device reported its battery status, a `softbr_a2dp_battery_t`. |
 
 ### `softbr_a2dp_key_t`
 
@@ -141,7 +141,7 @@ Entry returned by `softbr_a2dp_bonds`.
 esp_err_t softbr_a2dp_init(const softbr_a2dp_config_t *cfg);
 ```
 
-Initializes NVS when `store_bonds` is `true` or `CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE` is enabled (never erasing NVS: if `nvs_flash_init()` returns `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`, it logs a warning and continues with bonds in RAM only), starts the chip's BLE controller and Soft-BR radio port, loads stored bonds if enabled, starts the Classic host tasks, verifies the Soft-BR ping, and creates the `softbr_a2dp` event task. Call once (or retry after a failure).
+Initializes NVS when `store_bonds` is `true` or `CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE` is enabled. It never erases NVS: if `nvs_flash_init()` returns `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`, it logs a warning and continues with bonds in RAM only. It then starts the chip's BLE controller and Soft-BR radio port, loads stored bonds if enabled, starts the Classic host tasks, verifies the Soft-BR ping, and creates the `softbr_a2dp` event task. Call once (or retry after a failure).
 
 Parameters:
 - `cfg`: Configuration struct, or `NULL` to use `SOFTBR_A2DP_CONFIG_DEFAULT()`.
@@ -266,7 +266,7 @@ Sends AVDTP START and blocks up to 3 s until the stream enters `SOFTBR_A2DP_STRE
 
 Return values:
 - `ESP_OK`: Streaming active.
-- `ESP_ERR_INVALID_STATE`: Library is not initialized, no AVDTP channel is open, or called from one of the library's event callbacks, for whose end it would wait (call it from a task of your own).
+- `ESP_ERR_INVALID_STATE`: Library is not initialized, no AVDTP channel is open, or called from one of the library's event callbacks (it would wait for that callback to finish; call it from your own task).
 - `ESP_FAIL`: ACL link dropped while waiting.
 - `ESP_ERR_TIMEOUT`: Peer did not start streaming within 3 s.
 
@@ -290,7 +290,7 @@ esp_err_t softbr_a2dp_disconnect(void);
 
 Synchronously disconnects the active ACL link (if up), aborts controller activity, resets upper layers, and returns the state to `SOFTBR_A2DP_IDLE`.
 
-What was under way (a list, a picture, a call) ends with an error in its callback, on the host's task as always. Do not hold a lock that such a callback takes: the call then waits for it for up to 3 s and returns before it has run.
+Any operation in progress (a list, a picture, or a call) ends with an error in its callback, on the host's task as always. Do not hold a lock that such a callback takes, or disconnecting waits for up to 3 s and returns before the callback has run.
 
 Return values:
 - `ESP_OK`: Disconnected (or already idle).
@@ -311,7 +311,7 @@ Parameters:
 - `channels`: `1` (mono, duplicated to both channels) or `2` (interleaved stereo).
 - `timeout_ms`: Pacing behavior.
   - `timeout_ms > 0`: Waits up to `timeout_ms` until the ring buffer drops to at most 2205 frames (about 50 ms at 44.1 kHz). While no stream runs (not started, stopped, a call) it stays at that level: the write returns 0 after `timeout_ms`, and the sound goes on where it stopped when the stream starts, with nothing left out. Use this to pace producers that can run ahead, such as file players.
-  - `timeout_ms <= 0`: Never waits. Use this for producers driven by an external clock. Of what such a producer wrote while the stream was being started the newest 2205 frames stay, so that the sound is not late.
+  - `timeout_ms <= 0`: Never waits. Use this for producers driven by an external clock. Only the newest 2205 frames written while the stream was starting are kept, so the sound does not lag.
 
 Return values:
 - Number of input frames accepted (`0..frames`). Unaccepted frames are dropped and counted in the host's dropped-frame counter (reported by `softbr_a2dp_diag_text`).
@@ -457,8 +457,8 @@ if (softbr_a2dp_oob_accept(block, len, addr) == ESP_OK) {   /* on the other */
 }
 ```
 
-- A block from `softbr_a2dp_oob_create` is good for one pairing, until a newer one is made or the board restarts. Whoever has it may pair while the board is connectable, also when it is not discoverable and whatever `softbr_a2dp_set_pairing` says. The call computes for about 30 ms, or 200 ms with `SOFTBR_SECURE_CONNECTIONS`, on the task that makes it, which needs 3 KB of free stack. `ESP_ERR_INVALID_SIZE`: `size` is too small. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing uses the last block right now.
-- After `softbr_a2dp_oob_accept` that device pairs as the block says or not at all, whichever side connects. When the pairing fails the block is used up, and the device is refused until you pass a new block, or `NULL`, which takes the demand back: it then pairs without a check, as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of this is known. `addr` may be `NULL`. `ESP_ERR_NOT_FOUND`: the block has an address and nothing to check, as on the tag of many headphones; `addr` has it, and the device pairs as ever. `ESP_ERR_NOT_SUPPORTED`: the block is for Secure Connections only, and the build has none. `ESP_ERR_INVALID_ARG`: no such block. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing with that device, or with an earlier block, is under way right now: it would not go by this one.
+- A block from `softbr_a2dp_oob_create` is good for one pairing, until a newer one is made or the board restarts. Whoever has it may pair while the board is connectable, even when it is not discoverable and regardless of `softbr_a2dp_set_pairing`. The call computes for about 30 ms, or 200 ms with `SOFTBR_SECURE_CONNECTIONS`, on the task that makes it, which needs 3 KB of free stack. `ESP_ERR_INVALID_SIZE`: `size` is too small. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing uses the last block right now.
+- After `softbr_a2dp_oob_accept` that device pairs as the block says or not at all, whichever side connects. When the pairing fails, the block is used up and the device is refused until you pass a new block, or `NULL`, which takes the requirement back: it then pairs without a check as before. A link that breaks off in the middle leaves the block good for the next try. After a restart nothing of this is known. `addr` may be `NULL`. `ESP_ERR_NOT_FOUND`: the block has an address and nothing to check, as on the tag of many headphones; `addr` has it, and the device pairs as ever. `ESP_ERR_NOT_SUPPORTED`: the block is for Secure Connections only, and the build has none. `ESP_ERR_INVALID_ARG`: no such block. `ESP_ERR_INVALID_STATE`: not initialized, or a pairing with that device, or with an earlier block, is under way right now: it would not go by this one.
 
 ### `softbr_a2dp_set_security`
 
@@ -482,7 +482,7 @@ What a device has to prove, for sources, sinks and calls alike. Needs `SOFTBR_PA
 - A device that cannot do what the level asks for is refused before anybody is asked anything, and the link ends; when the board made the connection, that call returns `ESP_FAIL`. That goes for most headphones, which have neither a display nor keys, unless they come with a block of data; and for everything from before Bluetooth 2.1.
 - The level counts for links that begin from now on: call it before the init functions, or while nothing is connected. It is not stored.
 - A device that paired with less before is a new one for a higher level: it has to pair again, and the board has to be discoverable for that or make the connection. The old bond stays until then, for the day the level is lower again. `checked` and `secure` in `softbr_a2dp_bonds` say what each bond is worth. Bonds from version 0.2 count as not checked.
-- At every level, the default too: when the board connects to a device whose pairing was checked, and that device says it has lost the key, the two pair again only with a check, because it could be another one with the same address. If it cannot do that any more, `softbr_a2dp_forget` comes first. A device that makes the connection itself pairs as any other while the board is discoverable. After a pairing that was checked, a second one on the same link has to be checked too.
+- At every level, including the default: when the board connects to a device whose pairing was checked and that device reports it has lost the key, they pair again only with a check. Another device could be using the same address. If it cannot do that any more, `softbr_a2dp_forget` comes first. A device that makes the connection itself pairs as any other while the board is discoverable. After a pairing that was checked, a second one on the same link has to be checked too.
 - With `SOFTBR_INCOMING` (on by default) the other device's address decides whether packets with a MIC fit. An ESP32-C6 does not offer Secure Connections to about one device in sixteen that connects to it, unless the level is `SECURE` or the stored key was made with P-256. An ESP32-C3 or S3 offers it only to about one device in ten. With `SECURE` it refuses the others when they connect, and has Secure Connections with them when it connects itself. Without `SOFTBR_INCOMING` there is no such limit. Switching `SOFTBR_SECURE_CONNECTIONS` on or off changes the board's Classic address, so devices paired before must pair again.
 - `ESP_ERR_NOT_SUPPORTED`: `SECURE` in a build without `SOFTBR_SECURE_CONNECTIONS`. `ESP_ERR_INVALID_ARG`: no such level.
 
@@ -493,7 +493,7 @@ esp_err_t softbr_a2dp_set_sniff(uint32_t after_ms, uint16_t interval_ms);
 uint16_t softbr_a2dp_sniff_interval(void);
 ```
 
-Sniff mode: while nothing plays, the two devices meet only every so often and both radios are off in between. Needs `SOFTBR_SNIFF`. A request of the other device is taken unless something plays, without any call. With `after_ms` the library asks for it by itself after that long without anything said, to meet every `interval_ms` (8 to 1000; 500 is common); `(0, 0)`, the default, does not ask. Music or a call ends it by itself. What is sent meanwhile waits for the next meeting. May be called before the init functions. `ESP_ERR_INVALID_ARG`: the interval.
+Sniff mode: while nothing plays, the two devices meet only every so often and both radios are off in between. Needs `SOFTBR_SNIFF`. A request from the other device is accepted automatically unless something plays, without calling this function. With `after_ms` set, the library requests Sniff mode itself after that long without traffic, to meet every `interval_ms` (8 to 1000; 500 is common); `(0, 0)`, the default, does not ask. Music or a call ends it by itself. What is sent meanwhile waits for the next meeting. May be called before the init functions. `ESP_ERR_INVALID_ARG`: the interval.
 
 `softbr_a2dp_sniff_interval` returns the interval of the link now in ms, `0` when it is not in Sniff mode. It can be shorter than asked for: a short supervision timeout shortens it.
 
@@ -602,11 +602,11 @@ const softbr_a2dp_library_t library = { .name = "My player", .count = count, .it
 softbr_a2dp_set_library(&library); /* before a device connects: it asks for what there is at the start */
 ```
 
-- `softbr_a2dp_set_library` copies the struct, not the name and the texts, and takes `NULL` for no library. It waits for the host's task: call it from a task of your own (`ESP_ERR_INVALID_STATE` in a callback). `ESP_ERR_TIMEOUT`: a callback of the application kept that task, and the library is the one it was.
+- `softbr_a2dp_set_library` copies the struct, not the name and the texts, and takes `NULL` for no library. It waits for the host's task: call it from a task of your own (`ESP_ERR_INVALID_STATE` in a callback). `ESP_ERR_TIMEOUT`: an application callback blocked that task, and the previous library stays active.
 
 - The calls come from the host's task, and the link waits for them: answer from memory within a few ms. Reading a file or a directory there is too slow; load the names first.
 - `softbr_a2dp_library_changed()` after any change of the library. Numbers that a device still has from before are refused then, and it asks again. `softbr_a2dp_playing_list_changed()` when only the list that plays is another one: numbers stay good, and the device asks for that list alone.
-- Two more callbacks, both may be left out. `search(ctx, folder, text)` looks for a text (UTF-8, up to 127 bytes) in a folder and all below it, and returns how many items match; `count` and `item` are then asked for those with `SOFTBR_A2DP_FOLDER_RESULTS`, until the next search. The link waits for it like for the others: go through names in memory, not through files. `add(ctx, uid)` puts an item into the list that plays: note it, return `true`, and call `softbr_a2dp_playing_list_changed()` when it is there; `false` means that the list is full. Without them the device is told that this player has neither.
+- Two more callbacks, both may be left out. `search(ctx, folder, text)` looks for text (UTF-8, up to 127 bytes) in a folder and all subfolders, returning how many items match. `count` and `item` are then queried for those matches with `SOFTBR_A2DP_FOLDER_RESULTS` until the next search. The link waits for it like for the others: go through names in memory, not through files. `add(ctx, uid)` puts an item into the list that plays: note it, return `true`, and call `softbr_a2dp_playing_list_changed()` when it is there; `false` means that the list is full. Without them the device is told that this player has neither.
 - `uid` in `softbr_a2dp_track_t` tells the device which item of the library is playing.
 - While music plays, answers go in the gaps it leaves, so that browsing does not cost sound quality: about 20 to 30 items a second, and about 180 a second when nothing plays.
 - `SOFTBR_A2DP_FOLDER_NOW_PLAYING` is the list that is playing; `count` returns 0 for it when there is none.
@@ -646,7 +646,7 @@ static size_t picture(void *ctx, uint32_t number, size_t at, void *to, size_t ro
 }
 ```
 
-- The bytes come out a piece of about 600 at a time, so that no picture has to be in RAM. The call is made from the host's task like the others: a read from a file that is open is fine, opening one on a slow card is better done before.
+- The bytes are read in chunks of about 600 at a time, so the picture does not have to fit in RAM. The call is made from the host's task like the others: a read from a file that is open is fine, opening one on a slow card is better done before.
 - Another picture gets another number: devices keep the pictures they have. The length must stay the same from the first piece to the last, or else the device is told that the picture is gone.
 - Folders have no pictures (the profile has none for them).
 
@@ -687,8 +687,8 @@ Initialized with `SOFTBR_A2DP_SINK_CONFIG_DEFAULT()`.
 | `softbr_a2dp_sink_start()`, `softbr_a2dp_sink_suspend()` | Start and pause the stream from this side. |
 | `softbr_a2dp_sink_key(key)` | A key for the source's player. Fast forward and rewind stay pressed until called again with `SOFTBR_A2DP_KEY_RELEASED` added. |
 | `softbr_a2dp_sink_set_player_mode(mode, value)` | Asks the source's player for another repeat, shuffle or the like. |
-| `softbr_a2dp_sink_set_battery(level)` | The battery of this board, told to the source. |
-| `softbr_a2dp_sink_set_volume(v)`, `softbr_a2dp_sink_get_volume()` | `0..127`; told to a source that follows it. |
+| `softbr_a2dp_sink_set_battery(level)` | The battery status of this board, reported to the source. |
+| `softbr_a2dp_sink_set_volume(v)`, `softbr_a2dp_sink_get_volume()` | `0..127`; sent to a source that follows it. |
 | `softbr_a2dp_sink_set_output_delay(ms)` | `output_delay_ms` while running. |
 | `softbr_a2dp_sink_get_track(out)` | Title, artist, album, genre, number, duration, position, play status, modes. 440 bytes: not on a small stack. |
 | `softbr_a2dp_sink_get_status(out)` | State, format, volume, packets and losses, the buffer's average fill, the drift correction, underruns. |
@@ -732,7 +732,7 @@ With `SOFTBR_BROWSING` on, a sink with a display can show the folders and tracks
 | `softbr_a2dp_sink_browse_search(text)` | `_FOUND` | Looks for a text in the folder and all below it; `value` is how many there are to list. How it matches is up to the player. The results count until the player goes to another folder. |
 | `softbr_a2dp_sink_browse_add(in, uid)` | `_ADDED` | Puts an item into the list that plays. |
 
-One request at a time: another one before the answer returns `ESP_ERR_INVALID_STATE`. An answer always comes: with `ESP_ERR_TIMEOUT` when the phone has said nothing for about 10 s. `SOFTBR_A2DP_BROWSE_CHANGED` comes by itself; after a change of the library (value 0), open it again. Not every player can search or add: `ESP_ERR_NOT_SUPPORTED`. `ESP_ERR_INVALID_STATE` in an answer means that the results count no longer, `ESP_ERR_NO_MEM` that the list is full.
+One request at a time: another one before the answer returns `ESP_ERR_INVALID_STATE`. An answer always comes: with `ESP_ERR_TIMEOUT` when the phone has said nothing for about 10 s. `SOFTBR_A2DP_BROWSE_CHANGED` comes by itself; after a change of the library (value 0), open it again. Not every player can search or add: `ESP_ERR_NOT_SUPPORTED`. `ESP_ERR_INVALID_STATE` in an answer means the results are no longer valid; `ESP_ERR_NO_MEM` means the list is full.
 
 ```c
 static void browse(const softbr_a2dp_browse_event_t *e, void *ctx)

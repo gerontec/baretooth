@@ -25,8 +25,8 @@ copied to a heap buffer of its exact length before it is passed on.
 
 `run.sh` needs `clang` with `-fsanitize=fuzzer`, `clang++`, `gcc` and `python3`. It builds to `build/bin`, runs
 `seeds.py` (valid exchanges taken from `test/voice/` and `third_party/softbr/br_ll/test/`, plus stages of
-`fuzz_engine.c`), copies the seeds into `build/corpus/<target>/`, and runs each target with `-max_total_time`,
-`-timeout=10`, `-max_len`, `-print_final_stats=1`, its corpus in `build/corpus/<target>/` and artifacts in
+`fuzz_engine.c`), and copies the seeds into `build/corpus/<target>/`. It then runs each target with `-max_total_time`,
+`-timeout=10`, `-max_len`, `-print_final_stats=1`, using its corpus in `build/corpus/<target>/` and saving artifacts in
 `build/crashes/<target>/`. It prints one summary line per target (`OK` or `CRASH <file>`, runs, `cov`, `ft`) and
 exits non-zero if any target crashed. Logs are in `build/logs/<target>.log`. `build/` is ignored by git.
 

@@ -73,9 +73,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **Secure Connections** (`SOFTBR_SECURE_CONNECTIONS`, off by default): pairing with the P-256 curve, both sides checked
   at once, and encryption with AES-CCM, with devices that have it too; `secure` in the status says so. Works in both roles
   on the ESP32-C6, ESP32-C3 and ESP32-S3. A board that only connects to others has them with every device. For one that
-  others connect to (`SOFTBR_INCOMING`), the other device's address decides whether there is room for the longer packets:
-  an ESP32-C6 does without with about one device in sixteen, an ESP32-C3 or S3 has them only with about one in ten, and
-  encrypts as before with the rest. It has run between our own boards only.
+  others connect to (`SOFTBR_INCOMING`), the other device's address decides whether there is room for the longer
+  packets. An ESP32-C6 does without them for about one device in sixteen; an ESP32-C3 or S3 has them only for about one
+  in ten, and encrypts as before with the rest. It has run between our own boards only.
 
 ### Changed
 - **ESP32-C3 and S3: about 24 KB more free memory.** The parts of Espressif's Bluetooth controller that only BLE needs run
@@ -83,6 +83,11 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   gets room for one BLE activity instead of six, and none for BLE 5 and mesh.
 - **The SBC encoder takes a third of the time**: 47,000 instead of 129,000 cycles for a stereo frame on an ESP32-C3, 37,000
   instead of 97,000 on a C6, for the same bytes.
+- **Better sound from an ESP32-C3 or S3 as the source**: 44.1 kHz music goes to an ESP32-C6 at bitpool 37 instead of 28 (240
+  instead of 190 kbit/s). Packets are filled to the last byte (this part also from a C6), the next one goes out up to
+  1.25 ms sooner after an answer, and the code for it is in RAM (`BR_HOT_IN_IRAM`, 5.1 KB, off with the low memory setting).
+  A player with some 400 ms of coded sound in reserve can let it go on to bitpool 46 (290 kbit/s): `BTC_RATE_UP_PCT=88`.
+- **The cipher takes half the time** on a chip that does other work next to the music, with 3.7 KB less of tables.
 - **A stream reaches its bitpool sooner**: after the first six seconds it goes to what the link has room for at once, not a
   step at a time. After a single bad moment on the air as well: it stayed at the lowest quality for a minute or more after
   one that lasted a second.
@@ -101,20 +106,20 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   the CPU busy and threw the oldest part away at the next start. With `timeout_ms <= 0` nothing has changed.
 - `softbr_a2dp_sink_track_t` has grown from 212 to 440 bytes: keep it off small stacks.
 - **How long a silent link is kept** follows the specification: the side that connected says 5 s to the other one, which
-  would else hold a link that is gone for 20 s and take no new connection until then. The side that was connected to
+  would otherwise hold a link that is gone for 20 s and take no new connection until then. The side that was connected to
   keeps to what it is told (it always gave up after 5 s before).
 
 ### Fixed
 - **Music could stop for up to a second when the application asked for the status while it held a lock of its own**, for
-  instance while it drew a page: the drawing then ran at the priority of the stream task until it was done, and the task
+  instance while it drew a page. The drawing then ran at the priority of the stream task until it was done, and the task
   that brings the sound did not run. In 0.2.0 as well. `softbr_a2dp_diag_text` now shows how much silence was sent.
 - **ESP32-C3 and S3: an application that kept interrupts off for some 200 us could stop the board**
   (`BLE assert sch_prog.c 563`), most often while it called a device that did not answer. The radio is now put right when it
   stands still. In 0.2.0 as well.
 - **A search could miss a device however long it lasted.** The 32 frequencies went out in groups of 8, in step with the
-  1.28 s rhythm in which devices listen, so for some the right group was never there at the right time: in a model of
-  devices that listen for 11.25 ms every 1.28 s, 72 % were never found, now 8 % within 10 s and 1 % within 15 s. In the
-  simulator a board is found in 0.07 s to 0.3 s on average instead of 1 s. In 0.2.0 as well.
+  1.28 s rhythm in which devices listen, so for some the right group was never there at the right time. In a model of
+  devices that listen for 11.25 ms every 1.28 s, 72 % were never found; now it is 8 % within 10 s and 1 % within 15 s.
+  In the simulator a board is found in 0.07 s to 0.3 s on average instead of 1 s. In 0.2.0 as well.
 - A board that is searched for answers the first time it is asked, not after a random wait first.
 - Asking for a call's audio while it was already up negotiated the codec again.
 - **A gateway's audio could come up after its call had ended**, and stay up; the audio of a call that began while the
@@ -154,7 +159,7 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
 - **A connect failed for good when the first packets of a new link were lost**, after the device had already answered the
   call. The board now goes on calling until the page timeout, as the standard has it. In 0.2.0 as well.
 - **A board that was connected to could lose packets, or send some that the other side dropped as repeated**, when a report
-  of its radio came late or a call's audio was set up just then: it had confirmed the packet already, but then forgot it.
+  of its radio came late or a call's audio was set up just then. It had confirmed the packet already, but then forgot it.
   Music hardly shows it; calls lost messages for good, up to a call's audio that did not end and commands that no longer
   came through. In 0.2.0 as well.
 - **A call could end after five seconds** with voice up on one side only, when the central was idle at the wrong moment.
@@ -219,17 +224,17 @@ Espressif's binary libraries ([ADDITIONAL-PERMISSION.md](ADDITIONAL-PERMISSION.m
 - Encryption keys shorter than 7 bytes are refused (CVE-2019-9506), and encryption never starts without a link key.
 - A device without a bond can pair only while the board is discoverable, and an unencrypted link gets SDP only and is
   ended after about 45 s.
-- An independent review before the release found these, all fixed and covered by tests: a link another device opens
-  counts as encrypted only when that device has sent something encrypted, not when it has asked for encryption, and a
-  clear LMP_accepted no longer starts ours (either let a device that only copied the address of a paired one in); open
-  channels carry nothing while encryption is off; a refusal of a pairing request or a name that was not asked for
-  changes nothing; a role switch no longer lets a device pair that could not before; a mono or dual-channel SBC
-  configuration with a bitpool above 128 no longer hangs the encoder; an L2CAP length near 65535, an SDP answer that
+- An independent review before the release found these issues, all fixed and covered by tests. A link another device
+  opens counts as encrypted only when that device has sent something encrypted, not when it has asked for encryption,
+  and a clear LMP_accepted no longer starts ours (either let a device that only copied the address of a paired one in).
+  Open channels carry nothing while encryption is off. A refusal of a pairing request or a name that was not asked for
+  changes nothing. A role switch no longer lets a device pair that could not before. A mono or dual-channel SBC
+  configuration with a bitpool above 128 no longer hangs the encoder. An L2CAP length near 65535, an SDP answer that
   never ends and a media channel opened too early are refused.
-- A second review of those fixes found these, fixed too: a clear packet in the slot that was ready when encryption was
-  turned on counted as encrypted; a device could pair during a scan that only asks for names; during a role switch what
-  came in clear was still taken for up to 3 s; two tasks could work on the same link's state when a callback took more
-  than 2 s, and a stream that ended at the wrong moment could crash a two-core chip; a device that connected in the
+- A second review of those fixes found these issues, fixed too. A clear packet in the slot that was ready when encryption
+  was turned on counted as encrypted. A device could pair during a scan that only asks for names. During a role switch
+  what came in clear was still taken for up to 3 s. Two tasks could work on the same link's state when a callback took
+  more than 2 s, and a stream that ended at the wrong moment could crash a two-core chip. A device that connected in the
   moment the application ended a link or opened one lost its link, or was answered with another device's key.
 
 ### Known issues

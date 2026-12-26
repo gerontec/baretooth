@@ -8,10 +8,10 @@ Derived directly from ESP-IDF v5.5.5 (`esp32c3_rev3_rom.elf` and `libbtdm_app.a`
 
 | Address | Name (RW-BLE 5.0) | Verified usage in C3 ROM |
 |---|---|---|
-| `0x60031000` | `BLE_RWBLECNTL` | Bit 14 (`0x00004000`): **`WHIT_DSB`** (whitening disable: set by `r_lld_test_start`, cleared by `r_lld_test_stop`). Bit 26 (`0x04000000`): **`RFTEST_ABORT`** (set by `r_lld_test_stop` when test is active; setting it while idle aborts the next item). |
-| `0x6003101c` | `BLE_CLKNCNTCNT` (`CLKN`) | Bit 31 (`0x80000000`): `SAMP` latch trigger (write 1, spin until bit 31 clears); bits `[27:0]`: half-slot counter `hs` (**312.5 µs** per tick). Verified in `r_rwip_time_get`. |
-| `0x60031020` | `BLE_FINECNTCNT` | Down-counter `0..624`; `hus = 624 - reg` (**0.5 µs** per tick, `0..312.0 µs`). Verified in `r_rwip_time_get`. |
-| `0x60031078` | `BLE_RADIOPWRUPDN` / `FT_PTR` | Set to `0x0cc00100` by `r_rf_rw_v9_le_init` and `r_rw_rf_init`: low 16 bits = **`0x0100`** (EM byte offset of the RF frequency table). |
+| `0x60031000` | `BLE_RWBLECNTL` | Bit 14 (`0x00004000`): `WHIT_DSB` (whitening disable: set by `r_lld_test_start`, cleared by `r_lld_test_stop`). Bit 26 (`0x04000000`): `RFTEST_ABORT` (set by `r_lld_test_stop` when test is active; setting it while idle aborts the next item). |
+| `0x6003101c` | `BLE_CLKNCNTCNT` (`CLKN`) | Bit 31 (`0x80000000`): `SAMP` latch trigger (write 1, spin until bit 31 clears); bits `[27:0]`: half-slot counter `hs` (312.5 µs per tick). Verified in `r_rwip_time_get`. |
+| `0x60031020` | `BLE_FINECNTCNT` | Down-counter `0..624`; `hus = 624 - reg` (0.5 µs per tick, `0..312.0 µs`). Verified in `r_rwip_time_get`. |
+| `0x60031078` | `BLE_RADIOPWRUPDN` / `FT_PTR` | Set to `0x0cc00100` by `r_rf_rw_v9_le_init` and `r_rw_rf_init`: low 16 bits = `0x0100` (EM byte offset of the RF frequency table). |
 | `0x600310d0` | `BLE_RFTESTCNTL` | Bit 11 (`0x00000800`): `INFINITETX`; bit 12 (`0x00001000`): `TXPLDSRC` (0 = EM TX buffer, 1 = HW PRBS); bit 13 (`0x00002000`): `PRBSTYPE`; bit 27 (`0x08000000`): `INFINITERX`. |
 | `0x60031100` | `BLE_ACTSCHCNTL` | Write `0x80000000 | (et_idx & 0xF)` to arm Exchange Table entry `et_idx` (`r_sch_prog_ble_push`). |
 | `0x60031204..0x600312a0` | `EMI_EM_BASE_REG[i]` | Hardware Exchange Memory scatter-gather LUT (`r_emi_em_base_init`). Translate any EM byte offset to CPU DRAM via `r_plf_funcs_p[0xbc]` (`r_emi_get_mem_addr_by_offset`). |
@@ -25,10 +25,10 @@ Resolved via `void *em_ptr(uint16_t em_offset)` = `r_plf_funcs_p[0xbc]` (`r_emi_
 | EM Offset | Size (B) | Contents |
 |---|---:|---|
 | `0x0000` | 256 | Exchange Table `ET[0..15]`, 16 entries × 16 bytes (`r_sch_prog_push`). |
-| `0x0100` | 40 (72 B tail in block 0) | **Live RF Frequency Table `EM_FT[0..39]`** initialized by `r_rf_em_init` to `[0, 2, 4, ..., 78]` (2402 + byte MHz). Note: `r_rw_v9_init_em_radio_table` in ROM populates even `0..78` at `0..39` and odd `1..77` at `40..78`, but `r_rw_rf_init` calls `r_rf_em_init` instead and sets `FT_PTR = 0x0100`. |
-| `0x0400` | 1080 | Control Structures `CS[0..11]`, 12 entries × **90 bytes** (`0x5a`). |
+| `0x0100` | 40 (72 B tail in block 0) | Live RF Frequency Table `EM_FT[0..39]` initialized by `r_rf_em_init` to `[0, 2, 4, ..., 78]` (2402 + byte MHz). `r_rw_v9_init_em_radio_table` in ROM populates even `0..78` at `0..39` and odd `1..77` at `40..78`, but `r_rw_rf_init` calls `r_rf_em_init` instead and sets `FT_PTR = 0x0100`. |
+| `0x0400` | 1080 | Control Structures `CS[0..11]`, 12 entries × 90 bytes (`0x5a`). |
 | `0x0800` | 616 | White List / Resolving List. |
-| `0x1000` | 200 | `RXDESC[0..9]`, 10 entries × **20 bytes** (`r_lld_rxdesc_check`). |
+| `0x1000` | 200 | `RXDESC[0..9]`, 10 entries × 20 bytes (`r_lld_rxdesc_check`). |
 | `0x1400` | 1260 | `TXDESC` table (`lld_test` uses `TXDESC[0]` at `0x1400`). |
 | `0x1c00` | 540 | LLCP TX buffers. |
 | `0x2000` | 750 | ADV EXT HDR TX buffers. |
@@ -60,8 +60,8 @@ Verified from `r_lld_test_start`, `r_lld_test_set_tx_power`, and `r_lld_adv_star
 | `+0x12` | u16 | `CRCINIT1` | High 8 bits of 24-bit CRC preset. |
 | `+0x16` | u16 | `HOPCNTL` | Bits `[5:0]`: `CH_IDX` (`0..39`). |
 | `+0x18` | u16 | `TXPWR` | Low byte: TX power table index (set via `r_lld_test_set_tx_power(cs_idx, fmt)`). |
-| `+0x1a` | u16 | `RXWINSZDEF` | Bit 15 = 0: RX sync search window in **µs** (`1..16383`); bit 15 = 1: window in **half-slots** (`0x8026` in DTM). |
-| `+0x1c` | u16 | `TXDESCPTR` | EM byte offset of TX descriptor (e.g. `0x1400`, **not** shifted). |
+| `+0x1a` | u16 | `RXWINSZDEF` | Bit 15 = 0: RX sync search window in µs (`1..16383`); bit 15 = 1: window in half-slots (`0x8026` in DTM). |
+| `+0x1c` | u16 | `TXDESCPTR` | EM byte offset of TX descriptor (e.g. `0x1400`, not shifted). |
 | `+0x28` | u16 | `RXMAXBUF` | Maximum RX payload bytes (`255`). |
 | `+0x2a` | u16 | `RXMAXTIME` | Maximum RX duration (`0` = disabled). |
 | `+0x44..0x4e` | u16 | Counters | Cleared to 0 (`+68,+70,+72` for TX; `+74,+76,+78` for RX; `+74` = `RXCCMPKTCNT` / DTM packet counter). |
@@ -112,10 +112,10 @@ Current index is `((uint8_t *)p_lld_env)[216]` (`p_lld_env` at `0x3fcdff9c`). Ma
 ## 6. Driving the radio through the arbiter (`sch_arb`), as the ROM's DTM does (2026-12-05)
 
 The ROM never pushes ET entries from a task. `r_lld_test_start` fills a 44-byte arbiter element (`lld_test_env`) and
-calls `r_sch_arb_insert` (ip slot `0x6b0`); just before the event the arbiter calls the element's start callback
-(`r_lld_test_evt_start_cbk`, ip slot `0x1fc`), which programs the CS and calls `r_sch_prog_push`; at the end of the
-event the frame callback hands the element back with `r_sch_arb_remove(elt, true)` (ip slot `0x6b8`) from
-`r_lld_test_frm_isr`.
+calls `r_sch_arb_insert` (ip slot `0x6b0`). Just before the event, the arbiter calls the element's start callback
+(`r_lld_test_evt_start_cbk`, ip slot `0x1fc`), which programs the CS and calls `r_sch_prog_push`. At the end of the
+event, the frame callback (`r_lld_test_frm_isr`) hands the element back with `r_sch_arb_remove(elt, true)` (ip slot
+`0x6b8`).
 
 ### Element layout (from `r_lld_test_start` / `r_lld_test_evt_start_cbk` / `r_sch_arb_insert`)
 
@@ -137,7 +137,7 @@ event the frame callback hands the element back with `r_sch_arb_remove(elt, true
 ### `r_sch_arb_insert` rules (ROM `0x4002fc42`)
 
 - **Earliest start**: `now + rwip_prog_delay half-slots + 1000 hus (500 us)`. A fixed-time element (asap type 0)
-  that starts earlier is **refused (returns 1)**; an asap element is moved to the earliest slot.
+  that starts earlier is refused (returns 1); an asap element is moved to the earliest slot.
   `rwip_prog_delay` (`0x3fcdfc00`) is copied at `r_rwip_driver_init` from `sdk_cfg_priv_opts + 0x2c`
   (`0x3fcdf96c + 0x2c`); IDF can set it with `sdk_config_priv_update_prog_delay(uint8_t)`.
 - **Already listed**: inserting an element that is still in the list asserts (`sch_arb.c` 602). A cancelled
@@ -150,10 +150,10 @@ event the frame callback hands the element back with `r_sch_arb_remove(elt, true
 
 - INTSTAT (`0x60031010`) bit 8 is the error interrupt; it is acked at INTACK (`0x60031018`) and
   ERRORTYPESTAT (`0x60031060`) is passed to `r_ip_funcs_p[0x90c]` = `r_rwble_isr_hw_fixed`.
-- `r_rwble_isr_hw_fixed` tolerates exactly `0x00020000` and `0x00400001` (counted); anything else sets the log level
-  and returns -1, after which the ISR prints `DIAG0~1` (DIAGSTAT `0x60031054`, read twice around DIAGCNTL
-  `0x60031050` writes), `BB DIAG0~5` (`0x6001106c..0x60011080`, modem block) and `FSMERR` (`0x600312cc & 0x3fff`), and
-  asserts `rwble.c 513` with the error type as parameter.
+- `r_rwble_isr_hw_fixed` tolerates exactly `0x00020000` and `0x00400001` (counted). For anything else it sets the log
+  level and returns -1; the ISR then prints `DIAG0~1` (DIAGSTAT `0x60031054`, read twice around DIAGCNTL `0x60031050`
+  writes), `BB DIAG0~5` (`0x6001106c..0x60011080`, modem block) and `FSMERR` (`0x600312cc & 0x3fff`), and asserts
+  `rwble.c 513` with the error type as parameter.
 - Replacing slot `0x90c` with a function that returns 0 makes the ISR skip the dump and the assert (probe does this
   to count errors).
 
@@ -165,9 +165,9 @@ ERRORTYPESTAT bits are (bit: name): 17 CONCEVTIRQ, 16 RXDATA_PTR, 15 TXDATA_PTR,
 5 EVT_SCHDL_ENTRY ("invalid timing on two consecutive ET entries"), 4 EVT_SCHDL_EMACC, 3 RADIO_EMACC, 2 PKTCNTL_EMACC,
 1 RXCRYPT, 0 TXCRYPT. The C3's tolerated `0x20000` matches CONCEVTIRQ (also named so in an NXP thread on the same
 core). The C3's core is newer (whitening disable is RWBLECNTL bit 14 here, bit 18 on the DA14531; error interrupt is
-INTSTAT bit 8 here, bit 5 there), so higher bits differ: bit 22 has no DA14531 counterpart and appears in both the
-tolerated `0x00400001` and the fatal `0x00400020` we hit, so it reads as a common flag; **bit 5 (EVT_SCHDL_ENTRY) is
-the error the C3 raised** once arbiter items ran back to back.
+INTSTAT bit 8 here, bit 5 there), so higher bits differ. Bit 22 has no DA14531 counterpart and appears in both the
+tolerated `0x00400001` and the fatal `0x00400020` we hit, so it reads as a common flag; bit 5 (EVT_SCHDL_ENTRY) is
+the error the C3 raised once arbiter items ran back to back.
 
 On the C3, `0x600310ec` / `0x600310f0` are fine-timer targets (`r_rwip_timer_hus_set`), not the DA14531's
 TIMGENCNTL/prefetch register; where the C3 keeps its pre-fetch time is still unknown.
@@ -176,7 +176,7 @@ TIMGENCNTL/prefetch register; where the C3 keeps its pre-fetch time is still unk
 
 Findings from an ESP32-C3 board (ESP-IDF v5.5.5; `components/softbr_a2dp/port/rwbt/br_c3_radio.c` and an inquiry probe firmware (not included)):
 
-- **Tick-rate pitfall (`CONFIG_FREERTOS_HZ`) and correction**: the earlier failure where "only the first arbiter item of each stage starts" came from running the probe with `CONFIG_FREERTOS_HZ=100`, so `pdMS_TO_TICKS(2)` and `pdMS_TO_TICKS(4)` evaluated to 0 ticks; the stage loop re-inserted the same reused element before its start time and aborted it at once. The earlier conclusion that the BLE controller was asleep (half-slot clock running slow) was wrong: the "+2 ms" readings were taken without any wait. With `CONFIG_FREERTOS_HZ=1000`, every item starts: 20/20 TX (format 28) and 20/20 RX (format 29), 0 baseband errors, 0 cancelled, 0 refused.
+- **Tick-rate pitfall (`CONFIG_FREERTOS_HZ`) and correction**: the earlier failure where "only the first arbiter item of each stage starts" came from running the probe with `CONFIG_FREERTOS_HZ=100`, so `pdMS_TO_TICKS(2)` and `pdMS_TO_TICKS(4)` evaluated to 0 ticks. The stage loop re-inserted the same reused element before its start time and aborted it at once. The earlier conclusion that the BLE controller was asleep (half-slot clock running slow) was wrong: the "+2 ms" readings were taken without any wait. With `CONFIG_FREERTOS_HZ=1000`, every item starts: 20/20 TX (format 28) and 20/20 RX (format 29), 0 baseband errors, 0 cancelled, 0 refused.
 - **Formats 28/29 run until aborted**: DTM TX (format 28) and RX (format 29) do not self-terminate on a short schedule. A live inquiry running TX/RX pairs every few ms with no abort overran the ET ring (`BLE assert sch_prog.c 563` then `560`, interrupt watchdog).
 - **One-shot `gptimer` abort**: arm a one-shot `gptimer` per item kind (TX, RX) in the arbiter start callback for `air start + window + 40 us`. Its ISR sets `BLE_RWBLECNTL` bit 26 (`RFTEST_ABORT`) only while that same item is still running (`s_item_running`, cleared on EOF/skip), because setting the abort bit while idle ends the next item. Requires `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y`. With this in place, live GIAC inquiry ran two 10 s rounds: 2731 + 2049 TX/RX pairs, all started and ended, 0 baseband errors, 0 cancelled, 0 late, Inquiry Complete status 0.
 - **RX window limit and element reuse**: 1 ms RX-only items work; 2.5 ms windows assert `sch_prog.c` 563/560 at once (limit between 1 and 2.5 ms, not yet bisected). Because the arbiter element is reused, the next insert must wait `lead + window`.
@@ -197,7 +197,7 @@ Findings from an ESP32-C3 board (ESP-IDF v5.5.5; `components/softbr_a2dp/port/rw
 Hardware: an ESP32-C3 board (ESP-IDF v5.5.5), `components/softbr_a2dp/port/rwbt/br_c3_radio.c` and an inquiry probe firmware (not included).
 
 - **TX over the air (an ESP32-S3 used as an SDR, 16 MS/s I/Q)**:
-  - **Odd-MHz tuning**: the C3 transmits on 2403 MHz (odd 1 MHz channel, `k = 1`) as requested, confirming odd-MHz TX.
+  - **Odd-MHz tuning**: the C3 transmits on 2403 MHz (odd 1 MHz channel, `k = 1`) as requested.
   - **Modulation**: deviation is about +-260 kHz (BLE-like, modulation index about 0.5 vs Classic nominal 0.32). The C6 reference also runs at factory BLE modulation and connected to headphones on the bench, so this is not a blocker by itself.
   - **Carrier offset**: about +80 kHz against the SDR's own crystal (+120 kHz relative to another device seen in the same captures).
   - **SDR capture artifact**: that SDR inserts spikes every 16 us (its 256-sample DMA boundary at 16 MS/s), which must be ignored when measuring deviation.
@@ -246,28 +246,29 @@ Ring entry (16 bytes): word 0 time, word 4 `frm_cbk`, word 8 `dummy`, byte 12 va
 ET status values (bits 5:3), from the C3 self-test dumps (`dump_et_state`): 1 right after a push (programmed,
 waiting to start), 2 while an endless test item is on air, 6 skipped; the end ISR takes 3..5 as ended (4 = aborted).
 
-So `curr` cannot pass `next`; it stops at an entry that never ends or never starts, and every later push adds to
-`next - curr` until 563 (outstanding >= 14; params 0, 0: the two newest ET slots read idle), then `next` wraps onto the
-stuck entry: 560 (3, 3), i.e. ET[3] still programmed (status 1), never started. Two ways two pairs can get there,
+So `curr` cannot pass `next`; it stops at an entry that never ends or never starts. Every later push then adds to
+`next - curr` until 563 (outstanding >= 14; params 0, 0: the two newest ET slots read idle), and then `next` wraps onto
+the stuck entry: 560 (3, 3), i.e. ET[3] still programmed (status 1), never started. Two ways two pairs can get there,
 neither possible with one pair (the next pair is pushed only after the previous one reported):
 
 1. The pool's test-format items end only by our abort, and an abort ends whatever is on air at that moment. If an
    item starts late (the one before it ran over), the abort timed from its planned start misses it and it runs on.
 2. If an RX item's abort comes late (ISR latency) and it is still on air when the next pair's TX should start, the
-   baseband raises EVT_SCHDL_ENTRY_ERROR (0x00400020, "invalid timing on two consecutive ET entries", seen on the
-   C3; `err_filter` counts it instead of asserting) and may never start that entry.
+   baseband raises EVT_SCHDL_ENTRY_ERROR (0x00400020, "invalid timing on two consecutive ET entries") and may never
+   start that entry. This was seen on the C3, where `err_filter` counts it instead of asserting.
 
-Change (br_c3_radio.c `end_tmr_cb`): after an item's deadline the ISR finds its ring entry by `dummy`, reads its ET
-status, and aborts again every 150 us while it is on air (2) or still waiting (1) behind something that is; it waits
-while the entry has ended with its callback pending (3..6) and gives up after 30 ms. `diag_text` shows the repeat
-count (`reabort`) and the baseband error bits (`err N (bits ...)`), so a 2-pair run tells the two cases apart. One pair: the
+Change (br_c3_radio.c `end_tmr_cb`): after an item's deadline, the ISR finds its ring entry by `dummy`, reads its ET
+status, and aborts again every 150 us while it is on air (2) or still waiting (1) behind something that is. It waits
+while the entry has ended with its callback pending (3..6) and gives up after 30 ms. `diag_text` shows the repeat count
+(`reabort`) and the baseband error bits (`err N (bits ...)`), so a 2-pair run tells the two cases apart. One pair: the
 first abort ends the item as before. 2 pairs later ran on hardware with 0 baseband errors (section 8).
 
 ## 8. TX payload: format 28 never sends the EM buffer (2026-12-09)
 
-Section 7's TX check covered frequency, deviation and carrier offset only. Decoding the packets with the S3 SDR (find the access address, read header, length and payload) showed that every TX item in format 28
-(the DTM TX format) put a hardware pattern on air instead of the EM TX buffer, so no Classic packet the library
-built ever went out: IDs carried the lead and the first 40 sync bits as zeros, and no headset could answer.
+Section 7's TX check covered frequency, deviation and carrier offset only. Decoding the packets with the S3 SDR (find
+the access address, read header, length and payload) showed that every TX item in format 28 (the DTM TX format) put a
+hardware pattern on air instead of the EM TX buffer. No Classic packet the library built ever went out: IDs carried
+the lead and the first 40 sync bits as zeros, and no headset could answer.
 
 - **What the hardware sends in format 28**: the payload pattern follows the low bits of the PDU header byte in the
   TX descriptor, not the buffer it points at. Header 0x00: PRBS9 (`ff c1 fb e8 4c 90 72 8b ...`, the standard DTM

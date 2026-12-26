@@ -33,10 +33,10 @@ tools/br_sniff.py --port /dev/cu.usbmodem1 --mhz 2441 --addr 00:11:22:33:44:55 -
 ```
 
 This opens the port at 2 Mbaud, sends `SYNC` and drops whatever came before the echo (opening some ports resets the
-board), checks with `INFO` that it is a burst receiver and with `LIMITS?` that the rate is offered, tunes with `FREQ`,
-sets the gain and takes `--count` captures with `CAP16` (or `CAP20` with `--bits 10`). Each capture's CRC32 is
-checked; a capture that fails it is dropped and taken again after a new `SYNC`. `RELEASE` is sent at the end and on
-Ctrl-C. `--count 0` runs until Ctrl-C.
+board). It checks with `INFO` that it is a burst receiver and with `LIMITS?` that the rate is offered. Then it tunes
+with `FREQ`, sets the gain and takes `--count` captures with `CAP16` (or `CAP20` with `--bits 10`). Each capture's
+CRC32 is checked; a capture that fails it is dropped and taken again after a new `SYNC`. `RELEASE` is sent at the end
+and on Ctrl-C. `--count 0` runs until Ctrl-C.
 
 `--save run1.npy` writes the captures as complex64, one row per capture, and `run1.json` beside it with the centre
 frequency, rate, sample count, the capture time the receiver reported for each capture and the host time of each.
@@ -142,9 +142,10 @@ The JSON says which in `settled_by`. A packet nothing settles is shown with both
 
 ### JSON lines
 
-`--json` prints one object per line: `{"record": "packet", ...}` for each packet (all fields of the text line plus
+`--json` prints one object per line: `{"record": "packet", ...}` for each packet, `{"record": "burst", ...}` with
+`--bursts`, and a final `{"record": "summary", ...}`. Each packet record includes all fields of the text line plus
 `header_flips` (header bits the majority vote overruled), `settled_by`, `fec_fixed`, `burst_us`, `tail_bits`, `fhs`,
-`readings` when ambiguous), `{"record": "burst", ...}` with `--bursts`, and a final `{"record": "summary", ...}`.
+and `readings` when ambiguous.
 
 `tail_bits` is the burst length after the end of the packet. An ESP32 sending Basic Rate through its LE modem adds the
 pad to a whole byte and 24 CRC bits, so about 24 to 32; a Classic radio shows 0 to 2. It is measured from the power
@@ -188,13 +189,14 @@ python3 tools/test_br_sniff.py rates 60 # decode rate per SNR, about 2 min
 ```
 
 The unit tests build the C encoder with `cc`, compare the Python packet format with it, and decode synthetic captures
-from a GFSK modulator of their own (BT 0.5, Gaussian on a 64 MHz grid, power ramps, 8-bit rounding, DC offset): every
-packet type at 4, 8 and 16 MS/s, h 0.32 and 0.5, carrier offset up to 150 kHz, ESP32 framing (LE preamble, access
-address and length before the sync word, 24 CRC bits after it) and native framing, 256-sample spikes at 16 MS/s;
-ID packets; inquiry FHS with an X seed; 5-slot packets; POLL/NULL pairs settled by the clock; encrypted and damaged
-payloads; timing of fractional starts with a 30 ppm sample clock error; noise and foreign bursts that must give no
-packet. The live path runs against a fake serial port that follows the protocol (boot output before the `SYNC` echo,
-`CAP16` and `CAP20`, a CRC32 failure, `ERR busy`), and the saved file must decode to the same packets.
+from a GFSK modulator of their own (BT 0.5, Gaussian on a 64 MHz grid, power ramps, 8-bit rounding, DC offset). They
+cover every packet type at 4, 8 and 16 MS/s, h 0.32 and 0.5, carrier offset up to 150 kHz, ESP32 framing (LE preamble,
+access address and length before the sync word, 24 CRC bits after it) and native framing, and 256-sample spikes at
+16 MS/s. They also test ID packets, inquiry FHS with an X seed, 5-slot packets, POLL/NULL pairs settled by the clock,
+encrypted and damaged payloads, timing of fractional starts with a 30 ppm sample clock error, and noise and foreign
+bursts that must give no packet. The live path runs against a fake serial port that follows the protocol (boot output
+before the `SYNC` echo, `CAP16` and `CAP20`, a CRC32 failure, `ERR busy`), and the saved file must decode to the same
+packets.
 
 ### Measured decode rates
 

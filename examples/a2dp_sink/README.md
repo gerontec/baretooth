@@ -4,7 +4,7 @@ The board as a Bluetooth speaker: a phone, a computer or another board streams t
 sends the sound to a computer over USB.
 
 Run on hardware between boards (ESP32-C3 and ESP32-C6, both roles, with PCM checked over USB; I2S output has also run
-on the C6), not yet tested with a phone or computer as the source, nor as a peripheral on the ESP32-S3:
+on the C6). It has not yet been tested with a phone or computer as the source, nor as a peripheral on the ESP32-S3;
 [`docs/peripheral-role.md`](../../docs/peripheral-role.md) has the state of each chip. The board also opens a link
 itself at start by paging the source it used last, or one whose address it was built with.
 
@@ -45,7 +45,7 @@ turns lost ones into silence (format: `components/softbr_a2dp/src/sink_usbpcm.h`
 ## What it prints
 
 The state (waiting, connecting, streaming), the stream's format, the volume the source sets, the track, what the
-source's player does (playing or not, repeat and shuffle) and its battery, and every 5 s while playing the jitter
-buffer's average fill, the drift correction in ppm, and underruns and lost packets. The fill
-should stay near the buffer's target of 150 ms; the correction is the difference between the source's clock and the
-board's, usually some tens of ppm.
+source's player does (playing or not, repeat and shuffle), and its battery. Every 5 s while playing, it also prints the
+jitter buffer's average fill, the drift correction in ppm, and underruns and lost packets. The fill should stay near
+the buffer's target of 150 ms; the correction is the difference between the source's clock and the board's, usually
+some tens of ppm.

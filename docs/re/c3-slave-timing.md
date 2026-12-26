@@ -47,15 +47,15 @@ prefetch instant and runs it. **[proven]**
   that the values fit `[8:0]` (assert 0x1903) and `[25:16]` (assert 0x1902). Defaults in `sdk_cfg_priv_opts`
   (`0x3fcdf96c`): `+0x2e` = 150, `+0x30` = 200, so the register holds `0x0190012C`. **[proven]**
 - `r_rf_rw_v9_le_init` (`bt_rw_v9.o +0xd4..+0xee`) also writes it (`[8:0]` = 250, `[25:16]` = 446), but it runs
-  first: `r_rwip_init` calls modules slot `0x22c` = `r_rw_rf_init` (which calls `r_rf_rw_v9_le_init`) before ip slot
+  first. `r_rwip_init` calls modules slot `0x22c` = `r_rw_rf_init` (which calls `r_rf_rw_v9_le_init`) before ip slot
   `0x128` = `r_rwble_init` -> `r_lld_init` -> ip slot `0x238` = `r_lld_core_init` (`lld.o r_lld_init +0x176`).
   `r_rwip_reset` reruns only `r_lld_core_init`. Final value `0x0190012C`. **[proven order; read-back: probe P0]**
 - Unit: both microsecond settings are shifted left by one before the write, so the fields count hus.
   PREFETCH_TIME = 150 us, PREFETCHABORT_TIME = 200 us. **[likely]** The 150 us matches the ~150 us prefetch seen
   earlier on hardware.
 - RivieraWaves semantics (Dialog's public map of the same core): PREFETCH_TIME is the ET pre-fetch instant before the
-  entry's start; PREFETCHABORT_TIME is the instant at which a still running activity is told to stop for the next one;
-  an activity still running at the next entry's prefetch raises an APFM error in ERRORTYPESTAT. An earlier hardware run
+  entry's start. PREFETCHABORT_TIME is the instant at which a still running activity is told to stop for the next one.
+  An activity still running at the next entry's prefetch raises an APFM error in ERRORTYPESTAT. An earlier hardware run
   matches this: an FHS aborted only 104 us before the next RX produced an ERRORTYPESTAT error. **[likely]**
 - Radio power-up times, same init: `0x60031080..0x6003108c` = `(v & 0xff00ff00) | 0x00640064` (`[7:0]` = 100,
   `[23:16]` = 100, one register per PHY), i.e. TX and RX power-up 100 us. **[proven values, field names likely]** Prefetch cannot usefully
@@ -64,7 +64,7 @@ prefetch instant and runs it. **[proven]**
 ### 1.3 Minimum push lead: 175 us, in software
 
 `r_sch_prog_ble_push_hack` (`sch_prog.o +0x172..+0x1b8`) reads the clock, adds 350 hus and compares with the entry's
-start. If the entry starts earlier it does **not** kick: it sets the ET status to 6 (skipped,
+start. If the entry starts earlier it does not kick: it sets the ET status to 6 (skipped,
 `(w0 & ~0x38) | 0x30`), sets `kick_delay = 1` and returns. Otherwise `kick_delay = 0` and it writes `ACTSCHCNTL`.
 **[proven]** ROM `r_sch_prog_push` (`0x40030eec..0x40031034`, call to slot `0x7a8` at `0x4003102e..0x4003103c`) has no
 lead check of its own. **[proven]**
@@ -94,11 +94,11 @@ slots).
 
 1. Push the reply directly with `r_sch_prog_push` (ip slot `0x6c8`, `sch_prog_params_t` as in `c3-baseband-re.md`)
    from the sync interrupt (section 5.2) or a hus timer, inside the controller critical section (`r_osi_funcs_p`
-   `+0x14` disable, `+0x18` restore), no later than T_reply - 175 us (about t0 + 446 us after the 4 us longer BLE
-   preamble). That leaves about 300 us after the header for the decision. **[proven limits]**
-2. The RX item that is on air must be over before the reply's prefetch, T_reply - 150 us (t0 + 475 us); aim for its
-   abort at t0 + 400 us at the latest (a 1-slot master packet is over by t0 + 366 us). Abort latency: probe P6.
-3. Lowering the 175 us: replace slot `0x7a8` with an own push (same ET write, own lead check) or write the ET entry
+   `+0x14` disable, `+0x18` restore). Do this no later than T_reply - 175 us (about t0 + 446 us after the 4 us longer
+   BLE preamble). That leaves about 300 us after the header for the decision. **[proven limits]**
+2. The RX item on air must finish before the reply's prefetch at T_reply - 150 us (t0 + 475 us). Aim to abort it by
+   t0 + 400 us at the latest (a 1-slot master packet is over by t0 + 366 us). Abort latency: probe P6.
+3. Lowering the 175 us: replace slot `0x7a8` with your own push (same ET write, own lead check) or write the ET entry
    and `ACTSCHCNTL` directly. The hardware limit is PREFETCH_TIME (150 us) plus the kick write; going lower needs a
    smaller TIMGENCNTL `[8:0]`, which eats into the 100 us radio power-up. Probe P2 before relying on less than 175 us.
 
@@ -136,7 +136,7 @@ The sch_prog ring (`curr`..`next`, see `c3-baseband-re.md`) only stays consisten
 or skip handler once.
 
 - Software-clean skip (stack's own method): set the ET status to 6 in EM and call ip slot `0x6d0`
-  `r_sch_prog_skip_isr(255)` (ROM `0x40030994`): for each valid entry from `curr` with status 6 it calls
+  `r_sch_prog_skip_isr(255)` (ROM `0x40030994`). For each valid entry from `curr` with status 6, it calls
   `frm_cbk(time, dummy, 4)`, clears it, `nb--`, advances `curr`. **[proven]** Whether the hardware still runs an
   entry that was already kicked is unknown. **[probe P4]**
 - After a core reset `r_sch_prog_et_state_reset` turns status 0/1 into 6 (skip path) and 2 into 4 (end path);
@@ -150,10 +150,10 @@ or skip handler once.
 
 ## 2. Long RX windows (question 2)
 
-- CS `+0x1a` RXWINSZ: bit 15 = 1 means **625 us slots**, bit 15 = 0 means us. `r_lld_scan_start` writes the HCI
-  scan window (625 us units) unchanged as `min(win, 0x3fff) | 0x8000`; `r_lld_con_evt_start_cbk` writes
-  `((us + 624) / 625) | 0x8000`; DTM RX (`r_lld_test_start`) writes `0x8026` (38 slots, 23.75 ms) while its arbiter
-  element lasts only 1.25 ms; libbttestmode RX tests write `0x7fff | 0x8000`. **[proven]** The earlier note's
+- CS `+0x1a` RXWINSZ: bit 15 = 1 means 625 us slots, bit 15 = 0 means us. `r_lld_scan_start` writes the HCI
+  scan window (625 us units) unchanged as `min(win, 0x3fff) | 0x8000`, and `r_lld_con_evt_start_cbk` writes
+  `((us + 624) / 625) | 0x8000`. DTM RX (`r_lld_test_start`) writes `0x8026` (38 slots, 23.75 ms) while its arbiter
+  element lasts only 1.25 ms, and libbttestmode RX tests write `0x7fff | 0x8000`. **[proven]** The earlier note's
   "bit 15 = half-slots" is wrong.
 - RXWINSZDEF is a different field: `RWBLECNTL[3:0]`, written by `r_lld_core_init` as `(opts.u8[+0x1a] + 1) >> 1`
   = 15, the default window for a second reception in an event (master RX after its TX). **[proven value; meaning
@@ -162,10 +162,10 @@ or skip handler once.
   `0x4002a484..0x4002a492`) keeps receiving until `RFTEST_ABORT`; an earlier hardware run saw it outlive its window.
   So for format 29 the window size does not limit or end the item. **[proven setting; behaviour observed]**
 - Why 2.5 ms windows asserted (`sch_prog.c` 563/560) while 1 ms worked: in that probe the same arbiter element and
-  slot were reinserted about 3 ms later; with a lead of about 2.19 ms plus a 2.5 ms window, the next start callback
-  (937.5 us before the next start) ran while the previous endless format-29 item was still on air, and
-  `end_tmr_arm` overwrote the slot's only end-abort record. The first item was never aborted, `curr` stalled and the
-  ring asserts followed. With 1 ms windows the item ended before the reuse. **[likely: software, not a hardware
+  slot were reinserted about 3 ms later. Because the lead was about 2.19 ms and the window 2.5 ms, the next start
+  callback (937.5 us before the next start) ran while the previous endless format-29 item was still on air.
+  `end_tmr_arm` then overwrote the slot's only end-abort record. The first item was never aborted, `curr` stalled and
+  the ring asserts followed. With 1 ms windows the item ended before the reuse. **[likely: software, not a hardware
   window limit; the ROM uses windows up to 10.24 s]**
 - 11.25 ms page scan window: one format-29 item, RXWIN `0x8012` (or `0x2BF2` in us), arbiter element duration
   22500 hus (the arbiter accepts up to about 400000 hus), one abort record per activation (not per slot), no reuse
@@ -187,7 +187,7 @@ or skip handler once.
 - RXSTAT (RX descriptor `+0x02`) bits, from libbttestmode `rw_le_v9_rxstat_unpack_adv` and
   `rw_le_v9_rx_per_syncw_service_polling` (counters `len_ep`, `crc_ep`, `type_ep`) and `r_lld_con_rx_hack`
   (bit 4 ends the link with reason 0x3D, MIC failure): bit 0 SYNC_ERR, bit 1 RXTIME_ERR **[likely]**, bit 2
-  **LEN_ERR** **[proven]**, bit 3 CRC_ERR, bit 4 MIC_ERR **[proven]**, bit 5 type/LLID error **[proven name]**,
+  LEN_ERR **[proven]**, bit 3 CRC_ERR, bit 4 MIC_ERR **[proven]**, bit 5 type/LLID error **[proven name]**,
   bits 6/7 SN/NESN **[likely]**.
 - Length > RXMAXBUF: RXSTAT bit 2. Whether bytes up to RXMAXBUF are written and when the RX ends: **[probe P8]**.
 - INFINITERX does not ignore the length; it keeps the RX event open for further packets (libbttestmode PER test
@@ -237,9 +237,10 @@ or skip handler once.
 ### 5.2 (b) Event at access-address sync
 
 - BT modem interrupt bit 1: enable `0x60011084` bit 1, status `0x6001108c` (read by the ISR), ack by writing 1 to
-  `0x60011090`; `0x60011088` is polled by the test library and looks like the unmasked status **[likely]**. `r_bt_bb_isr_hack` (`intc.o +0x126` test, `+0x174` call) calls ip slot `0x9c0`, which
-  `btdm_cca_feature_enable` (`arch_main.o +0x0..+0x20`, memcpy of `r_cca_funcs_ro` to ip `+0x944`, 156 bytes) fills
-  with `r_lld_cca_bb_sync_found_handle` (table index `0x7c`). That handler timestamps the event and ends the forced
+  `0x60011090`. `0x60011088` is polled by the test library and looks like the unmasked status **[likely]**.
+  `r_bt_bb_isr_hack` (`intc.o +0x126` test, `+0x174` call) calls ip slot `0x9c0`, which `btdm_cca_feature_enable`
+  (`arch_main.o +0x0..+0x20`, memcpy of `r_cca_funcs_ro` to ip `+0x944`, 156 bytes) fills with
+  `r_lld_cca_bb_sync_found_handle` (table index `0x7c`). That handler timestamps the event and ends the forced
   TX of listen-before-talk. `r_lld_cca_config_init` (`lld_cca.o +0xa0..+0xa6`) sets the enable bit. **[proven]** It
   does not wait for the end of the packet. **[likely; timing probe P10]**
 - CPU routing: the BT modem has its own source `ETS_BT_BB_INTR_SOURCE`; `r_intc_init` allocates it only when the
@@ -293,11 +294,11 @@ From `librftest` `mac_common.o adctrig` (`+0x0..+0x31a`) and `mac_init` (`+0xc8.
 - Hardware trigger: `a1` != 0 selects a source in `[31:28]` (the test code uses 5/6 with Wi-Fi TX frames); no BT
   source is used. **[probe]**
 - Conflicts with a BLE RX item: `adctrig` writes no BLE (`0x60031xxx`) or BT modem (`0x60011xxx`) register, so its
-  setup does not stop the correlator. **[proven]** The real conflicts: (1) the SRAM block: the EM regions and RX
-  buffers are heap allocations and may land in `0x3fcb0000..0x3fcbffff`; reserve that range before the controller
-  starts; (2) modes 1/3/4 force a gain that fights the BT AGC, so use mode 0; (3) `adctrig` busy-waits and sleeps
-  1 ms, so the adapter needs its own sequence; (4) the control registers sit in the Wi-Fi MAC block, which may be
-  clock-gated in a BT-only build. **[probe P14]**
+  setup does not stop the correlator. **[proven]** There are four real conflicts. (1) The SRAM block: EM regions and
+  RX buffers are heap allocations and may land in `0x3fcb0000..0x3fcbffff`, so reserve that range before the controller
+  starts. (2) Modes 1/3/4 force a gain that fights the BT AGC, so use mode 0. (3) `adctrig` busy-waits and sleeps 1 ms,
+  so the adapter needs its own sequence. (4) The control registers sit in the Wi-Fi MAC block, which may be clock-gated
+  in a BT-only build. **[probe P14]**
 - Sequence for recording during a BLE RX: reserve the block; `0x60033d90` = `0x000c2040`; `0x600c1020` =
   `(v & ~7) | 2 | 8`; `0x60033d5c` = `0x80000000 | n` (n <= 16383); trigger by pulsing bit 19 from the sync
   interrupt or a hus timer; wait for bit 18; clear `0x600c1020[2:0]` and bit 31; read words (I `[9:0]`, Q `[19:10]`,
@@ -376,7 +377,7 @@ beforehand. Times are from the slot boundary P of the answer (the window's ancho
 
 - **P8, a limit below the length byte**: the modem gives up at the length byte (LEN_ERR, nothing stored, the RX
   interrupt 117 us after P), like the C6 (`c6-slave-timing.md`, P13). It does not cut the packet off. The global
-  maximum length behaves the same, and RXMAXBUF 0 is no "no limit".
+  maximum length behaves the same, and RXMAXBUF 0 does not mean "no limit".
 - **P8, RXMAXTIME**: no effect at 300, 700 or 1300 us (CS `+0x2a`, format 29).
 - **P11, RXMAXBUF changed during the item**: no effect, even at P + 40, before the length byte arrives: the CS is read
   when the item starts.
@@ -395,8 +396,8 @@ the bytes moved back by k bits into the engine's framing (`reframe_bits`):
 | HEC ok, of 120 | 120 | 120 | 120 | 0 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 | 120 |
 
 - The correlator locks on every offset: 120 of 120 windows had a packet for each k. The header decodes after the
-  bits are moved back wherever L leaves room for it (L = 5 does not); CRC ok for every 3-slot packet where L >= 200, for
-  the shorter ones only (26 of about 75) at L = 167 to 178, and for none below.
+  bits are moved back wherever L leaves room for it (L = 5 does not). CRC is ok for every 3-slot packet where
+  L >= 200, for the shorter ones only (26 of about 75) at L = 167 to 178, and for none below.
 - The reception ends at P + 125 + k + 8 L (within 5 us; k = 0 and 8 measured directly). With the bit loop of
   `reframe_bits` in the interrupt (k not 0 or 8) the RX interrupt came about 1 us a byte later: that loop needs a
   byte-wise version before any real use.
@@ -413,8 +414,8 @@ show that an answer at a higher priority than the window does not wait for the w
   a random central such an offset (L from 10 to 39) exists with a chance of about 93 %.
 - After a 3-slot packet the answer is due at P + 1871. A full DH3 needs L >= 197, which ends the item at P + 1756 or
   later, after that answer's prefetch (P + 1721). So 3-slot packets into a C3 peripheral need a shorter prefetch
-  (`TIMGENCNTL[8:0]`, probe P1; the radio's own power-up is 100 us) even with our own addresses, and for a foreign
-  central a byte of 197 to about 200 at some offset (about 28 %). Otherwise the central is held to 1-slot packets
+  (`TIMGENCNTL[8:0]`, probe P1; the radio's own power-up is 100 us) even with our own addresses. For a foreign central,
+  they also need a byte of 197 to about 200 at some offset (about 28 %). Otherwise the central is held to 1-slot packets
   (`LMP_max_slot 1`), as the C6 does today for foreign centrals.
 - The answer can only be queued before the window's end (push lead 175 us) and its packet chosen after it, so it hangs
   on probe P3 (how late TXDESC and the payload can change).
@@ -423,12 +424,12 @@ show that an answer at a higher priority than the window does not wait for the w
 ## 11. Probes of the slave timing (hardware, 2026-12-22)
 
 The C3 alone, the S3 sniffer on 2441 MHz recording 16 MS/s captures (`tools/br_sniff.py` on the saved captures).
-Firmware: `examples/a2dp_tone -DSOFTBR_C3_SPROBE=1` (`br_c3_radio.c`, `br_c3_sprobe_main`). Each case sends pairs: A, a
-DH1 on 2441 MHz through the arbiter (format 2, the engine's own TX item), padded so that its transmission ends where the
-case wants it; B, a DH1 on 2442 MHz 625 us after A, pushed straight into the ROM ring from a timer (`r_sch_prog_push`,
-no arbiter) `lead` us before its start, with the access address on sync word bits 0..31 and the packet padded to the
-length byte (the reply format, `c3_tx_direct`). Both carry the case number. 40 pairs a case for the on-chip counters,
-500 for the cases the sniffer judges.
+Firmware: `examples/a2dp_tone -DSOFTBR_C3_SPROBE=1` (`br_c3_radio.c`, `br_c3_sprobe_main`). Each case sends pairs. A is
+a DH1 on 2441 MHz through the arbiter (format 2, the engine's own TX item), padded so that its transmission ends where
+the case wants it. B is a DH1 on 2442 MHz 625 us after A, pushed straight into the ROM ring from a timer
+(`r_sch_prog_push`, no arbiter) `lead` us before its start. It uses the reply format (`c3_tx_direct`), with the access
+address on sync word bits 0..31 and the packet padded to the length byte. Both carry the case number. 40 pairs a case
+for the on-chip counters, 500 for the cases the sniffer judges.
 
 **P0, registers after init**: TIMGENCNTL `0x0190012C` (pre-fetch 150 us, pre-fetch abort 200 us); `0x60031080`,
 `0x84`, `0x88` = `0x00640064`, `0x8c` = `0x00000064`; `0x90` = `0x00200408`, `0x94` = `0x00020407`, `0x98` =
@@ -460,10 +461,10 @@ peripheral's case, which this was for) it stands: the window's packet is in befo
 | Sync word on the air | B (access address on bits 0..31) shows 2 sync word bit errors in every packet: the modem sets the PDU header's SN and NESN bits, which are sync word bits 34 and 35 here. Engines allow 3 errors in bits 32..63. |
 | Timing | A (sync word in the payload, through the arbiter) to B (pushed, access address on bits 0..31): 625.00 us (624.98 to 625.04, 23 pairs): both start at their ET time. |
 
-So the answer of a peripheral (`br_c3_radio.c`, "Peripheral role"): pushed at priority 31 as soon as the central's header
-has landed (at least 230 us before it is due), with a stand-in of the right channel, time and length; the real packet's
-bytes written over it once the central's packet is in, up to 30 us before the answer starts; an answer not wanted after
-all goes out with a broken access address (before the pre-fetch).
+The peripheral answer (`br_c3_radio.c`, "Peripheral role") is pushed at priority 31 as soon as the central's header has
+landed (at least 230 us before it is due), using a stand-in with the right channel, time and length. Once the central's
+packet is in, the real packet's bytes are written over it up to 30 us before the answer starts. If an answer is not
+wanted after all, it goes out with a broken access address set before the pre-fetch.
 
 ## 12. On a link (2026-12-22)
 
@@ -471,19 +472,19 @@ The peripheral role built on section 11 (`docs/peripheral-role.md` "The ESP32-C3
 (`examples/a2dp_tone`, paging the C3) and the S3 sniffer:
 
 - **Answer timing**: the answer's item starts at the answer's slot boundary less 4 us (the 8-bit LE preamble ahead of
-  the access address) less 9 us: the packet goes on the air 9 us after its item's start (TX path delay
+  the access address) less 9 us. The packet goes on the air 9 us after its item's start (TX path delay
   `0x60031090[6:0]` = 8). With 0 the answers were 8.36 us late (24 pairs, sd 0.55), with 8 us 1.15 us late (218 pairs,
   sd 0.31, +0.49 to +1.78), with 9 us and the pre-fetch abort at 165 us 1.20 us early (189 pairs, sd 0.54, -1.89 to
   +1.60).
-- **Packet start**: the RX descriptor's stamp less 40 us (offset 0; less k more at offset k) is the packet's start; the
+- **Packet start**: the RX descriptor's stamp less 40 us (offset 0; less k more at offset k) is the packet's start. The
   bytes after the modem's length byte land in EM at P + 64 + k + 8 i (byte i), which the port reads to time the answer
-  before the stamp exists: 0 to 3 us from the stamp in 32 434 receptions (counted as 64 868 at first: the RX and the end
-  interrupt both handed every reception to the port; section 13).
+  before the stamp exists. That estimate fell within 0 to 3 us of the stamp in 32 434 receptions (counted as 64 868 at
+  first, because both the RX and end interrupts handed every reception to the port; see section 13).
 - **The TX item's receive phase**: an answer padded to our length byte (448 us) ends where its receive phase (IFS 150 us
   and a search) lies on the central's next slot. With a central that streams, that phase took the central's next packet
   after 1 277 of 1 283 answers; the LE event then went on and skipped every window behind it. `RXMAXBUF` 0 and a maximum
   event time of one slot (CS `+0x20` = 1) in the answer's CS end it at once (over 682 us after the item's start, max
-  764); `RWBLECNTL[3:0]` (15 to 1) moved the end by 12 us only.
+  764). Changing `RWBLECNTL[3:0]` from 15 to 1 moved the end by only 12 us.
 - **Empty windows**: a format-29 item with nothing in its window searches on until its abort takes effect, and took the
   central's packet of a later slot; the port drops receptions that start more than 25 us outside the window.
 - **Not seen**: a cut reception (the answer at priority 31 never ended a window before its RX interrupt), a late answer
@@ -494,36 +495,37 @@ The peripheral role built on section 11 (`docs/peripheral-role.md` "The ESP32-C3
 An independent review of the peripheral code of section 12 listed eight defects; each was checked against the code, the
 timings above and the bench (`docs/peripheral-role.md` "The listening grid and the review"). The timings that decided:
 
-- **The listening grid.** An empty window's item is over about 150 us after its window (the end abort 120 + k us after
-  it, 34 us of abort latency); its report reaches the engine, which then needs the arbiter's 872 us plus 110 us plus the
-  time to build the answers (about 700 us) before the next window: 1.8 to 2.3 ms after the empty window, so the next
-  window is the central slot but one (2.5 ms). After a 3-slot packet and its answer the next is 3.75 ms on. So the C3
-  listens to every second central slot at best, and on the same half of the pairs while it hears nothing. (Since 2026-12-25
-  the window goes straight into the ROM ring where the arbiter's 872 us are too much, 300 us ahead: `docs/hardware-hacks.md`
-  114. One exchange at a time it still is.) The S3 sniffer
-  showed the consequence (run ns1, 70 s of 1 ms captures on 2434 to 2448 MHz): for 5.3 s every central packet it caught
-  (18, the same LMP PDU sent again with SEQN 0 and no acknowledgement) had CLK2 = 0, while the C3 had 1 057 of its 1 154
-  windows at CLK2 = 1 and heard nothing there. The engine now moves the grid at random after empty windows
+- **The listening grid.** An empty window's item ends about 150 us after its window (the end abort 120 + k us after it,
+  plus 34 us of abort latency). Its report then reaches the engine, which needs the arbiter's 872 us plus 110 us plus
+  about 700 us to build the answers before the next window. That puts the next window 1.8 to 2.3 ms after the empty
+  window, so it lands on the central slot but one (2.5 ms). After a 3-slot packet and its answer the next is 3.75 ms
+  on. So the C3 listens to every second central slot at best, and stays on the same half of the pairs while it hears
+  nothing. (Since 2026-12-25 the window goes straight into the ROM ring 300 us ahead when the arbiter's 872 us are too
+  much: `docs/hardware-hacks.md` 114. It is still one exchange at a time.) The S3 sniffer showed the consequence (run
+  ns1, 70 s of 1 ms captures on 2434 to 2448 MHz). For 5.3 s every central packet it caught (18 in total, the same LMP
+  PDU sent again with SEQN 0 and no acknowledgement) had CLK2 = 0, while the C3 placed 1 057 of its 1 154 windows at
+  CLK2 = 1 and heard nothing there. The engine now moves the grid at random after empty windows
   (`docs/hardware-hacks.md` 99).
 - **Cancel after the pre-fetch.** The final pick of an FHS window comes at P + 388 + k (the FHS's last byte lands at P +
   366 + 64 - 52 + k, plus 10 us). Its acknowledgement, an ID with the sync word in the payload, is due at P + 625 and its
-  item starts 69 us before (60 for the framing, 9 for the TX path): P + 556, pre-fetched at P + 406. When the pick has
-  run, the item is at most 168 - k us away less the pick's own 40 to 94 us, under the 165 us a new access address needs,
-  whereas the payload bytes, read while the packet goes out (probe P3), can be changed until P + 526. The same goes for any stand-in whose
-  length the pick would change.
-- **3-slot packets and the sync word in the payload.** After a central's 3-slot packet the answer of a central whose
-  length byte at offset 0 is not 40..66 starts at P + 1806 (P + 1875 - 69); while it is queued the pre-fetch abort
-  instant (165 us before) ends the window at P + 1641. A full DH3 ends at sync word bit 1 618; its last byte after the
-  modem's length byte (offset k) lands at P + 64 + k + 8 ceil((1 562 - k) / 8), P + 1 628 to 1 632 for k = 0..20: 9 to 13 us
-  before the abort, plus the 0 to 3 us by which the landing estimate is late. Measured on hardware with our own central
-  forced to that framing (`-DSOFTBR_C3_IN_PAYLOAD=1`) at the 165 us abort instant: 5,070 answers pushed, 5,069 sent,
-  0 late, 0 lost. At 150 us and less the controller stops with `sch_prog.c` 563 and 560, in both framings: 150 us is
-  the baseband's own pre-fetch.
+  item starts 69 us before (60 for the framing, 9 for the TX path): P + 556, pre-fetched at P + 406. When the pick
+  finishes, the item is at most 168 - k us away minus the pick's own 40 to 94 us, which is less than the 165 us a new
+  access address needs. By contrast, the payload bytes are read while the packet goes out (probe P3) and can be changed
+  until P + 526. The same goes for any stand-in whose length the pick would change.
+- **3-slot packets and the sync word in the payload.** After a central's 3-slot packet, if that central's length byte
+  at offset 0 is not 40..66, the answer starts at P + 1806 (P + 1875 - 69). While it is queued, the pre-fetch abort
+  instant (165 us before) ends the window at P + 1641. A full DH3 ends at sync word bit 1 618. Its last byte after the
+  modem's length byte (offset k) lands at P + 64 + k + 8 ceil((1 562 - k) / 8), which is P + 1 628 to 1 632 for
+  k = 0..20: 9 to 13 us before the abort, plus the 0 to 3 us by which the landing estimate is late. Measured on hardware
+  with our own central forced to that framing (`-DSOFTBR_C3_IN_PAYLOAD=1`) at the 165 us abort instant: 5,070 answers
+  pushed, 5,069 sent, 0 late, 0 lost. At 150 us and less the controller stops with `sch_prog.c` 563 and 560, in both
+  framings: 150 us is the baseband's own pre-fetch.
 - **Answers padded to a length byte of 64 to 66** end at T + 604 (T - 4 + 56 + 8 L + 24 for the slot T), 21 us before the
   central's next slot and on the answer's own channel; the Basic Rate packet in them ends by T + 366. Inside the slot.
 - **Interrupts.** The look timer's interrupt (gptimer, level 1 to 3) and the controller's (level 3) are allocated on the
   core that runs `br_c3_radio_init` (`softbr_port_rw.c`), so the arbiter's start callback cannot be entered by a look; it
-  takes `s_mux` all the same. The answer item's receive phase takes an RX descriptor in every answer (LEN_ERR, nothing
-  stored) and frees it at its end: a window queued before that point marked the old buffer (12 269 of 48 498 windows in
-  run ph3), and its start callback, about 300 us before it, marks the right one; the port now marks it at the free too.
+  takes `s_mux` all the same. The answer item's receive phase takes an RX descriptor on every answer (LEN_ERR, nothing
+  stored) and frees it when the item ends. A window queued before that point marked the old buffer (12 269 of 48 498
+  windows in run ph3), while its start callback about 300 us before the window marks the right one; the port now marks
+  it at the free as well.
 

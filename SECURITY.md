@@ -22,9 +22,9 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   check). On a board with a display
   `softbr_a2dp_set_pairing(SOFTBR_A2DP_PAIRING_DISPLAY, ...)` adds the check: the same six digits on both devices. On one
   with keys and no display `SOFTBR_A2DP_PAIRING_KEYBOARD` does: the digits that the other device shows are typed here.
-  It cannot help with a device that says it has no display, or that it is from before 2.1, and an attacker's can say so in
-  the place of one that has a display: the callback then gets `SOFTBR_A2DP_PAIRING_ASK`, or, when the board makes the
-  connection, no question at all. An application that wants only checked pairings says so with
+  It cannot help with a device that says it has no display, or that it is from before 2.1, and an attacker's device can
+  claim either in place of one that has a display. The callback then gets `SOFTBR_A2DP_PAIRING_ASK`, or, when the board
+  makes the connection, no question at all. An application that wants only checked pairings says so with
   `softbr_a2dp_set_security(SOFTBR_A2DP_SECURITY_CHECKED)`: such devices are then refused, on connections either side
   makes, and a bond from an unchecked pairing is not used. With data passed another way
   (`SOFTBR_OOB`) the check needs neither display nor keys. It is as good as that way: whoever reads the block may pair, also
@@ -39,18 +39,20 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   that fakes the address of known headphones can use this to take their place, get the audio (in a call, the
   microphone) and replace the stored bond. When the other side makes the connection, the same happens only while the
   board is discoverable; otherwise the link ends and the stored bond stays as it was. That is for bonds from a pairing
-  that checked nothing. With one that was checked (a number compared or typed, or data passed another way) a connection that
-  this board makes ends in the old key, in another checked pairing, or not at all: `softbr_a2dp_bonds` says which are, and
-  `softbr_a2dp_forget` is the way for a device that was reset and cannot do it any more. While the board is discoverable, a
+  that checked nothing. With one that was checked (a number compared or typed, or data passed another way), a connection
+  that this board makes ends in the old key, in another checked pairing, or not at all. `softbr_a2dp_bonds` says which
+  bonds were checked, and `softbr_a2dp_forget` is the way for a device that was reset and cannot do it any more. While
+  the board is discoverable, a
   device that connects by itself still replaces its bond as any device can pair then, unless
-  `softbr_a2dp_set_security` asks for more. Bonds that version 0.2 stored count as unchecked. Secure Connections does not change
-  this: a bond made with P-256 is not used with a device that now says it has only the old methods, and on a link that this
-  board opened it does not give way to a pairing that such a device asks for; but one that says it has the new ones and then
-  fails the check is paired again all the same.
+  `softbr_a2dp_set_security` asks for more. Bonds that version 0.2 stored count as unchecked. Secure Connections does
+  not change this. A bond made with P-256 is not used with a device that now says it has only the old methods, and on a
+  link that this board opened it does not give way to a pairing that such a device asks for. Still, a device that says
+  it has the new ones and then fails the check is paired again all the same.
 - **Links opened by others (`btc_lmp.cpp`, `btc_l2cap_avdtp.cpp`)**: a device without a bond can pair only while the
   board is discoverable, and an unencrypted link gets the service records (SDP) and nothing else: no audio, no AVRCP, no
-  RFCOMM, no voice. While discoverable, pairing asks nobody unless `softbr_a2dp_set_pairing` was called. The board has one link: a stranger that connects keeps it
-  busy for about 45 s, after which a link that is still unencrypted is ended, and can connect again.
+  RFCOMM, no voice. While discoverable, pairing asks nobody unless `softbr_a2dp_set_pairing` was called. The board has
+  one link: a stranger that connects keeps it busy for about 45 s. After that the board ends a link that is still
+  unencrypted, and the stranger can connect again.
 - **Link encryption (`btc_lmp.cpp`, `br_crypto.c`)**: the Classic E0 stream cipher, unless the library was built with
   `SOFTBR_SECURE_CONNECTIONS` (off by default) and the other device has it too: then AES-CCM, which also shows when a
   packet was changed. In a build that others can connect to (`SOFTBR_INCOMING`), the other device's address decides
@@ -58,15 +60,15 @@ Only the current release on `main` (`0.2.0`, targeting ESP-IDF v5.5.5) receives 
   Connections to about one device in sixteen that connects to it, unless the security level is
   `SOFTBR_A2DP_SECURITY_SECURE` or the stored key was made with P-256. An ESP32-C3 or S3 offers it only to about one
   device in ten; at that level it also has it with the others when it connects to them, and refuses them when they
-  connect. As the peripheral, the MIC is checked in the
-  task after the interrupt has already acknowledged the packet by its CRC (`br_slave.c`): a packet with a right CRC and
-  a wrong MIC is dropped and counts for the key refresh, and is not sent again. The library insists on Secure Connections
+  connect. When the board is the peripheral, the task checks the MIC after the interrupt has already acknowledged the
+  packet by its CRC (`br_slave.c`). A packet with a right CRC and a wrong MIC is dropped, counts for the key refresh,
+  and is not sent again. The library insists on Secure Connections
   only with `softbr_a2dp_set_security(SOFTBR_A2DP_SECURITY_SECURE)`; `secure` in the status says which one a link has.
   That part is new, has only run between our own boards, and its AES is written in C with tables, without protection
   against somebody who can measure its timing on the same chip.
   Keys shorter than 7 bytes are refused (`BTC_LMP_ENC_KEY_MIN`) and the link is dropped, as the Core specification's
   answer to CVE-2019-9506 (KNOB) asks. E0 itself is an old cipher with known attacks; treat the audio as readable by a
-  determined listener. When another device made the connection, this board does not challenge it itself: that device
+  determined listener. When another device made the connection, this board does not challenge it itself. That device
   proves it has the key by sending something encrypted, so a recording of an earlier session, played back with the same
   address, clock and random numbers, can pass for it (it cannot read the answers). One in 65,536 packets sent at random
   passes the packet check too: a stranger that sends enough of them while encryption is starting can make the link count
