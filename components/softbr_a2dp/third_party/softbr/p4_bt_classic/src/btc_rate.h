@@ -34,7 +34,8 @@
  * shows in what is left at the best moment of the last 0.3 to 0.4 s. When that does not go back to nothing, the bitpool goes
  * down by the share of the sound that stayed behind. A link that has only just come up may carry nothing for the first
  * 0.1 to 0.2 s, so that share is never taken for more than the whole time since the start shows; and what 0.4 s have shown
- * is little to go by, so the first way up again goes at once to what the measured load leaves room for. A stream that goes on
+ * is little to go by, so the first way up, from there or from the bitpool of the start, goes at once to what the measured load
+ * leaves room for: a careful start (17 to 28 on an ESP32-C3) took 30 s for it. A stream that goes on
  * after a pause keeps what it had found (btc_rate_resume).
  *
  * Local change: while the link stands still for a role switch or a new key nothing gets through, 0.1 to 0.7 s long, and that
@@ -132,7 +133,7 @@ typedef struct {
     uint32_t looks;        /* since look_us */
     uint32_t rest0_us;     /* what was left at the last step down; 0: none yet */
     bool     starting;
-    bool     glimpse;      /* the bitpool is from such a step: the way up is one step however far it is */
+    bool     glimpse;      /* the bitpool is a guess, from the start or such a step: the way up is one step however far it is */
     uint8_t  up_busy;      /* the highest load of the windows in up_windows */
 } btc_rate_t;
 
@@ -223,7 +224,7 @@ static inline void btc_rate_init(btc_rate_t *r, uint8_t start_bitpool, uint8_t m
     r->bitpool      = btc_rate_top_of_step(r, r->bitpool);
     r->start_us     = 0;
     r->starting     = true;
-    r->glimpse      = false;
+    r->glimpse      = true; /* a guess */
     r->up_busy      = 0u;
 }
 

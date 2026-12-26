@@ -651,8 +651,21 @@ static int test_rate_follows_the_link(void)
     CHECK(btc_rate_load(&r, 18u) == btc_rate_load(&r, 20u) && btc_rate_load(&r, 21u) > btc_rate_load(&r, 20u),
           "bitpool 21 is the first that costs more");
 
-    /* A link with room: 60 % busy. The next step costs 375 against 333 3-slot packets per 1000 frames, which
-     * would make it 67 % busy: up, after three windows in a row. */
+    /* What a stream starts with is a guess: the first way up goes at once as far as three good windows leave room, 85 % of
+     * 60 % busy here. */
+    CHECK(btc_rate_end_window(&r, 55u, 0u) == 20u && btc_rate_end_window(&r, 60u, 0u) == 20u, "not at once");
+    btc_rate_end_window(&r, 50u, 0u);
+    CHECK(60u * btc_rate_load(&r, r.bitpool) < 85u * btc_rate_load(&r, 20u) &&
+          60u * btc_rate_load(&r, btc_rate_step_up(&r, r.bitpool)) >= 85u * btc_rate_load(&r, 20u) && r.bitpool == 28u,
+          "the first way up: all of it");
+    btc_rate_init(&r, 18u, 18u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    CHECK(btc_rate_end_window(&r, 97u, 0u) == 20u && btc_rate_end_window(&r, 60u, 0u) == 20u && !r.glimpse,
+          "a full link: one step at a time after that");
+
+    /* From there on a step at a time. A link with room: 60 % busy. The next step costs 375 against 333 3-slot packets per
+     * 1000 frames, which would make it 67 % busy: up, after three windows in a row. */
+    btc_rate_init(&r, 18u, 18u, 53u, 168u, 668u, joint_stereo_frame_bytes, &sbc);
+    r.glimpse = false;
     CHECK(btc_rate_end_window(&r, 60u, 0u) == 20u && btc_rate_end_window(&r, 60u, 0u) == 20u, "not at once");
     CHECK(btc_rate_end_window(&r, 60u, 0u) == 23u, "up to the top of the next step after three good windows");
     /* 82 % busy now, and the step after (400 against 375) would be 87 %: no further. */
@@ -1259,7 +1272,7 @@ static int test_rate_at_the_start(void)
     play(6000, 11200, [](int64_t) { return 0; });
     btc_rate_end_window(&r, 10u, 0u);
     btc_rate_end_window(&r, 10u, 0u);
-    CHECK(r.bitpool == top && btc_rate_end_window(&r, 10u, 0u) == btc_rate_step_up(&r, top), "three windows after it");
+    CHECK(r.bitpool == top && btc_rate_end_window(&r, 10u, 0u) > btc_rate_step_up(&r, top), "three windows after it, then all the way");
     const uint8_t slow = overflow(700);
     CHECK(btc_rate_end_window(&r, 100u, 0u) == slow, "the queue empties");
     btc_rate_stood_still(&r, 1000000, 28u, 20u, 5u, 2902u);
