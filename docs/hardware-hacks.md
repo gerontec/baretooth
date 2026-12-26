@@ -133,6 +133,7 @@ Evidence tags used throughout:
   - [54. RTP sequence and timestamp advance only when a media packet is accepted](#54-rtp-sequence-and-timestamp-advance-only-when-a-media-packet-is-accepted)
   - [55. Credit-paced USB-Serial-JTAG intake in a2dp_wav](#55-credit-paced-usb-serial-jtag-intake-in-a2dp_wav)
   - [107. Signalling keeps four transmit slots that music does not get](#107-signalling-keeps-four-transmit-slots-that-music-does-not-get)
+  - [120. A question about the state must not lift the task that asks](#120-a-question-about-the-state-must-not-lift-the-task-that-asks)
 - [Memory](#memory)
   - [56. C6 HP-SRAM allocation from controller global pool with user_blk[20] = 0x02](#56-c6-hp-sram-allocation-from-controller-global-pool-with-user_blk20--0x02)
   - [57. C6 two-crash RTC/NVS safety fuse with 180 s forgiveness](#57-c6-two-crash-rtcnvs-safety-fuse-with-180-s-forgiveness)
@@ -1789,6 +1790,26 @@ Evidence tags used throughout:
   the AVRCP frames lost on both sides (`test_avrcp.cpp:test_lost_frames`).
 - **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (`cb_send_l2cap_pdu`),
   `btc_avrcp.cpp`
+- **Status**: in use
+
+### 120. A question about the state must not lift the task that asks
+- **Chips**: all (host)
+- **Origin**: local change (2026-12-26)
+- **Problem**: `softbr_a2dp_get_status` took two locks that the stream task (priority 19) also takes. FreeRTOS lifts the
+  holder of a mutex to the priority of the task that waits for it, and lowers it again only once it holds **no** mutex
+  at all. An application that asked while it held a lock of its own, as a user interface does while it draws, could stay at
+  19 until it let go of that lock. A task below 19 that brings the sound did not run meanwhile. In an application that
+  drew a page in 0.7 to 1 s on an ESP32-C3 the music stopped for 806 ms, once in 50 to 60 pages. In 0.2.0 as well.
+  No counter showed it: a writer that stays away for more than 60 ms counts as one that has stopped.
+- **What was done**: The functions that only tell the state copy with the scheduler suspended and only if the lock is free (`read_briefly`);
+  otherwise they try again one tick later. On one core nobody can begin to wait for the lock meanwhile. On a chip with
+  two cores (ESP32-S3) the other core still can. The silence that was sent is counted (`pcm_silence_ms`, "silence" in
+  `softbr_a2dp_diag_text`), pauses included.
+- **Evidence**: **hardware measured** (C3 to C6, 90 s with 14 pages, the status asked 300 times for each drawing to make
+  it likely). Before: stops of 418 and 536 ms, with the drawing task seen at priority 19. After: none, and the drawing
+  task never above the application's own ones.
+- **Where**: `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` (`read_briefly`,
+  `bt_classic_get_status`, `bt_classic_get_diag`, `bt_classic_saved`)
 - **Status**: in use
 
 ## Memory

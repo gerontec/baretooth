@@ -96,7 +96,8 @@ typedef struct {
     char peer_name[64];
     uint32_t packets_sent;     /* media packets sent since the link came up */
     uint32_t packets_dropped;  /* media packets dropped (link too slow) */
-    uint32_t pcm_underruns;    /* times the PCM buffer ran dry while streaming */
+    uint32_t pcm_underruns;    /* times the PCM buffer ran dry while it was being written; not when the writer stayed
+                                * away for more than 60 ms (softbr_a2dp_diag_text: "silence") */
     uint8_t last_disconnect_reason; /* HCI reason code of the last link loss */
 } softbr_a2dp_status_t;
 
@@ -371,6 +372,7 @@ esp_err_t softbr_a2dp_library_changed(void);
 esp_err_t softbr_a2dp_playing_list_changed(void);
 uint8_t softbr_a2dp_get_volume(void);
 
+/* From any task, also one that holds locks of its own; not from an interrupt. */
 void softbr_a2dp_get_status(softbr_a2dp_status_t *out);
 
 /* Let others find us (discoverable: inquiry scan) and open a link to us (connectable: page scan); we are then the

@@ -105,6 +105,9 @@ project uses semantic versioning (`library.json`, `idf_component.yml`).
   keeps to what it is told (it always gave up after 5 s before).
 
 ### Fixed
+- **Music could stop for up to a second when the application asked for the status while it held a lock of its own**, for
+  instance while it drew a page: the drawing then ran at the priority of the stream task until it was done, and the task
+  that brings the sound did not run. In 0.2.0 as well. `softbr_a2dp_diag_text` now shows how much silence was sent.
 - **ESP32-C3 and S3: an application that kept interrupts off for some 200 us could stop the board**
   (`BLE assert sch_prog.c 563`), most often while it called a device that did not answer. The radio is now put right when it
   stands still. In 0.2.0 as well.

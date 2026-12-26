@@ -272,6 +272,28 @@ static_assert(BTC_AFH_CHANNELS == BR_NUM_CHANNELS, "btc_afh.h counts the Classic
 
 BtcRuntime *g_rt = nullptr;
 
+/* Local change: `copy` runs under `m`, for the functions that only tell an application how things are. It may ask while
+ * it holds a lock of its own. FreeRTOS lifts the holder of a mutex to the priority of a task that waits for it, and
+ * lowers it again only when it holds no mutex at all: a program that asked while it drew a page stayed at the stream
+ * task's priority until the page was done, and the task that brings the sound did not run. So the scheduler stands
+ * still for the copy: on one core nobody can begin to wait meanwhile. `copy` must not block. */
+template <typename F> void read_briefly(std::mutex &m, F copy)
+{
+    for (;;) {
+        vTaskSuspendAll();
+        const bool got = m.try_lock();
+        if (got) {
+            copy();
+            m.unlock();
+        }
+        (void)xTaskResumeAll();
+        if (got) {
+            return;
+        }
+        vTaskDelay(1);
+    }
+}
+
 /* Local change: the A2DP sink role (btc_host_sink.h), set before the host starts. Without it (SOFTBR_WITH_SINK 0) the
  * test is constant and the role's code goes. */
 static btc_host_sink_cfg_t   s_sink = {};
@@ -535,6 +557,8 @@ static std::atomic<uint32_t> s_bitpool_up{0};
 static std::atomic<uint32_t> s_bitpool_down{0};
 static std::atomic<uint32_t> s_l2cap_rx{0};
 static std::atomic<uint32_t> s_pcm_underruns{0};
+static std::atomic<uint32_t> s_pcm_silent{0}; /* samples of silence sent since the first sound */
+static std::atomic<bool>     s_pcm_heard{false};
 static std::atomic<uint32_t> s_pcm_dropped{0};
 static std::atomic<uint32_t> s_stops{0}; /* bt_classic_stop: a write that waited meanwhile is not taken */
 static std::atomic<uint16_t> s_soft_gain_q15{32767}; /* for a speaker that does not set the level itself */
@@ -3306,6 +3330,13 @@ static void stream_worker_task(void *arg)
 
         /* Advance exact fractional deadline (zero cumulative drift at 44100 Hz!) */
         const size_t step_pcm_frames = (size_t)pkt_frames * (size_t)spf;
+        const bool   silent          = action == BTC_MEDIA_DEADLINE_INSERT_SILENCE ||
+                            (action == BTC_MEDIA_DEADLINE_BUILD_TAIL && take == 0u && already == 0u);
+        if (!silent) {
+            s_pcm_heard.store(true, std::memory_order_relaxed);
+        } else if (s_pcm_heard.load(std::memory_order_relaxed)) {
+            s_pcm_silent.fetch_add((uint32_t)step_pcm_frames, std::memory_order_relaxed);
+        }
         uint64_t total_ns = (uint64_t)step_pcm_frames * 1000000000ULL + (uint64_t)frac_rem_ns;
         uint64_t step_ns  = total_ns / (uint64_t)srate;
         frac_rem_ns       = (uint32_t)(total_ns % (uint64_t)srate);
@@ -3639,6 +3670,8 @@ static esp_err_t connect_internal(BtcRuntime *rt, const uint8_t addr[6], uint16_
     s_bitpool_down.store(0u, std::memory_order_relaxed);
     s_l2cap_rx.store(0u, std::memory_order_relaxed);
     s_pcm_underruns.store(0u, std::memory_order_relaxed);
+    s_pcm_silent.store(0u, std::memory_order_relaxed);
+    s_pcm_heard.store(false, std::memory_order_relaxed);
     s_pcm_dropped.store(0u, std::memory_order_relaxed);
 
     /* 2. LMP Setup + Authentication/Pairing + E0 Encryption + SDP + AVDTP OPEN */
@@ -4512,14 +4545,15 @@ extern "C" int bt_classic_saved(bt_classic_saved_t *out, int max_out)
     if (!rt || !rt->initialized || !out || max_out <= 0) {
         return 0;
     }
-    std::lock_guard<std::mutex> sl(rt->state_mtx);
     int n = 0;
-    for (; n < (int)rt->bonds.count && n < max_out; n++) {
-        memcpy(out[n].addr, rt->bonds.items[n].addr, 6u);
-        std::snprintf(out[n].name, sizeof(out[n].name), "%s", rt->bonds.items[n].name);
-        out[n].checked = (rt->bonds.items[n].flags & BTC_BOND_CHECKED) != 0u;
-        out[n].secure  = (rt->bonds.items[n].flags & BTC_BOND_P256) != 0u;
-    }
+    read_briefly(rt->state_mtx, [&] {
+        for (; n < (int)rt->bonds.count && n < max_out; n++) {
+            memcpy(out[n].addr, rt->bonds.items[n].addr, 6u);
+            strlcpy(out[n].name, rt->bonds.items[n].name, sizeof(out[n].name));
+            out[n].checked = (rt->bonds.items[n].flags & BTC_BOND_CHECKED) != 0u;
+            out[n].secure  = (rt->bonds.items[n].flags & BTC_BOND_P256) != 0u;
+        }
+    });
     return n;
 }
 
@@ -4825,12 +4859,13 @@ extern "C" void bt_classic_get_status(bt_classic_status_t *out)
     if (!rt || !rt->initialized) {
         return;
     }
-    std::lock_guard<std::mutex> sl(rt->state_mtx);
-    *out = rt->status;
-    out->secure = out->encrypted && btc_lmp_link_secure(&rt->lmp); /* local change */
-    if (rt->bonds.count > 0u) {
-        std::snprintf(out->bond_name, sizeof(out->bond_name), "%s", rt->bonds.items[0].name);
-    }
+    read_briefly(rt->state_mtx, [&] {
+        *out = rt->status;
+        out->secure = out->encrypted && btc_lmp_link_secure(&rt->lmp); /* local change */
+        if (rt->bonds.count > 0u) {
+            strlcpy(out->bond_name, rt->bonds.items[0].name, sizeof(out->bond_name));
+        }
+    });
 }
 
 extern "C" bt_classic_media_cmd_t bt_classic_take_media_command(void)
@@ -5009,13 +5044,16 @@ extern "C" void bt_classic_get_diag(bt_classic_diag_t *out)
     out->l2cap_rx      = s_l2cap_rx.load(std::memory_order_relaxed);
     out->pcm_underruns = s_pcm_underruns.load(std::memory_order_relaxed);
     out->pcm_dropped_frames = s_pcm_dropped.load(std::memory_order_relaxed);
+    out->pcm_silence_ms     = (uint32_t)((uint64_t)s_pcm_silent.load(std::memory_order_relaxed) * 1000u /
+                                     (rt->status.sample_rate ? rt->status.sample_rate : 44100u));
     out->peer_sets_volume   = btc_upper_peer_sets_volume(&rt->upper);
     out->rate_up_pct        = s_rate_up_pct.load(std::memory_order_relaxed);
     out->rate_down_pct      = s_rate_down_pct.load(std::memory_order_relaxed);
     out->hop_channels       = s_hop_channels.load(std::memory_order_relaxed);
     out->hop_changes        = s_hop_changes.load(std::memory_order_relaxed);
-    std::lock_guard<std::mutex> pl(rt->pcm_mtx);
-    out->pcm_fill_frames = (uint16_t)std::min(rt->pcm_avail + (size_t)ahead_samples_now(rt), (size_t)UINT16_MAX);
+    read_briefly(rt->pcm_mtx, [&] {
+        out->pcm_fill_frames = (uint16_t)std::min(rt->pcm_avail + (size_t)ahead_samples_now(rt), (size_t)UINT16_MAX);
+    });
 }
 
 extern "C" void bt_classic_set_prefer_32k(bool on)

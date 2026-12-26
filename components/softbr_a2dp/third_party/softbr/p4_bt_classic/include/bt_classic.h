@@ -281,6 +281,8 @@ typedef struct {
     uint32_t l2cap_rx;                  /* L2CAP frames from the peer */
     uint32_t pcm_underruns;             /* times the ring ran dry while samples were being written */
     uint32_t pcm_dropped_frames;        /* frames that found the ring full */
+    uint32_t pcm_silence_ms;            /* silence sent since the first sound: pauses, and a writer that came too late
+                                         * (not counted while the stream is AAC) */
     uint16_t pcm_fill_frames;
     bool     peer_sets_volume;          /* the peer accepted AVRCP SetAbsoluteVolume */
     uint8_t  rate_up_pct, rate_down_pct; /* bt_classic_set_link_limits */
