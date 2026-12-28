@@ -35,6 +35,7 @@ jobs:
           components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/host/run.sh
           components/softbr_a2dp/third_party/softbr/c6/test/run.sh
           examples/a2dp_aac/test/run.sh
+          examples/web_player/test/run.sh
           python3 tools/test_br_sniff.py
 
   firmware:

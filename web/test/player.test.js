@@ -2,7 +2,7 @@
 // Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Board, NoPlayer, concat } from '../src/board.js'
+import { Board, NoPlayer, PortLost, concat } from '../src/board.js'
 import { Player } from '../src/player.js'
 import { simBoard } from './sim.js'
 
@@ -51,6 +51,20 @@ test('says who it is, or that there is no player', async () => {
   const other = simBoard({ answers: false })
   await assert.rejects(new Board(other.port).open(300), NoPlayer)
   assert.equal(other.port.readable, null) // closed, so that the flasher can have it
+})
+
+test('opening a board does not restart it', async () => {
+  const { sim, board } = await setup([])
+  assert.equal(sim.restarts, 0)
+  await board.close()
+})
+
+test('a port that is lost at once is said so, and is free again', async () => {
+  const sim = simBoard({ dies: true })
+  const t = Date.now()
+  await assert.rejects(new Board(sim.port).open(), PortLost)
+  assert.ok(Date.now() - t < 1000)
+  await sim.port.open()
 })
 
 test('search and connect', async () => {

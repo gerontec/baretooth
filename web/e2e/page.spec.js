@@ -100,6 +100,14 @@ test('a board without the player', async ({ page }) => {
   expect(await page.evaluate(() => sim.port.readable)).toBe(null)
 })
 
+test('a port that Python has left in a bad state', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }))
+  await open(page, { dies: true })
+  await page.getByRole('button', { name: 'Select board' }).click()
+  await expect(page.locator('#board-error')).toContainText('stty -F /dev/ttyACM0 min 1')
+  await expect(page.getByRole('button', { name: 'Select board' })).toBeVisible()
+})
+
 test('what goes wrong is said', async ({ page }) => {
   await open(page, { found: [PHONES], connectError: 'ESP_ERR_NOT_ALLOWED' })
   await page.getByRole('button', { name: 'Select board' }).click()

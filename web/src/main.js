@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
-import { Board, NoPlayer, USB_FILTERS } from './board.js'
+import { Board, NoPlayer, PortLost, USB_FILTERS } from './board.js'
 import { openFile } from './decode.js'
 import { firmware, install, portAgain, WrongChip } from './flash.js'
 import { Player } from './player.js'
@@ -50,9 +50,16 @@ async function use(p) {
   } catch (e) {
     if (e instanceof NoPlayer) return show('board', 'empty')
     show('board', 'none')
+    if (e instanceof PortLost) return fail('board', LOST())
     fail('board', 'The board could not be opened. Close other programs that use it (a serial monitor, an IDE), then select it again.')
   }
 }
+
+// Python's serial library (esptool, idf.py monitor, PlatformIO) leaves a Linux port so that a read with nothing to read
+// gives 0 bytes, which Chromium takes for a pulled plug. Only a program on the computer can put that right
+const LOST = () => /Linux/.test(navigator.platform) && !/Android/.test(navigator.userAgent)
+  ? 'The browser lost the board as soon as it opened it. On Linux this happens after esptool or a serial monitor has used the port. Run "stty -F /dev/ttyACM0 min 1" in a terminal (with the name of your port), then select the board again.'
+  : 'The board went away while it was opened. Check the cable, then select the board again.'
 
 async function started(p, ms) {
   const b = new Board(p)

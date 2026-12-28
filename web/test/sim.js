@@ -2,9 +2,11 @@
 // Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
 // a board that runs examples/web_player, without the board: a serial port for tests, in Node and in the browser. Plays
 // `speed` times as fast as real sound
-export function simBoard({ speed = 1, buffer = 49152, answers = true, bonds = [], found = [], chip = 'esp32c3', version = '0.3.0+sim', connectError = '' } = {}) {
-  const sim = { state: 'idle', playing: false, sound: [], streams: [], messages: [], tracks: [], overrun: 0, volume: 64, opens: 0 }
+export function simBoard({ speed = 1, buffer = 49152, answers = true, bonds = [], found = [], chip = 'esp32c3', version = '0.3.0+sim', connectError = '', dies = false } = {}) {
+  const sim = { state: 'idle', playing: false, sound: [], streams: [], messages: [], tracks: [], overrun: 0, volume: 64, opens: 0, restarts: 0 }
   let out = null
+  let busy = false
+  const lines = { dataTerminalReady: true, requestToSend: true }
   let timer = 0
   let stats = 0
   let rest = new Uint8Array(0)
@@ -134,12 +136,23 @@ export function simBoard({ speed = 1, buffer = 49152, answers = true, bonds = []
     readable: null,
     writable: null,
     getInfo: () => ({ usbVendorId: 0x303a, usbProductId: 0x1001 }),
-    setSignals: async () => {},
+    // as an ESP32's USB port has it: RTS without DTR restarts the chip, and both off at once passes through that
+    async setSignals(s) {
+      if (s.dataTerminalReady === false && lines.requestToSend) sim.restarts++
+      Object.assign(lines, s)
+    },
     async open() {
-      if (out) throw new Error('already open')
+      if (out || busy) throw new Error('already open')
+      busy = true
+      lines.dataTerminalReady = lines.requestToSend = true
       sim.opens++
       this.readable = new ReadableStream({ start: c => void (out = c), cancel: () => void (out = null) })
       this.writable = new WritableStream({ write: read })
+      if (dies) {
+        this.readable = null
+        out.error(new Error('The device has been lost.'))
+        return
+      }
       last = performance.now()
       timer = setInterval(tick, 5)
       let n = 0
@@ -152,6 +165,8 @@ export function simBoard({ speed = 1, buffer = 49152, answers = true, bonds = []
       clearInterval(stats)
       out = null
       this.readable = this.writable = null
+      await new Promise(r => setTimeout(r, 30))
+      busy = false
     },
   }
   return sim

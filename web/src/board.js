@@ -7,7 +7,8 @@ export const USB_FILTERS = [{ usbVendorId: 0x303a }] // Espressif
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const u32 = n => n >>> 0
 
-export class NoPlayer extends Error {}
+export class NoPlayer extends Error {} // the board runs something else
+export class PortLost extends Error {} // the port went away while it was opened
 
 export class Emitter {
   #on = {}
@@ -29,6 +30,7 @@ export class Board extends Emitter {
   #reader = null
   #writer = null
   #closed = false
+  #shut = null
   #loop = null
   #found = []
   #waiting = new Map()
@@ -47,11 +49,12 @@ export class Board extends Emitter {
     return this.#port
   }
 
-  // opens the port and waits for the program on the board. NoPlayer: it runs something else
+  // opens the port and waits for the program on the board
   async open(ms = 5000) {
     await this.#port.open({ baudRate: 115200, bufferSize: 65536 })
-    // both lines at once: one without the other would restart the board
-    await this.#port.setSignals({ dataTerminalReady: false, requestToSend: false }).catch(() => {})
+    // in this order: RTS without DTR restarts the board, and both off at once can pass through that
+    await this.#port.setSignals({ requestToSend: false }).catch(() => {})
+    await this.#port.setSignals({ dataTerminalReady: false }).catch(() => {})
     this.#writer = this.#port.writable.getWriter()
     this.#loop = this.#read()
     const nonce = u32(Math.floor(Math.random() * 2 ** 32))
@@ -64,12 +67,17 @@ export class Board extends Emitter {
         return back
       }
     }
+    const lost = this.#closed
     await this.close()
-    throw new NoPlayer('the board does not answer')
+    throw lost ? new PortLost('the port went away') : new NoPlayer('the board does not answer')
   }
 
-  async close() {
-    if (this.#closed) return
+  // the port is free again when this is through, also after it was lost
+  close() {
+    return (this.#shut ??= this.#end())
+  }
+
+  async #end() {
     this.#closed = true
     this.#source = null
     await this.#reader?.cancel().catch(() => {})
@@ -172,10 +180,8 @@ export class Board extends Emitter {
 
   #lose() {
     if (this.#closed) return
-    this.#closed = true
-    this.#source = null
+    this.close()
     for (const done of [...this.#waiting.values()]) done(null)
-    this.#port.close().catch(() => {})
     this.emit('lost')
   }
 
