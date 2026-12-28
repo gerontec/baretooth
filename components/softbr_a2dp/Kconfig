@@ -393,12 +393,11 @@ menu "BareTooth"
 
         config SOFTBR_MEM_HOT_IN_IRAM
             bool "Keep the code that prepares the next packet in RAM"
-            default y if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
-            default n
+            default y
             help
-                Takes 5.1 KB of RAM. On an ESP32-C3 or S3 that made the connection, the next packet then goes out up to
-                1.25 ms earlier, which leaves room for a higher bitrate. It helps most when the application keeps the
-                flash cache busy with other things.
+                Takes 5.5 KB of RAM. On an ESP32-C3 or S3 that made the connection, the next packet then goes out up
+                to 1.25 ms earlier, which leaves room for a higher bitrate. An ESP32-C6 with music spends 5 to 6 % less
+                of its time on it. It helps most when the application keeps the flash cache busy with other things.
 
         endif
     endmenu

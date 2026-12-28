@@ -69,9 +69,5 @@
 #define BR_E0_START_IN_IRAM 1
 #endif
 #ifndef BR_HOT_IN_IRAM
-#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
 #define BR_HOT_IN_IRAM 1
-#else
-#define BR_HOT_IN_IRAM 0
-#endif
 #endif
