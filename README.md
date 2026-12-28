@@ -6,11 +6,11 @@ SBC to it, with AVRCP volume and media keys. As a sink, the board is the speaker
 it, and it plays on an I2S DAC or hands the PCM on. For calls, it is a hands-free unit or a gateway (HFP and HSP, CVSD
 and mSBC).
 
+You can hear it on your own headphones in a few minutes: [try it in your browser](#try-it-in-your-browser).
+
 Classic's Basic Rate link layer runs in software ("Soft-BR") on the chip's 1 Msym/s LE radio, and the Classic host
 (LMP, L2CAP, SDP, AVDTP, AVRCP, an integer SBC encoder and an SBC decoder) runs on the same chip. It needs no second
 chip and does not use Bluedroid.
-
-You can hear it on your own headphones in a few minutes: [try it in your browser](#try-it-in-your-browser).
 
 BareTooth was called softbr-a2dp up to version 0.2.0. The code keeps the old name: the component is `softbr_a2dp`,
 functions start with `softbr_` and settings with `SOFTBR_`.
