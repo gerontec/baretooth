@@ -36,6 +36,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [18. TX and RX E0 keystream precomputation while a pair is on air (ks_ahead, M1)](#18-tx-and-rx-e0-keystream-precomputation-while-a-pair-is-on-air-ks_ahead-m1)
   - [73. The key stream made ahead is for a packet that did not have to wait](#73-the-key-stream-made-ahead-is-for-a-packet-that-did-not-have-to-wait)
   - [75. E0 with 1.6 KB of tables, always in RAM](#75-e0-with-16-kb-of-tables-always-in-ram)
+  - [78. Key streams only for packets that come](#78-key-streams-only-for-packets-that-come)
   - [19. Single E0 keystream shared across both prebuilt peripheral replies](#19-single-e0-keystream-shared-across-both-prebuilt-peripheral-replies)
 - [Audio coding](#audio-coding)
   - [20. Fixed-point integer SBC encoder (SBC_ENC_FIXED) and optional IRAM placement](#20-fixed-point-integer-sbc-encoder-sbc_enc_fixed-and-optional-iram-placement)
@@ -55,6 +56,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [68. Sound that waits is kept encoded (BTC_MEDIA_AHEAD_MS)](#68-sound-that-waits-is-kept-encoded-btc_media_ahead_ms)
 - [Sink buffering and output](#sink-buffering-and-output)
   - [28. Sink jitter buffer with linear-interpolation drift correction](#28-sink-jitter-buffer-with-linear-interpolation-drift-correction)
+  - [79. PCM copied in runs](#79-pcm-copied-in-runs)
   - [29. Split decode/output locking and I2S DMA buffering in the sink runtime](#29-split-decodeoutput-locking-and-i2s-dma-buffering-in-the-sink-runtime)
   - [30. CRC-framed sink USB PCM output with 4-bit nibble CRC table](#30-crc-framed-sink-usb-pcm-output-with-4-bit-nibble-crc-table)
   - [31. Credit-paced USB-Serial-JTAG PCM intake in a2dp_wav](#31-credit-paced-usb-serial-jtag-pcm-intake-in-a2dp_wav)
@@ -97,6 +99,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [59. Peripheral: a listening grid that cannot settle on the central's unused slots](#59-peripheral-a-listening-grid-that-cannot-settle-on-the-centrals-unused-slots)
   - [64. Peripheral: the key streams of the next exchange, made while this one is on the air](#64-peripheral-the-key-streams-of-the-next-exchange-made-while-this-one-is-on-the-air)
   - [66. C3 peripheral: windows planned 300 us ahead instead of 872](#66-c3-peripheral-windows-planned-300-us-ahead-instead-of-872)
+  - [80. C3 peripheral: the next slot at once after a refused window](#80-c3-peripheral-the-next-slot-at-once-after-a-refused-window)
 - [Ideas not yet done](#ideas-not-yet-done)
 
 ---
@@ -203,7 +206,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Status**: in use
 
 ### 70. The radio path's code in RAM (BR_HOT_IN_IRAM)
-- **Chips**: C3, S3 (measured on the C3)
+- **Chips**: all (measured on the C3 and the C6)
 - **Cost before**: Between an answer and the next packet about 5 KB of code runs once. On a chip that does other work in
   between (an e-paper reader that draws and reads its card while it plays) none of it is in the flash cache by then. Each
   line of 32 bytes costs 1 to 2 us, and the next slot was picked about 850 us after the answer's slot began, too late for
@@ -219,9 +222,14 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   | 5.1 KB (`BR_HOT_IN_IRAM=1`) | about 700 us | 37 | 72 to 78 % |
   | 20 KB (trial) | about 600 us | 46 | 84 % |
 
-- **Evidence**: **hardware measured** (2026-12-26); `tools/check_iram.py` checks where the functions end up.
+  A C6 gains processor time: as a sink it needs 32.8 % with the option and 38.0 % without, as a source 22.6 and 28.6 %. The
+  share of the controller's library fell too (4.5 to 3.6 % of a sink), probably because less code competes for the flash
+  cache. The option takes 5.5 KB on a C6.
+
+- **Evidence**: **hardware measured** (2026-12-26, the C6 2026-12-29); `tools/check_iram.py` checks where the functions end
+  up.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` (`BR_HOT`), `softbr_memory.h` (`BR_HOT_IN_IRAM`)
-- **Status**: in use; on by default on a C3 and S3, off with the low memory setting
+- **Status**: in use; on by default (on a C6 since 2026-12-29), off with the low memory setting
 
 ### 72. C3/S3 central: the next packet planned 290 us ahead instead of 872
 - **Chips**: C3, S3 (measured on the C3)
@@ -269,9 +277,9 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   | Prepare a window | 3,060 / 7,727 | 1,260 / 5,249 | 2,770 / 7,443 | 1,149 / 5,193 |
   | Channel with a hop map | 817 / 4,383 | 440 / 3,189 | 711 / 8,271 | 388 / 5,775 |
 
-  The E0 key stream takes as long as before, and is most of the work on an encrypted packet. Static RAM and instruction RAM together: 0.9 KB less on a C3 and 1.1 KB less
-  on a C6 with the standard memory setting; with the low one 1.1 KB less on a C3 and 0.5 KB more on a C6, whose tables
-  were in flash. The program is 1.8 to 2.7 KB smaller.
+  The E0 key stream takes as long as before, and is most of the work on an encrypted packet. Static RAM and instruction
+  RAM together: 0.9 KB less on a C3 and 1.1 KB less on a C6 with the standard memory setting; with the low one 1.1 KB less
+  on a C3 and 0.5 KB more on a C6, whose tables were in flash. The program is 1.8 to 2.7 KB smaller.
 - **Evidence**: **hardware measured** (2026-12-28) for the times. The results were compared with those of the earlier code
   for millions of packets, slots and keys, and with the sample data of the specification (`test_bits.c`, `test_air.c`,
   `test_hop.c`, `test_crypto.c`). The fuzz test `fuzz_air.c` compares the interrupt's decoder with the other one.
@@ -354,7 +362,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: On an ESP32-C3 board (2026-12-04), TX `ks_ahead` kept streaming at 274 kbit/s even with +600 us added controller latency (vs dropping below 240 kbit/s at +300 us without it). Adding RX keystream precomputation contributed to reaching 8-slot (5 ms) exchanges on a C3 central receiving 3-slot packets (5 minutes clean, 0 dropped, 0 lost).
 - **Evidence**: **hardware measured** (C3: TX latency test in an earlier version of the code; RX keystream on the current one) and **simulator only** (`sim_c3.c`); `docs/peripheral-role.md` ("3-slot packets into the C3"); `UPSTREAM.txt`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_engine_int.h` `BR_KS_BYTES`, `br_engine`, `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_i_e0_cipher()`, `br_engine_init()`, `br_i_schedule_next_step()`, `handle_connected_rx()`
-- **Status**: in use
+- **Status**: in use; since 2026-12-29 only for packets that are likely to need one (entry 78)
 
 ### 73. The key stream made ahead is for a packet that did not have to wait
 - **Chips**: all, as the central
@@ -384,6 +392,40 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   version (`test_crypto.c`, `test_fast_paths.c`).
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` (`e0_run`, `e0_shift_in`, `e0_init_tables`)
 - **Status**: in use, instead of the tables of entries 16 and 17
+
+### 78. Key streams only for packets that come
+- **Chips**: all (measured on the C3 and the C6)
+- **Cost before**: An E0 key stream belongs to a slot, and the engine made one for every slot in which a packet could come
+  or go: 192 bytes for each window, and as many for each answer that might be sent. A C6 as a sink opens 593 windows a
+  second and hears a packet in 212 of them. It used one key stream in eight and spent 28 % of its processor on them.
+- **What was done**: A window gets no key stream. The first look at a packet that is coming in reads its header; if the
+  packet has a payload, the radio's task makes the key stream while the rest arrives, 1.5 ms for a 3-slot packet. If the
+  task does not get to it in time, the interrupt makes it at the end of the packet (`br_engine_rx_wants`, `sl_mask_more`).
+  A C6 still answers in time then: with every key stream made that way it lost none of 3,203 music packets. On a C3 the
+  answer is late and the packet comes again, but its task was in time for all of about 4,900 in each of three runs. The
+  header of a 1-slot packet leaves too little time for that, so the 32 windows after one with a payload get the first
+  32 bytes beforehand. Key streams for answers are made ahead only while there is something to send. A central makes the
+  one for the next answer ahead only if answers have had a payload lately.
+- **Effect**: the share of the processor that goes into encryption, and the whole load with entries 70, 79 and 80 as well:
+
+  | | Encryption before | now | Whole load before | now |
+  |---|---|---|---|---|
+  | C6 sink, C3 source | 27.7 % | 4.4 % | 58.3 % | 33.2 % |
+  | C3 sink, C6 source | 13.9 % | 4.3 % | 57.7 % | 45.8 % |
+  | C3 source, C6 sink | 6.4 % | 3.6 % | 35.1 % | 30.2 % |
+  | C6 source, C3 sink | 5.9 % | 3.9 % | 29.8 % | 22.6 % |
+  | C6 hands-free unit in a call | 13.7 % | 5.5 % | 68.1 % | 56.6 % |
+  | C3 gateway in a call | 4.5 % | 3.0 % | 49.6 % | 46.1 % |
+
+  This is with the standard memory setting. Music from the C6 to the C3 runs at bitpool 46 now and ran at 37 before (entry
+  80), the other way at 46 both times. With Secure Connections the cipher (AES-CCM) had no such waste: the whole load of a
+  C6 sink went from 39.3 to 37.4 %, that of a C3 source from 34.2 to 33.4 %.
+- **Evidence**: **hardware measured** (2026-12-29, `tools/profile.py`), **simulator** (`sim_duplex`), `test_fast_paths.c`
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_mask_wants`, `sl_mask_more`), `br_engine.c`
+  (`more_to_send`), `br_fast.c` (`br_fast_rx_extend`), `softbr_memory.h` (`BR_E0_START_IN_IRAM`)
+- **Status**: in use. With every key stream made there, the interrupts used up to 964 of their 1,536 bytes of stack on a C3
+  and 684 on a C6. With the low memory setting the interrupt cannot start a key stream (`BR_E0_START_IN_IRAM=0`, 1.3 KB
+  less RAM). The rare packet that would need it comes again.
 
 ### 19. Single E0 keystream shared across both prebuilt peripheral replies
 - **Chips**: all (hardware measured on C6)
@@ -657,6 +699,23 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: In host tests (`test_sink_jbuf.c`), a source 300 ppm fast or slow with packets delayed up to 80 ms streams for 1 simulated hour with 0 underruns and average fill within 9 ms of target. At 950 ppm skew, average fill stays within 22 ms of target (vs 37 ms when the accumulator paused during slews). On hardware, 0 sink underruns in 10-minute C3-to-C6 and 5-minute C6-to-C3 streams.
 - **Evidence**: **hardware measured** (C6, C3) and **simulator only** (`test_sink_jbuf.c`); `components/softbr_a2dp/README.md`.
 - **Where**: `components/softbr_a2dp/src/sink_jbuf.h` `SINK_JBUF_PACKET_MAX`, `SINK_JBUF_SLEW`, `SINK_JBUF_BAND_MS`, `SINK_JBUF_DEADBAND_MS`, `SINK_JBUF_AVG_MS`, `SINK_JBUF_FADE`, `SINK_JBUF_PPM_MAX`, `sink_jbuf_t`, `components/softbr_a2dp/src/sink_jbuf.c` `sink_jbuf_init()`, `sink_jbuf_read()`, `steer()`, `track()`
+- **Status**: in use
+
+### 79. PCM copied in runs
+- **Chips**: all (measured on the C3 and the C6)
+- **Cost before**: The jitter buffer of a sink and the PCM ring of a source moved one stereo frame at a time and looked at
+  the ring's end, the fill level, the volume and the drift correction for each.
+- **What was done**: `sink_jbuf_read` works out how many frames can go as they are until the next correction, the end of
+  the ring or the last frame, and copies them with `memcpy`. The drift is counted on for all of them at once. The source's
+  ring does the same between two ends of the ring. The multiplication in the SBC synthesis is one `mulh` where the
+  decoder's portable C code used four of 16 bits; the result is the same.
+- **Effect**: the library's own part of a sink (jitter buffer, output) went from 1.8 to 0.6 % of a C6 and from 3.6 to 2.0 %
+  of a C3, the SBC decoder from 10.1 to 8.7 % and from 12.3 to 11.0 %. The host part of a source, which holds its ring,
+  went from 4.2 to 2.3 % of a C3.
+- **Evidence**: **hardware measured** (2026-12-29, `tools/profile.py`); `test_sink_jbuf.c`
+- **Where**: `components/softbr_a2dp/src/sink_jbuf.c` (`plain_frames`),
+  `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp`,
+  `components/softbr_a2dp/third_party/oi_sbc/srce/synthesis-dct8.c`
 - **Status**: in use
 
 ### 29. Split decode/output locking and I2S DMA buffering in the sink runtime
@@ -1104,7 +1163,8 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   peripheral source went from bitpool 10 to 34 (C6 as the central and sink).
 - **Evidence**: **hardware measured** (2026-12-25)
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_ks_ahead`)
-- **Status**: in use
+- **Status**: in use for answers while there is something to send, and for windows after 1-slot packets with a payload;
+  entry 78 replaced the rest
 
 ### 66. C3 peripheral: windows planned 300 us ahead instead of 872
 - **Chips**: C3, S3 (measured on the C3)
@@ -1115,6 +1175,23 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: C6 source to C3 sink: bitpool 28 to 42 for whole runs instead of falling to 10 to 20 within seconds.
 - **Evidence**: **hardware measured** (2026-12-25), **simulator** (`sim_duplex --paced --p-window`)
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` (`c3_sched_rx_reply`)
+- **Status**: in use
+
+### 80. C3 peripheral: the next slot at once after a refused window
+- **Chips**: C3, S3 (measured on the C3)
+- **Cost before**: The C3 refuses a window that begins right after its own answer (`docs/hardware-hacks.md` 112). The
+  engine then waited two slots and opened the next window 8 slots after the central's last packet. A C6 as the central
+  sends 6 slots after it, so that packet was missed and came again. The faster the C3 built its answers, the more often it
+  asked for the refused window: entry 78 alone made the bitrate from a C6 fall from bitpool 37 to 26 or 31 in 3 of about 10
+  runs.
+- **What was done**: After a refusal the engine tries the following slot at once, and waits two slots only if that one is
+  refused too.
+- **Effect**: a C6 streams to a C3 at bitpool 46 (289 kbit/s) in all 16 measured starts, where the version before ran at 37
+  (240 kbit/s). No packet was lost. With the low memory setting it stays at 37. In the simulator with 5 % loss and answers
+  built in 280 us, the mean delay of a frame fell from 122.8 to 17.8 ms.
+- **Evidence**: **hardware measured** (2026-12-29), **simulator** (`sim_duplex --p-gap`; the engine without the change
+  fails it)
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_arm`, `refused`)
 - **Status**: in use
 
 ## Ideas not yet done

@@ -318,6 +318,23 @@ components/softbr_a2dp/test/fuzz/stream/run.sh 60
 `make -C host sweep` and `make -C host paging` print the first tables of [`docs/stage3-sweep.md`](docs/stage3-sweep.md)
 and [`docs/stage3-paging.md`](docs/stage3-paging.md) again from the C3 radio model (into `host/build/`).
 
+### Profiling a board
+
+A build with `CONFIG_SOFTBR_PROFILER=y` ("BareTooth" > "Features" > "Profiler" in `idf.py menuconfig`) finds out where the
+processor's time goes on an ESP32-C3 or C6. From 40 seconds after the start it notes 2000 times a second which
+instruction and which task the processor is at, three times until its memory is full, and prints the samples.
+[`tools/profile.py`](tools/profile.py) turns the printed log into shares of the time by part of the library, by task and
+by function:
+
+```sh
+idf.py build flash monitor | tee log.txt
+tools/profile.py build/a2dp_sink.elf log.txt --json before.json   # and later, with another build:
+tools/profile.py build/a2dp_sink.elf log.txt --compare before.json
+```
+
+`--callers` shows who calls a function and `--lines` which of its source lines take the time. The same build measured
+twice differed by 0.1 points.
+
 ## Notes
 
 - [`docs/c3-baseband-re.md`](docs/c3-baseband-re.md): the ESP32-C3 LE baseband as this port drives it (registers,
