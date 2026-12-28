@@ -77,6 +77,11 @@ static int test_e0(void)
 		memset(got, 0xA5, sizeof(got));
 		br_crypto_e0_keystream(kc, addr, clk, got, n);
 		CHECK(memcmp(got, first, n) == 0 && (n == 256u || got[n] == 0xA5u), "%u bytes of the key stream", n);
+		br_e0_t state; /* the first n bytes and then the rest */
+		br_crypto_e0_start(kc, addr, clk, &state);
+		br_crypto_e0_next(&state, got, n);
+		br_crypto_e0_next(&state, &got[n], 256u - n);
+		CHECK(memcmp(got, first, 256u) == 0, "the key stream in two pieces, %u bytes first", n);
 		for (uint32_t at = 0; at < 3u; at++) {
 			memset(data, 0x3C, sizeof(data));
 			br_crypto_e0_xor(kc, addr, clk, &data[at], n <= 256u - at ? n : 256u - at);

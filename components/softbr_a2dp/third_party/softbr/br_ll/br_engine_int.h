@@ -146,7 +146,11 @@ typedef struct {
 	br_fast_rx_t fast;
 	br_fast_rx_t fast_plain;  /* while encryption is starting: the central may still send in clear */
 	bool     try_plain;
+	uint8_t  mask_to;         /* what fast's mask has to cover for a 3-slot packet, 0: it does. The rest of the key stream
+	                           * is made from key_state once the header says that such a packet comes (sl_mask_more) */
+	br_e0_t  key_state;
 	/* written from the interrupt */
+	volatile bool want_more;  /* ... and it does */
 	volatile bool replied;
 	volatile bool replied_data;
 	volatile bool first_tx;   /* the data packet went out for the first time */
@@ -262,6 +266,7 @@ typedef struct {
 	uint8_t  again_d;         /* ... clock ticks from one to the next, */
 	uint8_t  again_n;         /* ... and so many still to wait for */
 	br_slot_after_t slot_after[2]; /* local change: after a 1-slot [0] or 3-slot [1] answer of ours */
+	uint8_t  tx_idle;         /* exchanges since we last had something to send, up to SL_TX_IDLE */
 	uint8_t  ks_d[2];         /* local change: clock ticks from an exchange that heard nothing [0], or a packet [1], to
 	                           * the one after it, as last time (sl_ks_ahead; 0: not known) */
 	uint16_t load_n;          /* local change: BR_VS_GET_LOAD */
@@ -543,13 +548,15 @@ struct br_engine {
 	uint32_t   ks_prev_rx_clk;    /* RX slot of the last ACL pair, and how far after it the next packet went */
 	uint8_t    ks_delta;
 	bool       ks_waited;         /* since then there was nothing to send for a while */
-	uint8_t    ks_buf[BR_KS_BYTES];
+	uint8_t    rx_idle;           /* the central: answers without a payload since the last one with, up to BR_RX_IDLE */
+	uint8_t    ks_buf[BR_KS_BYTES] __attribute__((aligned(4)));
 	/* Local change: the same for the peripheral's answer: ks_rx_buf holds ks_rx_len bytes of the E0 keystream for the
 	 * slot ks_rx_clk of the pair in flight (0: none), made while the pair is on the air. A DH3 of the peripheral then
 	 * is only XORed and checked before the next master slot is chosen. */
 	uint32_t   ks_rx_clk;
 	uint16_t   ks_rx_len;
-	uint8_t    ks_rx_buf[BR_KS_BYTES];
+	uint8_t    ks_rx_buf[BR_KS_BYTES] __attribute__((aligned(4)));
+	br_e0_t    ks_rx_state;       /* the peripheral: after those bytes */
 	bool       spec_learned;      /* Local change: spec_adaptive turned the speculative FHS on for this page attempt */
 	bool       learned_valid;     /* Local change: learned_bdaddr is an N=1-only device, reached at focus_pos */
 	uint8_t    learned_bdaddr[6];
@@ -707,6 +714,8 @@ struct br_engine {
 #define BR_CCM(e) false
 #endif
 /* E0's keystream can be made before its packet is known; AES-CCM has none that depends on the slot */
+/* After so many answers without a payload the key stream of a 1-slot answer is made when one comes that has it */
+#define BR_RX_IDLE 32u
 #define BR_KS_AHEAD(e) ((e)->knobs.ks_ahead && !BR_CCM(e))
 
 #if SOFTBR_WITH_SNIFF

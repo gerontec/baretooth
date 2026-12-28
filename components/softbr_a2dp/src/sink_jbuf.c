@@ -201,6 +201,22 @@ static inline void advance(sink_jbuf_t *jb)
     jb->fill--;
 }
 
+/* No correction and no fade under way: how many frames can go as they are, in one piece, before the next correction, the
+ * end of the ring or the last frame. The drift is counted on for them. */
+static uint32_t plain_frames(sink_jbuf_t *jb, uint32_t most)
+{
+    uint32_t n = most < jb->fill ? most : jb->fill;
+    n = n < jb->cap - jb->r ? n : jb->cap - jb->r;
+    if (jb->state == SINK_JBUF_RUNNING && jb->ppm != 0) {
+        const int32_t owed = (int32_t)(jb->ppm > 0 ? jb->acc : -jb->acc);
+        const uint32_t per = (uint32_t)(jb->ppm > 0 ? jb->ppm : -jb->ppm);
+        const uint32_t k   = owed >= CORR_UNIT ? 0u : (uint32_t)(CORR_UNIT - 1 - owed) / per;
+        n = n < k ? n : k;
+        jb->acc += (int32_t)n * jb->ppm;
+    }
+    return n;
+}
+
 uint32_t sink_jbuf_read(sink_jbuf_t *jb, int16_t *out, uint32_t frames)
 {
     if (jb->state == SINK_JBUF_PRIMING && jb->fill >= jb->target) {
@@ -226,6 +242,17 @@ uint32_t sink_jbuf_read(sink_jbuf_t *jb, int16_t *out, uint32_t frames)
             jb->slew_left = 0u;
             jb->frac      = 0u;
             break;
+        }
+        if (jb->slew_left == 0u && jb->fade == 0u) {
+            const uint32_t n = plain_frames(jb, frames - i);
+            if (n != 0u) {
+                memcpy(&out[2u * i], &jb->buf[(size_t)jb->r * 2u], (size_t)n * 2u * sizeof(int16_t));
+                jb->r     = jb->r + n == jb->cap ? 0u : jb->r + n;
+                jb->fill -= n;
+                audio    += n;
+                i        += n - 1u;
+                continue;
+            }
         }
         if (jb->state == SINK_JBUF_RUNNING && jb->ppm != 0) {
             /* the drift is counted on every frame, also while a correction is under way (else the rate falls short

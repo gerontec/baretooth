@@ -1659,6 +1659,9 @@ static bool BR_C6_ISR_CODE early_look(gptimer_handle_t tmr, const gptimer_alarm_
 	const bool short_end = !s->long_win && (pk & 0x7Fu) != 3u;
 	if ((pk & 0x7Fu) != 1u && !short_end) {
 		s->early = false; /* a longer packet, or a header that does not read: to the end */
+		if ((pk & 0x7Fu) == 3u) {
+			br_c6_reply_kick_isr(); /* br_engine_rx_more */
+		}
 		if (s->cut && (pk & 0x7Fu) == 3u) {
 			/* Local change: the length byte runs on past the answer. The TX-ready bit now, from the header (hack 75),
 			 * and the packet when the reception is in (cut_now); the baseband ends a reception that is still running
@@ -1989,6 +1992,10 @@ static void reply_service(void)
 		br_engine_on_rx_done(eng, tag, &ind); /* may queue the next pair from inside the engine */
 		last_mark(BR_AT_ADAPTER);
 		br_c6_live_mark(br_engine_get_state(eng) != BR_STATE_IDLE);
+	}
+	br_engine_t *const eng = br_c6_engine_ll();
+	if (eng != NULL) {
+		br_engine_rx_more(eng); /* a 3-slot packet is coming in (early_look) */
 	}
 }
 

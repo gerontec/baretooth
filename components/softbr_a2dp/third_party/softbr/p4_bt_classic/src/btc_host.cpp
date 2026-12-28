@@ -2928,24 +2928,24 @@ static size_t encode_one_frame(BtcRuntime *rt, int16_t *frame_pcm, uint16_t spf,
                 }
             }
         } else {
-            for (uint16_t s = 0u; s < spf; s++) {
-                if (*take > 0u && rt->pcm_avail > 0u) {
-                    (*take)--;
-                    int32_t l = rt->pcm_ring[rt->pcm_r * 2u];
-                    int32_t r = rt->pcm_ring[rt->pcm_r * 2u + 1u];
-                    rt->pcm_r = (rt->pcm_r + 1u) % kPcmRingFrames;
-                    rt->pcm_avail--;
-                    if (gain_q15 < 32767) {
-                        l = (l * gain_q15) >> 15;
-                        r = (r * gain_q15) >> 15;
+            size_t s = 0u;
+            while (s < spf && *take > 0u && rt->pcm_avail > 0u) {
+                const size_t n = std::min({ (size_t)spf - s, *take, (size_t)rt->pcm_avail, kPcmRingFrames - rt->pcm_r });
+                const int16_t *const from = &rt->pcm_ring[rt->pcm_r * 2u];
+                int16_t *const to = &frame_pcm[s * 2u];
+                if (gain_q15 < 32767) {
+                    for (size_t k = 0u; k < 2u * n; k++) {
+                        to[k] = (int16_t)(((int32_t)from[k] * gain_q15) >> 15);
                     }
-                    frame_pcm[s * 2u]     = (int16_t)l;
-                    frame_pcm[s * 2u + 1u] = (int16_t)r;
                 } else {
-                    frame_pcm[s * 2u]     = 0;
-                    frame_pcm[s * 2u + 1u] = 0;
+                    memcpy(to, from, n * 2u * sizeof(int16_t));
                 }
+                rt->pcm_r = rt->pcm_r + n == kPcmRingFrames ? 0u : rt->pcm_r + n;
+                rt->pcm_avail -= n;
+                *take -= n;
+                s += n;
             }
+            memset(&frame_pcm[s * 2u], 0, (spf - s) * 2u * sizeof(int16_t));
         }
         if (kAhead && for_ahead) {
             rt->ahead_samples.store(btc_media_queue_coded_frames(rt->media_q) * (uint32_t)spf + (uint32_t)spf,
@@ -4759,13 +4759,19 @@ extern "C" size_t bt_classic_write_pcm(const int16_t *pcm, size_t frames, uint32
     }
     if (input_sample_rate == out_rate) {
         size_t i = 0u;
-        for (; i < frames && rt->pcm_avail < kPcmRingFrames; i++) {
-            int16_t l = (channels == 1) ? pcm[i] : pcm[i * 2u];
-            int16_t r = (channels == 1) ? pcm[i] : pcm[i * 2u + 1u];
-            rt->pcm_ring[rt->pcm_w * 2u]     = l;
-            rt->pcm_ring[rt->pcm_w * 2u + 1u] = r;
-            rt->pcm_w = (rt->pcm_w + 1u) % kPcmRingFrames;
-            rt->pcm_avail++;
+        while (i < frames && rt->pcm_avail < kPcmRingFrames) {
+            const size_t n = std::min({ frames - i, kPcmRingFrames - rt->pcm_avail, kPcmRingFrames - rt->pcm_w });
+            int16_t *const to = &rt->pcm_ring[rt->pcm_w * 2u];
+            if (channels == 1) {
+                for (size_t k = 0u; k < n; k++) {
+                    to[2u * k] = to[2u * k + 1u] = pcm[i + k];
+                }
+            } else {
+                memcpy(to, &pcm[i * 2u], n * 2u * sizeof(int16_t));
+            }
+            rt->pcm_w = rt->pcm_w + n == kPcmRingFrames ? 0u : rt->pcm_w + n;
+            rt->pcm_avail += n;
+            i += n;
         }
         s_pcm_dropped.fetch_add((uint32_t)(frames - i), std::memory_order_relaxed);
         return i;

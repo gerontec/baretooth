@@ -268,11 +268,7 @@ void br_crypto_kc_prime(const uint8_t kc[16], uint8_t key_len_bytes, uint8_t out
 #define E0_HI3   0x1u
 #define E0_HI4   0x7Fu
 
-typedef struct {
-	uint32_t r1, r2, lo3, hi3, lo4, hi4;
-	uint8_t  blend;      /* c_t in bits 1..0, c_(t-1) in bits 3..2 */
-	uint8_t  blend_last; /* the blend the last symbol was made with */
-} e0_t;
+typedef br_e0_t e0_t;
 
 /* The summation combiner (equations 6 to 9) only asks how many of the four output bits are set, 0 to 4.
  * g_e0_spread moves bit k of a byte to bit 3k, so that the four registers' next eight output bits add up to eight
@@ -354,9 +350,17 @@ BR_ALWAYS_INLINE uint32_t e0_next4b(uint32_t lo, uint32_t hi, uint32_t a)
 	return ((lo >> 31) ^ (hi << 1) ^ (lo >> 28) ^ (lo >> 20) ^ a) & 0xFu;
 }
 
+/* A start comes with each window and each packet. From flash an ESP32-C3 needed twice as long for it as the work takes,
+ * most of that for the cache (2026-12-28): in RAM with the other hot code, and small rather than unrolled. */
+#if defined(ESP_PLATFORM) && !defined(__clang__)
+#define E0_SMALL BR_HOT __attribute__((noinline, optimize("Os")))
+#else
+#define E0_SMALL
+#endif
+
 /* Eight clocks with input and without symbols. in: the input bits, on: the clocks in which the feedback counts, both the
  * first clock in bit 7. */
-static void e0_shift_in(e0_t *s, const uint8_t in[4], const uint8_t on[4])
+static E0_SMALL void e0_shift_in(e0_t *s, const uint8_t in[4], const uint8_t on[4])
 {
 	s->r1 = ((s->r1 << 8) | ((e0_next1(s->r1) & on[0]) ^ in[0])) & E0_MASK1;
 	s->r2 = ((s->r2 << 8) | ((e0_next2(s->r2) & on[1]) ^ in[1])) & E0_MASK2;
@@ -406,7 +410,7 @@ static void BR_ISR_CODE e0_run(e0_t *s, uint8_t *out, size_t n)
 }
 
 /* The input bits of a register, the first in bit 0 of the first byte: head_bits of head, then six octets */
-static void e0_input(uint8_t in[7], uint32_t head, uint8_t head_bits, const uint8_t *kc, uint8_t fifth, uint8_t sixth)
+static E0_SMALL void e0_input(uint8_t in[7], uint32_t head, uint8_t head_bits, const uint8_t *kc, uint8_t fifth, uint8_t sixth)
 {
 	const uint8_t octet[6] = { kc[0], kc[4], kc[8], kc[12], fifth, sixth };
 	for (uint8_t i = 0; i < 6u; i++) {
@@ -421,8 +425,7 @@ static void e0_input(uint8_t in[7], uint32_t head, uint8_t head_bits, const uint
 #define E0_START_BYTES 25u /* clocks 41 to 240 */
 #define E0_STATE_BYTES 16u
 
-void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
-		uint8_t *out_ks, size_t len_bytes)
+E0_SMALL void br_crypto_e0_start(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk, br_e0_t *state)
 {
 	e0_init_tables();
 
@@ -443,7 +446,7 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 	uint8_t start[E0_START_BYTES];
 	for (uint8_t byte = 3; byte < 7u; byte++) { /* clocks 25 to 56 */
 		/* The feedback counts from clocks 26, 32, 34 and 40 on. */
-		static const uint8_t on[2][4] = { { 0x7Fu, 0x01u, 0x00u, 0x00u }, { 0xFFu, 0xFFu, 0x7Fu, 0x01u } };
+		static const BR_ISR_TABLE uint8_t on[2][4] = { { 0x7Fu, 0x01u, 0x00u, 0x00u }, { 0xFFu, 0xFFu, 0x7Fu, 0x01u } };
 		uint8_t b[4];
 		for (uint8_t k = 0; k < 4u; k++) {
 			b[k] = (uint8_t)rev8(in[k][byte]);
@@ -477,6 +480,19 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 	s.lo4   = z[3] | ((uint32_t)z[7] << 8) | ((uint32_t)z[11] << 16) | ((uint32_t)z[14] << 24);
 	s.hi4   = (uint32_t)z[15] >> 1;
 	s.blend = s.blend_last;
+	*state  = s;
+}
+
+void BR_ISR_CODE br_crypto_e0_next(br_e0_t *state, uint8_t *out_ks, size_t len_bytes)
+{
+	e0_run(state, out_ks, len_bytes);
+}
+
+void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
+		uint8_t *out_ks, size_t len_bytes)
+{
+	br_e0_t s;
+	br_crypto_e0_start(kc_prime, master_bd_addr, clk, &s);
 	e0_run(&s, out_ks, len_bytes);
 }
 

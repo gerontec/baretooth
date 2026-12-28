@@ -40,6 +40,22 @@ void br_fast_rx_prepare(br_fast_rx_t *ctx, uint64_t sw_air, uint8_t uap, uint8_t
 	}
 }
 
+void BR_ISR_CODE br_fast_rx_extend(br_fast_rx_t *ctx, uint8_t whiten_seed7, const uint8_t *ks, uint16_t payload_bytes)
+{
+	br_white_t white;
+	br_white_begin(&white, whiten_seed7);
+	(void)br_white_header(&white);
+	const uint32_t from = ctx->mask_len / 4u;
+	for (uint32_t i = 0; i < from; i++) {
+		(void)br_white_32(&white);
+	}
+	for (uint32_t i = from; 4u * i < payload_bytes; i++, ks += 4) {
+		ctx->mask[i] = br_white_32(&white) ^ ((uint32_t)ks[0] | ((uint32_t)ks[1] << 8) | ((uint32_t)ks[2] << 16) |
+		                                      ((uint32_t)ks[3] << 24));
+	}
+	__atomic_store_n(&ctx->mask_len, (uint8_t)payload_bytes, __ATOMIC_RELEASE);
+}
+
 void br_fast_rx_set_sync(br_fast_rx_t *ctx, uint8_t len, bool with_crc)
 {
 	ctx->sync_len = len;

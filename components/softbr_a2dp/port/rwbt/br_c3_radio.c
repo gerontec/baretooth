@@ -360,8 +360,19 @@ IRAM_ATTR static inline uint32_t c3_make_dummy(bool is_tx, uint8_t slot_id, uint
 static esp_timer_handle_t s_eng_timer;
 static volatile bool      s_timer_fired;
 
-IRAM_ATTR static inline uint8_t *em_ptr(uint16_t off)
+/* The controller finds a place in the exchange memory by going through a table, 40 to 100 instructions. The five places
+ * that are asked for most are looked up once, in br_c3_radio_init. */
+static uint8_t *s_em_et, *s_em_ft, *s_em_cs, *s_em_rxd, *s_em_txd;
+
+IRAM_ATTR static __attribute__((always_inline)) inline uint8_t *em_ptr(uint16_t off)
 {
+    if (__builtin_constant_p(off)) {
+        uint8_t *const p = off == EM_ET_OFF ? s_em_et : off == EM_FT_OFF ? s_em_ft : off == EM_CS_OFF ? s_em_cs :
+                           off == EM_RXDESC_OFF ? s_em_rxd : off == EM_TXDESC_OFF ? s_em_txd : NULL;
+        if (p != NULL) {
+            return p;
+        }
+    }
     em_addr_fn fn = (em_addr_fn)r_plf_funcs_p[PLF_SLOT_EM_ADDR];
     return (uint8_t *)fn(off);
 }
@@ -1738,6 +1749,12 @@ int br_c3_radio_init(void)
                (void *)r_ip_funcs_p, (void *)r_plf_funcs_p, (void *)r_modules_funcs_p, p_lld_env);
         return -1;
     }
+    em_addr_fn at = (em_addr_fn)r_plf_funcs_p[PLF_SLOT_EM_ADDR];
+    s_em_et  = (uint8_t *)at(EM_ET_OFF);
+    s_em_ft  = (uint8_t *)at(EM_FT_OFF);
+    s_em_cs  = (uint8_t *)at(EM_CS_OFF);
+    s_em_rxd = (uint8_t *)at(EM_RXDESC_OFF);
+    s_em_txd = (uint8_t *)at(EM_TXDESC_OFF);
     /* Internal RAM: the radio interrupts read both. */
     if (!s_pool) {
         s_pool = heap_caps_calloc(C3_POOL_MAX_SLOTS, sizeof(*s_pool), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -3031,11 +3048,14 @@ IRAM_ATTR static bool c3_tx_direct(const br_radio_tx_req_t *in, br_radio_tx_req_
     return true;
 }
 
-/* bytes landed in the window's buffer so far: the last one that is not the fill, plus one */
+/* bytes landed in the window's buffer so far: the last one that is not the fill, plus one. No more than the time since the
+ * earliest start is good for, and 4: this memory is slow, and most looks find it empty. */
 IRAM_ATTR static uint32_t rep_landed(void)
 {
     const uint8_t *b = em_ptr(s_rep.buf);
-    uint32_t n = C3_LAND_MAX;
+    const int32_t t = (int32_t)(bb_now_us() - s_rep.win_from) + 25 - C3_LAND_US;
+    uint32_t n = t <= 0 ? 4u : (uint32_t)t / 8u + 4u;
+    n = n < C3_LAND_MAX ? n : C3_LAND_MAX;
     while (n > 0u && b[n - 1u] == C3_FILL) {
         n--;
     }
@@ -3328,6 +3348,7 @@ IRAM_ATTR static bool look_cb(gptimer_handle_t t, const gptimer_alarm_event_data
     (void)ev;
     (void)ctx;
     const uint32_t t0 = bb_now_us();
+    BaseType_t woken = pdFALSE;
     portENTER_CRITICAL_ISR(&s_mux);
     if (s_rep.st == REP_WAIT && !s_rep.id_only) {
         /* the header: sync word bits 48.. up to classic bit 125, after the modem's length byte */
@@ -3356,6 +3377,9 @@ IRAM_ATTR static bool look_cb(gptimer_handle_t t, const gptimer_alarm_event_data
                 rep_header(ts);
                 if (s_rep.st == REP_PUSHED) {
                     look_arm(s_rep.final_at);
+                    if (s_rep.slots == 3u && s_poll_task) {
+                        vTaskNotifyGiveFromISR(s_poll_task, &woken); /* br_engine_rx_more */
+                    }
                 }
             }
         } else if ((int32_t)(t0 - (s_rep.win_to + C3_LOOK_FIRST_US + 2u * C3_LOOK_STEP_US)) < 0) {
@@ -3374,7 +3398,7 @@ IRAM_ATTR static bool look_cb(gptimer_handle_t t, const gptimer_alarm_event_data
     portEXIT_CRITICAL_ISR(&s_mux);
     const uint32_t took = bb_now_us() - t0;
     s_rst.look_max_us = took > s_rst.look_max_us ? took : s_rst.look_max_us;
-    return false;
+    return woken == pdTRUE;
 }
 
 /* RX interrupt of the window (frame callback, irq 2): the descriptor holds the reception and its exact stamp */
@@ -3966,6 +3990,9 @@ void br_c3_radio_poll(uint32_t wait_ms)
     }
 
 #if SOFTBR_WITH_INCOMING
+    if (s_eng) {
+        br_engine_rx_more(s_eng);
+    }
     if (s_reap_report) {
         s_reap_report = false;
         if (s_eng) {

@@ -189,6 +189,7 @@ typedef struct {
 	uint32_t     guess_bad;    /* br_engine_reply_guess disagreed with the answer picked (the C3 port queues it) */
 	uint32_t     guess_ok;
 	uint32_t     guess_missed;
+	uint32_t     more_turn;
 	uint32_t     guess_other;  /* local change: the pick a packet of the same slots, not the guessed one */
 	uint8_t      pool;        /* local change: max_pipelined_slots */
 	int64_t      busy_until;  /* local change, --c3 voice runs: the radio is on a reception until then */
@@ -1142,6 +1143,10 @@ static void rx_settle(node_t *n, item_t *it)
 		uint8_t gslots = 0u;
 		const br_radio_tx_req_t *g = br_engine_reply_guess(n->eng, it->rx.slot_tag, &d->ind, &gslots);
 		const uint32_t gch = g ? g->chan_1mhz : 0u;
+		/* the task makes the rest of a long packet's key stream while it comes in; now and then it does not get to it */
+		if ((n->more_turn++ & 3u) != 0u) {
+			br_engine_rx_more(n->eng);
+		}
 		const br_radio_tx_req_t *tx = br_engine_pick_reply(n->eng, it->rx.slot_tag, &d->ind);
 		if (g != NULL) {
 			/* the stand-in's slots and length are fixed by the time the pick comes (the radio reads them at its
@@ -1556,6 +1561,11 @@ static int guess_check(void)
 	}
 	printf("  reply guess: %u agreed with the pick (%u another packet of the same slots), %u did not, %u answers without a "
 			"guess\n", (unsigned)ok, (unsigned)other, (unsigned)bad, (unsigned)missed);
+	br_slave_diag_t dc, dp;
+	br_engine_get_slave_diag(W.n[C].eng, &dc);
+	br_engine_get_slave_diag(W.n[P].eng, &dp);
+	printf("  long packets' key streams finished: %u by the task, %u by the interrupt\n",
+			(unsigned)(dc.more_task + dp.more_task), (unsigned)(dc.more_isr + dp.more_isr));
 	CHECK(bad == 0u, "br_engine_reply_guess and br_engine_pick_reply disagreed %u times", (unsigned)bad);
 	CHECK(other == 0u, "br_engine_pick_reply picked another packet than br_engine_reply_guess %u times", (unsigned)other);
 	return 0;

@@ -230,6 +230,8 @@ static void sl_clear_x(br_xchg_t *x)
 	x->sent_next    = false;
 	x->plain        = false;
 	x->try_plain    = false;
+	x->want_more    = false;
+	x->mask_to      = 0u;
 	x->rx_enc       = false;
 	x->has_data     = false;
 	x->after        = false;
@@ -778,14 +780,41 @@ static uint8_t sl_slots(uint8_t type)
 	return br_pkt_slot_count(type);
 }
 
+/* A key stream is for a slot, but only a packet uses it, and most windows of a sink hear none: of eight streams of 192
+ * bytes that an ESP32-C6 made it used one, 28 % of its time (2026-12-28). So a window gets the first SL_KS_FIRST bytes,
+ * enough for a 1-slot packet, and the rest once the header of a 3-slot packet has come in, 1.4 ms before its end; and an
+ * answer gets one ahead only while we have something to send. */
+#define SL_KS_FIRST 32u
+#define SL_TX_IDLE  32u /* exchanges, some 50 ms */
+
+/* The rest of the key stream for the packet that is coming in. The task does it, or the interrupt if the task has not got
+ * to it by the end of the packet, perhaps in the middle of the task's turn: both write the same. */
+static void BR_ISR_CODE sl_mask_more(br_xchg_t *x)
+{
+	br_e0_t state = x->key_state;
+	uint8_t ks[BR_FAST_BODY_MAX - SL_KS_FIRST];
+	br_crypto_e0_next(&state, ks, x->mask_to - SL_KS_FIRST);
+	br_fast_rx_extend(&x->fast, br_whiten_seed_clk(x->clk), ks, x->mask_to);
+}
+
+static void sl_ks_rx_ahead(br_engine_t *e, uint32_t clk)
+{
+	br_crypto_e0_start(e->kc_prime, e->peer_bdaddr, clk, &e->ks_rx_state);
+	br_crypto_e0_next(&e->ks_rx_state, e->ks_rx_buf, SL_KS_FIRST);
+	e->ks_rx_clk = clk;
+	e->ks_rx_len = SL_KS_FIRST;
+}
+
 /* Local change: the key streams of the next exchange, made while this one is on the air. They depend on the slot only,
  * and the next exchange most often comes as long after this one as the last time. On the ESP32-C3 they are two thirds of
  * the time an answer of 3 slots takes to build, and with 1.5 ms for that it heard every second packet of its central
- * (2026-12-25). As for the central (br_engine.c, M1), whose buffers these are. */
-static void sl_ks_ahead(br_engine_t *e, uint32_t clk, uint16_t pay, bool after_long_rx)
+ * (2026-12-25). As for the central (br_engine.c, M1), whose buffers these are. How long depends on whether this exchange
+ * hears a packet: one of a sender goes as the last one did, one of a receiver hears nothing (else: br_engine_rx_more). */
+static void sl_ks_ahead(br_engine_t *e, uint32_t clk, bool after_long_rx)
 {
 	br_slave_t *s = &e->sl;
-	const uint8_t d = s->ks_d[s->last_x_heard ? 1 : 0]; /* this one goes as the last one did */
+	const bool sends = e->enc_tx_on && s->tx_idle < SL_TX_IDLE;
+	const uint8_t d  = s->ks_d[sends && s->last_x_heard ? 1 : 0];
 	e->ks_valid  = false;
 	e->ks_rx_len = 0u;
 	if (!BR_KS_AHEAD(e) || BR_SCO_ON(e) || d == 0u) {
@@ -793,14 +822,46 @@ static void sl_ks_ahead(br_engine_t *e, uint32_t clk, uint16_t pay, bool after_l
 	}
 	const uint32_t next = (clk + d) & CLK_MASK;
 	if (e->enc_rx_on) {
-		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, next, e->ks_rx_buf, pay);
-		e->ks_rx_clk = next;
-		e->ks_rx_len = pay;
+		sl_ks_rx_ahead(e, next);
 	}
-	if (e->enc_tx_on) {
+	if (sends) {
 		e->ks_clk = (next + (after_long_rx ? 6u : 2u)) & CLK_MASK;
 		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, e->ks_clk, e->ks_buf, BR_KS_BYTES);
 		e->ks_valid = true;
+	}
+}
+
+static __attribute__((noinline)) void rx_more(br_engine_t *e)
+{
+	br_slave_t *s = &e->sl;
+	br_xchg_t  *x = &s->x;
+	x->want_more = false;
+	if (x->fast.mask_len >= x->mask_to) {
+		return;
+	}
+	sl_mask_more(x);
+	s->diag.more_task++;
+	if (BR_KS_AHEAD(e) && !BR_SCO_ON(e) && s->tx_idle >= SL_TX_IDLE && s->ks_d[1] != 0u) {
+		sl_ks_rx_ahead(e, (x->clk + s->ks_d[1]) & CLK_MASK);
+	}
+}
+
+BR_HOT void br_engine_rx_more(br_engine_t *e)
+{
+	const br_xchg_t *x = &e->sl.x;
+	if (x->want_more && x->armed && !x->picked) {
+		rx_more(e);
+	}
+}
+
+/* A packet of the central, decoded; in RAM for the interrupt */
+static void BR_ISR_CODE sl_decode(br_slave_t *s, br_xchg_t *x, const br_radio_rx_ind_t *ind)
+{
+	br_fast_rx_decode(&x->fast, ind, &x->res, x->body);
+	if (x->res.cut_off && x->fast.mask_len < x->mask_to) {
+		sl_mask_more(x);
+		s->diag.more_isr++;
+		br_fast_rx_decode(&x->fast, ind, &x->res, x->body);
 	}
 }
 
@@ -1023,7 +1084,9 @@ static void sl_link_arm(br_engine_t *e)
 	x->after_soonest = (uint8_t)(((soonest - base) & CLK_MASK) >> 2);
 	x->after_retry   = retry;
 	const bool     ccm = BR_CCM(e); /* local change: the cipher does not depend on the slot */
-	const uint16_t pay = expect_long ? BR_FAST_BODY_MAX : (ccm ? 32u + BR_MIC_BYTES : 32u);
+	/* the rest of a 3-slot packet's key stream when one comes; all of it as long as the key is in doubt (below) */
+	const bool     split = expect_long && e->enc_rx_on && !ccm && !s->enc_tentative;
+	const uint16_t pay = split ? SL_KS_FIRST : expect_long ? BR_FAST_BODY_MAX : (ccm ? 32u + BR_MIC_BYTES : 32u);
 	uint8_t ks[BR_FAST_BODY_MAX];
 	const uint8_t *rks = NULL;
 	x->rx_enc = e->enc_rx_on;
@@ -1031,10 +1094,13 @@ static void sl_link_arm(br_engine_t *e)
 		rks = NULL;
 	} else if (e->enc_rx_on && e->ks_rx_len >= pay && e->ks_rx_clk == clk) {
 		rks = e->ks_rx_buf; /* local change: sl_ks_ahead */
+		x->key_state = e->ks_rx_state;
 	} else if (e->enc_rx_on) {
-		br_crypto_e0_keystream(e->kc_prime, e->peer_bdaddr, clk, ks, pay);
+		br_crypto_e0_start(e->kc_prime, e->peer_bdaddr, clk, &x->key_state);
+		br_crypto_e0_next(&x->key_state, ks, pay);
 		rks = ks;
 	}
+	x->mask_to = split ? BR_FAST_BODY_MAX : 0u;
 	br_fast_rx_prepare(&x->fast, e->peer_dac_sw, e->peer_uap, br_whiten_seed_clk(clk), rks, pay);
 	x->fast.mic = ccm && e->enc_rx_on;
 	if (e->enc_rx_on && s->enc_tentative) {
@@ -1189,7 +1255,8 @@ static void sl_link_arm(br_engine_t *e)
 		s->ks_d[s->last_x_heard ? 1 : 0] = g < 32u ? (uint8_t)(4u * g) : 0u; /* local change: sl_ks_ahead */
 	}
 	sl_timer(e, x->deadline_us - now);
-	sl_ks_ahead(e, clk, pay, expect_long);
+	s->tx_idle = x->has_data ? 0u : s->tx_idle < SL_TX_IDLE ? (uint8_t)(s->tx_idle + 1u) : SL_TX_IDLE;
+	sl_ks_ahead(e, clk, expect_long);
 }
 
 /* Local change: an ACL payload with something in it, not an FHS and not a header that cannot be: the CRC alone lets one
@@ -1264,7 +1331,7 @@ static void sl_link_take(br_engine_t *e, const br_radio_rx_ind_t *ind)
 	x->armed = false;
 	const bool came = x->picked || !ind->skipped;
 	if (!x->picked && !ind->skipped) {
-		br_fast_rx_decode(&x->fast, ind, &x->res, x->body); /* a radio that did not ask: no answer went out */
+		sl_decode(s, x, ind); /* a radio that did not ask: no answer went out */
 	}
 	const br_fast_res_t *r = &x->res;
 	const bool heard = came && r->hec_ok && r->hdr.lt_addr == e->lt_addr;
@@ -1477,13 +1544,14 @@ uint8_t BR_ISR_CODE br_engine_peek(br_engine_t *e, uint32_t rx_tag, const br_rad
 	if (voice) {
 		return v;
 	}
-	const br_xchg_t *x = &e->sl.x;
+	br_xchg_t *x = &e->sl.x;
 	br_fast_res_t r;
 	if (!x->armed || x->picked || rx_tag != x->rx_tag || x->kind != XK_LINK ||
 	    !br_fast_rx_header(&x->fast, ind, &r) || r.hdr.lt_addr != e->lt_addr) {
 		return 0u;
 	}
 	const uint8_t slots = br_pkt_slot_count(r.hdr.type);
+	x->want_more = slots == 3u && x->mask_to != 0u;
 	const bool answer = r.hdr.type != BR_PKT_NULL && slots <= 3u && x->reply_ok[slots == 3u ? 1 : 0]; /* as below */
 	return (uint8_t)(slots | (answer ? BR_PEEK_ANSWER : 0u));
 }
@@ -1524,6 +1592,7 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_reply_guess(br_engine_t *e, uint
 		return NULL;
 	}
 	*slots = br_pkt_slot_count(r.hdr.type);
+	x->want_more = *slots == 3u && x->mask_to != 0u;
 	const uint8_t i = (*slots == 1u) ? 0u : (*slots == 3u) ? 1u : 2u;
 	if (i > 1u || !x->reply_ok[i]) {
 		return NULL;
@@ -1584,7 +1653,7 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 		s->pend_kind  = PK_FHS;
 		break;
 	case XK_LINK: {
-		br_fast_rx_decode(&x->fast, ind, &x->res, x->body);
+		sl_decode(s, x, ind);
 		if (x->try_plain && x->res.hec_ok && !x->res.crc_ok && (!x->res.cut_off || x->fast.mic) &&
 		    br_pkt_has_crc(x->res.hdr.type)) {
 			br_fast_res_t pr;

@@ -115,6 +115,10 @@ typedef struct {
 	/* local change: extended inquiry responses queued behind an FHS, and those the radio refused */
 	uint32_t eir_sent;
 	uint32_t eir_refused;
+	/* the key stream of a 3-slot packet, after its first 32 bytes: made by the task while the packet came in, and by the
+	 * interrupt at its end because the task had not got to it */
+	uint32_t more_task;
+	uint32_t more_isr;
 } br_slave_diag_t;
 
 /* Allocate/initialize inside caller-provided storage (zero heap inside engine). */
@@ -133,6 +137,10 @@ void br_engine_on_timer(br_engine_t *eng);
  * the platform reports the slot with br_engine_on_rx_done afterwards as usual (and the answer with
  * br_engine_on_tx_done, its slot_tag set). */
 const br_radio_tx_req_t *br_engine_pick_reply(br_engine_t *eng, uint32_t rx_tag, const br_radio_rx_ind_t *ind);
+/* Peripheral role, from the radio's task: to call soon after br_engine_peek or br_engine_reply_guess has said 3 slots,
+ * while the packet is still coming in. Makes what of its key stream is missing; br_engine_pick_reply does it otherwise,
+ * which takes some 120 us in the interrupt. */
+void br_engine_rx_more(br_engine_t *eng);
 /* Local change: from the radio interrupt, before br_engine_pick_reply or instead of it: what the bytes received so far
  * say about a packet of the central. 0: nothing for us (yet). Else its length in slots (1, 3, 5), with
  * BR_PEEK_ANSWER when br_engine_pick_reply will return an answer, one slot after the packet's last. Needs the header

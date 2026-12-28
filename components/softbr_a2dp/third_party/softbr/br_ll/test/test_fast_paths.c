@@ -304,7 +304,24 @@ static int test_fast_isr(void)
 			xor_cipher(&key, ks, sizeof(ks));
 		}
 		br_fast_rx_t ctx;
-		br_fast_rx_prepare(&ctx, sw, uap, seed, ciphered ? ks : NULL, BR_FAST_BODY_MAX);
+		static uint32_t turn;
+		if (ciphered && (++turn & 1u)) {
+			/* in two goes, the second perhaps twice (the interrupt in the middle of the task's) */
+			br_fast_rx_prepare(&ctx, sw, uap, seed, ks, 32u);
+			CHECK(ctx.mask_len == 32u, "mask of 32 bytes");
+			const br_fast_rx_t early = ctx;
+			br_fast_rx_extend(&ctx, seed, &ks[32], BR_FAST_BODY_MAX);
+			if (turn & 2u) {
+				ctx.mask_len = early.mask_len;
+				br_fast_rx_extend(&ctx, seed, &ks[32], BR_FAST_BODY_MAX);
+			}
+			br_fast_rx_t once;
+			br_fast_rx_prepare(&once, sw, uap, seed, ks, BR_FAST_BODY_MAX);
+			CHECK(ctx.mask_len == once.mask_len && memcmp(ctx.mask, once.mask, sizeof(ctx.mask)) == 0,
+					"the mask in two goes is another");
+		} else {
+			br_fast_rx_prepare(&ctx, sw, uap, seed, ciphered ? ks : NULL, BR_FAST_BODY_MAX);
+		}
 		br_fast_res_t res;
 		uint8_t out[BR_FAST_BODY_MAX];
 		br_fast_rx_decode(&ctx, &ind, &res, out);

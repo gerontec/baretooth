@@ -81,7 +81,17 @@ BR_HOT void br_i_e0_cipher(void *ctx_ptr, uint8_t *buf, size_t len)
 {
 	const e0_cb_ctx_t *c = (const e0_cb_ctx_t *)ctx_ptr;
 	if (c->ks && len <= c->ks_len) {
-		for (size_t i = 0; i < len; i++) {
+		size_t i = 0;
+		if ((((uintptr_t)buf | (uintptr_t)c->ks) & 3u) == 0u) {
+			for (; i + 4u <= len; i += 4u) {
+				uint32_t a, b;
+				memcpy(&a, __builtin_assume_aligned(&buf[i], 4), 4);
+				memcpy(&b, __builtin_assume_aligned(&c->ks[i], 4), 4);
+				a ^= b;
+				memcpy(__builtin_assume_aligned(&buf[i], 4), &a, 4);
+			}
+		}
+		for (; i < len; i++) {
 			buf[i] ^= c->ks[i];
 		}
 		return;
@@ -533,6 +543,7 @@ static void enc_wipe(br_engine_t *e)
 	memset(e->kc_prime, 0, sizeof(e->kc_prime));
 	memset(e->ks_buf, 0, sizeof(e->ks_buf));
 	memset(e->ks_rx_buf, 0, sizeof(e->ks_rx_buf));
+	e->rx_idle   = 0u;
 	e->ks_valid  = false;
 	e->ks_rx_len = 0u;
 #if SOFTBR_WITH_SECURE_CONNECTIONS
@@ -1101,6 +1112,16 @@ static void conn_timer(br_engine_t *e, uint32_t delay_us)
 		}
 	}
 	e->ops.timer_start(e->ops.ctx, delay_us);
+}
+
+/* Something waits behind the packet that is on its way */
+static BR_HOT bool more_to_send(const br_engine_t *e)
+{
+	uint8_t n = e->acl_count;
+	if (n > 0u && e->arq_waiting_ack && e->arq_is_l2cap_frag && e->acl_q[e->acl_head].offset >= e->acl_q[e->acl_head].len) {
+		n--; /* its last piece */
+	}
+	return e->lmp_count > 0u || n > 0u;
 }
 
 static BR_HOT bool pair_built_in_time(br_engine_t *e, const br_radio_tx_req_t *tx)
@@ -2296,14 +2317,16 @@ static void schedule_step(br_engine_t *e)
 		e->ks_prev_rx_clk = rx_clk;
 		e->ks_waited      = false;
 		e->ks_rx_len      = 0u;
-		if (BR_KS_AHEAD(e) && e->enc_rx_on && e->pair_in_flight) {
-			/* Local change: the answer's keystream first, it is needed first (see ks_rx_buf) */
+		if (BR_KS_AHEAD(e) && e->enc_rx_on && e->pair_in_flight &&
+		    (rx.max_len > BR_RX_LEN_1SLOT || e->rx_idle < BR_RX_IDLE)) {
+			/* Local change: the answer's keystream first, it is needed first (see ks_rx_buf). Not for the answers of a
+			 * sink, which have no payload but for once in a while. */
 			const uint16_t n = (rx.max_len > BR_RX_LEN_1SLOT) ? BR_KS_BYTES : 32u;
 			br_crypto_e0_keystream(e->kc_prime, e->local_bdaddr, rx_clk, e->ks_rx_buf, n);
 			e->ks_rx_clk = rx_clk;
 			e->ks_rx_len = n;
 		}
-		if (BR_KS_AHEAD(e) && e->enc_tx_on && e->pair_in_flight) {
+		if (BR_KS_AHEAD(e) && e->enc_tx_on && e->pair_in_flight && more_to_send(e)) {
 			/* Local change (M1): the E0 keystream depends on the slot only, not on what the packet will carry. The next
 			 * packet goes ks_delta after this pair's RX slot (as the last one did), so compute it now, while this pair
 			 * is on the air, instead of between the answer and that slot (~440 of ~650 us of a DH3 build on the
@@ -2823,6 +2846,7 @@ static void handle_connected_rx(br_engine_t *e, uint32_t rx_clk, const br_radio_
 	e->stats.rx_hec_ok++;
 	e->last_peer_rx_us = e->ops.now_us ? e->ops.now_us(e->ops.ctx) : e->clk_ref_us;
 	e->peer_flow_go    = (dec.hdr.flow != 0u);
+	e->rx_idle         = br_pkt_has_crc(dec.hdr.type) ? 0u : e->rx_idle < BR_RX_IDLE ? (uint8_t)(e->rx_idle + 1u) : BR_RX_IDLE;
 	if (br_pkt_is_multislot(dec.hdr.type)) {
 		e->rx_long_us = e->last_peer_rx_us; /* Local change: keep (or go back to) long windows */
 		e->rx_long_left = dec.crc_ok ? BR_RX_LONG_CAME : BR_RX_LONG_OWED;
