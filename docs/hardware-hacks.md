@@ -117,6 +117,7 @@ Evidence tags used throughout:
   - [115. C3/S3 central: long 1-slot packets, cut off by the baseband itself (Secure Connections)](#115-c3s3-central-long-1-slot-packets-cut-off-by-the-baseband-itself-secure-connections)
   - [116. C6 peripheral: the answer goes out while the packet is still being checked (Secure Connections)](#116-c6-peripheral-the-answer-goes-out-while-the-packet-is-still-being-checked-secure-connections)
   - [117. C3/S3 peripheral: 3-slot packets, derived address and the 165 us abort instant (Secure Connections)](#117-c3s3-peripheral-3-slot-packets-derived-address-and-the-165-us-abort-instant-secure-connections)
+  - [125. Peripheral in Sniff mode: every slot of a meeting is listened in](#125-peripheral-in-sniff-mode-every-slot-of-a-meeting-is-listened-in)
 - [Voice](#voice)
   - [84. Voice slots first, the ACL in the slot after them (small, time-ordered radio pools)](#84-voice-slots-first-the-acl-in-the-slot-after-them-small-time-ordered-radio-pools)
   - [85. eSCO retransmission in the window without waiting for the report](#85-esco-retransmission-in-the-window-without-waiting-for-the-report)
@@ -1331,6 +1332,24 @@ Evidence tags used throughout:
   to 10 % loss, 12 to 1344 slots between meetings); without the learned difference 71 never meet again. **Hardware measured** between the C3
   and the C6 (`docs/peripheral-role.md` "Sniff mode"), whose crystals are a few ppm apart.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_rate`, `sl_us_of`, `sl_win`, `sl_link_arm`)
+- **Status**: in use
+
+### 125. Peripheral in Sniff mode: every slot of a meeting is listened in
+- **Chips**: all (engine)
+- **Origin**: local change (2026-12-28)
+- **Problem**: Since 2026-12-25 the peripheral learns in which slot after an exchange its central sends (entry 113). In
+  Sniff mode a meeting can be over before that slot. With meetings of 4 slots and a timeout of 1, the values of Android's
+  Bluedroid, the central acknowledged our packet in the third and fourth slot of the meeting. The peripheral listened in
+  the first slot only, never heard the acknowledgement and sent the same packet in every meeting. In 0.3.0 a key or a
+  volume of the peripheral then arrived, and nothing after it until Sniff mode ended.
+- **What was done**: In Sniff mode the learned slot is left out. Every slot of the meeting that the radio can reach is
+  listened in, as the specification asks for.
+- **Evidence**: **hardware measured** (2026-12-28, C3 and C6, each as the peripheral of the other, timeout 1). With a
+  meeting every 20 ms the volume never got its answer and none of 5 keys arrived. Now all do, at 20, 250 and 500 ms (20
+  of 20 keys each way). In the simulator packets of the peripheral got stuck in 97 of 474 runs with different meetings,
+  timeouts, radios and losses, now in none. `sim/run.sh` had not built `sim_duplex` since Secure Connections came (a
+  missing `-D`), so nobody saw it.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` (`sl_link_arm`), `br_ll/sim/run.sh`
 - **Status**: in use
 
 ### 111. C6 central: 3-slot answers through a window one byte on, looked at early when it stays empty

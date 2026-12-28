@@ -23,6 +23,8 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic 
 
 ### Fixed
 - Encryption with a key shorter than 16 bytes used a wrong key, so a link to a device that insists on one failed.
+- In Sniff mode with short meetings, as Android asks for them, everything this board sent after its first packet (keys,
+  volume) got stuck until Sniff mode ended. New in 0.3.0.
 
 ## [0.3.0] - 2026-12-27
 

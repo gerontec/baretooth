@@ -846,6 +846,8 @@ static void sl_link_arm(br_engine_t *e)
 #if SOFTBR_WITH_SNIFF
 	br_i_sniff_due(e);
 	const bool sniffing = s->st == SL_LINK && e->sniff.mode == SNIFF_ON && !BR_SCO_ON(e); /* local change */
+#else
+	const bool sniffing = false;
 #endif
 	uint32_t m = 0, early = 0;
 	sl_win(e, now, &early, &m);
@@ -854,7 +856,7 @@ static void sl_link_arm(br_engine_t *e)
 	const bool     link = s->st == SL_LINK && !BR_SCO_ON(e); /* local change, as all that follows up to `want` */
 	uint32_t       clk  = sl_first_after(s, first, early, full);
 	const bool     skipped = s->skips;
-	if (link && !s->last_x_heard) {
+	if (link && !s->last_x_heard && !sniffing) {
 		s->skips = clk != first; /* the radio cannot listen in every slot, as things are now */
 	}
 	/* which slot after an exchange the central uses depends on its radio: the one after it, or one, two or more later when
@@ -867,10 +869,12 @@ static void sl_link_arm(br_engine_t *e)
 	 * the last packet of a burst), then the next one, over four slots. The earliest that works is the right one: a central
 	 * that gets no answer sends again, so a window that comes just so much later hears nearly every packet too, at half the
 	 * speed. So all earlier slots and the usual rule are tried again, one at a time, soon at first and then ever less
-	 * often. */
+	 * often. Not in Sniff mode: its meetings can be over before the learned slot. With four slots to meet in, the central
+	 * acknowledged our packet in the third and fourth, we listened in the first of every meeting only, and the packet went
+	 * for ever (sim_duplex --sniff 800 4 1). There every slot that can be reached is listened in. */
 	const uint32_t   base = s->last_x_heard ? s->after_clk : first; /* the first central slot after that exchange */
 	br_slot_after_t *p    = &s->slot_after[s->last_x_long];
-	const bool learned    = link && s->last_x_heard && s->skips;
+	const bool learned    = link && s->last_x_heard && s->skips && !sniffing;
 	uint8_t    step       = learned ? p->step : SL_AFTER_USUAL;
 	bool       retry      = false;
 	if (step != SL_AFTER_USUAL && p->hits >= p->every &&
@@ -892,7 +896,7 @@ static void sl_link_arm(br_engine_t *e)
 	}
 	const uint32_t soonest = clk;
 	if (s->st == SL_LINK && s->last_x_heard && first == ((s->last_x_clk + 4u) & CLK_MASK) &&
-	    clk == ((first + 8u) & CLK_MASK) && !BR_SCO_ON(e)) {
+	    clk == ((first + 8u) & CLK_MASK) && !BR_SCO_ON(e) && !sniffing) {
 		clk = (clk + 4u) & CLK_MASK; /* after a 1-slot packet, too late for the slot after `first`: on to the next one of
 		                              * that central's rhythm (3-slot packets have another) */
 	}
@@ -903,7 +907,7 @@ static void sl_link_arm(br_engine_t *e)
 	 * of the learned slot: enough of those and it moved to the slot of the repetition for good, at half the speed (both
 	 * sides recorded, 2026-12-25; sim_duplex --p-slow). */
 	bool after = learned && first == base;
-	if (s->last_x_heard) {
+	if (s->last_x_heard || sniffing) {
 		s->again_n = 0u;
 	}
 	if (step != SL_AFTER_USUAL) {

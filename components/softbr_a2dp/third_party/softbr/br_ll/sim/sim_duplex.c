@@ -3500,7 +3500,8 @@ static int run_sniff(int central, int periph)
 		CHECK(sent <= wins * (W.loss_pct == 0u ? 1u : 3u) + 2u, "%u packets for %u meetings", (unsigned)sent, (unsigned)wins);
 		CHECK(g_sniff[1] < 4u || g_sniff[0] < 100u || W.p_lead_us != 0u || (g_sn.met - m0) * 100u >= wins * 95u,
 				"%u of %u windows with an answer", (unsigned)(g_sn.met - m0), (unsigned)wins);
-		CHECK(W.loss_pct > 0u || d1.exchanges - d0.exchanges <= wins * g_sniff[1] + 2u + g_sniff[2],
+		/* (one meeting more than counted: the time can begin or end within one) */
+		CHECK(W.loss_pct > 0u || d1.exchanges - d0.exchanges <= (wins + 1u) * g_sniff[1] + 2u + g_sniff[2],
 				"the peripheral listened %u times", (unsigned)(d1.exchanges - d0.exchanges));
 		if (k < 2) { /* five meetings in a row lost, up to 4.2 s: found again, with clocks 250 ppm apart as well */
 			p->deaf = true;
