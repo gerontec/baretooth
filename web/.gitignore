@@ -1,0 +1,6 @@
+node_modules/
+dist/
+dist-single/
+public/firmware/
+test-results/
+playwright-report/

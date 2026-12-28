@@ -1,0 +1,111 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BareTooth player</title>
+<meta name="description" content="Play music on Bluetooth headphones through an ESP32-C3, S3 or C6, straight from the browser.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<header>
+  <p class="name"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="10.5" /></svg>BareTooth</p>
+  <h1>Bluetooth headphones on a chip that was never meant to play music</h1>
+  <p class="lead">The ESP32-C3, S3 and C6 only come with Bluetooth Low Energy. BareTooth adds the older Bluetooth that headphones use for music, in software. Plug a board into this computer and hear it.</p>
+</header>
+
+<figure class="wire" aria-hidden="true">
+  <canvas id="wire"></canvas>
+  <figcaption><span>This page</span><span id="wire-board">Board</span><span id="wire-phones">Headphones</span></figcaption>
+</figure>
+
+<main>
+  <p id="unsupported" class="note" hidden>This browser cannot talk to USB boards. Open the page in Chrome, Edge, Opera or Firefox (151 or later) on a computer.</p>
+
+  <section id="board" aria-labelledby="board-h">
+    <h2 id="board-h">Board</h2>
+    <div data-when="none">
+      <p>Connect an ESP32-C3, S3 or C6 to this computer with a USB cable, then select it from the list your browser shows.</p>
+      <p class="row"><button class="pad" id="select">Select board</button></p>
+      <details>
+        <summary>My board is not in the list</summary>
+        <ul>
+          <li>Some USB cables only charge. Try another one.</li>
+          <li>On a board with two sockets, use the one marked USB, not UART. The player needs the chip's own USB port.</li>
+          <li>Hold BOOT, press RESET, let go of BOOT, and select again.</li>
+        </ul>
+      </details>
+    </div>
+    <div data-when="opening"><p>Asking the board what it runs</p></div>
+    <div data-when="empty">
+      <p>This board doesn't run the player yet. Installing it takes about half a minute and replaces the program that is on the board now.</p>
+      <p class="row"><button class="pad" id="install">Install player</button><button class="plain" data-do="other">Select another board</button></p>
+    </div>
+    <div data-when="installing">
+      <p id="install-text">Installing the player. Leave the cable in.</p>
+      <progress id="install-bar" max="1" value="0" aria-label="Installed"></progress>
+    </div>
+    <div data-when="ready">
+      <p><strong id="board-chip"></strong> with player <span id="board-version"></span></p>
+      <p class="row"><button class="plain" id="update" hidden>Update player</button><button class="plain" id="release">Disconnect board</button></p>
+    </div>
+    <p class="error" id="board-error" role="alert" hidden></p>
+  </section>
+
+  <section id="phones" aria-labelledby="phones-h">
+    <h2 id="phones-h">Headphones</h2>
+    <div data-when="wait"><p>Once the board is ready, you can connect headphones or a speaker here.</p></div>
+    <div data-when="none">
+      <p id="phones-hint">Put your headphones or speaker in pairing mode, then search.</p>
+      <ul class="devices" id="known"></ul>
+      <p class="row"><button class="pad" id="search">Search</button></p>
+      <ul class="devices" id="found"></ul>
+    </div>
+    <div data-when="busy"><p id="phones-text" role="status"></p><p class="row"><button class="plain" id="cancel">Cancel</button></p></div>
+    <div data-when="ready">
+      <p><strong id="phones-name"></strong> <span id="quality"></span></p>
+      <p class="row"><button class="plain" id="leave">Disconnect headphones</button></p>
+    </div>
+    <p class="error" id="phones-error" role="alert" hidden></p>
+  </section>
+
+  <section id="music" aria-labelledby="music-h">
+    <h2 id="music-h">Music</h2>
+    <div class="now" id="now" hidden>
+      <div class="cover" id="cover"></div>
+      <div class="what">
+        <p class="title" id="title"></p>
+        <p class="artist" id="artist"></p>
+        <div class="seek"><input type="range" id="seek" min="0" max="1" step="0.1" value="0" aria-label="Position"><span id="time"></span></div>
+        <div class="keys">
+          <button class="key" id="prev" aria-label="Previous track"><svg viewBox="0 0 24 24"><path d="M7 6v12M18 6l-8 6 8 6z" /></svg></button>
+          <button class="key main" id="play" aria-label="Play"><svg viewBox="0 0 24 24"><path class="i-play" d="M8 5l11 7-11 7z" /><path class="i-pause" d="M8 6v12M16 6v12" /></svg></button>
+          <button class="key" id="next" aria-label="Next track"><svg viewBox="0 0 24 24"><path d="M17 6v12M6 6l8 6-8 6z" /></svg></button>
+          <label class="volume"><span>Volume</span><input type="range" id="volume" min="0" max="127" value="64"></label>
+        </div>
+      </div>
+    </div>
+    <ol class="tracks" id="tracks"></ol>
+    <p id="music-hint">Select music files on this computer, or drop them anywhere on the page. They go to your board and nowhere else.</p>
+    <p class="row"><button class="pad" id="add">Add music</button><button class="plain" id="demo">Try the demo tune</button></p>
+    <input type="file" id="files" accept="audio/*,.mp3,.m4a,.aac,.flac,.ogg,.opus,.wav,.webm,.mka" multiple hidden>
+  </section>
+
+  <details class="inside">
+    <summary>What the board reports</summary>
+    <dl id="numbers"></dl>
+    <pre id="log" tabindex="0" aria-label="Log of the board"></pre>
+  </details>
+</main>
+
+<footer>
+  <p>This page and the program on the board are free software under the AGPL. <a id="source" href="https://github.com/pcider/baretooth">Source code</a>, <a href="./licenses.txt">licences of the parts</a>.</p>
+  <p>Not affiliated with Espressif Systems or the Bluetooth SIG, and not a qualified Bluetooth product.</p>
+</footer>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
