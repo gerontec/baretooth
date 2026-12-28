@@ -263,6 +263,7 @@ typedef struct {
 	bool     last_x_valid;
 	bool     last_x_long;     /* local change: the last exchange sent a packet of ours of 3 slots */
 	bool     skips;           /* local change: after an empty window it was too late for the next central slot */
+	bool     refused;         /* local change: the radio refused the last window */
 	uint32_t after_clk;       /* local change: the first central slot after the last exchange that heard a packet */
 	uint32_t again_clk;       /* local change: where the central's packet comes again if it did not (sl_link_arm), */
 	uint8_t  again_d;         /* ... clock ticks from one to the next, */

@@ -197,6 +197,8 @@ typedef struct {
 	uint32_t     gap_hits;    /* ... items that never started because of it */
 	uint32_t     built_tag;   /* local change, --p-build: the exchange whose build time op_now has told */
 	uint32_t     built_us;    /* ... and what it was: the radio gets the exchange that much later */
+	int64_t      answer_over; /* local change, --p-gap: the end of the last answer's slot */
+	uint32_t     too_close;   /* ... windows refused because of it */
 } node_t;
 
 static struct {
@@ -227,6 +229,8 @@ static struct {
 	uint32_t p_slow_us;    /* local change: and every fourth time up to so much longer (--p-slow): what else runs there
 	                        * takes the flash cache (a C3 that decodes SBC: 290 to 810 us for the same build) */
 	uint32_t slow_prng;
+	uint32_t p_gap_us;     /* local change: and refuses a window that begins sooner than so long after the slot of its last
+	                        * answer (--p-gap; the C3, whose answer items end some 60 us into the next slot) */
 	uint32_t idle_ms;      /* local change: an idle link (POLLs only) this long after the LMP exchange (--idle) */
 	bool     c3p;          /* local change: --c3-periph, the C3 as the peripheral of a C6 (leads, idle link, 1-slot
 	                        * packets from the peripheral; node 0 the central only) */
@@ -370,6 +374,11 @@ static int put_rx(node_t *n, const br_radio_rx_req_t *rx, uint8_t kind)
 	const uint32_t lead = (kind == IT_RXR && W.p_win_us != 0u) ? W.p_win_us : lead_of(n);
 	if (t0 < W.now + built + (int64_t)lead * NS || pool_full(n, kind == IT_RXR ? 2 : 1)) {
 		n->refused++;
+		return -1;
+	}
+	if (kind == IT_RXR && n->id == P && W.p_gap_us != 0u && t0 < n->answer_over + (int64_t)W.p_gap_us * NS) {
+		n->refused++;
+		n->too_close++;
 		return -1;
 	}
 	item_t *it = item_new(n);
@@ -1169,7 +1178,7 @@ static void rx_settle(node_t *n, item_t *it)
 		if (tx) {
 			const int64_t ta = true_of(n, tx->anchor_us);
 			if (ta - W.now >= (int64_t)W.turn_us * NS && put_tx(n, tx, false) == 0) {
-				/* on its way */
+				n->answer_over = ta + 625 * NS; /* on its way */
 			} else {
 				n->late_answers++;
 				defer_t *e = defer_new();
@@ -1467,6 +1476,7 @@ static int paced(int from, uint32_t s, const char *what)
 	br_slave_diag_t d;
 	br_engine_get_slave_diag(W.n[P].eng, &d);
 	const uint32_t answers = d.replies, with_data = d.replies_data;
+	const uint32_t close0 = W.n[P].too_close, on_time0 = d.gap_heard[2], late0 = d.gap_heard[3];
 	br_build_times_t b0, b1;
 	br_engine_get_build_times(W.n[C].eng, &b0);
 	for (int k = 0; k < NODES; k++) {
@@ -1511,6 +1521,13 @@ static int paced(int from, uint32_t s, const char *what)
 			(unsigned)d.slot_steps[0], (unsigned)d.slot_steps[1]);
 	printf("  %-24s the other way: %u of %u, mean delay %.1f ms, most %.1f ms\n", what, (unsigned)back_came, (unsigned)back,
 			back_came ? (double)back_sum / 1e6 / back_came : 0.0, (double)back_most / 1e6);
+	const uint32_t too_close = W.n[P].too_close - close0, on_time = d.gap_heard[2] - on_time0, too_late = d.gap_heard[3] - late0;
+	if (W.p_gap_us != 0u) {
+		printf("  %-24s %u windows refused after an answer; the next one %u times 6 slots after a packet, %u times 8\n", what,
+				(unsigned)too_close, (unsigned)on_time, (unsigned)too_late);
+		CHECK(from != C || (too_close > 100u && on_time > count / 2u && too_late * 50u < on_time),
+				"%s: after a refused window the next one came too late for the central's packet", what);
+	}
 	CHECK(back_came + 1u >= back && back_most < 500000000LL, "%s: the other way %u of %u came, the last after up to %.0f ms", what,
 			(unsigned)back_came, (unsigned)back, (double)back_most / 1e6);
 	CHECK(came == count, "%s: %u of %u frames came", what, (unsigned)came, (unsigned)count);
@@ -3673,6 +3690,8 @@ int main(int argc, char **argv)
 			W.p_null_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--p-slow") && i + 1 < argc) {
 			W.p_slow_us = (uint32_t)atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--p-gap") && i + 1 < argc) {
+			W.p_gap_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--p-build") && i + 1 < argc) {
 			W.p_build_us = (uint32_t)atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--idle") && i + 1 < argc) {

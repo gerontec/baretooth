@@ -710,6 +710,7 @@ void br_slave_fresh(br_engine_t *e)
 	s->last_x_data = false;
 	s->last_x_long = false;
 	s->skips       = false;
+	s->refused     = false;
 	s->again_n     = 0u;
 	s->ks_d[0]     = 0u;
 	s->ks_d[1]     = 0u;
@@ -1264,11 +1265,17 @@ static void sl_link_arm(br_engine_t *e)
 	sl_built(e, now, light);
 	/* the answer the radio should reserve time for: after a 3-slot packet when long ones are expected */
 	if (e->ops.schedule_rx_reply(e->ops.ctx, &rx, &x->reply[expect_long ? 1 : 0][x->has_data && !light ? 0 : 1]) != 0) {
+		/* The slot after it at once, the first time. The C3 refuses a window right after its own answer, and is asked for
+		 * one when it has built the last answers fast. Two slots of waiting made it miss the next one as well, in which
+		 * the C6 as the central sends: 8 % of its packets came twice, and the bitrate fell in a third of the runs
+		 * (2026-12-29; sim_duplex --p-gap) */
 		x->armed    = false;
 		s->next_clk = (clk + 4u) & CLK_MASK;
-		sl_timer(e, BR_TWO_SLOTS_US);
+		sl_timer(e, s->refused ? BR_TWO_SLOTS_US : 1u);
+		s->refused  = true;
 		return;
 	}
+	s->refused = false;
 	s->diag.exchanges++;
 	s->diag.win_half[(clk >> 2) & 1u]++;
 	if (s->last_x_valid) {
