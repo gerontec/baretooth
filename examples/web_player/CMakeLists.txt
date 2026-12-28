@@ -14,3 +14,13 @@ if(NOT DEFINED PROJECT_VER)
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(web_player)
+
+# licenses.txt: the licences of what the firmware contains from ESP-IDF. Goes with the firmware on the page. The first
+# one also covers Espressif's Bluetooth controller, PHY and coexistence libraries
+set(licences "${CMAKE_BINARY_DIR}/licenses.txt")
+file(WRITE "${licences}" "In the firmware, from ESP-IDF v5.5.5, Copyright Espressif Systems (Shanghai) CO LTD and others\n")
+foreach(part LICENSE components/freertos/FreeRTOS-Kernel/LICENSE.md components/mbedtls/mbedtls/LICENSE
+             components/newlib/COPYING.NEWLIB)
+    file(READ "$ENV{IDF_PATH}/${part}" text)
+    file(APPEND "${licences}" "\n---- ${part} ----\n\n${text}")
+endforeach()

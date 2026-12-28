@@ -4,6 +4,13 @@ Notable changes to BareTooth, called softbr-a2dp up to 0.2.0. The format follows
 Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning (`library.json`,
 `idf_component.yml`).
 
+## [Unreleased]
+
+### Added
+- **A music player in the browser**: a [web page](web/README.md) installs the new `examples/web_player` on an ESP32-C3,
+  S3 or C6 and plays music files from the computer on Bluetooth headphones. CI builds and tests it, and can publish it
+  to GitHub Pages.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

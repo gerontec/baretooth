@@ -8,13 +8,15 @@ import { RATE, Resampler, toPcm } from './resample.js'
 const AHEAD = 4 * RATE * 4 // bytes of sound kept ready: 4 s
 const BYTES = 4 * RATE // a second
 const LATE = 0.3 // s between leaving the board's buffer and being heard
-export const SETTLE = 2500 // ms between the headphones' connection and the first sound, which some would cut off
+const SETTLE = 2500 // ms between the headphones' connection and the first sound, which some would cut off
 
 export class Player extends Emitter {
   tracks = []
   at = -1 // the track that plays
   playing = false
   #open
+  #settle
+  #phones = false // there is someone to play to
   #board = null
   #run = 0 // counts jumps: work for an older one stops
   #queue = []
@@ -29,9 +31,10 @@ export class Player extends Emitter {
   #live = false // the board has a run of ours
   position = 0
 
-  constructor(openFile) {
+  constructor(openFile, settle = SETTLE) {
     super()
     this.#open = openFile
+    this.#settle = settle
   }
 
   get track() {
@@ -46,13 +49,15 @@ export class Player extends Emitter {
 
   detach() {
     this.#board = null
+    this.#phones = false
     this.#stop()
     this.#set(false)
   }
 
   // the headphones are there (or not any more)
   connected(yes) {
-    if (yes) this.#ready = Date.now() + SETTLE
+    this.#phones = yes
+    if (yes) this.#ready = Date.now() + this.#settle
     else this.pause()
   }
 
@@ -109,7 +114,7 @@ export class Player extends Emitter {
   }
 
   play() {
-    if (!this.#board || !this.track || this.track.error || this.playing) return
+    if (!this.#phones || !this.track || this.track.error || this.playing) return
     this.#set(true)
     if (!this.#live) this.#jump(this.at, this.position)
     else this.#start()
@@ -130,7 +135,7 @@ export class Player extends Emitter {
   pick(id) {
     const i = this.tracks.findIndex(t => t.id === id)
     if (i < 0) return
-    this.#set(!!this.#board)
+    this.#set(this.#phones)
     this.#jump(i, 0)
   }
 

@@ -38,6 +38,15 @@ Third-party code included in this repository, each part under its own licence:
   esp32-p4-c6-le-audio; our changes to them and the rest of those files are under the AGPL.
 - components/softbr_a2dp/docs/c6-link-layer.md and measurements.md: from the same project's docs/, MIT License as above.
 
+Not included, installed by pnpm when the web page in web/ is built, and then part of it:
+
+- esptool-js (Espressif Systems), Apache License 2.0, with esp-flasher-stub (Espressif Systems), Apache License 2.0 or
+  MIT License, pako, MIT and Zlib License, and atob-lite, MIT License.
+- mediabunny, Mozilla Public License 2.0.
+- The font M PLUS Rounded 1c, Copyright 2021 The M+ FONTS Project Authors, SIL Open Font License 1.1.
+
+The built page has all their licences in licenses.txt.
+
 Not included, taken from ESP-IDF at build time:
 
 - ESP-IDF v5.5.5 (Espressif Systems), Apache License 2.0.

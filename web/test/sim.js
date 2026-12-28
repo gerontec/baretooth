@@ -119,6 +119,7 @@ export function simBoard({ speed = 1, buffer = 49152, answers = true, bonds = []
   }
 
   sim.say = say
+  sim.already = s => (out ? state(s) : (sim.state = s))
   sim.restart = () => {
     sim.playing = false
     ring = taken = 0

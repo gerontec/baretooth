@@ -18,26 +18,33 @@ function commit() {
   }
 }
 
-// licenses.txt: ours, and those of every package that ends up in the page
-function licences() {
+// licenses.txt: ours, and those of all that ends up in the page and in the firmware. One file: inside the page
+function licences(single) {
+  const RULE = '\n\n' + '='.repeat(100) + '\n\n'
+  const read = f => readFileSync(join(root, '..', f), 'utf8').trim()
   const part = dir => {
     const p = JSON.parse(readFileSync(join(dir, 'package.json')))
     const files = readdirSync(dir).filter(f => /^(licen[cs]e|copying|notice)/i.test(f))
     const text = files.map(f => readFileSync(join(dir, f), 'utf8').trim()).join('\n\n')
     if (!text) throw new Error(`${p.name}: no licence text`)
-    return `${p.name} ${p.version} (${p.license})\n\n${text}\n`
+    return `${p.name} ${p.version} (${p.license})\n\n${text}`
   }
   return {
     name: 'licences',
+    enforce: 'post',
     generateBundle(_, bundle) {
       const dirs = new Set([realpathSync(join(root, 'node_modules/@fontsource/m-plus-rounded-1c'))]) // CSS is not in the list below
       for (const id of Object.values(bundle).flatMap(c => c.moduleIds ?? [])) {
         const m = /^\0?(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(id)
         if (m) dirs.add(m[1])
       }
-      const own = ['ADDITIONAL-PERMISSION.md', 'NOTICE', 'LICENSE'].map(f => readFileSync(join(root, '..', f), 'utf8').trim())
-      const rule = '\n\n' + '='.repeat(100) + '\n\n'
-      this.emitFile({ type: 'asset', fileName: 'licenses.txt', source: ['BareTooth\n\n' + own.join('\n\n'), ...[...dirs].sort().map(part)].join(rule) })
+      const lib = 'components/softbr_a2dp/third_party/'
+      const texts = ['BareTooth\n\n' + ['ADDITIONAL-PERMISSION.md', 'NOTICE', 'LICENSE'].map(read).join('\n\n')]
+      texts.push('Soft-BR\n\n' + read(lib + 'softbr/NOTICE') + '\n\n' + read(lib + 'softbr/LICENSE'), 'SBC decoder\n\n' + read(lib + 'oi_sbc/LICENSE'))
+      if (existsSync(join(root, 'public/firmware/licenses.txt'))) texts.push(read('web/public/firmware/licenses.txt'))
+      const source = [...texts, ...[...dirs].sort().map(part)].join(RULE)
+      if (single) bundle['index.html'].source = bundle['index.html'].source.replace('</body>', () => `<script type="text/plain" id="licences">${source.replaceAll('</script', '<\\/script')}</script>\n</body>`)
+      else this.emitFile({ type: 'asset', fileName: 'licenses.txt', source })
     },
   }
 }
@@ -59,7 +66,7 @@ const inline = {
     const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json')))
     const files = Object.fromEntries(manifest.builds.flatMap(b => b.parts).map(p => [p.path, readFileSync(join(dir, p.path)).toString('base64')]))
     const icon = `data:image/svg+xml;base64,${readFileSync(join(root, 'public/icon.svg')).toString('base64')}`
-    return html.replace('./icon.svg', icon).replace('./licenses.txt', `${REPO}/blob/main/NOTICE`)
+    return html.replace('./icon.svg', icon)
       .replace('</body>', () => `<script type="application/json" id="firmware">${JSON.stringify({ manifest, files })}</script>\n</body>`)
   },
 }
@@ -72,6 +79,6 @@ export default defineConfig(({ command, mode }) => {
     base: './',
     define: { __SOURCE__: JSON.stringify(sha ? `${REPO}/tree/${sha}` : REPO) },
     build: { outDir: single ? 'dist-single' : 'dist', target: 'es2022', assetsInlineLimit: single ? 1e8 : 0, copyPublicDir: !single, chunkSizeWarningLimit: 1500 },
-    plugins: single ? [inline, viteSingleFile()] : [licences(), ...(command === 'build' ? [policy] : [])],
+    plugins: single ? [inline, licences(true), viteSingleFile()] : [licences(false), ...(command === 'build' ? [policy] : [])],
   }
 })

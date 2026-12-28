@@ -49,7 +49,11 @@ export async function install(port, fw, on) {
       // entered over USB, its loader would start itself again: clear "download" and restart (LP_AON_SYS_CFG_REG). The
       // answer to this gets lost in the restart
       await Promise.race([loader.writeReg(0x600b1034, 0x80000000, 0xc0000000).catch(() => {}), sleep(500)])
-    } else await loader.after('hard_reset')
+    } else {
+      // an earlier program may have told the S3 to stay in its loader (RTC_CNTL_OPTION1_REG)
+      if (chip === 'ESP32-S3') await loader.writeReg(0x6000812c, 0, 1).catch(() => {})
+      await loader.after('hard_reset')
+    }
     return chip
   } finally {
     await transport.disconnect().catch(() => {})

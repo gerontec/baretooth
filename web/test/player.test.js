@@ -35,9 +35,10 @@ async function setup(files, o = {}) {
   const sim = simBoard({ speed: 20, bonds: [{ addr: 'AA:00:00:00:00:01', name: 'Phones' }], ...o })
   const board = new Board(sim.port)
   await board.open()
-  const player = new Player(openFile)
+  const player = new Player(openFile, 50)
   player.attach(board)
   assert.equal(await board.connect(), '')
+  player.connected(true)
   await player.add(files)
   return { sim, board, player }
 }
@@ -112,6 +113,22 @@ test('a jump starts at the right place', async () => {
   assert.equal(samples(sim.sound)[0], 100)
   player.previous()
   assert.equal(player.track.title, 'one')
+  await board.close()
+})
+
+test('without headphones nothing plays', async () => {
+  const { sim, player, board } = await setup([file('one', 0, 9), file('two', 5, 9)])
+  player.connected(false)
+  player.pick(player.tracks[1].id)
+  assert.equal(player.track.title, 'two')
+  assert.equal(player.playing, false)
+  player.play()
+  assert.equal(player.playing, false)
+  assert.equal(sim.streams.length, 0)
+  player.connected(true)
+  player.play()
+  await until(() => sim.sound.length > 5, 'playing')
+  assert.equal(samples(sim.sound)[0], 5)
   await board.close()
 })
 

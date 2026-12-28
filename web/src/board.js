@@ -33,6 +33,7 @@ export class Board extends Emitter {
   #shut = null
   #loop = null
   #found = []
+  #hello = null // the answer to ours, until all of it is here
   #waiting = new Map()
   #stream = 0
   #source = null
@@ -202,11 +203,17 @@ export class Board extends Emitter {
     }
   }
 
+  #greeted() {
+    if (this.#hello) this.#waiting.get('hello')?.(this.#hello)
+    this.#hello = null
+  }
+
   #json(m) {
     if (m.t === 'hello') {
       // it says hello by itself after a restart (the reset button, a loose cable): then it plays nothing any more
       if (m.nonce === 0 && this.info) this.emit('restart')
-      this.#waiting.get('hello')?.(m)
+      this.#hello = m
+      if (m.error) this.#greeted()
     } else if (m.t === 'done') this.#waiting.get('done:' + m.op)?.(m)
     else if (m.t === 'found') this.#found.push(m)
     else if (m.t === 'bonds') {
@@ -218,6 +225,7 @@ export class Board extends Emitter {
     } else if (m.t === 'state') {
       this.state = m
       this.emit('state', m)
+      this.#greeted()
     } else if (m.t === 'step') {
       this.state = { ...this.state, state: m.state }
       this.emit('state', this.state)

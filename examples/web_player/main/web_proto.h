@@ -8,7 +8,7 @@
  *   'B' 'T' | type | stream | length (u16) | CRC-16/CCITT of the 6 bytes before | `length` bytes
  * All numbers are little-endian. Bytes that fit no header are skipped until one does.
  *
- *   'H' hello: u32 nonce            'S' search: u16 ms              'X' stop the search or connect that runs
+ *   'H' hello: u32 nonce, also 'X'  'S' search: u16 ms              'X' stop the search or connect that runs
  *   'C' connect: address (6)        'L' connect the one used last   'D' disconnect
  *   'F' forget: address (6)         'V' volume: u8 0..127           'P' play     'U' pause
  *   'N' new stream: u32 sample rate, u8 channels. What waits of the last one is dropped.
@@ -19,7 +19,8 @@
  * Board to page, one line each, starting with '@' (other lines are log):
  *   @c <stream> <bytes>     credit: so much of the stream has left the board's buffer. The page keeps at most `buffer`
  *                           bytes (from hello) beyond that on the way, so nothing is ever dropped.
- *   @{"t":"...",...}        all else, as JSON
+ *   @{"t":"...",...}        all else, as JSON. The answer to hello is "hello", "bonds", a "bond" each and "state", or a
+ *                           "hello" with an error alone.
  */
 #pragma once
 

@@ -12,6 +12,7 @@ const wire = new Wire($('wire'))
 let board = null
 let port = null
 let fw = null
+let asked = false // a search or a connect of ours is running
 let chosen = '' // the headphones we want: they are connected again after a restart
 
 const show = (section, state) => ($(section).dataset.state = state)
@@ -170,7 +171,9 @@ async function connect(addr, name) {
   if (!board) return
   const b = board
   busy(`Connecting to ${name || 'your headphones'}`)
+  asked = true
   const error = await b.connect(addr)
+  asked = false
   if (b !== board) return
   if (error) {
     show('phones', 'none')
@@ -187,11 +190,13 @@ async function search() {
   busy('Searching for about ten seconds')
   let all = []
   let bad = ''
+  asked = true
   try {
     all = await b.search()
   } catch {
     bad = 'The search did not work. Try again.'
   }
+  asked = false
   if (b !== board) return
   show('phones', 'none')
   const sound = all.filter(d => d.audio)
@@ -227,7 +232,9 @@ function onState(s) {
     $('phones-name').textContent = s.name || 'Headphones'
     show('phones', 'ready')
     fail('phones')
-  } else if (s.state === 'idle' && $('phones').dataset.state !== 'busy') {
+  } else if (s.state === 'connecting' && !asked) {
+    busy(`Connecting to ${s.name || 'your headphones'}`) // begun before this page was opened
+  } else if (s.state === 'idle' && !asked) {
     if ($('phones').dataset.state === 'ready' && chosen) fail('phones', 'The headphones have disconnected.')
     show('phones', 'none')
     $('quality').textContent = ''
@@ -395,6 +402,7 @@ show('phones', 'wait')
 show('music', 'none')
 controls()
 $('source').href = __SOURCE__
+if ($('licences')) $('licences-link').href = URL.createObjectURL(new Blob([$('licences').textContent], { type: 'text/plain;charset=utf-8' }))
 firmware().then(f => (fw = f, offer()), () => {}) // or later, when it is wanted
 if (!navigator.serial) {
   $('unsupported').hidden = false

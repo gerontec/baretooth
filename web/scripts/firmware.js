@@ -30,5 +30,6 @@ const builds = dirs.map(dir => {
   }).sort((a, b) => a.offset - b.offset)
   return { chipFamily: FAMILY[chip], parts }
 })
+copyFileSync(join(dirs[0], 'licenses.txt'), join(out, 'licenses.txt')) // the same for all chips
 writeFileSync(join(out, 'manifest.json'), JSON.stringify({ name: 'BareTooth player', version, new_install_prompt_erase: false, builds }, null, 2) + '\n')
 console.log(`BareTooth player ${version}: ${builds.map(b => b.chipFamily).join(', ')}`)

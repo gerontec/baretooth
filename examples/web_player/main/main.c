@@ -34,6 +34,7 @@ static const char *TAG = "web_player";
 #define SOUND_MAX 65536
 #define SOUND_MIN 8192
 #define CREDIT_STEP 2048u
+#define DRY_MS 10000     /* without sound for so long, the page is probably closed: the stream stops until there is some */
 #define SCAN_MAX 16
 
 typedef struct {
@@ -48,6 +49,7 @@ static QueueHandle_t s_cmds;
 static SemaphoreHandle_t s_lock; /* s_sound */
 static wp_sound_t s_sound;
 static atomic_bool s_play;       /* the page wants sound to come out */
+static atomic_bool s_dry;        /* the page has sent no sound for a while */
 static esp_err_t s_init_err;
 static softbr_a2dp_device_t s_found[SCAN_MAX];
 static int s_found_n;
@@ -244,9 +246,10 @@ static void ctl_task(void *arg)
         }
         if (s_init_err == ESP_OK) {
             const softbr_a2dp_state_t st = state_now();
-            if (atomic_load(&s_play) && st == SOFTBR_A2DP_CONNECTED) {
+            const bool play = atomic_load(&s_play) && !atomic_load(&s_dry);
+            if (play && st == SOFTBR_A2DP_CONNECTED) {
                 softbr_a2dp_start();
-            } else if (!atomic_load(&s_play) && st == SOFTBR_A2DP_STREAMING) {
+            } else if (!play && st == SOFTBR_A2DP_STREAMING) {
                 softbr_a2dp_stop();
             }
         }
@@ -318,6 +321,10 @@ static void on_msg(const wp_msg_t *m, void *ctx)
             return;
         }
         c.nonce = wp_rd32(m->data);
+        if (s_init_err == ESP_OK) {
+            (void)softbr_a2dp_cancel(); /* a search or connect of the page before this one would hold the answer back */
+        }
+        atomic_store(&s_play, false); /* nor does this one play anything yet */
         break;
     case 'S':
         if (m->len != 2u) {
@@ -401,9 +408,11 @@ static void sound_task(void *arg)
         ch = s_sound.channels;
         taken = s_sound.taken;
         ended = s_sound.ended && s_sound.fill == 0;
+        const bool empty = s_sound.fill == 0 && at == have;
         xSemaphoreGive(s_lock);
 
         const TickType_t now = xTaskGetTickCount();
+        atomic_store(&s_dry, empty && now - t_empty >= pdMS_TO_TICKS(DRY_MS));
         if (taken - said >= CREDIT_STEP || (taken != said && at == have) || now - t_credit >= pdMS_TO_TICKS(100)) {
             say(0, "@c %u %lu", stream, (unsigned long)taken); /* again and again: one may get lost */
             said = taken;

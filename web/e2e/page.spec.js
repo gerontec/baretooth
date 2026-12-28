@@ -72,6 +72,19 @@ test('a known board and known headphones come back by themselves', async ({ page
   await expect(page.locator('#phones-name')).toHaveText('Test Phones')
 })
 
+test('the page is opened while the board is still connecting', async ({ page }) => {
+  await open(page, { bonds: [PHONES] })
+  await page.evaluate(() => sim.already('connecting'))
+  await page.getByRole('button', { name: 'Select board' }).click()
+  await expect(page.locator('#phones-text')).toHaveText('Connecting to your headphones')
+  await page.evaluate(() => sim.already('idle'))
+  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeVisible()
+  await page.locator('#files').setInputFiles([file('tone.mp3'), file('tone.flac')])
+  await page.locator('#tracks .pick').nth(1).click()
+  await expect(page.locator('#title')).toHaveText('Eight Eighty')
+  await expect(page.locator('#play')).not.toHaveClass(/playing/)
+})
+
 test('the buttons on the headphones, volume, seek and the space bar', async ({ page }) => {
   await open(page, { bonds: [PHONES] }, true)
   await expect(page.locator('#phones-name')).toHaveText('Test Phones')

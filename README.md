@@ -261,6 +261,8 @@ All build with `examples/<name>/build.sh esp32c3|esp32s3|esp32c6 [AA:BB:CC:DD:EE
 - [`a2dp_wav`](examples/a2dp_wav): plays audio sent from a computer over the board's USB port.
   [`tools/play_wav.py`](tools/play_wav.py) converts any file `afconvert` (macOS) or `ffmpeg` reads and sends it
   (`pip install pyserial`; `--port`, or it finds the one Espressif USB board).
+- [`web_player`](examples/web_player): a music player in the browser. The [page](web) installs the firmware and plays
+  music files from the computer on Bluetooth headphones, through the board.
 - [`a2dp_sink`](examples/a2dp_sink): a Bluetooth speaker on an I2S DAC, or with the PCM over USB
   (`build.sh esp32c3 usb`); its [README](examples/a2dp_sink/README.md) has the pins and the recording script.
 - [`voice_bench`](examples/voice_bench): HFP and HSP voice, as an Audio Gateway (`build.sh esp32c6 ag`) or a
@@ -280,6 +282,7 @@ components/softbr_a2dp/third_party/softbr/br_ll/test/run.sh  # Soft-BR engine un
 components/softbr_a2dp/third_party/softbr/br_ll/sim/run.sh   # upstream link simulator
 components/softbr_a2dp/third_party/softbr/p4_bt_classic/test/host/run.sh   # Classic host
 components/softbr_a2dp/third_party/softbr/c6/test/run.sh    # ESP32-C6 adapter crash guard
+examples/web_player/test/run.sh                              # the messages between the web page and the board
 ```
 
 Everything that reads a peer's packets has a libFuzzer target (clang on Linux; the number is seconds per target):
