@@ -20,7 +20,7 @@ uint16_t wp_crc16(const uint8_t *p, size_t n)
     while (n--) {
         c ^= (uint16_t)(*p++ << 8);
         for (int i = 0; i < 8; i++) {
-            c = (uint16_t)((c & 0x8000u) ? (c << 1) ^ 0x1021u : c << 1);
+            c = (uint16_t)((c & 0x8000u) ? (c << 1) ^ 0x1021 : c << 1);
         }
     }
     return c;
