@@ -87,7 +87,7 @@ jobs:
       - run: pnpm test
       - run: pnpm run firmware ../firmware/web-player-esp32c3 ../firmware/web-player-esp32s3 ../firmware/web-player-esp32c6
       - run: pnpm run build
-      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm exec playwright install --with-deps chromium firefox
       - run: pnpm run e2e
       - name: The page as one file
         run: pnpm run build:single

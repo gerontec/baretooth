@@ -33,7 +33,7 @@ const heard = page => page.evaluate(() => {
   let turns = 0
   const from = 20000, to = 20000 + 44100
   for (let i = from + 1; i < to; i++) if (x[2 * i] >= 0 && x[2 * i - 2] < 0) turns++
-  return { samples: x.length / 2, hz: turns, same: x.every((v, i) => i % 2 || v === x[i + 1]) }
+  return { samples: x.length / 2, hz: turns, apart: x.reduce((m, v, i) => (i % 2 ? m : Math.max(m, Math.abs(v - x[i + 1]))), 0) }
 })
 
 test('from an empty page to music, and back @phone', async ({ page }) => {
@@ -57,7 +57,7 @@ test('from an empty page to music, and back @phone', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible() // the end
   const got = await heard(page)
   expect(got.hz).toBe(440)
-  expect(got.same).toBe(true)
+  expect(got.apart).toBeLessThan(5) // left and right are the same, but Firefox adds its own dither to each when it decodes MP3
   expect(Math.abs(got.samples - 11 * 44100)).toBeLessThan(4000)
   expect(await page.evaluate(() => sim.overrun)).toBe(0)
   expect(await page.evaluate(() => sim.tracks.map(t => t.title))).toEqual(['Four Forty', 'Eight Eighty'])

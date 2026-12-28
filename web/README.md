@@ -52,9 +52,11 @@ You can open the one-file version straight from a disk. `firmware/manifest.json`
 
 ```sh
 pnpm test                                 # messages, resampler and player, with a simulated board
-pnpm exec playwright install chromium
-pnpm run build && pnpm run e2e            # the built page in a browser, with the same simulated board
+pnpm exec playwright install chromium firefox
+pnpm run build && pnpm run e2e            # the built page in both browsers, with the same simulated board
 ```
+
+With real boards (ESP32-C3 and C6) the page has only been tried in Chromium on Linux so far.
 
 ## Publish it
 
