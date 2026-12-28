@@ -58,7 +58,8 @@ pnpm exec playwright install chromium firefox
 pnpm run build && pnpm run e2e            # the built page in both browsers, with the same simulated board
 ```
 
-With real boards (ESP32-C3 and C6) the page has only been tried in Chromium on Linux so far.
+Tried with real boards so far: an ESP32-C3 and a C6 in Chromium on Linux, and a C3 in Firefox 163 (Developer Edition)
+on macOS.
 
 ## Publish it
 

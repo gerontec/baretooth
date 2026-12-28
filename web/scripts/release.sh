@@ -7,7 +7,7 @@ set -euo pipefail
 page=$1 commit=$2
 dir=$(mktemp -d)
 cp "$page" "$dir/baretooth-player.html"
-notes="Download \`baretooth-player.html\` and open it in Chrome or Edge. It installs the player on an ESP32-C3, S3 or C6 \
+notes="Download \`baretooth-player.html\` and open it in Chrome, Edge or Firefox. It installs the player on an ESP32-C3, S3 or C6 \
 and plays your music on Bluetooth headphones: [how to try it](https://github.com/$GH_REPO#try-it-in-your-browser).
 
 Built from $commit."

@@ -22,10 +22,11 @@ settings, how it works) and [`docs/api.md`](components/softbr_a2dp/docs/api.md) 
 ## Try it in your browser
 
 The [web player](web) installs a music player on the board and sends it the music from your computer. You need an
-ESP32-C3, S3 or C6 board, a USB cable, Bluetooth headphones or a speaker, and Chrome or Edge on a computer.
+ESP32-C3, S3 or C6 board, a USB cable, Bluetooth headphones or a speaker, and Chrome, Edge or Firefox (151 or later)
+on a computer.
 
 1. Download [`baretooth-player.html`](https://github.com/pcider/baretooth/releases/download/player/baretooth-player.html)
-   and open it in Chrome or Edge. The firmware for all three chips is inside.
+   and open it in one of these browsers. The firmware for all three chips is inside.
 2. Connect the board, press "Select board" and select "USB JTAG/serial debug unit" in the list.
 3. Press "Install player". This takes about ten seconds and replaces the program on the board.
 4. Put the headphones in pairing mode, press "Search", and connect them.
@@ -126,6 +127,7 @@ A phone, computer, headset or speaker is named here once it has been tried by ha
 | Baseus Bass BH1 Lite (headphones) | ESP32-C3, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 45 s and 24 s, no packet lost, bitpool 28 |
 | Baseus Bass BH1 Lite (headphones) | ESP32-C6, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 24 s and 46 s; crackles in the first 15 s (162 packets lost) while the bitpool came down from 35 to 16, clean after that |
 | Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, AAC | before 0.3.0, 2026-12-24 | AAC-LC 96 kbit/s, 44.1 kHz stereo, a track of 45 s: no frame lost, one short dropout heard |
+| Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, [web player](web) | after 0.3.0, 2026-12-28 | played from Firefox on macOS, sounds good; no figures taken |
 
 Both boards reconnected from a saved pairing. The other runs with headphones in these documents are from earlier
 versions, so they give no names.
@@ -337,7 +339,7 @@ qualification and radio regulations. It drives the radio in ways the chip vendor
 
 ## Licence and credits
 
-Copyright 2026 the BareTooth authors. GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)), with
+Copyright 2026 cider. GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)), with
 an additional permission for Espressif's binary libraries ([ADDITIONAL-PERMISSION.md](ADDITIONAL-PERMISSION.md)).
 
 In short (the licence text is what counts): use it for anything, and what you only use yourself you need not share. A
