@@ -24,6 +24,9 @@ async function get(url) {
 
 export class WrongChip extends Error {}
 
+// register, value and mask that clear the "download" flag: LP_AON_SYS_CFG_REG bit 30, RTC_CNTL_OPTION1_REG bit 0
+const STAY = { 'ESP32-C6': [0x600b1034, 0, 0x40000000], 'ESP32-S3': [0x6000812c, 0, 1] }
+
 // on: { chip(name), progress(0..1), log(line) }. The port is closed when this returns
 export async function install(port, fw, on) {
   const { ESPLoader, Transport } = await import('esptool-js')
@@ -45,15 +48,9 @@ export async function install(port, fw, on) {
         on.progress?.((before + files[i].data.length * (total ? done / total : 1)) / all)
       },
     })
-    if (chip === 'ESP32-C6') {
-      // entered over USB, its loader would start itself again: clear "download" and restart (LP_AON_SYS_CFG_REG). The
-      // answer to this gets lost in the restart
-      await Promise.race([loader.writeReg(0x600b1034, 0x80000000, 0xc0000000).catch(() => {}), sleep(500)])
-    } else {
-      // an earlier program may have told the S3 to stay in its loader (RTC_CNTL_OPTION1_REG)
-      if (chip === 'ESP32-S3') await loader.writeReg(0x6000812c, 0, 1).catch(() => {})
-      await loader.after('hard_reset')
-    }
+    // an earlier program may have told the chip to stay in its loader, and that outlives the restart
+    if (STAY[chip]) await loader.writeReg(...STAY[chip]).catch(() => {})
+    await loader.after('hard_reset')
     return chip
   } finally {
     await transport.disconnect().catch(() => {})

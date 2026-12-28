@@ -63,7 +63,7 @@ const LOST = () => /Linux/.test(navigator.platform) && !/Android/.test(navigator
   : 'The board went away while it was opened. Check the cable, then select the board again.'
 
 async function started(p, ms) {
-  const b = new Board(p)
+  const b = new Board(p).on('log', onLog) // from the start: it also shows what another program says
   await b.open(ms)
   return b
 }
@@ -79,7 +79,7 @@ function meet(b) {
   wire.board = true
   wire.draw()
   b.on('state', onState).on('bonds', known).on('restart', onRestart).on('lost', () => gone('The board was unplugged.'))
-    .on('key', onKey).on('volume', m => ($('volume').value = m.volume)).on('stats', onStats).on('log', onLog)
+    .on('key', onKey).on('volume', m => ($('volume').value = m.volume)).on('stats', onStats)
     .on('taken', n => wire.taken(n))
   player.attach(b)
   if (error) {

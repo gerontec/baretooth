@@ -146,6 +146,10 @@ Evidence tags used throughout:
   - [62. ESP-IDF v5.5.5 version guard for binary offsets and hooks](#62-esp-idf-v555-version-guard-for-binary-offsets-and-hooks)
   - [63. C6 controller task stack size, LE sleep, and br_host priority Kconfig requirements](#63-c6-controller-task-stack-size-le-sleep-and-br_host-priority-kconfig-requirements)
   - [64. C3/S3 RAM copy of r_plf_funcs_p for assert-time schedule tracing](#64-c3s3-ram-copy-of-r_plf_funcs_p-for-assert-time-schedule-tracing)
+- [Flashing and the USB port](#flashing-and-the-usb-port)
+  - [122. Restarting the board from the browser after flashing](#122-restarting-the-board-from-the-browser-after-flashing)
+  - [123. Opening the USB port from a browser without restarting the board](#123-opening-the-usb-port-from-a-browser-without-restarting-the-board)
+  - [124. Chromium on Linux loses a port that Python has used](#124-chromium-on-linux-loses-a-port-that-python-has-used)
 
 ---
 
@@ -1932,3 +1936,46 @@ Evidence tags used throughout:
 - **Evidence**: **hardware measured**; built and used on C3 (2026-12-05 to 2026-12-09) to diagnose `sch_prog.c` 560/563 asserts.
 - **Where**: `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `CONFIG_SOFTBR_RW_PROG_TRACE`, `tr()`, `s_plf_copy`, `br_c3_radio_dump_prog()`, `hook_controller_asserts()`, `hook_assert_err()`, `hook_assert_param()`, `components/softbr_a2dp/Kconfig`
 - **Status**: off by default (`CONFIG_SOFTBR_RW_PROG_TRACE=n`)
+
+---
+
+## Flashing and the USB port
+
+### 122. Restarting the board from the browser after flashing
+- **Chips**: all (web page)
+- **Origin**: local change (2026-12-28)
+- **Problem**: On the ESP32-C6, a restart through `LP_AON_SYS_CFG_REG` (bit 31 of `0x600B1034`, which restarts only the
+  HP system) goes back to the ROM loader when the loader was entered over the USB port, probably because the chip does
+  not read the boot mode again. The page used that write at first, and a new installation did not start.
+- **What was done**: The page leaves the restart to esptool-js: DTR off, then a pulse on RTS, which resets the whole chip.
+  Before that it clears the flag with which a program can ask for the loader, since the flag outlives a restart: bit 30 of
+  `0x600B1034` on the C6, bit 0 of `RTC_CNTL_OPTION1_REG` (`0x6000812C`) on the S3.
+- **Evidence**: **hardware measured** (Chromium 151). C6: the register alone never started the program (0 of 6), a pulse
+  on RTS with DTR off always did (3 of 3). With the final page 5 of 5 installations started on the C6 and 3 of 3 on the
+  C3. The S3 part has not run on hardware.
+- **Where**: `web/src/flash.js` (`STAY`, `install`)
+- **Status**: in use
+
+### 123. Opening the USB port from a browser without restarting the board
+- **Chips**: all (USB-Serial-JTAG, web page)
+- **Origin**: local change (2026-12-28)
+- **Problem**: The USB port restarts the chip when RTS is on and DTR is off. The operating system turns both on when a
+  program opens the port. Turning both off in one `setSignals` call restarted an ESP32-C3 each time (reset reason
+  `0x15`, `USB_UART_CHIP_RESET`), so every reload of the page cut the music and the Bluetooth connection.
+- **What was done**: The page turns RTS off first and DTR in a second call.
+- **Evidence**: **hardware measured** (C3, Chromium 151 on Linux, each way twice): both at once and DTR first restarted
+  the board both times. RTS first, both left on, and only opening the port never did.
+- **Where**: `web/src/board.js` (`open`)
+- **Status**: in use
+
+### 124. Chromium on Linux loses a port that Python has used
+- **Chips**: all (web page)
+- **Origin**: local change (2026-12-28)
+- **Problem**: pyserial, which esptool and `idf.py monitor` use, sets `VMIN` to 0, and Linux keeps that for the next
+  program. A read with nothing to read then gives 0 bytes at once. Chromium takes 0 bytes for an unplugged device and ends
+  the port with "The device has been lost", a few milliseconds after it was opened. A page can't change `VMIN`.
+- **What was done**: The page notices that the port went away while it was being opened, and on Linux tells the user to run
+  `stty -F /dev/ttyACM0 min 1`.
+- **Evidence**: **hardware measured** (C3, Chromium 151): lost every time with `min = 0`, never with `min = 1`.
+- **Where**: `web/src/board.js` (`PortLost`), `web/src/main.js` (`LOST`)
+- **Status**: in use
