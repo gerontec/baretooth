@@ -201,11 +201,11 @@ static bool checks_are_right(const Bench &b, const uint8_t *ra, const uint8_t *r
         return false;
     }
     uint8_t e[16];
-    br_ssp_f3_w(b.dh, w, &na[1], &nb[1], rb, &ca[2], kAddr[C], kAddr[P], e);
+    br_ssp_f3(b.dh, w, &na[1], &nb[1], rb, &ca[2], kAddr[C], kAddr[P], e);
     if (std::memcmp(e, &ea[1], 16) != 0) {
         return false;
     }
-    br_ssp_f3_w(b.dh, w, &nb[1], &na[1], ra, &cb[2], kAddr[P], kAddr[C], e);
+    br_ssp_f3(b.dh, w, &nb[1], &na[1], ra, &cb[2], kAddr[P], kAddr[C], e);
     return std::memcmp(e, &eb[1], 16) == 0;
 }
 
@@ -242,7 +242,7 @@ static int test_directions(bool sc)
             uint8_t h[16];
             for (int k = 0; k < 2; k++) {
                 const btc_oob_key_t &q = k == C ? kc : kp;
-                br_ssp_f1_w(b.pk[k], b.pk[k], w, q.r, 0u, h);
+                br_ssp_f1(b.pk[k], b.pk[k], w, q.r, 0u, h);
                 CHECK(!(k == C ? from_c : from_p) || std::memcmp(h, q.c, 16) == 0, "C = f1(PKx, PKx, r, 0)");
             }
             /* used up: what was given out by those whose data was used, and what was got */
@@ -324,7 +324,7 @@ static int test_wrong_data(bool sc)
         const size_t w = sc ? 32u : 24u;
         b.filter = [&](int from, Pdu &) {
             if (from != to && b.lmp[from].local_pk_sent) { /* and has made the hash fit once it knew the key */
-                br_ssp_f1_w(b.lmp[from].local_pk_le, b.lmp[from].local_pk_le, w, q.r, 0u, q.c);
+                br_ssp_f1(b.lmp[from].local_pk_le, b.lmp[from].local_pk_le, w, q.r, 0u, q.c);
             }
             return true;
         };
@@ -348,7 +348,7 @@ static int test_wrong_data(bool sc)
                 b.filter = [&](int from, Pdu &) {
                     if (from != liar && b.lmp[from].local_pk_sent) {
                         btc_oob_key_t &k = got(b.oob[liar], sc);
-                        br_ssp_f1_w(b.lmp[from].local_pk_le, b.lmp[from].local_pk_le, sc ? 32u : 24u, k.r, 0u, k.c);
+                        br_ssp_f1(b.lmp[from].local_pk_le, b.lmp[from].local_pk_le, sc ? 32u : 24u, k.r, 0u, k.c);
                     }
                     return true;
                 };
@@ -481,7 +481,7 @@ static int test_not_for_this_one(bool sc)
         b.pump();
         CHECK(b.paired() && b.oob[P].own != 0u, "paired, the data is still out");
         uint8_t h[16];
-        br_ssp_f1_w(b.pk[P], b.pk[P], sc ? 32u : 24u, gave.r, 0u, h);
+        br_ssp_f1(b.pk[P], b.pk[P], sc ? 32u : 24u, gave.r, 0u, h);
         CHECK(std::memcmp(h, gave.c, 16) != 0, "with another key than the one it stands for");
     }
     { /* not discoverable, nothing given: refused as ever */

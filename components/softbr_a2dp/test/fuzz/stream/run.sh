@@ -60,7 +60,7 @@ target_setup() {
     air)
         defs="-DSOFTBR_WITH_SECURE_CONNECTIONS=1"
         inc="-I$BR"
-        libsrc="$BR/br_air.c $BR/br_proto.c"
+        libsrc="$BR/br_air.c $BR/br_fast.c $BR/br_proto.c"
         ;;
     engine)
         defs="-DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1"

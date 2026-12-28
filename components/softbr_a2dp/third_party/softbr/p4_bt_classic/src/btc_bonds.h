@@ -1,11 +1,11 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-or-later AND MIT */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * The Classic devices the host remembers: for each its address, link key, name and what the last page needed.
- * Most recently used first, so that "connect the saved one" means the one used last and a new device pushes out
- * the one used longest ago. Pure C, tested on the host (tests/host/test_bt_classic.cpp).
+ * The devices this one is paired with, at most four, the most recently used first: what is needed to page each of them
+ * and to use its link key again. Kept in RAM as a list and in flash as one block. No locking here.
  *
- * The first version of the host stored one record alone ('BTC1'); a device holding that still has its speaker
- * paired after the update (btc_bonds_load reads both forms).
+ * Stored: a head of 8 bytes ("BTC2" as a little-endian number, how many, three zeros) and the records as they are in
+ * RAM. The first versions remembered one device, as a record without the head; that is still read.
  */
 #pragma once
 
@@ -14,126 +14,123 @@
 #include <stdint.h>
 #include <string.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#define BTC_BONDS_MAX      4
+#define BTC_BOND_MAGIC     0x42544331u /* of each record */
+#define BTC_BONDS_MAGIC_V2 0x42544332u /* of the head */
 
-#define BTC_BONDS_MAX      4u
-#define BTC_BOND_MAGIC     0x42544331u /* 'BTC1': in every record, and the whole of the first stored form */
-#define BTC_BONDS_MAGIC_V2 0x42544332u /* 'BTC2': header of the stored list */
-
+/* As it is in flash: the layout must not change. */
 typedef struct {
-    uint32_t magic; /* BTC_BOND_MAGIC */
+    uint32_t magic;
     uint8_t  addr[6];
-    uint8_t  page_scan_rep;
+    uint8_t  page_scan_rep; /* R0, R1, R2: how often it listens for pages */
     uint8_t  reserved;
-    uint16_t clock_offset;
-    uint16_t flags;
+    uint16_t clock_offset;  /* bits 2 to 16 of its clock minus ours, in bits 0 to 14 */
+    uint16_t flags;         /* the link key's type and what the host wants to know about it (btc_host.cpp) */
     uint8_t  link_key[16];
     char     name[64];
 } btc_bond_t;
 
 typedef struct {
     uint8_t    count;
-    btc_bond_t items[BTC_BONDS_MAX]; /* most recently used first */
+    btc_bond_t items[BTC_BONDS_MAX];
 } btc_bonds_t;
 
-/* 'BTC2', the count in one byte, three bytes of zero, then the records. */
-#define BTC_BONDS_STORE_MAX (8u + BTC_BONDS_MAX * sizeof(btc_bond_t))
+#define BTC_BONDS_HEAD_BYTES 8u
+#define BTC_BONDS_STORE_MAX  (BTC_BONDS_HEAD_BYTES + BTC_BONDS_MAX * sizeof(btc_bond_t))
 
-/* The place of the device in the list, -1 when it is not remembered. */
+#ifdef __cplusplus
+static_assert(sizeof(btc_bond_t) == 96u, "the records are in flash like this");
+#else
+_Static_assert(sizeof(btc_bond_t) == 96u, "the records are in flash like this");
+#endif
+
+/* Where the device is in the list, -1 if it is not */
 static inline int btc_bonds_find(const btc_bonds_t *b, const uint8_t addr[6])
 {
-    for (uint8_t i = 0u; i < b->count && i < BTC_BONDS_MAX; i++) {
-        if (memcmp(b->items[i].addr, addr, 6u) == 0) {
-            return (int)i;
+    for (int at = 0; at < (int)b->count; at++) {
+        if (memcmp(b->items[at].addr, addr, sizeof(b->items[at].addr)) == 0) {
+            return at;
         }
     }
     return -1;
 }
 
-/* The record of the device, moved to the front. A device not yet remembered gets an empty record there (address
- * and magic set); with the list full the one used longest ago makes room. */
+/* The device's record, now the first of the list. A new one is empty but for its address; in a full list it takes the
+ * place of the device that was used longest ago. */
 static inline btc_bond_t *btc_bonds_touch(btc_bonds_t *b, const uint8_t addr[6])
 {
-    btc_bond_t rec;
-    int at = btc_bonds_find(b, addr);
+    const int  at = btc_bonds_find(b, addr);
+    btc_bond_t bond;
+    size_t     before; /* records that move back by one */
     if (at >= 0) {
-        rec = b->items[at];
+        bond   = b->items[at];
+        before = (size_t)at;
     } else {
-        memset(&rec, 0, sizeof(rec));
-        rec.magic = BTC_BOND_MAGIC;
-        memcpy(rec.addr, addr, 6u);
+        memset(&bond, 0, sizeof(bond));
+        bond.magic = BTC_BOND_MAGIC;
+        memcpy(bond.addr, addr, sizeof(bond.addr));
         if (b->count < BTC_BONDS_MAX) {
             b->count++;
         }
-        at = (int)b->count - 1; /* the free place at the end, or the one used longest ago */
+        before = (size_t)b->count - 1u;
     }
-    memmove(&b->items[1], &b->items[0], (size_t)at * sizeof(btc_bond_t));
-    b->items[0] = rec;
+    memmove(&b->items[1], &b->items[0], before * sizeof(bond));
+    b->items[0] = bond;
     return &b->items[0];
 }
 
-/* Forgets the device. False: it was not remembered. */
+/* False: it was not there. The key of a device that is forgotten does not stay in RAM. */
 static inline bool btc_bonds_remove(btc_bonds_t *b, const uint8_t addr[6])
 {
     const int at = btc_bonds_find(b, addr);
     if (at < 0) {
         return false;
     }
-    memmove(&b->items[at], &b->items[at + 1], (size_t)(b->count - 1 - at) * sizeof(btc_bond_t));
     b->count--;
-    memset(&b->items[b->count], 0, sizeof(btc_bond_t)); /* no key left behind */
+    memmove(&b->items[at], &b->items[at + 1], ((size_t)b->count - (size_t)at) * sizeof(btc_bond_t));
+    memset(&b->items[b->count], 0, sizeof(btc_bond_t));
     return true;
 }
 
-/* The stored form of the list. Returns its length, 0 when `cap` is too small. */
+/* The list as it goes to flash; returns its length, 0 if it does not fit. */
 static inline size_t btc_bonds_store(const btc_bonds_t *b, uint8_t *out, size_t cap)
 {
-    const uint8_t n    = (b->count > BTC_BONDS_MAX) ? (uint8_t)BTC_BONDS_MAX : b->count;
-    const size_t  need = 8u + (size_t)n * sizeof(btc_bond_t);
-    if (cap < need) {
+    const uint32_t magic = BTC_BONDS_MAGIC_V2;
+    const size_t   items = b->count * sizeof(btc_bond_t);
+    if (cap < BTC_BONDS_HEAD_BYTES + items) {
         return 0u;
     }
-    const uint32_t magic = BTC_BONDS_MAGIC_V2;
-    memset(out, 0, 8u);
-    memcpy(out, &magic, 4u);
-    out[4] = n;
-    memcpy(out + 8u, b->items, (size_t)n * sizeof(btc_bond_t));
-    return need;
+    memset(out, 0, BTC_BONDS_HEAD_BYTES);
+    memcpy(out, &magic, sizeof(magic));
+    out[sizeof(magic)] = b->count;
+    memcpy(&out[BTC_BONDS_HEAD_BYTES], b->items, items);
+    return BTC_BONDS_HEAD_BYTES + items;
 }
 
-/* Reads a stored list, or the single record the first version stored. False: neither - the list is left empty. */
+/* And back. False, with an empty list: this is neither a whole list nor the one record of the first versions. */
 static inline bool btc_bonds_load(btc_bonds_t *b, const uint8_t *in, size_t len)
 {
     uint32_t magic = 0u;
+    size_t   count = 1u;
     memset(b, 0, sizeof(*b));
-    if (in == NULL || len < 8u) {
+    if (len >= BTC_BONDS_HEAD_BYTES) {
+        memcpy(&magic, in, sizeof(magic));
+    }
+    if (magic == BTC_BONDS_MAGIC_V2) {
+        count = in[sizeof(magic)];
+        in   += BTC_BONDS_HEAD_BYTES;
+        len  -= BTC_BONDS_HEAD_BYTES;
+    }
+    if (count > BTC_BONDS_MAX || len != count * sizeof(btc_bond_t)) {
         return false;
     }
-    memcpy(&magic, in, 4u);
-    size_t n = 0u;
-    const uint8_t *recs = in;
-    if (magic == BTC_BOND_MAGIC && len == sizeof(btc_bond_t)) {
-        n = 1u;
-    } else if (magic == BTC_BONDS_MAGIC_V2 && in[4] <= BTC_BONDS_MAX && len == 8u + (size_t)in[4] * sizeof(btc_bond_t)) {
-        n    = in[4];
-        recs = in + 8u;
-    } else {
-        return false;
-    }
-    memcpy(b->items, recs, n * sizeof(btc_bond_t));
-    for (size_t i = 0u; i < n; i++) {
+    memcpy(b->items, in, len);
+    for (size_t i = 0; i < count; i++) {
         if (b->items[i].magic != BTC_BOND_MAGIC) {
             memset(b, 0, sizeof(*b));
             return false;
         }
-        b->items[i].name[sizeof(b->items[i].name) - 1u] = '\0'; /* stored data: never trust the terminator */
     }
-    b->count = (uint8_t)n;
+    b->count = (uint8_t)count;
     return true;
 }
-
-#ifdef __cplusplus
-}
-#endif

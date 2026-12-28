@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * libFuzzer target for br_air.c and br_proto.c: baseband packet header, HEC, CRC16, FEC 1/3 and 2/3, FHS,
- * ACL payload header and EV3/HV3 decoding of arbitrary received bits.
+ * libFuzzer target for br_air.c, br_fast.c and br_proto.c: baseband packet header, HEC, CRC16, FEC 1/3 and 2/3, FHS,
+ * ACL payload header and EV3/HV3 decoding of arbitrary received bits. The interrupt's decoder has to agree with the
+ * general one.
  *
  * Caller contract, copied from br_engine.c, br_slave.c and br_sco.c:
  * - br_air_extract_rx expected_sw_air, expected_uap and whiten_seed7 are the link's own values (fixed per run
@@ -10,12 +11,12 @@
  * - rx_ind holds bytes captured after the access address: rx_hdr and rx_len are arbitrary bytes from the air,
  *   raw_payload is raw_len valid bytes (a heap copy of exactly raw_len here). The engine's rx.max_len is
  *   BR_RX_LEN_1SLOT (40) or BR_RX_LEN_3SLOT (197) (br_engine_int.h) for ACL, and the C6 default length byte of
- *   the GIAC sync word is 44 bytes for inquiry FHS (test_air_hop.c). raw_len never exceeds that limit here.
+ *   the GIAC sync word is 44 bytes for inquiry FHS. raw_len never exceeds that limit here.
  * - br_air_extract_sync is called as br_sco.c central_rx does: len is the SCO/eSCO packet length from
  *   br_sco_add (1..30; HV3 is fixed at BR_SCO_PKT_BYTES = 30), with_crc is esco (true for EV3, false for HV3),
  *   and rx.max_len is BR_RX_LEN_EV3 (42) or BR_RX_LEN_1SLOT (40). The same len/with_crc are used here.
- * - br_fec23_decode_bytes gets a packed bit buffer of ceil(num_blocks15 * 15 / 8) bytes and an output buffer
- *   with out_cap bytes; br_fec13_decode54 takes a 54-bit value. Both are fed from heap copies of the input.
+ * - br_fast_rx_prepare gets a key stream of payload_bytes (or none) and br_fast_rx_decode an output buffer of the same
+ *   size, 4 bytes or more; raw_len is that of the same receptions.
  * - br_acl_hdr_unpack receives body/body_len from dec.body (at most 256 bytes); br_fhs_unpack receives an
  *   FHS payload of exactly 18 bytes (the engine checks dec.body_len == 18 first).
  * - br_crc16_compute, br_hec_compute, br_pkt_hdr_unpack10 and br_air_bitstream_to_c6_rx take arbitrary bytes
@@ -33,6 +34,7 @@
 #include <string.h>
 
 #include "br_air.h"
+#include "br_fast.h"
 #include "br_proto.h"
 
 #define MAX_STEPS       64u
@@ -44,6 +46,7 @@
 #define RAW_MAX_FHS     44u
 #define SCO_LEN_MAX     30u
 #define MAX_AIR_BYTES   512u
+#define CHECK_SAME(cond) do { if (!(cond)) { abort(); } } while (0)
 
 typedef struct {
     const uint8_t *p;
@@ -482,50 +485,71 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         }
         case 2u: {
-            /* FEC 2/3 byte decoder: in_bits_packed is a heap copy of len bytes. */
+            /* The interrupt's decoder: the bits after a sync word (the first four bytes are what is wrong in its second
+             * half), and what it says against what br_air_extract_rx says. */
             uint16_t len = 0u;
             if (!rd_u16(&rd, &len)) {
                 return 0;
             }
-            if (len > 192u) {
-                len = 192u;
+            if (len > RAW_MAX_3SLOT + 2u) {
+                len = RAW_MAX_3SLOT + 2u;
             }
             if (rd.off + len > rd.n) {
                 len = (uint16_t)(rd.n - rd.off);
             }
-            uint8_t *heap = (uint8_t *)malloc(len > 0u ? len : 1u);
+            if (len < 4u) {
+                break;
+            }
+            uint8_t first[2];
+            uint8_t *heap = (uint8_t *)malloc(len - 2u);
             if (!heap) {
                 return 0;
             }
-            if (!rd_bytes(&rd, heap, len)) {
+            if (!rd_bytes(&rd, first, 2u) || !rd_bytes(&rd, heap, len - 2u)) {
                 free(heap);
                 return 0;
             }
-            if (len >= 2u) {
-                bool fixed = false;
-                const uint16_t c15 = (uint16_t)((uint16_t)heap[0] | ((uint16_t)heap[1] << 8));
-                (void)br_fec23_decode_block15((uint16_t)(c15 & 0x7FFFu), &fixed);
-            }
-            size_t nblocks = (size_t)len * 8u / 15u;
-            if (nblocks > 100u) {
-                nblocks = 100u;
-            }
-            const size_t req = (nblocks * 10u + 7u) / 8u;
-            uint8_t *out = (uint8_t *)malloc(req > 0u ? req : 1u);
-            if (out) {
-                uint16_t fixes = 0u;
-                (void)br_fec23_decode_bytes(heap, nblocks, out, req, &fixes);
-                if (req > 0u) {
-                    const volatile uint8_t touch = (uint8_t)(out[0] ^ out[req - 1u]);
-                    (void)touch;
+            heap[0] ^= (uint8_t)(ctx.sw_air >> 48);
+            heap[1] ^= (uint8_t)(ctx.sw_air >> 56);
+            br_radio_rx_ind_t ind;
+            memset(&ind, 0, sizeof(ind));
+            ind.sync_matched = true;
+            ind.rx_hdr       = (uint8_t)(first[0] ^ (uint8_t)(ctx.sw_air >> 32));
+            ind.rx_len       = (uint8_t)(first[1] ^ (uint8_t)(ctx.sw_air >> 40));
+            ind.raw_payload  = heap;
+            ind.raw_len      = (uint16_t)(len - 2u);
+
+            const uint16_t room = ctx.scenario == 1u ? BR_FAST_BODY_MAX : 32u;
+            uint8_t *ks  = (uint8_t *)calloc(room, 1u);
+            uint8_t *out = (uint8_t *)malloc(room);
+            if (ks && out) {
+                br_payload_cipher_fn cipher = ctx.cipher_on ? cipher_xor : NULL;
+                if (ctx.cipher_on) {
+                    cipher_xor(&ctx.cipher_key, ks, room);
+                }
+                br_fast_rx_t fast;
+                br_fast_res_t res;
+                br_fast_rx_prepare(&fast, ctx.sw_air, ctx.uap, ctx.seed7, ctx.cipher_on ? ks : NULL, room);
+                br_fast_rx_decode(&fast, &ind, &res, out);
+                br_rx_decoded_t dec;
+                if (br_air_extract_rx(ctx.sw_air, ctx.uap, ctx.seed7, false, cipher, &ctx.cipher_key, &ind, &dec) &&
+                    dec.hec_ok && dec.bit_slip == 0) {
+                    CHECK_SAME(res.hec_ok && memcmp(&res.hdr, &dec.hdr, sizeof(dec.hdr)) == 0);
+                    if (br_pkt_has_crc(dec.hdr.type) && !br_pkt_type_in(BR_TYPES_5_SLOTS | (1u << BR_PKT_FHS), dec.hdr.type)) {
+                        CHECK_SAME(res.crc_ok == dec.crc_ok || res.cut_off);
+                        CHECK_SAME(!res.crc_ok || (res.body_len == dec.body_len && memcmp(out, dec.body, dec.body_len) == 0));
+                    }
+                } else {
+                    CHECK_SAME(!res.hec_ok || !br_pkt_has_crc(res.hdr.type) || !res.crc_ok);
                 }
             }
+            free(ks);
             free(out);
             free(heap);
             break;
         }
         case 3u: {
-            /* FEC 1/3 header decoder and CRC16 over a heap copy of len bytes. */
+            /* CRC16 over a heap copy of len bytes. */
             uint16_t len = 0u;
             if (!rd_u16(&rd, &len)) {
                 return 0;
@@ -544,12 +568,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 free(heap);
                 return 0;
             }
-            uint64_t air54 = 0u;
-            for (size_t i = 0u; i < 8u && i < len; i++) {
-                air54 |= (uint64_t)heap[i] << (8u * i);
-            }
-            uint8_t flips = 0u;
-            (void)br_fec13_decode54(air54, &flips);
             (void)br_crc16_compute(heap, (size_t)len, ctx.uap);
             free(heap);
             break;

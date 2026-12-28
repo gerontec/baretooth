@@ -70,7 +70,7 @@ Component Kconfig options (`components/softbr_a2dp/Kconfig`, menu "BareTooth"):
   from this library.
 - `CONFIG_ESP_DEFAULT_TASK_PRIO` (C6, range `1..24`, default `22`): priority of the C6 `br_host` task.
 
-For low-RAM builds, compile-time macros size queues, rings, task stacks and flash-resident tables (`BR_CONST_TABLES=1`);
+For low-RAM builds, compile-time macros size queues, rings and task stacks;
 see [Memory](../README.md#memory).
 
 ## 3. Bring-up order

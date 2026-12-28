@@ -1,178 +1,108 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * Soft-BR protocol helpers: BD_ADDR splitting, 10-bit packet header, 144-bit FHS, and ACL payload header.
+ * The small formats of br_proto.h: packet header, FHS payload, payload header, device address.
  */
 #include "br_proto.h"
-#include <string.h>
+
+/* ---- Bytes and words ---- */
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+	for (uint8_t i = 0; i < 4u; i++) {
+		p[i] = (uint8_t)(v >> (8u * i));
+	}
+}
+
+static uint32_t get_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* ---- Device address ---- */
 
 void br_bdaddr_to_parts(const uint8_t bd_addr[6], uint32_t *lap, uint8_t *uap, uint16_t *nap)
 {
-	if (lap) {
-		*lap = (uint32_t)bd_addr[0] | ((uint32_t)bd_addr[1] << 8) | ((uint32_t)bd_addr[2] << 16);
-	}
-	if (uap) {
-		*uap = bd_addr[3];
-	}
-	if (nap) {
-		*nap = (uint16_t)((uint16_t)bd_addr[4] | ((uint16_t)bd_addr[5] << 8));
-	}
+	const uint32_t low = get_le32(bd_addr);
+	*lap = low & 0xFFFFFFu;
+	*uap = (uint8_t)(low >> 24);
+	*nap = (uint16_t)(bd_addr[4] | ((uint32_t)bd_addr[5] << 8));
 }
 
 void br_parts_to_bdaddr(uint32_t lap, uint8_t uap, uint16_t nap, uint8_t bd_addr[6])
 {
-	bd_addr[0] = (uint8_t)(lap & 0xFFu);
-	bd_addr[1] = (uint8_t)((lap >> 8) & 0xFFu);
-	bd_addr[2] = (uint8_t)((lap >> 16) & 0xFFu);
-	bd_addr[3] = uap;
-	bd_addr[4] = (uint8_t)(nap & 0xFFu);
-	bd_addr[5] = (uint8_t)((nap >> 8) & 0xFFu);
+	put_le32(bd_addr, (lap & 0xFFFFFFu) | ((uint32_t)uap << 24));
+	bd_addr[4] = (uint8_t)nap;
+	bd_addr[5] = (uint8_t)(nap >> 8);
 }
 
-uint16_t br_pkt_hdr_pack10(const br_pkt_hdr_t *h)
-{
-	return (uint16_t)(((uint16_t)(h->lt_addr & 0x07u)) |
-	                  ((uint16_t)(h->type & 0x0Fu) << 3) |
-	                  ((uint16_t)(h->flow & 0x01u) << 7) |
-	                  ((uint16_t)(h->arqn & 0x01u) << 8) |
-	                  ((uint16_t)(h->seqn & 0x01u) << 9));
-}
-
-void br_pkt_hdr_unpack10(uint16_t raw10, br_pkt_hdr_t *out)
-{
-	out->lt_addr = (uint8_t)(raw10 & 0x07u);
-	out->type    = (uint8_t)((raw10 >> 3) & 0x0Fu);
-	out->flow    = (uint8_t)((raw10 >> 7) & 0x01u);
-	out->arqn    = (uint8_t)((raw10 >> 8) & 0x01u);
-	out->seqn    = (uint8_t)((raw10 >> 9) & 0x01u);
-}
-
-static void put_bits_le(uint8_t *buf, uint16_t bit_pos, uint8_t num_bits, uint64_t val)
-{
-	for (uint8_t i = 0; i < num_bits; i++) {
-		uint16_t p = (uint16_t)(bit_pos + i);
-		if ((val >> i) & 1ULL) {
-			buf[p >> 3] |= (uint8_t)(1u << (p & 7u));
-		}
-	}
-}
-
-static uint64_t get_bits_le(const uint8_t *buf, uint16_t bit_pos, uint8_t num_bits)
-{
-	uint64_t v = 0;
-	for (uint8_t i = 0; i < num_bits; i++) {
-		uint16_t p = (uint16_t)(bit_pos + i);
-		if ((buf[p >> 3] >> (p & 7u)) & 1u) {
-			v |= (1ULL << i);
-		}
-	}
-	return v;
-}
+/* ---- FHS payload ----
+ *
+ * As words of 32 bits, the first bit on the air in bit 0 of the first word:
+ *   word 0: parity 0..31
+ *   word 1: parity 32..33, LAP (from bit 2), EIR (26), unused (27), SR (28), SP (30)
+ *   word 2: UAP, NAP (8), class of device 0..7 (24)
+ *   word 3: class of device 8..23, LT_ADDR (16), clock 2..14 (19)
+ *   the last two bytes: clock 15..27, page scan mode (13) */
 
 void br_fhs_pack(const br_fhs_t *fhs, uint8_t out18[18])
 {
-	memset(out18, 0, 18);
-	put_bits_le(out18, 0,   34, fhs->parity34 & 0x3FFFFFFFFULL);
-	put_bits_le(out18, 34,  24, fhs->lap & 0xFFFFFFu);
-	put_bits_le(out18, 58,  1,  fhs->eir ? 1u : 0u);
-	put_bits_le(out18, 59,  1,  0u); /* Reserved */
-	put_bits_le(out18, 60,  2,  fhs->sr & 0x03u);
-	put_bits_le(out18, 62,  2,  fhs->sp & 0x03u);
-	put_bits_le(out18, 64,  8,  fhs->uap);
-	put_bits_le(out18, 72,  16, fhs->nap);
-	put_bits_le(out18, 88,  24, fhs->class_of_device & 0xFFFFFFu);
-	put_bits_le(out18, 112, 3,  fhs->lt_addr & 0x07u);
-	put_bits_le(out18, 115, 26, fhs->clk27_2 & 0x3FFFFFFu);
-	put_bits_le(out18, 141, 3,  fhs->page_scan_mode & 0x07u);
+	const uint32_t clk = fhs->clk27_2 & 0x3FFFFFFu, cod = fhs->class_of_device & 0xFFFFFFu;
+	put_le32(&out18[0], (uint32_t)fhs->parity34);
+	put_le32(&out18[4], ((uint32_t)(fhs->parity34 >> 32) & 3u) | ((fhs->lap & 0xFFFFFFu) << 2) |
+			((fhs->eir ? 1u : 0u) << 26) | ((fhs->sr & 3u) << 28) | ((uint32_t)(fhs->sp & 3u) << 30));
+	put_le32(&out18[8], fhs->uap | ((uint32_t)fhs->nap << 8) | (cod << 24));
+	put_le32(&out18[12], (cod >> 8) | ((fhs->lt_addr & 7u) << 16) | (clk << 19));
+	const uint32_t last = (clk >> 13) | ((fhs->page_scan_mode & 7u) << 13);
+	out18[16] = (uint8_t)last;
+	out18[17] = (uint8_t)(last >> 8);
 }
 
 void br_fhs_unpack(const uint8_t in18[18], br_fhs_t *out)
 {
-	memset(out, 0, sizeof(*out));
-	out->parity34        = get_bits_le(in18, 0,   34);
-	out->lap             = (uint32_t)get_bits_le(in18, 34,  24);
-	out->eir             = get_bits_le(in18, 58,  1) != 0;
-	out->sr              = (uint8_t)get_bits_le(in18, 60,  2);
-	out->sp              = (uint8_t)get_bits_le(in18, 62,  2);
-	out->uap             = (uint8_t)get_bits_le(in18, 64,  8);
-	out->nap             = (uint16_t)get_bits_le(in18, 72,  16);
-	out->class_of_device = (uint32_t)get_bits_le(in18, 88,  24);
-	out->lt_addr         = (uint8_t)get_bits_le(in18, 112, 3);
-	out->clk27_2         = (uint32_t)get_bits_le(in18, 115, 26);
-	out->page_scan_mode  = (uint8_t)get_bits_le(in18, 141, 3);
+	const uint32_t w1 = get_le32(&in18[4]), w2 = get_le32(&in18[8]), w3 = get_le32(&in18[12]);
+	const uint32_t last = in18[16] | ((uint32_t)in18[17] << 8);
+	out->parity34        = get_le32(&in18[0]) | ((uint64_t)(w1 & 3u) << 32);
+	out->lap             = (w1 >> 2) & 0xFFFFFFu;
+	out->eir             = ((w1 >> 26) & 1u) != 0u;
+	out->sr              = (uint8_t)((w1 >> 28) & 3u);
+	out->sp              = (uint8_t)(w1 >> 30);
+	out->uap             = (uint8_t)w2;
+	out->nap             = (uint16_t)(w2 >> 8);
+	out->class_of_device = (w2 >> 24) | ((w3 & 0xFFFFu) << 8);
+	out->lt_addr         = (uint8_t)((w3 >> 16) & 7u);
+	out->clk27_2         = (w3 >> 19) | ((last & 0x1FFFu) << 13);
+	out->page_scan_mode  = (uint8_t)(last >> 13);
 }
 
-bool br_pkt_is_multislot(uint8_t pkt_type)
-{
-	return pkt_type == BR_PKT_DM3 || pkt_type == BR_PKT_DH3 ||
-	       pkt_type == BR_PKT_DM5 || pkt_type == BR_PKT_DH5;
-}
-
-bool br_pkt_uses_fec23(uint8_t pkt_type)
-{
-	return pkt_type == BR_PKT_FHS || pkt_type == BR_PKT_DM1 ||
-	       pkt_type == BR_PKT_DM3 || pkt_type == BR_PKT_DM5;
-}
-
-bool br_pkt_has_crc(uint8_t pkt_type)
-{
-	return pkt_type == BR_PKT_FHS || pkt_type == BR_PKT_DM1 || pkt_type == BR_PKT_DH1 ||
-	       pkt_type == BR_PKT_DM3 || pkt_type == BR_PKT_DH3 ||
-	       pkt_type == BR_PKT_DM5 || pkt_type == BR_PKT_DH5;
-}
-
-uint8_t br_pkt_slot_count(uint8_t pkt_type)
-{
-	if (pkt_type == BR_PKT_DM3 || pkt_type == BR_PKT_DH3) {
-		return 3u;
-	}
-	if (pkt_type == BR_PKT_DM5 || pkt_type == BR_PKT_DH5) {
-		return 5u;
-	}
-	return 1u;
-}
+/* ---- Payload header (Core Spec Vol 2 Part B 6.6.2) ----
+ *
+ * LLID in bits 0..1, FLOW in bit 2, the length from bit 3: 5 bits in one byte, or 9 of two. What is above that in the two
+ * bytes is reserved. */
 
 uint16_t br_acl_hdr_pack(bool multislot, uint8_t llid, uint8_t flow, uint16_t payload_len, uint8_t out_hdr[2])
 {
-	if (!multislot) {
-		out_hdr[0] = (uint8_t)((llid & 0x03u) |
-		                       ((flow & 0x01u) << 2) |
-		                       ((payload_len & 0x1Fu) << 3));
-		out_hdr[1] = 0;
-		return 1u;
-	}
-	uint16_t w = (uint16_t)((uint16_t)(llid & 0x03u) |
-	                        ((uint16_t)(flow & 0x01u) << 2) |
-	                        ((uint16_t)(payload_len & 0x01FFu) << 3));
-	out_hdr[0] = (uint8_t)(w & 0xFFu);
-	out_hdr[1] = (uint8_t)((w >> 8) & 0xFFu);
-	return 2u;
+	const uint32_t max = multislot ? 0x1FFu : 0x1Fu;
+	const uint32_t h   = (llid & 3u) | ((flow & 1u) << 2) | ((payload_len & max) << 3);
+	out_hdr[0] = (uint8_t)h;
+	out_hdr[1] = (uint8_t)(h >> 8);
+	return multislot ? 2u : 1u;
 }
 
 bool br_acl_hdr_unpack(bool multislot, const uint8_t *buf, uint16_t buf_len,
 		uint8_t *llid, uint8_t *flow, uint16_t *payload_len, uint8_t *hdr_bytes)
 {
-	if (!multislot) {
-		if (buf_len < 1u) {
-			return false;
-		}
-		uint8_t b = buf[0];
-		*llid        = (uint8_t)(b & 0x03u);
-		*flow        = (uint8_t)((b >> 2) & 0x01u);
-		*payload_len = (uint16_t)((b >> 3) & 0x1Fu);
-		*hdr_bytes   = 1u;
-		return (uint16_t)(1u + *payload_len) <= buf_len;
-	}
-	if (buf_len < 2u) {
+	const uint8_t size = multislot ? 2u : 1u;
+	if (buf_len < size) {
 		return false;
 	}
-	uint16_t w = (uint16_t)((uint16_t)buf[0] | ((uint16_t)buf[1] << 8));
-	if ((w & 0xF000u) != 0u) {
-		/* Upper 4 undefined bits in 2-byte ACL payload header must be 0. */
+	const uint32_t h = buf[0] | (multislot ? (uint32_t)buf[1] << 8 : 0u);
+	if ((h >> 12) != 0u) {
 		return false;
 	}
-	*llid        = (uint8_t)(w & 0x03u);
-	*flow        = (uint8_t)((w >> 2) & 0x01u);
-	*payload_len = (uint16_t)((w >> 3) & 0x01FFu);
-	*hdr_bytes   = 2u;
-	return (uint16_t)(2u + *payload_len) <= buf_len;
+	*llid        = (uint8_t)(h & 3u);
+	*flow        = (uint8_t)((h >> 2) & 1u);
+	*payload_len = (uint16_t)(h >> 3);
+	*hdr_bytes   = size;
+	return (uint32_t)size + *payload_len <= buf_len;
 }

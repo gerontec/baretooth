@@ -5587,14 +5587,14 @@ struct KeyboardPeer {
     {
         for (auto &x : n) { x = (uint8_t)(seq * 31u + round * 5u); seq++; }
         uint8_t c[16];
-        br_ssp_f1(pk, their_pk, n, z(), c);
+        br_ssp_f1(pk, their_pk, 24u, n, z(), c);
         tx16(63u, c);
     }
     void check()
     {
         uint8_t r[16] = {}, e[16];
         for (int i = 0; i < 4; i++) { r[i] = (uint8_t)(typed >> (8 * i)); }
-        br_ssp_f3(dh, n, their_n, r, cap, me(), them(), e);
+        br_ssp_f3(dh, 24u, n, their_n, r, cap, me(), them(), e);
         tx16(65u, e);
     }
     void chunk() { tx16(62u, &pk[16u * sent_pk++]); }
@@ -5638,7 +5638,7 @@ struct KeyboardPeer {
         if (op == 64u) {
             uint8_t c[16];
             std::memcpy(their_n, &p[1], 16u);
-            br_ssp_f1(their_pk, pk, their_n, z(), c);
+            br_ssp_f1(their_pk, pk, 24u, their_n, z(), c);
             if (std::memcmp(c, their_c, 16) != 0 && !cheats) { refused = true; tx({ 4u, 64u, 5u }); return; }
             if (!initiator) { tx({ 3u, 64u }); tx16(64u, n); return; } /* the round is over with its LMP_accepted */
             round++;
@@ -5649,10 +5649,10 @@ struct KeyboardPeer {
         if (op == 65u) {
             uint8_t r[16] = {}, e[16];
             for (int i = 0; i < 4; i++) { r[i] = (uint8_t)(typed >> (8 * i)); }
-            br_ssp_f3(dh, their_n, n, r, their_cap, them(), me(), e);
+            br_ssp_f3(dh, 24u, their_n, n, r, their_cap, them(), me(), e);
             if (std::memcmp(e, &p[1], 16) != 0) { bad = true; tx({ 4u, 65u, 5u }); return; }
             const uint8_t *na = initiator ? n : their_n, *nb = initiator ? their_n : n;
-            br_ssp_f2_btlk(dh, na, nb, initiator ? me() : them(), initiator ? them() : me(), lk);
+            br_ssp_f2(dh, 24u, na, nb, initiator ? me() : them(), initiator ? them() : me(), lk);
             key = true;
             tx({ 3u, 65u });
             if (!initiator) { check(); }

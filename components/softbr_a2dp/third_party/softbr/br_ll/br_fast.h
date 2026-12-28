@@ -38,20 +38,6 @@ extern "C" {
 #define BR_HOT
 #endif
 
-/* br_pkt_has_crc and br_pkt_slot_count for the interrupt: the originals are ordinary code in flash, and the first
- * bond written to flash during a connection ended in a cache error (C6, 2026-12-16). */
-static inline __attribute__((always_inline)) bool br_fast_has_crc(uint8_t type)
-{
-	const uint32_t with = (1u << BR_PKT_FHS) | (1u << BR_PKT_DM1) | (1u << BR_PKT_DH1) | (1u << BR_PKT_DM3) |
-	                      (1u << BR_PKT_DH3) | (1u << BR_PKT_DM5) | (1u << BR_PKT_DH5);
-	return ((with >> (type & 0xFu)) & 1u) != 0u;
-}
-
-static inline __attribute__((always_inline)) uint8_t br_fast_slot_count(uint8_t type)
-{
-	return (type == BR_PKT_DM3 || type == BR_PKT_DH3) ? 3u : ((type == BR_PKT_DM5 || type == BR_PKT_DH5) ? 5u : 1u);
-}
-
 /* Payload header (2) + longest DH3 payload (183) + CRC (2), rounded up. */
 #define BR_FAST_BODY_MAX 192u
 
@@ -64,7 +50,7 @@ typedef struct {
 	uint8_t  sync_len;                /* local change, voice: a type 7 packet is a voice packet of this many bytes */
 	bool     sync_crc;                /* (EV3: with a CRC), 0: such a packet's payload is not taken */
 	bool     mic;                     /* local change, Secure Connections: ACL payloads have a MIC before the CRC */
-	uint8_t  mask[BR_FAST_BODY_MAX];  /* whitening xor keystream over payload and CRC */
+	uint32_t mask[BR_FAST_BODY_MAX / 4u]; /* whitening xor keystream over payload and CRC, the first byte lowest */
 } br_fast_rx_t;
 
 typedef struct {
@@ -81,7 +67,7 @@ void br_fast_rx_prepare(br_fast_rx_t *ctx, uint64_t sw_air, uint8_t uap, uint8_t
 		uint16_t payload_bytes);
 /* Local change, voice: after br_fast_rx_prepare, take type 7 as an HV3 (with_crc false) or EV3 of len bytes. */
 void br_fast_rx_set_sync(br_fast_rx_t *ctx, uint8_t len, bool with_crc);
-/* body: BR_FAST_BODY_MAX bytes (or at least the payload_bytes given to br_fast_rx_prepare). */
+/* body: BR_FAST_BODY_MAX bytes (or at least the payload_bytes given to br_fast_rx_prepare, 4 or more). */
 /* Sync word, header and HEC only; false: not a packet of ours or not enough bytes yet. */
 bool br_fast_rx_header(const br_fast_rx_t *ctx, const br_radio_rx_ind_t *ind, br_fast_res_t *out);
 void br_fast_rx_decode(const br_fast_rx_t *ctx, const br_radio_rx_ind_t *ind, br_fast_res_t *out, uint8_t *body);

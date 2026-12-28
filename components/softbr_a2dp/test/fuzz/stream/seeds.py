@@ -7,7 +7,7 @@ Seeds are taken from the bytes and generators in the existing tests:
 - components/softbr_a2dp/test/voice/test_rfcomm_hfp.c
 - components/softbr_a2dp/test/voice/test_voice_codec.c
 - components/softbr_a2dp/test/voice/test_voice_host.cpp
-- components/softbr_a2dp/third_party/softbr/br_ll/test/test_air_hop.c
+- components/softbr_a2dp/third_party/softbr/br_ll/test/spec_samples.h (the CRC sample)
 
 Usage: seeds.py [build-dir]   (default: build/ next to this script)
 """
@@ -192,12 +192,12 @@ def fhs_pack(parity34, lap, eir, sr, sp, uap, nap, cod, lt_addr, clk27_2, page_s
 
 def seeds_air():
     mode_bits = 3  # flags field of op 1: slip code 0, unused bits
-    # Scenario 0: connected ACL, DH1 with the test_air_hop.c DH1 body (27 bytes, 0xA0 + i).
+    # Scenario 0: connected ACL, DH1 with 27 bytes, 0xA0 + i.
     dh1_body = bytes([0xDE]) + bytes((0xA0 + i) & 0xFF for i in range(27))
     h = hdr10(1, 4, 1, 1, 0)  # DH1
     write_seed("air", "01_acl_dh1.seed",
                bytes([0, 1, mode_bits]) + u16(h) + u16(len(dh1_body)) + dh1_body)
-    # Scenario 1: streaming ACL, DH3 with the 168-byte media body from test_air_hop.c.
+    # Scenario 1: streaming ACL, DH3 with 168 bytes of media.
     dh3_body = bytes([0x46, 0x05]) + bytes((i * 7 + 3) & 0xFF for i in range(168))
     h = hdr10(1, 11, 1, 1, 1)  # DH3
     write_seed("air", "02_acl_dh3.seed",
@@ -206,7 +206,7 @@ def seeds_air():
     write_seed("air", "07_longest.seed", b"".join([bytes([1])] + [
         bytes([1, 7]) + u16(hdr10(1, typ, 1, 1, 0)) + u16(n) + bytes(n)
         for typ, n in ((4, 28), (3, 18), (10, 123), (11, 170), (11, 180), (11, 185))]))
-    # Scenario 2: Inquiry FHS with the fields of test_air_hop.c test_fhs_and_fec().
+    # Scenario 2: an inquiry's FHS.
     fhs18 = fhs_pack(0x2331A3AE2, 0x954B80, True, 1, 2, 0x47, 0x1234, 0x240414, 1, 0x01234567, 0)
     h = hdr10(0, 2, 1, 0, 0)  # FHS
     write_seed("air", "03_inquiry_fhs.seed",
@@ -218,16 +218,12 @@ def seeds_air():
     # Scenario 4: SCO HV3, fixed 30 bytes (br_sco_add).
     write_seed("air", "05_sco_hv3.seed",
                bytes([4, 1, mode_bits]) + u16(h) + bytes([30]) + bytes([0x55]) * 30)
-    # Direct helpers: CRC data and FEC 2/3 codeword from test_air_hop.c, payload header and FHS samples.
+    # Direct helpers: the specification's CRC sample, receptions for the interrupt's decoder, payload header and FHS.
     crc_data = bytes([0x4E, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09])
-    cw_bits = "100000000011010"
-    cw = bytearray(2)
-    for i, b in enumerate(cw_bits):
-        if b == "1":
-            cw[i >> 3] |= 1 << (i & 7)
     seed = bytes([0]) + bytes([3]) + u16(len(crc_data)) + crc_data
-    seed += bytes([2]) + u16(2) + bytes(cw)
-    # test_air_hop.c sample DM1 payload header {0x2E, 1..5} and the test_fhs_and_fec fields.
+    for n in (4, 12, 42, 199):
+        seed += bytes([2]) + u16(n) + bytes(n)
+    # a DM1's payload, and the FHS from above
     dm1 = bytes([0x2E, 0x01, 0x02, 0x03, 0x04, 0x05])
     seed += bytes([4, 0x02]) + u16(len(dm1)) + dm1
     seed += bytes([4, 0x01]) + u16(18) + fhs18

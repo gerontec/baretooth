@@ -51,13 +51,13 @@ static int test_functions(void)
     for (size_t i = 0; i < len(kFn); i++) {
         const auto &v = kFn[i];
         uint8_t o[16], c[4], p[4], aco[8];
-        br_ssp_f1_w(v.u, v.v, 32u, v.x, v.z, o);
+        br_ssp_f1(v.u, v.v, 32u, v.x, v.z, o);
         CHECK(memcmp(o, v.f1, 16) == 0, "f1 %zu", i);
-        br_ssp_f2_btlk_w(v.u, 32u, v.x, v.y, v.a1, v.a2, o);
+        br_ssp_f2(v.u, 32u, v.x, v.y, v.a1, v.a2, o);
         CHECK(memcmp(o, v.f2, 16) == 0, "f2 %zu", i);
-        br_ssp_f3_w(v.u, 32u, v.x, v.y, v.r, v.io, v.a1, v.a2, o);
+        br_ssp_f3(v.u, 32u, v.x, v.y, v.r, v.io, v.a1, v.a2, o);
         CHECK(memcmp(o, v.f3, 16) == 0, "f3 %zu", i);
-        CHECK(br_ssp_g_w(v.u, v.v, 32u, v.x, v.y) == v.g, "g %zu", i);
+        CHECK(br_ssp_g(v.u, v.v, 32u, v.x, v.y) == v.g, "g %zu", i);
         br_sc_h4_h5(v.r, v.a1, v.a2, v.x, v.y, c, p, aco);
         CHECK(memcmp(c, v.sres_c, 4) == 0 && memcmp(p, v.sres_p, 4) == 0 && memcmp(aco, v.aco, 8) == 0, "h4, h5 %zu", i);
         br_sc_h3(v.r, v.a1, v.a2, v.aco, 16u, o);

@@ -11,6 +11,15 @@ License of the larger local changes and of the files added here: AGPL-3.0-or-lat
 - "AGPL-3.0-or-later": a file added here.
 c6/cmake/ble_hooks.cmake is upstream's and contains a function copied from ESP-IDF, hence "MIT AND Apache-2.0".
 
+Written anew here on 2026-12-28, from the Bluetooth specification: packets (br_ll/br_air.c, br_bits.h), hopping
+(br_ll/br_hop.c), encryption and pairing keys (br_ll/br_crypto.c), br_ll/br_proto.c, the functions of
+p4_bt_classic/src/btc_bonds.h, and the tests of all of these (br_ll/test/test_bits.c, test_air.c, test_hop.c,
+test_crypto.c). The names of functions, fields and constants and the format of saved pairings are still upstream's, so
+that the rest of the code and pairings made before keep working; br_proto.h and btc_bonds.h consist largely of such
+declarations and stay "AGPL-3.0-or-later AND MIT". The earlier files were used to compare results. This was not a
+clean-room rewrite: its author had worked with upstream's code. Entries below about these files describe them as they
+were before, where the names differ.
+
 Earlier local changes: a single-chip build (one core, no PSRAM, integer SBC encoder), the bond store, the
 speculative N=1 FHS, fast FHS window, blind POLL, engine knobs and page counters. Marked "Local change" in the
 sources.

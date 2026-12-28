@@ -1,10 +1,13 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * Bluetooth Classic Security Primitives (Core Spec v5.4 Vol 2 Part H):
- *  - SAFER+ modified A_r / A'_r block functions: E1, E21, E22, E3
- *  - Effective Encryption Key Reduction K'_c (1..16 octets)
- *  - E0 Stream Cipher (25/31/33/39-bit LFSRs + 4-bit FSM, 200-cycle warm-up)
- *  - Secure Simple Pairing (SSP) SHA-256 & HMAC-SHA256 functions f1, f2, f3, g
+ * The security functions of Bluetooth Classic (Core Spec Vol 2 Part H):
+ *  - legacy pairing, authentication and keys, all from the block cipher SAFER+ (section 6): E21, E22, E1, E3;
+ *  - the E0 stream cipher (section 4);
+ *  - Secure Simple Pairing and Secure Connections, all from SHA-256 (section 7): f1, g, f2, f3, h3, h4, h5.
+ *
+ * Keys, random numbers and addresses are arrays with the least significant octet first, the order in which LMP sends
+ * them and HCI has them. Functions of pairing are not made for speed; the E0 key stream is.
  */
 #pragma once
 
@@ -16,76 +19,63 @@
 extern "C" {
 #endif
 
-/* SAFER+ Ar (non-invertible, used in E1/E3) and Ar' (used in E21/E22).
- * Byte order matches Bluetooth Core Spec Sample Data (index 0 = first/LSB octet in LMP air order). */
-void br_saferp_ar(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
-void br_saferp_ar_prime(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
+/* ---- Legacy pairing and authentication ---- */
 
-/* E21: Unit / Combination key component Ka = E21(RAND, BD_ADDR). */
-void br_crypto_e21(const uint8_t rand16[16], const uint8_t bd_addr[6], uint8_t out_ka[16]);
-
-/* E22: Initialization key K_init = E22(PIN, L_pin, IN_RAND, responder_bd_addr). */
+/* The key a device makes of its random number and its address: a unit key, or its half of a combination key */
+void br_crypto_e21(const uint8_t rand16[16], const uint8_t bd_addr[6], uint8_t out_key[16]);
+/* The initialization key: PIN (1 to 16 octets), LMP_in_rand's number, the address of the device that got it */
 void br_crypto_e22(const uint8_t *pin, uint8_t pin_len, const uint8_t in_rand[16],
 		const uint8_t bd_addr[6], uint8_t out_kinit[16]);
-/* Raw E22 internal helper taking already-augmented 16-byte PIN' (for Core Spec Sample Data vector testing). */
-void br_crypto_e22_raw(const uint8_t rand16[16], const uint8_t pin16[16], uint8_t out_kinit[16]);
-
-/* E1: Authentication MAC -> 4-byte SRES and 12-byte ACO from 16-byte Link Key, 16-byte AU_RAND, 6-byte BD_ADDR. */
+/* The answer to LMP_au_rand by the device with this address, and the ACO that both sides keep for E3 */
 void br_crypto_e1(const uint8_t link_key[16], const uint8_t au_rand[16], const uint8_t bd_addr[6],
 		uint8_t out_sres[4], uint8_t out_aco[12]);
-
-/* E3: Encryption key Kc = E3(Link_Key, EN_RAND, COF) where COF = ACO (12B) or responder BD_ADDR || BD_ADDR (12B). */
+/* The encryption key from LMP_start_encryption_req's number; cof: the ACO */
 void br_crypto_e3(const uint8_t link_key[16], const uint8_t en_rand[16], const uint8_t cof[12],
 		uint8_t out_kc[16]);
 
-/* Polynomial reduction Kc (16B) -> Kc' (effective length L = 1..16 octets, Core Spec Vol 2 Part H §4.2). */
-void br_crypto_kc_prime(const uint8_t kc[16], uint8_t key_len_bytes, uint8_t out_kc_prime[16]);
+/* ---- E0 ---- */
 
-/* E0 Stream Cipher: generates keystream bytes and XORs `data[0..len-1]` (LSB of each byte encrypted first).
- * `clk` is the 28-bit Master piconet clock of the first slot of the packet (`CLK[26:1]` = 26 bits used by E0). */
+/* The encryption key cut down to key_len_bytes (1 to 16) octets of secret */
+void br_crypto_kc_prime(const uint8_t kc[16], uint8_t key_len_bytes, uint8_t out_kc_prime[16]);
+/* The key stream of the packet that starts at central clock clk, from its first payload bit on (bit 0 of the first
+ * byte), and the same XORed into data, 256 bytes at most. master_bd_addr: the central's address. */
 void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
 		uint8_t *out_ks, size_t len_bytes);
 void br_crypto_e0_xor(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
 		uint8_t *data, size_t len_bytes);
 
-/* Portable SHA-256 + HMAC-SHA256 + Secure Simple Pairing (SSP) cryptographic toolbox (Core Spec Vol 2 Part H §7).
- * Multi-octet SSP inputs (PKax, PKbx, Na, Nb, r) are passed in Bluetooth little-endian LSO-first order (index 0 = LSO)
- * or converted internally per Core Spec §7.3 so callers pass native LMP little-endian byte arrays directly! */
+/* ---- SHA-256 (FIPS 180-4) ---- */
+
 void br_sha256(const uint8_t *data, size_t len, uint8_t out32[32]);
-void br_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t msg_len, uint8_t out32[32]);
 
-/* SSP f1(U=PKax[24], V=PKbx[24], X=Nx[16], Z=z8) -> 16-byte commitment C (LSO-first). */
-void br_ssp_f1(const uint8_t u24_le[24], const uint8_t v24_le[24], const uint8_t x16_le[16], uint8_t z,
-		uint8_t out_c16_le[16]);
-/* SSP g(U=PKax[24], V=PKbx[24], X=Na[16], Y=Nb[16]) -> 32-bit numeric comparison value (mod 10^6 by caller). */
-uint32_t br_ssp_g(const uint8_t u24_le[24], const uint8_t v24_le[24],
-		const uint8_t x16_le[16], const uint8_t y16_le[16]);
-/* SSP f2(W=DHKey[24], N1[16], N2[16], KeyID="btlk", A1=bdaddr1[6], A2=bdaddr2[6]) -> 16-byte Link Key (LSO-first). */
-void br_ssp_f2_btlk(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
-		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_lk16_le[16]);
-/* SSP f3(W=DHKey[24], N1[16], N2[16], R[16], IOcap[3], A1=bdaddr1[6], A2=bdaddr2[6]) -> 16-byte Ea/Eb check (LSO-first). */
-void br_ssp_f3(const uint8_t dhkey24_le[24], const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
-		const uint8_t r16_le[16], const uint8_t iocap3_le[3],
-		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_e16_le[16]);
-
-/* Local change, Secure Connections (P-256): the same four with public keys and a DHKey of w bytes, 24 or 32, and the
- * three functions from the link key to the encryption key (7.7.6 to 7.7.8). addr_c and addr_p: the central's and the
- * peripheral's; everything LSO first, aco as the IV has it. */
+/* ---- Secure Simple Pairing ----
+ *
+ * Public keys and the DHKey have w octets: 24 (P-192), or 32 (P-256) with Secure Connections. */
 #define BR_SSP_W_MAX 32u
-void br_ssp_f1_w(const uint8_t *u_le, const uint8_t *v_le, size_t w, const uint8_t x16_le[16], uint8_t z, uint8_t out_c16_le[16]);
-uint32_t br_ssp_g_w(const uint8_t *u_le, const uint8_t *v_le, size_t w, const uint8_t x16_le[16], const uint8_t y16_le[16]);
-void br_ssp_f2_btlk_w(const uint8_t *dhkey_le, size_t w, const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
-		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_lk16_le[16]);
-void br_ssp_f3_w(const uint8_t *dhkey_le, size_t w, const uint8_t n1_16_le[16], const uint8_t n2_16_le[16],
-		const uint8_t r16_le[16], const uint8_t iocap3_le[3],
-		const uint8_t bdaddr1_le[6], const uint8_t bdaddr2_le[6], uint8_t out_e16_le[16]);
-/* h4 and h5: both sides' answers and the ACO of a secure authentication */
-void br_sc_h4_h5(const uint8_t link_key_le[16], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
-		const uint8_t rand_c_le[16], const uint8_t rand_p_le[16],
-		uint8_t out_sres_c_le[4], uint8_t out_sres_p_le[4], uint8_t out_aco_le[8]);
-/* h3, shortened to key_len octets (section 9.4): the AES key, most significant octet first */
-void br_sc_h3(const uint8_t link_key_le[16], const uint8_t addr_c_le[6], const uint8_t addr_p_le[6],
-		const uint8_t aco_le[8], uint8_t key_len, uint8_t out_key_be[16]);
+
+/* f1: the commitment to nonce x (or OOB random number), z 0 or 0x80 | passkey bit */
+void br_ssp_f1(const uint8_t *u, const uint8_t *v, size_t w, const uint8_t x[16], uint8_t z, uint8_t out_c[16]);
+/* g: the number both sides show, before the modulo of 10^6 */
+uint32_t br_ssp_g(const uint8_t *u, const uint8_t *v, size_t w, const uint8_t x[16], const uint8_t y[16]);
+/* f2: the link key (key ID "btlk") */
+void br_ssp_f2(const uint8_t *dhkey, size_t w, const uint8_t n1[16], const uint8_t n2[16],
+		const uint8_t addr1[6], const uint8_t addr2[6], uint8_t out_link_key[16]);
+/* f3: the check values of the second authentication stage */
+void br_ssp_f3(const uint8_t *dhkey, size_t w, const uint8_t n1[16], const uint8_t n2[16],
+		const uint8_t r[16], const uint8_t iocap[3],
+		const uint8_t addr1[6], const uint8_t addr2[6], uint8_t out_e[16]);
+
+/* ---- Secure Connections: from the link key to the encryption key (7.7.6 to 7.7.8) ----
+ *
+ * addr_c, rand_c: the central's; addr_p, rand_p: the peripheral's */
+
+/* h4 and h5: both sides' answers and the ACO of a secure authentication, which becomes half of the IV */
+void br_sc_h4_h5(const uint8_t link_key[16], const uint8_t addr_c[6], const uint8_t addr_p[6],
+		const uint8_t rand_c[16], const uint8_t rand_p[16],
+		uint8_t out_sres_c[4], uint8_t out_sres_p[4], uint8_t out_aco[8]);
+/* h3, cut down to key_len octets (section 9.4): the AES key, most significant octet first as AES takes it */
+void br_sc_h3(const uint8_t link_key[16], const uint8_t addr_c[6], const uint8_t addr_p[6],
+		const uint8_t aco[8], uint8_t key_len, uint8_t out_key_be[16]);
 
 #ifdef __cplusplus
 }

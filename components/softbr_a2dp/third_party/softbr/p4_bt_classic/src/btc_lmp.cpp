@@ -1191,7 +1191,7 @@ static bool oob_invited(const btc_lmp_t *lmp, uint8_t has_data)
 static bool oob_hash_fits(const btc_lmp_t *lmp)
 {
     uint8_t c[16];
-    br_ssp_f1_w(lmp->peer_pk_le, lmp->peer_pk_le, pk_w(lmp), lmp->oob_r_peer, 0u, c);
+    br_ssp_f1(lmp->peer_pk_le, lmp->peer_pk_le, pk_w(lmp), lmp->oob_r_peer, 0u, c);
     return lmp->local_iocap[1] == 0u || memcmp(c, oob_from(lmp)->c, 16u) == 0;
 }
 
@@ -1441,7 +1441,7 @@ static bool user_agrees(btc_lmp_t *lmp)
     if (lmp->pair_answer == BTC_ANSWER_NONE) {
         if (lmp->local_iocap[0] == 0x01u && lmp->peer_iocap[0] <= 0x01u) {
             const bool     we = lmp->ssp_we_initiated;
-            const uint32_t g  = br_ssp_g_w(we ? lmp->local_pk_le : lmp->peer_pk_le, we ? lmp->peer_pk_le : lmp->local_pk_le,
+            const uint32_t g  = br_ssp_g(we ? lmp->local_pk_le : lmp->peer_pk_le, we ? lmp->peer_pk_le : lmp->local_pk_le,
                                            pk_w(lmp), we ? lmp->local_nonce_le : lmp->peer_nonce_le,
                                            we ? lmp->peer_nonce_le : lmp->local_nonce_le);
             pair_ask(lmp, BTC_PAIR_COMPARE, g % 1000000u);
@@ -1475,7 +1475,7 @@ static void send_dhkey_check(btc_lmp_t *lmp)
 {
     uint8_t r[16], p[17];
     ssp_r(lmp, true, r);
-    br_ssp_f3_w(lmp->dhkey_le, pk_w(lmp), lmp->local_nonce_le, lmp->peer_nonce_le, r, lmp->local_iocap, lmp->local_bdaddr,
+    br_ssp_f3(lmp->dhkey_le, pk_w(lmp), lmp->local_nonce_le, lmp->peer_nonce_le, r, lmp->local_iocap, lmp->local_bdaddr,
               lmp->peer_bdaddr, &p[1]);
     lmp->dhkey_check_sent = true;
     p[0] = (uint8_t)((LMP_DHKEY_CHECK << 1) | my_init_tid(lmp));
@@ -1502,7 +1502,7 @@ static void send_pairing_confirm(btc_lmp_t *lmp, uint8_t tid)
 {
     uint8_t p[17];
     p[0] = (uint8_t)((LMP_SIMPLE_PAIRING_CONFIRM << 1) | tid);
-    br_ssp_f1_w(&lmp->local_pk_le[0], &lmp->peer_pk_le[0], pk_w(lmp), lmp->local_nonce_le, ssp_z(lmp), &p[1]);
+    br_ssp_f1(&lmp->local_pk_le[0], &lmp->peer_pk_le[0], pk_w(lmp), lmp->local_nonce_le, ssp_z(lmp), &p[1]);
     tx_pdu(lmp, p, 17u);
 }
 
@@ -1516,7 +1516,7 @@ static bool commitment_holds(const btc_lmp_t *lmp)
         return true; /* the initiator of a numeric comparison makes none */
     }
     uint8_t c[16];
-    br_ssp_f1_w(&lmp->peer_pk_le[0], &lmp->local_pk_le[0], pk_w(lmp), lmp->peer_nonce_le, ssp_z(lmp), c);
+    br_ssp_f1(&lmp->peer_pk_le[0], &lmp->local_pk_le[0], pk_w(lmp), lmp->peer_nonce_le, ssp_z(lmp), c);
     return lmp->peer_confirm_rcvd && memcmp(c, lmp->peer_confirm_le, 16u) == 0;
 }
 
@@ -1655,7 +1655,7 @@ static void derive_ssp_link_key(btc_lmp_t *lmp)
     const uint8_t *a1 = lmp->ssp_we_initiated ? lmp->local_bdaddr   : lmp->peer_bdaddr;
     const uint8_t *a2 = lmp->ssp_we_initiated ? lmp->peer_bdaddr    : lmp->local_bdaddr;
 
-    br_ssp_f2_btlk_w(lmp->dhkey_le, pk_w(lmp), n1, n2, a1, a2, lmp->link_key);
+    br_ssp_f2(lmp->dhkey_le, pk_w(lmp), n1, n2, a1, a2, lmp->link_key);
     lmp->has_link_key = true;
     btc_lmp_set_key_secure(lmp, ssp_p256(lmp)); /* local change */
     key_was_checked(lmp, oob_entry(lmp) || number_checks(lmp, lmp->peer_iocap)); /* by what was done, not by data that came since */
@@ -4436,7 +4436,7 @@ extern "C" void btc_lmp_on_pdu(btc_lmp_t *lmp, const uint8_t *pdu, uint8_t len)
         /* the peer's: f3(DHKey, its nonce, ours, R, its IO capability, its address, ours) */
         uint8_t r[16], e[16];
         ssp_r(lmp, false, r);
-        br_ssp_f3_w(lmp->dhkey_le, pk_w(lmp), lmp->peer_nonce_le, lmp->local_nonce_le, r, lmp->peer_iocap, lmp->peer_bdaddr,
+        br_ssp_f3(lmp->dhkey_le, pk_w(lmp), lmp->peer_nonce_le, lmp->local_nonce_le, r, lmp->peer_iocap, lmp->peer_bdaddr,
                   lmp->local_bdaddr, e);
         if (memcmp(e, &pdu[1], 16u) != 0 || lmp->pair_answer == BTC_ANSWER_NO) {
             tx_not_accepted(lmp, LMP_DHKEY_CHECK, 0x05u, tid);

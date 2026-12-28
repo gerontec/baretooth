@@ -161,16 +161,16 @@ Evidence tags used throughout:
 - **Problem**: A BLE radio always transmits an 8-bit BLE preamble, a 32-bit access address, an 8-bit header byte, an 8-bit payload length byte, the payload, and a 24-bit BLE CRC. Putting the Classic sync word into the BLE access address fails whenever the byte that falls in `TXD_LEN` (`sw_air[47:40]`) does not equal the remaining packet length.
 - **What was done**: `BR_TX_MODE_IN_PAYLOAD` sends an alternating BLE access address (`0x55555555`), `TXD_HDR = 0x55`, `TXD_LEN` = actual payload length, and `TXD_PAYLOAD[0]` = `0x55` (if sync bit 0 is 1) or `0xAA` (if sync bit 0 is 0) so its last 4 bits form the Classic 4-bit preamble. The entire 64-bit Classic sync word, 4-bit trailer, 54-bit FEC1/3 header, and whitened payload sit inside the BLE payload. Transmission starts 60 us early (`lead_us = 60`, plus 4 us Classic preamble = 64 us before sync bit 0) so the Classic access code lands on the target slot anchor.
 - **Evidence**: **hardware measured**; streams A2DP audio to commercial devices on C6 (upstream v0.2.1: a speaker and a pair of headphones; here 2026-12-05), C3 (2026-12-09), and S3 (2026-12-09). The runs here were on earlier versions of this code.
-- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `pack_c6_tx_request()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_platform.h` `br_tx_mode_t`, `br_radio_tx_req_t`
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `build()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_platform.h` `br_tx_mode_t`, `br_radio_tx_req_t`
 - **Status**: in use (default TX mode)
 
 ### 2. Direct-AA TX mode fallback
 - **Chips**: all
 - **Origin**: upstream (`esp32-p4-c6-le-audio` v0.2.1, MIT)
 - **Problem**: Putting the low 32 bits of the Classic sync word into the BLE access address (`BR_TX_MODE_DIRECT_AA`) saves 56 us of BLE overhead, but the radio interprets `sw_air[47:40]` as `TXD_LEN`. If the remaining Classic packet bytes do not equal that fixed byte, the packet is truncated or padded with garbage.
-- **What was done**: `pack_c6_tx_request()` checks whether `rem_bytes == sw_len` (and `post_sw_nbits > 0`) when `BR_TX_MODE_DIRECT_AA` is selected, and falls back to `BR_TX_MODE_IN_PAYLOAD` otherwise (always falling back for 68-bit ID packets).
-- **Evidence**: **simulator only** and host unit tests (`test_fast_paths.c` `test_packets()`, `test_air_hop.c`). Not used by default on hardware.
-- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `pack_c6_tx_request()`
+- **What was done**: `build()` checks whether the remaining bytes are as many as that byte says when `BR_TX_MODE_DIRECT_AA` is selected, and falls back to `BR_TX_MODE_IN_PAYLOAD` otherwise (always falling back for 68-bit ID packets).
+- **Evidence**: **simulator only** and host unit tests (`test_fast_paths.c`, `test_air.c`). Not used by default on hardware.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `build()`
 - **Status**: off by default (selected only via `BR_VS_SET_KNOBS` or `br_engine_set_tx_knobs`)
 
 ### 3. Steered BLE CRC-24 preset so ID packets end with the sync word
@@ -279,7 +279,7 @@ Evidence tags used throughout:
   another `LAP[21:14]` and is never taken. The addresses of all boards change with this, so bonds made before are
   void; pair again.
 - **Evidence**: **hardware measured**: used on all C6, C3, and S3 hardware runs; the second length byte in the C3 to C6
-  audio runs of 2026-12-16 (entry 74). Host test: `test_air_hop.c` (both windows, 4000 MACs).
+  audio runs of 2026-12-16 (entry 74). Host test: `test_air.c` (both windows, 4000 MACs).
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` (`br_derive_c6_bdaddr`, `br_lap_takes_3slot`), `components/softbr_a2dp/third_party/softbr/br_ll/br_engine.c` `br_engine_init()`
 - **2026-12-19**: no longer needed for a peripheral to take 3-slot packets: entry 82 finds a length byte at some
   offset of any central's sync word; our own addresses still give offsets 8 and 0 without a cut.
@@ -335,8 +335,8 @@ Evidence tags used throughout:
 - **Origin**: upstream (`esp32-p4-c6-le-audio` v0.2.1, MIT)
 - **Problem**: BLE radios correlate only the low 32 bits of the Classic sync word and can slip by 1 to 3 bits relative to the expected byte boundary. During inquiry, the remote peer's clock is unknown, so its FHS whitening seed (`CLK[6:1]`, 64 possibilities) is unknown.
 - **What was done**: `br_air_extract_rx()` searches bit offsets `-3..+3`, checks the upper 32 bits of the sync word with Hamming tolerance `<= 3` bit errors for packets (`<= 2` for ID packets), and for inquiry FHS tries all 64 whitening seeds until both HEC and CRC-16 pass.
-- **Evidence**: **hardware measured** (active on every C6, C3, and S3 connection and inquiry) and verified in host unit tests (`test_air_hop.c`, `test_fast_paths.c`).
-- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `try_decode_at_slip()`, `extract_any()`
+- **Evidence**: **hardware measured** (active on every C6, C3, and S3 connection and inquiry) and verified in host unit tests (`test_air.c`, `test_fast_paths.c`).
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `extract()`, `take_packet()`, `take_fhs()`
 - **Status**: in use
 
 ### 18. C3/S3 RX descriptor ring drained via undocumented p_lld_env[216]
@@ -903,9 +903,9 @@ Evidence tags used throughout:
 - **Chips**: C6
 - **Origin**: local change
 - **Problem**: The interrupt runs while the flash cache may be off (a bond being written). `br_pkt_has_crc`,
-  `br_pkt_slot_count` and the controller's `r_ble_ll_event_send` are in flash: the first bond saved during a link ended
+  `br_pkt_slot_count` and the controller's `r_ble_ll_event_send` were in flash: the first bond saved during a link ended
   in a cache error.
-- **What was done**: `br_fast_has_crc` / `br_fast_slot_count` (inline, in `br_fast.h`) in `br_engine_pick_reply`; the
+- **What was done**: `br_pkt_has_crc` / `br_pkt_slot_count` are in line now (`br_proto.h`); the
   wake of the link layer task calls the queue function through `r_npl_funcs` directly, as the controller's own
   interrupt does. Everything reachable from `phy_hook` was checked to be in RAM or ROM.
 - **Evidence**: **hardware measured**: cache error at the first bond write (2026-12-16), none since.
@@ -1075,7 +1075,7 @@ Evidence tags used throughout:
   1-slot offset for a whole DH1 (61.03 % with the early look). `make lap-share` in `host/`.
 - **Evidence**: **hardware measured**: every offset tried locks and decodes, 2 051 of 2 051 3-slot packets answered by
   the cut (`docs/re/c6-slave-timing.md` "Offsets"); a stream from a central with a foreign-looking address, see
-  `docs/peripheral-role.md`. Host tests: `test_air_hop.c` (`test_offsets_for_any_central`); `sim_duplex --c6
+  `docs/peripheral-role.md`. Host tests: `test_air.c` (`test_offsets_for_any_central`); `sim_duplex --c6
   --foreign` with random LAPs.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` (`br_pick_offsets`, `br_frame_from_offset`),
   `c6/main/br_c6_radio.c` (`offsets_of`, `reply_ind`, `early_look`, `cut_arm`, `cut_now`), `btc_host.cpp`
@@ -1279,7 +1279,7 @@ Evidence tags used throughout:
   229 dropped in 35 s, bitpool 10; tables in RAM, 2,323 sent in 60 s and none dropped. C3 source to C6 sink with the
   tables in flash, 50 s without a packet lost.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/softbr_memory.h`, `components/softbr_a2dp/Kconfig`
-- **Status**: in use
+- **Status**: gone since 2026-12-28: these tables no longer exist (`docs/optimisations.md` 77), with either memory setting
 
 ### 104. C3/S3 no constant of an interrupt in flash, checked in the image
 - **Chips**: C3, S3 (seen on the C3)

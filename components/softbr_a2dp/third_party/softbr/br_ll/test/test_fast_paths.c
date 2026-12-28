@@ -5,11 +5,10 @@
  *
  * Building one encrypted 3-slot packet took up to 1.7 ms on the ESP32-C6 (sound trials 2 to 12), which is why a
  * 3-slot pair took 5 ms instead of 3.75. The CRC, the whitening, the packing and the start of E0 were written a
- * bit at a time; they are being rewritten a byte at a time. The official sample data (test_air_hop.c,
- * test_crypto.c) check the first bytes of each; this file checks everything else: thousands of random packets,
- * of every type and length, must come out bit for bit as the bit-by-bit code made them. The numbers below were
- * recorded from that code (commit f0d1581) with this same file, built with clang on Windows and with gcc on
- * Linux: both gave the same four numbers.
+ * bit at a time then. The official sample data (test_bits.c, test_air.c, test_crypto.c) check the first bytes of
+ * each; this file checks everything else: thousands of random packets, of every type and length, must come out bit
+ * for bit as the bit-by-bit code made them. The numbers below were recorded from that code (commit f0d1581) with this
+ * same file, built with clang on Windows and with gcc on Linux: both gave the same numbers.
  */
 #include "br_air.h"
 #include "br_fast.h"
@@ -97,31 +96,6 @@ static int test_crc(void)
 		hash_u32(br_crc16_compute(data, len, (uint8_t)(rnd() & 0xFFu)));
 	}
 	return same("CRC of 3000 random payloads", 0xCAC85C476DB9C1ADULL);
-}
-
-static int test_whitening(void)
-{
-	g_rng = 0x9E3779B9u;
-	hash_start();
-	for (uint32_t seed = 0; seed < 128u; seed++) {
-		for (int rep = 0; rep < 8; rep++) {
-			uint8_t buf[250];
-			const size_t len = rnd() % (sizeof(buf) + 1u);
-			rnd_bytes(buf, sizeof(buf));
-			uint8_t lfsr = (uint8_t)seed;
-			br_whiten_bytes(&lfsr, buf, len);
-			hash_bytes(buf, sizeof(buf));
-			hash_u32(lfsr);
-			/* A header's 18 bits first, then bytes, as a packet does it; and any odd number of bits. */
-			const size_t bits = 1u + rnd() % 200u;
-			lfsr = (uint8_t)seed;
-			br_whiten_bits(&lfsr, buf, bits);
-			br_whiten_bytes(&lfsr, buf + 30u, len > 200u ? 200u : len);
-			hash_bytes(buf, sizeof(buf));
-			hash_u32(lfsr);
-		}
-	}
-	return same("whitening from all 128 states", 0xCD9E075AE9AE7BA3ULL);
 }
 
 typedef struct {
@@ -444,7 +418,6 @@ int main(void)
 	int rc = 0;
 	rc |= test_fast_isr();
 	rc |= test_crc();
-	rc |= test_whitening();
 	rc |= test_packets();
 	rc |= test_e0();
 	rc |= test_long_window();

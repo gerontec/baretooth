@@ -24,6 +24,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   - [70. The radio path's code in RAM (BR_HOT_IN_IRAM)](#70-the-radio-paths-code-in-ram-br_hot_in_iram)
   - [72. C3/S3 central: the next packet planned 290 us ahead instead of 872](#72-c3s3-central-the-next-packet-planned-290-us-ahead-instead-of-872)
   - [74. Short answers read without the general decoder](#74-short-answers-read-without-the-general-decoder)
+  - [77. Checks, whitening and hopping by words](#77-checks-whitening-and-hopping-by-words)
 - [Receive throughput](#receive-throughput)
   - [12. Derived BD_ADDR with two length bytes in the LAP for 3-slot reception](#12-derived-bd_addr-with-two-length-bytes-in-the-lap-for-3-slot-reception)
   - [13. Per-central access-address offset selection and byte-wise reframing](#13-per-central-access-address-offset-selection-and-byte-wise-reframing)
@@ -105,10 +106,10 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 ### 1. Interrupt-time packet decode and prebuilt peripheral replies
 - **Chips**: all (engine); C6 (hardware radio path)
 - **Cost before**: A Classic peripheral must transmit its answer 625 us after the start of the central's packet (about 250 us after a full 1-slot packet ends, and 176 us after a C6 reception ends at L = 46). ARQN depends on the received CRC. Building, whitening, and ciphering a full reply packet takes longer than that budget, and waking the link-layer task adds further delay.
-- **What was done**: Before every receive slot, `sl_link_arm()` prebuilds every candidate reply (in-flight data, NULL, and next data, for both 1-slot and 3-slot answer positions) and `br_fast_rx_prepare()` precomputes `hdr_white` (18 bits), `crc_init`, and `mask[BR_FAST_BODY_MAX]` (whitening XOR E0 keystream). Inside the radio END interrupt (`phy_hook` -> `reply_on_end`), `br_engine_pick_reply()` decodes the packet with `br_fast_rx_decode()`, picks the prebuilt reply, and overwrites only its 8 header bytes via `br_fast_tx_set_header()` (`BR_FAST_HDR_BYTES = 8`). That decoder runs in `IRAM_ATTR` using the `DRAM_ATTR` nibble CRC table `s_crc_nibble[16]`, mirrored HEC `fast_hec()`, and table-driven (15,10) 2/3 FEC syndrome tables `s_fec_lo`/`s_fec_hi`/`s_fec_fix`. On C6, the reply TX item is already queued behind RX with `ls[5]` bit 26 clear and armed in place (see hardware-hacks.md #65 "C6 END interrupt from the first hook of the controller's radio interrupt" and #66 "C6 answer items queued without the TX-ready bit and armed from the END interrupt").
+- **What was done**: Before every receive slot, `sl_link_arm()` prebuilds every candidate reply (in-flight data, NULL, and next data, for both 1-slot and 3-slot answer positions) and `br_fast_rx_prepare()` precomputes `hdr_white` (18 bits), `crc_init`, and `mask[BR_FAST_BODY_MAX]` (whitening XOR E0 keystream). Inside the radio END interrupt (`phy_hook` -> `reply_on_end`), `br_engine_pick_reply()` decodes the packet with `br_fast_rx_decode()`, picks the prebuilt reply, and overwrites only its 8 header bytes via `br_fast_tx_set_header()` (`BR_FAST_HDR_BYTES = 8`). That decoder runs in `IRAM_ATTR` with the checks and codes of `br_bits.h` (entry 77; until 2026-12-28 a nibble CRC table) and the (15,10) 2/3 FEC tables `br_fec23_low`/`br_fec23_high`/`br_fec23_wrong` in `DRAM_ATTR`. On C6, the reply TX item is already queued behind RX with `ls[5]` bit 26 clear and armed in place (see hardware-hacks.md #65 "C6 END interrupt from the first hook of the controller's radio interrupt" and #66 "C6 answer items queued without the TX-ready bit and armed from the END interrupt").
 - **Effect**: On an ESP32-C6 peripheral against an ESP32-C3 central, the longest END interrupt was 18 us for 1-slot packets in a 280 s run (48,362 packets heard and answered, 0 late, answers on air at 625 + 0.28 us, sd 0.74 us across 136 exchanges). In a 10-minute audio run, the longest END interrupt was 22 us (1-slot) and 50 us (3-slot), with 107,113 of 107,114 answered, 1 late, and 3-slot answers at 1875 + 0.06 us (sd 0.85 us across 20 exchanges). Host `test_fast_paths` checked equivalence with `br_air_extract_rx` and `br_air_build_packet_tx` over 20,000 random packets.
 - **Evidence**: **hardware measured** (C6) and **simulator only** (`sim_duplex`, `test_fast_paths`); `docs/peripheral-role.md` ("The timing problem", "On the ESP32-C6", "3-slot packets into the C6").
-- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` `BR_ISR_CODE`, `BR_ISR_TABLE`, `br_fast_has_crc()`, `br_fast_slot_count()`, `br_fast_rx_prepare()`, `br_fast_rx_header()`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `BR_FAST_BODY_MAX`, `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.c` `s_crc_nibble`, `s_fec_lo`, `s_fec_hi`, `s_fec_fix`, `fast_hec()`, `br_fast_rx_prepare()`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `sl_link_arm()`, `br_engine_pick_reply()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `reply_on_end()`, `phy_hook()`, `br_c6_schedule_rx_reply()`
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` `BR_ISR_CODE`, `BR_ISR_TABLE`, `br_pkt_has_crc()`, `br_pkt_slot_count()`, `br_fast_rx_prepare()`, `br_fast_rx_header()`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `BR_FAST_BODY_MAX`, `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.c` `br_fast_rx_prepare()`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_slave.c` `sl_link_arm()`, `br_engine_pick_reply()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `reply_on_end()`, `phy_hook()`, `br_c6_schedule_rx_reply()`
 - **Status**: in use
 
 ### 2. Prebuilding the next peripheral packet for immediate ACK replies
@@ -181,7 +182,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: Reduced packet-build time on the link-layer path (exact isolated speedup not separately recorded; checked bit-for-bit against bit-serial code across thousands of packets in `test_fast_paths.c`).
 - **Evidence**: **hardware measured** (active on all C6, C3, and S3 links) and **simulator only** (`test_fast_paths.c`); `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `g_crc_step`, `g_rev8`, `g_whiten_bits8`, `g_whiten_next`.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `byte_tables_init()`, `br_crc16_compute()`, `br_whiten_bits()`, `br_whiten_bytes()`
-- **Status**: in use
+- **Status**: replaced on 2026-12-28 by entry 77, which works without these tables
 
 ### 10. Adaptive slot-build allowance and ready-keystream fast slot pick (fast_pick, M3)
 - **Chips**: all
@@ -240,9 +241,41 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **What was done**: `short_answer()` looks for a NULL or POLL with its bits in place: at most 3 errors in the part of the
   sync word it sees, the header by majority of three, a right HEC. Anything else goes to the general decoder as before.
 - **Effect**: only this small one has to be in RAM (entry 70). The two agree on 20,000 damaged packets.
-- **Evidence**: **simulator only** for the comparison (`test_air_hop.c`, `test_short_answers`); in all runs of entry 70's
+- **Evidence**: **simulator only** for the comparison (`test_air.c`, `test_short_answers`); in all runs of entry 70's
   second row from 2026-12-26 on.
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` (`short_answer`, `br_air_extract_rx`)
+- **Status**: the separate function is gone since 2026-12-28: the decoder of entry 77 is small enough to be in RAM as far as a short answer needs it, and calls the code for payloads and searches in flash
+
+### 77. Checks, whitening and hopping by words
+- **Chips**: all (measured on the C3 and the C6)
+- **Cost before**: CRC, HEC and whitening went byte by byte through 1 KB of tables (entry 9), the central's decoder bit by
+  bit. A C3 needed 290 us of computing to take a full DH3 packet apart. `br_crypto.c` had 512 bytes more for the pairing
+  cipher.
+- **What was done**: The packet coding was written anew (`br_bits.h`, `br_air.c`). The CRC takes 32 bits at a time: its
+  quotient is a product of few factors, each of them some shifts. Whitening makes the next 32 bits from the 64 before
+  them, since `x^57 + x^18 + 1` is a multiple of its polynomial. Header bits go through the 1/3 code six at a time,
+  payloads through the 2/3 code ten at a time with 128 bytes of tables that the interrupt shares. The hop box works on
+  whole words. The tables of the pairing cipher are constants in flash.
+- **Effect** (cycles at 160 MHz, everything in the cache, and with the cache flushed before each call):
+
+  | | C3 before | C3 now | C6 before | C6 now |
+  |---|---|---|---|---|
+  | Build a full DH3 | 12,522 / 15,215 | 3,547 / 4,763 | 11,559 / 35,871 | 3,209 / 19,495 |
+  | Build a full DH3, encrypted | 40,558 / 58,419 | 32,337 / 48,041 | 38,926 / 80,123 | 31,122 / 65,097 |
+  | Build a NULL | 4,033 / 6,375 | 650 / 1,805 | 3,778 / 23,155 | 610 / 10,971 |
+  | Take a full DH3 apart (central) | 46,609 / 68,927 | 4,017 / 16,893 | 44,818 / 77,365 | 3,850 / 27,597 |
+  | Take a NULL apart (central) | 1,071 / 2,651 | 862 / 1,701 | 1,024 / 9,403 | 820 / 12,403 |
+  | Full DH3 in the interrupt | 8,247 / 8,860 | 3,384 / 4,000 | 7,322 / 8,192 | 3,222 / 4,087 |
+  | Prepare a window | 3,060 / 7,727 | 1,260 / 5,249 | 2,770 / 7,443 | 1,149 / 5,193 |
+  | Channel with a hop map | 817 / 4,383 | 440 / 3,189 | 711 / 8,271 | 388 / 5,775 |
+
+  The E0 key stream takes as long as before, and is most of the work on an encrypted packet. Static RAM and instruction RAM together: 0.9 KB less on a C3 and 1.1 KB less
+  on a C6 with the standard memory setting; with the low one 1.1 KB less on a C3 and 0.5 KB more on a C6, whose tables
+  were in flash. The program is 1.8 to 2.7 KB smaller.
+- **Evidence**: **hardware measured** (2026-12-28) for the times. The results were compared with those of the earlier code
+  for millions of packets, slots and keys, and with the sample data of the specification (`test_bits.c`, `test_air.c`,
+  `test_hop.c`, `test_crypto.c`). The fuzz test `fuzz_air.c` compares the interrupt's decoder with the other one.
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_bits.h`, `br_air.c`, `br_fast.c`, `br_hop.c`, `br_crypto.c`
 - **Status**: in use
 
 ---
@@ -263,7 +296,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Cost before**: Relying on offset 8 limited 3-slot peripheral reception to boards carrying the derived LAP (only 6.1% of arbitrary LAPs have a suitable length byte at offset 8), leaving foreign centrals stuck at 1-slot packets (57 kbit/s). In the C3 probe, bit-by-bit reframing (`reframe_bits`) added about 1 us per byte (~200 us per DH3) to the RX interrupt.
 - **What was done**: At link setup, `br_pick_offsets()` scans all 21 offsets `k = 0..20` (`BR_OFFSET_MAX`) of the central's sync word, including the 4-bit trailer for `k > 16` via `br_offset_len()`. It prefers offset 8 (3-slot) and offset 0 (1-slot) so our own addresses stay unchanged, then rule-passing offsets in range (`196..203` or `40..50`), then the shortest longer offset (handled by the C6 receive cut or early look, entry 4), and falls back to non-rule-passing offsets only if needed. `offsets_of()` caches the result per sync word. `br_frame_from_offset()` realigns received bytes byte-wise (two shifts per byte) instead of bit-by-bit. Both `BTC_PERIPHERAL_RX_BY_LAP` and `BTC_CENTRAL_RX_BY_LAP` allow 3-slot packets in LMP whenever `of.has_long` is true. See hardware-hacks.md #82 "Peripheral: the access address at an offset chosen for each central, and the cut".
 - **Effect**: Exhaustive sweep over all 2^24 LAPs (`host/lap_share.c`): 95.44% of centrals obtain 3-slot reception (45.66% via the cut) and 100% obtain a full-DH1 1-slot offset (61.03% via early look). On hardware with a synthetic foreign LAP (`-DSOFTBR_TEST_LAP`, chosen offset 4, length 210): 300 s C3-to-C6 streamed at bitpool 34 with 51,644/51,644 3-slot packets answered (1 late, 0 dropped/lost), and 300 s C6-to-C3 streamed at bitpool 28 with 59,213 packets (0 dropped/lost).
-- **Evidence**: **hardware measured** and **simulator only** (`lap_share`, `test_air_hop`, `sim_duplex --foreign`); `docs/re/c3-slave-timing.md` section 10; `docs/re/c6-slave-timing.md` ("Offsets of the access address and the cut"); `docs/peripheral-role.md` ("3-slot packets from any central").
+- **Evidence**: **hardware measured** and **simulator only** (`lap_share`, `test_air`, `sim_duplex --foreign`); `docs/re/c3-slave-timing.md` section 10; `docs/re/c6-slave-timing.md` ("Offsets of the access address and the cut"); `docs/peripheral-role.md` ("3-slot packets from any central").
 - **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.h` `BR_OFFSET_MAX`, `BR_SHORT_LEN_MIN`, `BR_SHORT_LEN_MAX`, `br_offsets_t`, `br_pick_offsets()`, `br_offset_len()`, `br_frame_from_offset()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_hop.c` `pick_one()`, `pick_shortest()`, `br_pick_offsets()`, `br_frame_from_offset()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `offsets_of()`, `br_c6_schedule_rx_reply()`, `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `drain_rx_descs_isr()`, `setup_rx_slot_locked()`, `components/softbr_a2dp/third_party/softbr/p4_bt_classic/src/btc_host.cpp` `evt_worker_task()`, `connect_internal()`
 - **Status**: in use
 
@@ -342,7 +375,7 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
   same time nearly every one missed the cache, and the key stream took 10 % of the processor.
 - **What was done**: The combiner only asks how many of the four registers' output bits are set, 0 to 4. `g_e0_spread`
   (1,024 bytes) moves bit k of a byte to bit 3k, so adding four of its entries gives eight such numbers in one word.
-  `g_e0_pair` (592 bytes) takes two of them at once. Both are small enough to stay in RAM whatever `BR_CONST_TABLES` says.
+  `g_e0_pair` (592 bytes) takes two of them at once. Both are small enough to stay in RAM with either memory setting.
   The start no longer goes bit by bit: ticks 24 to 55, in which the registers' feedback switches close one after another,
   run eight at a time as well (`e0_shift_in`).
 - **Effect**: 5.4 % of the processor instead of 10.4 % in the same playback. 3.7 KB less RAM with the standard memory
@@ -763,15 +796,15 @@ Evidence tags used throughout (matching `docs/hardware-hacks.md`):
 - **Effect**: Saves 5,888 B (~5.9 KB) of internal RAM; flash-cache impact on packet build speed is not separately measured in the sources.
 - **Evidence**: **static analysis only** (exact table sizes in source and `components/softbr_a2dp/README.md`).
 - **Where**: `components/softbr_a2dp/tools/gen_br_tables.c` `print_u8()`, `print_u16()`, `main()`, `components/softbr_a2dp/tools/gen_br_tables.sh`, `components/softbr_a2dp/third_party/softbr/br_ll/br_air.c` `crc16_bit_by_bit()`, `byte_tables_init()`, `g_crc_step`, `g_rev8`, `g_whiten_bits8`, `g_whiten_next`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `init_saferp_tables()`, `e0_init_fsm()`, `g_exp45`, `g_log45`, `g_e0_fsm`, `g_e0_fsm2`, `components/softbr_a2dp/third_party/softbr/br_ll/br_air_tables.h`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto_tables.h`
-- **Status**: off by default (`BR_CONST_TABLES=0`; recommended in `README.md` for low-RAM builds). Since 2026-12-26 it saves 1.5 KB: the E0 tables are smaller and stay in RAM (entry 75)
+- **Status**: gone since 2026-12-28 together with `BR_CONST_TABLES` and the generator: the code no longer has these tables (entry 77). It had saved 1.5 KB since the E0 tables became smaller (entry 75)
 
 ### 40. IRAM placement of hot radio code, interrupts, and earlier C3 linker-fragment trial
 - **Chips**: C3, S3, C6
 - **Cost before**: On an ESP32-C3, a full DH3 build from flash took ~650 us (`br_engine.c` `br_i_schedule_next_step()`), and running radio or `gptimer` interrupt handlers from flash caused cache-disabled crashes during NVS bond writes (hardware-hacks.md #60 and #72).
-- **What was done**: (1) In the current codebase, hot interrupt and cipher paths are placed in RAM with `IRAM_ATTR` / `DRAM_ATTR`: `br_fast.h`/`br_fast.c` (`BR_ISR_CODE`, `BR_ISR_TABLE`, `always_inline` `br_fast_has_crc` and `br_fast_slot_count`), `br_slave.c` (`sl_sync_ok`, `br_engine_peek`, `br_engine_pick_reply`), `br_crypto.c` (`e0_run`), C6 `br_c6_radio.c` (`phy_hook`, `reply_on_end`, `early_look`, `cut_arm`, `cut_now`, `reply_move`) and `br_c6_core.c` (`br_c6_reply_kick_isr` calling `r_npl_funcs` directly instead of flash-resident `r_ble_ll_event_send`), and C3/S3 `br_c3_radio.c` ISRs with compile-time enforced `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y` and `CONFIG_GPTIMER_ISR_IRAM_SAFE=y`. `sbc_enc.c` also provides opt-in `SBC_ENC_IN_IRAM=1` (entry 20). (2) In an earlier version of the code, a C3 linker-fragment IRAM trial (labelled `M3` in those earlier notes) placed engine code in IRAM; no `.lf` linker fragment is present in the current repository. See hardware-hacks.md #60 and #72 "C6 radio interrupt path kept in RAM".
+- **What was done**: (1) In the current codebase, hot interrupt and cipher paths are placed in RAM with `IRAM_ATTR` / `DRAM_ATTR`: `br_fast.h`/`br_fast.c` (`BR_ISR_CODE`, `BR_ISR_TABLE`, `always_inline` `br_pkt_has_crc` and `br_pkt_slot_count`), `br_slave.c` (`sl_sync_ok`, `br_engine_peek`, `br_engine_pick_reply`), `br_crypto.c` (`e0_run`), C6 `br_c6_radio.c` (`phy_hook`, `reply_on_end`, `early_look`, `cut_arm`, `cut_now`, `reply_move`) and `br_c6_core.c` (`br_c6_reply_kick_isr` calling `r_npl_funcs` directly instead of flash-resident `r_ble_ll_event_send`), and C3/S3 `br_c3_radio.c` ISRs with compile-time enforced `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y` and `CONFIG_GPTIMER_ISR_IRAM_SAFE=y`. `sbc_enc.c` also provides opt-in `SBC_ENC_IN_IRAM=1` (entry 20). (2) In an earlier version of the code, a C3 linker-fragment IRAM trial (labelled `M3` in those earlier notes) placed engine code in IRAM; no `.lf` linker fragment is present in the current repository. See hardware-hacks.md #60 and #72 "C6 radio interrupt path kept in RAM".
 - **Effect**: In that earlier version of the code, the C3 IRAM linker-fragment build measured a 466 us DH3 build on hardware (vs ~650 us baseline in `br_engine.c` `br_i_schedule_next_step()`, though no like-for-like flash figure from that trial was recorded). On C6, `e0_run` in IRAM (with locals and spread table, entry 17) measured 237 us for 192 B, and keeping the C6 interrupt path in RAM eliminated cache errors on bond writes (2026-12-16). In that earlier version, `M3` denoted the IRAM linker-fragment trial, whereas `M3` denotes `fast_pick` in `UPSTREAM.txt` and `br_engine.c` (entry 10).
 - **Evidence**: **hardware measured** (C3 linker-fragment trial measured in an earlier version of the code); `docs/hardware-hacks.md` #60, #72.
-- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` `BR_ISR_CODE`, `BR_ISR_TABLE`, `br_fast_has_crc()`, `br_fast_slot_count()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.c` `s_crc_nibble`, `s_fec_lo`, `s_fec_hi`, `s_fec_fix`, `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `e0_run()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `BR_C6_ISR_CODE`, `reply_move()`, `reply_on_end()`, `early_look()`, `cut_arm()`, `cut_now()`, `phy_hook()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_core.c` `br_c6_engine_isr()`, `br_c6_reply_kick_isr()`, `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM`, `CONFIG_GPTIMER_ISR_IRAM_SAFE`, `c3_frm_cbk()`, `end_tmr_cb()`, `drain_rx_descs_isr()`, `err_filter()`, `arb_start_cb()`
+- **Where**: `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.h` `BR_ISR_CODE`, `BR_ISR_TABLE`, `br_pkt_has_crc()`, `br_pkt_slot_count()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_fast.c` `br_fast_rx_decode()`, `br_fast_tx_set_header()`, `components/softbr_a2dp/third_party/softbr/br_ll/br_crypto.c` `e0_run()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_radio.c` `BR_C6_ISR_CODE`, `reply_move()`, `reply_on_end()`, `early_look()`, `cut_arm()`, `cut_now()`, `phy_hook()`, `components/softbr_a2dp/third_party/softbr/c6/main/br_c6_core.c` `br_c6_engine_isr()`, `br_c6_reply_kick_isr()`, `components/softbr_a2dp/port/rwbt/br_c3_radio.c` `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM`, `CONFIG_GPTIMER_ISR_IRAM_SAFE`, `c3_frm_cbk()`, `end_tmr_cb()`, `drain_rx_descs_isr()`, `err_filter()`, `arb_start_cb()`
 - **Status**: in use (`IRAM_ATTR` on radio ISRs and `e0_run`); tried and dropped (whole-engine C3 linker fragment absent from current repo)
 
 ### 69. C3/S3: the controller's BLE code in flash, and room for one BLE activity

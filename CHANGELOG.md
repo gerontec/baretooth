@@ -11,6 +11,19 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic 
   S3 or C6 and plays music files from the computer on Bluetooth headphones. CI builds and tests it, and can publish it
   as one file to download and on GitHub Pages.
 
+### Changed
+- **Packet coding, hopping, encryption and saved pairings are written anew** from the Bluetooth specification. Packets
+  look the same on the air and saved pairings stay valid. On an ESP32-C3 a full music packet to be sent takes 20 %
+  fewer processor cycles with its encryption, which costs as much as before, and 72 % fewer without. A C3 has 0.9 KB more free RAM and an ESP32-C6 1.1 KB; with the low
+  memory setting a C3 has 1.1 KB more and a C6 0.5 KB less. The rewritten files are listed in
+  [UPSTREAM.txt](components/softbr_a2dp/third_party/softbr/UPSTREAM.txt).
+
+### Removed
+- `BR_CONST_TABLES`: the tables it moved to flash no longer exist. A build that still sets it works as without it.
+
+### Fixed
+- Encryption with a key shorter than 16 bytes used a wrong key, so a link to a device that insists on one failed.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

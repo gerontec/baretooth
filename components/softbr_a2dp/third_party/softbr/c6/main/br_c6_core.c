@@ -930,7 +930,7 @@ static void st_probe_step(void)
 	if (s_st_listen) {
 		const uint8_t no  = s_st_probe_no;
 		const uint8_t x   = (uint8_t)(no & 0x1Fu);
-		const uint8_t chan = ((no >> 5) & 1u) != 0u ? br_hop_page_master_rx_from_xp(s_st_listen_ulap, x)
+		const uint8_t chan = ((no >> 5) & 1u) != 0u ? br_hop_train_chan_rx(s_st_listen_ulap, x)
 				: br_hop_page_scan(s_st_listen_ulap, (uint32_t)x << 12);
 		br_c6_radio_set_id_rx_limit(((no >> 6) & 1u) != 0u);
 		s_st_probe_left--;

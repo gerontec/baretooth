@@ -382,15 +382,6 @@ menu "BareTooth"
             help
                 Runs the codec and the application's microphone and speaker callbacks.
 
-        config SOFTBR_MEM_CONST_TABLES
-            bool "Keep the cipher and checksum tables in flash"
-            default n
-            depends on IDF_TARGET_ESP32C6 || !SOFTBR_INCOMING
-            help
-                Saves 1.5 KB of RAM and takes as much flash. The radio's preparation of a packet then depends on the
-                flash cache. An ESP32-C3 or S3 that others connect to is too slow for that: it would miss
-                much of what a busy central sends (docs/hardware-hacks.md 103).
-
         config SOFTBR_MEM_HOT_IN_IRAM
             bool "Keep the code that prepares the next packet in RAM"
             default y if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3

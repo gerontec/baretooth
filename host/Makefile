@@ -7,7 +7,7 @@ BR      := ../components/softbr_a2dp/third_party/softbr/br_ll
 SAN     := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 BR_SRC  := $(BR)/br_proto.c $(BR)/br_hop.c $(BR)/br_air.c $(BR)/br_fast.c $(BR)/br_crypto.c $(BR)/br_aes.c $(BR)/br_engine.c $(BR)/br_slave.c $(BR)/br_sco.c
 BR_CFLAGS := -DSOFTBR_WITH_ROLE_SWITCH=1 -DSOFTBR_WITH_SECURE_CONNECTIONS=1 -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wno-sign-conversion $(SAN) -I$(BR)
-BR_TESTS := test_air_hop test_crypto test_engine test_fast_paths
+BR_TESTS := test_bits test_air test_hop test_crypto test_engine test_fast_paths
 VA      := ../components/softbr_a2dp
 OI      := $(VA)/third_party/oi_sbc
 BTC     := $(VA)/third_party/softbr/p4_bt_classic

@@ -11,8 +11,9 @@ copied to a heap buffer of its exact length before it is passed on.
 - `voice_link`: `src/voice_link.c` with `src/rfcomm.c` and `src/hfp.c` (`fuzz_voice_link.c`): SDP attribute lists,
   RFCOMM setup, SLC and audio events.
 - `voice_codec`: `src/voice_codec.c` (`fuzz_voice_codec.c`): CVSD encode/decode and mSBC H2 reassembly.
-- `air`: `third_party/softbr/br_ll/br_air.c` and `br_proto.c` (`fuzz_air.c`): header, HEC, CRC16, FEC 1/3 and 2/3,
-  FHS, ACL payload header and EV3/HV3 decoding of arbitrary received bits.
+- `air`: `third_party/softbr/br_ll/br_air.c`, `br_fast.c` and `br_proto.c` (`fuzz_air.c`): header, HEC, CRC16, FEC 1/3
+  and 2/3, FHS, ACL payload header and EV3/HV3 decoding of arbitrary received bits, and that the interrupt's decoder
+  agrees with the general one.
 - `engine`: `fuzz_engine.c`, built when that file is present. It links the `br_*.c` files that
   `third_party/softbr/br_ll/sim/run.sh` builds for `sim_duplex`, and `fuzz_engine.c` includes `sim_duplex.c` itself.
 

@@ -21,7 +21,7 @@ extern "C" void btc_oob_create(btc_oob_t *o, bool p256, void (*random_bytes)(voi
     random_bytes(ctx, o->seed192, sizeof(o->seed192));
     random_bytes(ctx, o->r192, sizeof(o->r192));
     btc_p192_gen_keypair(o->seed192, priv, pub);
-    br_ssp_f1_w(pub, pub, 24u, o->r192, 0u, o->c192);
+    br_ssp_f1(pub, pub, 24u, o->r192, 0u, o->c192);
     out->p192.set = true;
     memcpy(out->p192.c, o->c192, 16u);
     memcpy(out->p192.r, o->r192, 16u);
@@ -32,7 +32,7 @@ extern "C" void btc_oob_create(btc_oob_t *o, bool p256, void (*random_bytes)(voi
             random_bytes(ctx, o->seed256, sizeof(o->seed256));
         } while (!btc_p256_gen_keypair(o->seed256, priv, pub));
         random_bytes(ctx, o->r256, sizeof(o->r256));
-        br_ssp_f1_w(pub, pub, 32u, o->r256, 0u, o->c256);
+        br_ssp_f1(pub, pub, 32u, o->r256, 0u, o->c256);
         out->p256.set = true;
         memcpy(out->p256.c, o->c256, 16u);
         memcpy(out->p256.r, o->r256, 16u);

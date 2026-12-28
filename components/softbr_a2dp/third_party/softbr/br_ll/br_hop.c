@@ -1,315 +1,177 @@
-/* SPDX-License-Identifier: AGPL-3.0-or-later AND MIT */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md */
 /*
- * Bluetooth Classic 79-Hop Selection Kernel (Core Spec v5.4 Vol 2 Part B §2.6).
+ * The hop selection of Core Spec Vol 2 Part B 2.6, and the addresses and bit offsets of br_hop.h.
+ *
+ * All sequences come out of one box. It takes X (5 bits, the place in a run of 32 channels), Y1 (whether the channel is
+ * for the answer) and the words A to E of the address:
+ *
+ *   ((X + A) mod 32) xor B  ->  a permutation of its 5 bits, controlled by D and C  ->  + E + F + 32 * Y1
+ *
+ * Modulo 79 that is a place in the list 0, 2, .. 78, 1, 3, .. 77. On a link bits 7 to 27 of the clock change A, C and D
+ * and give F, elsewhere those are the address alone and F is 0: so the box takes "clk", 0 off a link.
  */
 #include "br_hop.h"
 #include "br_air.h"
-#include "br_fast.h" /* BR_ISR_CODE: br_frame_from_offset runs in radio interrupts */
+#include "br_fast.h" /* BR_HOT, BR_ISR_CODE */
+#include "br_proto.h"
+
 #include <string.h>
 
-static uint8_t addr_c5(uint32_t ulap)
+#define CHANNELS 79u
+
+/* Bits 0, 2, 4 .. 14 of v next to each other */
+static inline uint32_t every_other_bit(uint32_t v)
 {
-	return (uint8_t)(((ulap >> 0) & 1u) |
-	                 (((ulap >> 2) & 1u) << 1) |
-	                 (((ulap >> 4) & 1u) << 2) |
-	                 (((ulap >> 6) & 1u) << 3) |
-	                 (((ulap >> 8) & 1u) << 4));
+	v &= 0x5555u;
+	v = (v | (v >> 1)) & 0x3333u;
+	v = (v | (v >> 2)) & 0x0F0Fu;
+	return (v | (v >> 4)) & 0xFFu;
 }
 
-static uint8_t addr_e7(uint32_t ulap)
+/* Bits i and j of z change places when bit 0 of on is set. */
+static inline uint32_t butterfly(uint32_t z, uint8_t i, uint8_t j, uint32_t on)
 {
-	return (uint8_t)(((ulap >> 1) & 1u) |
-	                 (((ulap >> 3) & 1u) << 1) |
-	                 (((ulap >> 5) & 1u) << 2) |
-	                 (((ulap >> 7) & 1u) << 3) |
-	                 (((ulap >> 9) & 1u) << 4) |
-	                 (((ulap >> 11) & 1u) << 5) |
-	                 (((ulap >> 13) & 1u) << 6));
+	const uint32_t differ = ((z >> i) ^ (z >> j)) & on & 1u;
+	return z ^ (differ << i) ^ (differ << j);
 }
 
-static inline uint8_t swap_pair(uint8_t z, uint8_t b0, uint8_t b1, bool do_swap)
+/* Which two for P13, P12 .. P0: i + 16 * j. In RAM, as the code that reads it. */
+static const uint8_t BR_ISR_TABLE s_places[14] = {
+	0x21, 0x30, 0x31, 0x42, 0x30, 0x41, 0x43, 0x20, 0x31, 0x40, 0x43, 0x21, 0x32, 0x10,
+};
+
+/* The sum at the end of the box, not yet modulo anything. In F, 16 * CLK[27:7] mod N, the modulo can wait as well. */
+static BR_HOT uint32_t hop_sum(uint32_t ulap, uint32_t x, uint32_t y1, uint32_t clk)
 {
-	if (!do_swap) {
-		return z;
+	const uint32_t a = (ulap >> 23) ^ (clk >> 21);
+	const uint32_t b = (ulap >> 19) & 0xFu;
+	const uint32_t c = (every_other_bit(ulap) ^ (clk >> 16) ^ (0u - y1)) & 0x1Fu; /* A8, A6 .. A0; Y1 turns all of it */
+	const uint32_t d = ((ulap >> 10) ^ (clk >> 7)) & 0x1FFu;
+	const uint32_t e = every_other_bit(ulap >> 1) & 0x7Fu;                         /* A13, A11 .. A1 */
+
+	const uint32_t p = d | (c << 9);
+	uint32_t z = ((x + (a & 0x1Fu)) & 0x1Fu) ^ b;
+	for (uint8_t k = 0; k < 14u; k++) {
+		z = butterfly(z, s_places[k] & 0xFu, s_places[k] >> 4, p >> (13u - k));
 	}
-	uint8_t diff = (uint8_t)(((z >> b0) ^ (z >> b1)) & 1u);
-	return (uint8_t)(z ^ (uint8_t)((diff << b0) | (diff << b1)));
+	return z + e + 32u * y1 + 16u * ((clk >> 7) & 0x1FFFFFu);
 }
 
-/* Core Spec Vol 2 Part B §2.6.2.2 Table 2.3:
- * Stage 1 (first applied to Z): P13 {1,2}, P12 {0,3}
- * Stage 2:                      P11 {1,3}, P10 {2,4}
- * Stage 3:                      P9  {0,3}, P8  {1,4}
- * Stage 4:                      P7  {3,4}, P6  {0,2}
- * Stage 5:                      P5  {1,3}, P4  {0,4}
- * Stage 6:                      P3  {3,4}, P2  {1,2}
- * Stage 7 (last):               P1  {2,3}, P0  {0,1} */
-BR_HOT uint8_t br_hop_perm5(uint8_t z5, uint16_t p14)
+/* The list 0, 2, .. 78, 1, 3, .. 77 */
+static inline uint8_t channel_at(uint32_t sum)
 {
-	static const uint8_t pairs[14][2] = {
-		{0, 1}, /* P0 */
-		{2, 3}, /* P1 */
-		{1, 2}, /* P2 */
-		{3, 4}, /* P3 */
-		{0, 4}, /* P4 */
-		{1, 3}, /* P5 */
-		{0, 2}, /* P6 */
-		{3, 4}, /* P7 */
-		{1, 4}, /* P8 */
-		{0, 3}, /* P9 */
-		{2, 4}, /* P10 */
-		{1, 3}, /* P11 */
-		{0, 3}, /* P12 */
-		{1, 2}, /* P13 */
-	};
-	uint8_t z = (uint8_t)(z5 & 0x1Fu);
-	for (int i = 13; i >= 0; i--) {
-		z = swap_pair(z, pairs[i][0], pairs[i][1], ((p14 >> i) & 1u) != 0u);
-	}
-	return z;
+	const uint32_t k = sum % CHANNELS;
+	return (uint8_t)(k < 40u ? 2u * k : 2u * k - CHANNELS);
 }
 
-static uint8_t compute_z5(uint8_t x, uint8_t y1, uint8_t a, uint8_t b, uint8_t c, uint16_t d)
+/* ---- Search and page ---- */
+
+/* Bits 12 to 16 of a clock: they move every 1.28 s */
+static inline uint32_t slow_clock(uint32_t clk)
 {
-	/* Step 1: ADD mod 32 */
-	uint8_t z1 = (uint8_t)((x + a) & 0x1Fu);
-	/* Step 2: XOR low 4 bits with B[3:0] */
-	uint8_t z2 = (uint8_t)(z1 ^ (b & 0x0Fu));
-	/* Step 3: PERM5 with P[13:9] = C ^ (5x Y1), P[8:0] = D[8:0] */
-	uint8_t c_xor = (uint8_t)((c & 0x1Fu) ^ (y1 ? 0x1Fu : 0x00u));
-	uint16_t p14 = (uint16_t)(((uint16_t)c_xor << 9) | (d & 0x01FFu));
-	return br_hop_perm5(z2, p14);
+	return (clk >> 12) & 0x1Fu;
 }
 
-static uint8_t reg_bank_79(uint8_t idx79)
+/* In a page and a search: from an ID or FHS (answer 0) or the answer to it (1) */
+static uint8_t page_channel(uint32_t ulap, uint32_t x, uint32_t answer)
 {
-	/* [0, 2, 4, ..., 78, 1, 3, 5, ..., 77] */
-	if (idx79 < 40u) {
-		return (uint8_t)(idx79 * 2u);
-	}
-	return (uint8_t)((idx79 - 40u) * 2u + 1u);
-}
-
-uint8_t br_hop_kernel_79(uint8_t x, uint8_t y1, uint8_t y2,
-		uint8_t a, uint8_t b, uint8_t c, uint16_t d, uint8_t e, uint8_t f)
-{
-	uint8_t z = compute_z5(x, y1, a, b, c, d);
-	uint8_t idx = (uint8_t)(((uint16_t)z + (uint16_t)(e & 0x7Fu) + (uint16_t)f + (uint16_t)y2) % 79u);
-	return reg_bank_79(idx);
-}
-
-static void static_addr_abcde(uint32_t ulap, uint8_t *a, uint8_t *b, uint8_t *c, uint16_t *d, uint8_t *e)
-{
-	*a = (uint8_t)((ulap >> 23) & 0x1Fu);
-	*b = (uint8_t)((ulap >> 19) & 0x0Fu);
-	*c = addr_c5(ulap);
-	*d = (uint16_t)((ulap >> 10) & 0x01FFu);
-	*e = addr_e7(ulap);
-}
-
-uint8_t br_hop_page_scan(uint32_t ulap, uint32_t clkn)
-{
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(ulap, &a, &b, &c, &d, &e);
-	uint8_t x = (uint8_t)((clkn >> 12) & 0x1Fu);
-	return br_hop_kernel_79(x, 0u, 0u, a, b, c, d, e, 0u);
-}
-
-uint8_t br_hop_inquiry_scan(uint32_t giac_ulap, uint32_t clkn, uint8_t n_inq)
-{
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(giac_ulap, &a, &b, &c, &d, &e);
-	uint8_t x = (uint8_t)(((clkn >> 12) + n_inq) & 0x1Fu);
-	return br_hop_kernel_79(x, 0u, 0u, a, b, c, d, e, 0u);
-}
-
-uint8_t br_hop_page_master_tx(uint32_t paged_ulap, uint32_t clke, br_train_t train, uint8_t *out_xp)
-{
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(paged_ulap, &a, &b, &c, &d, &e);
-	uint8_t clke16_12 = (uint8_t)((clke >> 12) & 0x1Fu);
-	uint8_t clke4_2_0 = (uint8_t)((((clke >> 2) & 0x07u) << 1) | (clke & 0x01u));
-	uint8_t k_off = (train == BR_TRAIN_A) ? 24u : 8u;
-	uint8_t inner = (uint8_t)((clke4_2_0 + 32u - (clke16_12 & 0x0Fu)) & 0x0Fu);
-	uint8_t xp = (uint8_t)((clke16_12 + k_off + inner) & 0x1Fu);
-	if (out_xp) {
-		*out_xp = xp;
-	}
-	return br_hop_kernel_79(xp, 0u, 0u, a, b, c, d, e, 0u);
-}
-
-uint8_t br_hop_page_master_rx_from_xp(uint32_t paged_ulap, uint8_t xp_tx)
-{
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(paged_ulap, &a, &b, &c, &d, &e);
-	return br_hop_kernel_79((uint8_t)(xp_tx & 0x1Fu), 1u, 32u, a, b, c, d, e, 0u);
+	return channel_at(hop_sum(ulap, x & 0x1Fu, answer, 0u));
 }
 
 uint8_t br_hop_train_chan_tx(uint32_t ulap, uint32_t clk_est, br_train_t train, uint8_t idx16, uint8_t *out_x)
 {
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(ulap, &a, &b, &c, &d, &e);
-	uint8_t clk16_12 = (uint8_t)((clk_est >> 12) & 0x1Fu);
-	uint8_t k_off = (train == BR_TRAIN_A) ? 24u : 8u;
-	uint8_t x = (uint8_t)((clk16_12 + k_off + (idx16 & 0x0Fu)) & 0x1Fu);
-	if (out_x) {
-		*out_x = x;
+	/* The 16 of a train follow each other from 8 before the estimate on (A, 24 being -8) or from 8 after it (B). */
+	const uint32_t first = slow_clock(clk_est) + (train == BR_TRAIN_A ? 24u : 8u);
+	const uint32_t x     = (first + (idx16 & 0xFu)) & 0x1Fu;
+	if (out_x != NULL) {
+		*out_x = (uint8_t)x;
 	}
-	return br_hop_kernel_79(x, 0u, 0u, a, b, c, d, e, 0u);
+	return page_channel(ulap, x, 0u);
 }
 
-uint8_t br_hop_train_chan_rx(uint32_t ulap, uint8_t x_tx)
+uint8_t br_hop_train_chan_rx(uint32_t ulap, uint8_t x)
 {
-	return br_hop_page_master_rx_from_xp(ulap, x_tx);
+	return page_channel(ulap, x, 1u);
 }
 
-uint8_t br_hop_master_page_rsp_tx(uint32_t paged_ulap, uint32_t clke_frozen, uint8_t n_prm, uint8_t *out_xprm)
+uint8_t br_hop_master_page_rsp_tx(uint32_t ulap, uint32_t x_frozen, uint8_t n, uint8_t *out_x)
 {
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(paged_ulap, &a, &b, &c, &d, &e);
-	/* Core Spec Table 2.2: X_prm = (CLKE*_16-12 + k_offset + (CLKE*_4-2,0 - CLKE*_16-12) mod 16 + N_prm) mod 32.
-	 * Wait: let's double check X_prm vs X_prs!
-	 * In Slave Page Response, Slave uses X_prs = (CLKN*_16-12 + N_prs) mod 32!
-	 * And Master Page Response MUST land on the SAME frequency as Slave Page Response!
-	 * Look: when Slave received Master's ID on X_p = CLKN*_16-12, Master froze CLKE* such that
-	 * X_prm(N_prm=0) == X_p(of the matched ID) + 1 (since N increments by 1 before FHS)!
-	 * Specifically, if Master stores `xp_matched` (which equals Slave's `CLKN*_16-12`), then
-	 * `X_prm = (xp_matched + n_prm) & 0x1Fu` matches `X_prs = (CLKN*_16-12 + n_prs) & 0x1Fu` identically! */
-	uint8_t xprm = (uint8_t)(((clke_frozen & 0x1Fu) + n_prm) & 0x1Fu);
-	if (out_xprm) {
-		*out_xprm = xprm;
+	const uint32_t x = (x_frozen + n) & 0x1Fu;
+	if (out_x != NULL) {
+		*out_x = (uint8_t)x;
 	}
-	return br_hop_kernel_79(xprm, 0u, 0u, a, b, c, d, e, 0u);
+	return page_channel(ulap, x, 0u);
 }
 
-uint8_t br_hop_master_page_rsp_rx(uint32_t paged_ulap, uint32_t clke_frozen, uint8_t n_prm)
+uint8_t br_hop_master_page_rsp_rx(uint32_t ulap, uint32_t x_frozen, uint8_t n)
 {
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(paged_ulap, &a, &b, &c, &d, &e);
-	uint8_t xprm = (uint8_t)(((clke_frozen & 0x1Fu) + n_prm) & 0x1Fu);
-	return br_hop_kernel_79(xprm, 1u, 32u, a, b, c, d, e, 0u);
+	return page_channel(ulap, x_frozen + n, 1u);
 }
 
-uint8_t br_hop_slave_page_rsp(uint32_t slave_ulap, uint32_t clkn_frozen, uint8_t n_prs)
+uint8_t br_hop_page_scan(uint32_t ulap, uint32_t clkn)
 {
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(slave_ulap, &a, &b, &c, &d, &e);
-	uint8_t y1 = (uint8_t)((clkn_frozen >> 1) & 1u);
-	uint8_t xprs = (uint8_t)((((clkn_frozen >> 12) & 0x1Fu) + n_prs) & 0x1Fu);
-	return br_hop_kernel_79(xprs, y1, (uint8_t)(32u * y1), a, b, c, d, e, 0u);
+	return page_channel(ulap, slow_clock(clkn), 0u);
 }
 
-uint8_t br_hop_inquiry_rsp(uint32_t giac_ulap, uint32_t clkn_frozen, uint8_t n_ir, uint8_t *out_xir)
+uint8_t br_hop_inquiry_scan(uint32_t giac_ulap, uint32_t clkn, uint8_t n)
 {
-	uint8_t a, b, c, e;
-	uint16_t d;
-	static_addr_abcde(giac_ulap, &a, &b, &c, &d, &e);
-	uint8_t xir = (uint8_t)((((clkn_frozen >> 12) & 0x1Fu) + n_ir) & 0x1Fu);
-	if (out_xir) {
-		*out_xir = xir;
+	return page_channel(giac_ulap, slow_clock(clkn) + n, 0u);
+}
+
+uint8_t br_hop_slave_page_rsp(uint32_t ulap, uint32_t clkn_frozen, uint8_t n)
+{
+	return page_channel(ulap, slow_clock(clkn_frozen) + n, (clkn_frozen >> 1) & 1u);
+}
+
+uint8_t br_hop_inquiry_rsp(uint32_t giac_ulap, uint32_t clkn_frozen, uint8_t n, uint8_t *out_x)
+{
+	const uint32_t x = (slow_clock(clkn_frozen) + n) & 0x1Fu;
+	if (out_x != NULL) {
+		*out_x = (uint8_t)x;
 	}
-	return br_hop_kernel_79(xir, 1u, 32u, a, b, c, d, e, 0u);
+	return page_channel(giac_ulap, x, 1u);
 }
 
-static void conn_params_from_clk(uint32_t master_ulap, uint32_t clk,
-		uint8_t *x, uint8_t *y1, uint8_t *y2,
-		uint8_t *a, uint8_t *b, uint8_t *c, uint16_t *d, uint8_t *e)
-{
-	*x  = (uint8_t)((clk >> 2) & 0x1Fu);
-	*y1 = (uint8_t)((clk >> 1) & 0x01u);
-	*y2 = (uint8_t)(32u * (*y1));
-	*a  = (uint8_t)(((master_ulap >> 23) & 0x1Fu) ^ ((clk >> 21) & 0x1Fu));
-	*b  = (uint8_t)((master_ulap >> 19) & 0x0Fu);
-	*c  = (uint8_t)(addr_c5(master_ulap) ^ ((clk >> 16) & 0x1Fu));
-	*d  = (uint16_t)(((master_ulap >> 10) & 0x01FFu) ^ ((clk >> 7) & 0x01FFu));
-	*e  = addr_e7(master_ulap);
-}
+/* ---- On a link ---- */
 
-BR_HOT uint8_t br_hop_connection_79(uint32_t master_ulap, uint32_t clk)
+BR_HOT uint8_t br_hop_connection_79(uint32_t ulap, uint32_t clk)
 {
-	uint8_t x, y1, y2, a, b, c, e;
-	uint16_t d;
-	conn_params_from_clk(master_ulap, clk, &x, &y1, &y2, &a, &b, &c, &d, &e);
-	uint8_t f = (uint8_t)((16u * ((clk >> 7) & 0x1FFFFFu)) % 79u);
-	return br_hop_kernel_79(x, y1, y2, a, b, c, d, e, f);
+	return channel_at(hop_sum(ulap, (clk >> 2) & 0x1Fu, (clk >> 1) & 1u, clk & 0xFFFFFFFu));
 }
 
 bool br_afh_init(br_afh_state_t *afh, const uint8_t chan_map[10])
 {
 	memset(afh, 0, sizeof(*afh));
-	memcpy(afh->map, chan_map, 10);
-	afh->map[9] &= 0x7Fu; /* Only 79 channels (0..78) exist in BR */
-
+	memcpy(afh->map, chan_map, sizeof(afh->map));
+	afh->map[9] &= 0x7Fu; /* 79 channels, 80 bits */
 	uint8_t n = 0;
-	for (uint8_t ch = 0; ch < 79u; ch += 2u) {
+	for (uint8_t i = 0; i < CHANNELS; i++) {
+		const uint8_t ch = channel_at(i);
 		if ((afh->map[ch >> 3] >> (ch & 7u)) & 1u) {
 			afh->bank[n++] = ch;
 		}
-	}
-	for (uint8_t ch = 1; ch < 79u; ch += 2u) {
-		if ((afh->map[ch >> 3] >> (ch & 7u)) & 1u) {
-			afh->bank[n++] = ch;
-		}
-	}
-	if (n < 20u) {
-		afh->enabled = false;
-		return false;
 	}
 	afh->num_used = n;
-	afh->enabled  = true;
-	return true;
+	afh->enabled  = n >= 20u;
+	return afh->enabled;
 }
 
-uint8_t br_hop_connection(uint32_t master_ulap, uint32_t clk, br_afh_state_t *afh)
+uint8_t br_hop_connection(uint32_t ulap, uint32_t clk, const br_afh_state_t *afh)
 {
-	uint8_t fk = br_hop_connection_79(master_ulap, clk);
-	if (!afh || !afh->enabled) {
-		return fk;
+	if (afh == NULL || !afh->enabled) {
+		return br_hop_connection_79(ulap, clk);
 	}
-	uint8_t clk1 = (uint8_t)((clk >> 1) & 1u);
-	/* Core Spec Vol 2 Part B §2.6.4.7: In AFH, Slave->Master slot uses the SAME RF channel
-	 * as the immediately preceding Master->Slave slot! */
-	if (clk1 == 1u) {
-		/* Compute Master->Slave channel at clk & ~2u so stateless calls at any slot work too. */
-		uint32_t mclk = clk & ~0x03u;
-		uint8_t mfk = br_hop_connection_79(master_ulap, mclk);
-		if ((afh->map[mfk >> 3] >> (mfk & 7u)) & 1u) {
-			return mfk;
-		}
-		uint8_t x, y1, y2, a, b, c, e;
-		uint16_t d;
-		conn_params_from_clk(master_ulap, mclk, &x, &y1, &y2, &a, &b, &c, &d, &e);
-		uint8_t z = compute_z5(x, y1, a, b, c, d);
-		uint8_t f_prime = (uint8_t)((16u * ((mclk >> 7) & 0x1FFFFFu)) % afh->num_used);
-		uint8_t k_prime = (uint8_t)(((uint16_t)z + (uint16_t)e + (uint16_t)f_prime + (uint16_t)y2) % afh->num_used);
-		return afh->bank[k_prime];
+	/* The basic channel of the central's slot; if the map does not have it, the same sum over the channels it has */
+	const uint32_t sum = hop_sum(ulap, (clk >> 2) & 0x1Fu, 0u, clk & 0xFFFFFFFu);
+	const uint8_t  ch  = channel_at(sum);
+	if ((afh->map[ch >> 3] >> (ch & 7u)) & 1u) {
+		return ch;
 	}
-
-	if ((afh->map[fk >> 3] >> (fk & 7u)) & 1u) {
-		afh->last_master_ch = fk;
-		afh->last_was_remapped = false;
-		return fk;
-	}
-	uint8_t x, y1, y2, a, b, c, e;
-	uint16_t d;
-	conn_params_from_clk(master_ulap, clk, &x, &y1, &y2, &a, &b, &c, &d, &e);
-	uint8_t z = compute_z5(x, y1, a, b, c, d);
-	uint8_t f_prime = (uint8_t)((16u * ((clk >> 7) & 0x1FFFFFu)) % afh->num_used);
-	uint8_t k_prime = (uint8_t)(((uint16_t)z + (uint16_t)e + (uint16_t)f_prime + (uint16_t)y2) % afh->num_used);
-	uint8_t ch = afh->bank[k_prime];
-	afh->last_master_ch = ch;
-	afh->last_was_remapped = true;
-	return ch;
+	return afh->bank[sum % afh->num_used];
 }
+
+/* ---- Addresses and access codes the radios can receive ---- */
 
 bool br_lap_takes_3slot(uint32_t lap)
 {
@@ -318,8 +180,8 @@ bool br_lap_takes_3slot(uint32_t lap)
 	       br_access_addr_quality_ok((uint32_t)(br_syncword_from_lap(lap) >> 8));
 }
 
-/* Local change 2026-12-19 (br_hop.h). pass 0 takes offsets that keep the BLE access address rules, pass 1 any. */
-/* `bits`: of a packet from the sync word on that have to come in. Local change 2026-12-25: that is one byte more at the first
+/* pass 0 takes offsets that keep the BLE access address rules, pass 1 any. */
+/* `bits`: of a packet from the sync word on that have to come in. That is one byte more at the first
  * offsets, where a full DH3 lost its last two bits with a length of 196. */
 static uint8_t least_len(uint8_t lo, uint16_t bits, uint8_t k)
 {
@@ -392,7 +254,7 @@ static void pick_offsets(uint64_t sw, br_offsets_t *o, uint16_t bits_short, uint
 	o->len_short = br_offset_len(sw, k);
 	o->cut_short = o->len_short > BR_SHORT_LEN_MAX;
 	o->short_ok  = o->len_short >= least_len(BR_SHORT_LEN_MIN, bits_short, k);
-	/* Local change, voice: an EV3 is 2 bytes longer than a DH1; the same choice with that minimum */
+	/* An EV3 is 2 bytes longer than a DH1; the same choice with that minimum */
 	if (o->len_short >= BR_EV3_LEN_MIN) {
 		k = o->k_short;
 		have = true;
@@ -449,7 +311,7 @@ uint16_t BR_ISR_CODE br_frame_from_offset(uint64_t sw, uint8_t k, const uint8_t 
 	return n;
 }
 
-/* Local change, Secure Connections: a DM3 with a MIC takes a length of 202, which one in four of these addresses has. A build
+/* A DM3 with a MIC takes a length of 202, which one in four of these addresses has. A build
  * without the feature keeps the address that the board always had. */
 #define DERIVED_LONG_MIN (SOFTBR_WITH_SECURE_CONNECTIONS ? 202u : BR_LONG_LEN_MIN)
 

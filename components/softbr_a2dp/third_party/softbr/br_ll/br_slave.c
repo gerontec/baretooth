@@ -1479,7 +1479,7 @@ uint8_t BR_ISR_CODE br_engine_peek(br_engine_t *e, uint32_t rx_tag, const br_rad
 	    !br_fast_rx_header(&x->fast, ind, &r) || r.hdr.lt_addr != e->lt_addr) {
 		return 0u;
 	}
-	const uint8_t slots = br_fast_slot_count(r.hdr.type);
+	const uint8_t slots = br_pkt_slot_count(r.hdr.type);
 	const bool answer = r.hdr.type != BR_PKT_NULL && slots <= 3u && x->reply_ok[slots == 3u ? 1 : 0]; /* as below */
 	return (uint8_t)(slots | (answer ? BR_PEEK_ANSWER : 0u));
 }
@@ -1519,7 +1519,7 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_reply_guess(br_engine_t *e, uint
 	if (x->kind != XK_LINK || r.hdr.lt_addr != e->lt_addr || r.hdr.type == BR_PKT_NULL) {
 		return NULL;
 	}
-	*slots = br_fast_slot_count(r.hdr.type);
+	*slots = br_pkt_slot_count(r.hdr.type);
 	const uint8_t i = (*slots == 1u) ? 0u : (*slots == 3u) ? 1u : 2u;
 	if (i > 1u || !x->reply_ok[i]) {
 		return NULL;
@@ -1582,7 +1582,7 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 	case XK_LINK: {
 		br_fast_rx_decode(&x->fast, ind, &x->res, x->body);
 		if (x->try_plain && x->res.hec_ok && !x->res.crc_ok && (!x->res.cut_off || x->fast.mic) &&
-		    br_fast_has_crc(x->res.hdr.type)) {
+		    br_pkt_has_crc(x->res.hdr.type)) {
 			br_fast_res_t pr;
 			br_fast_rx_decode(&x->fast_plain, ind, &pr, x->body);
 			/* Local change, AES-CCM: "Peripheral is configured to transmit and receive encrypted packets" (Vol 2 Part C
@@ -1603,13 +1603,13 @@ const br_radio_tx_req_t * BR_ISR_CODE br_engine_pick_reply(br_engine_t *e, uint3
 			x->acked = acked;
 			x->nak   = !acked;
 		}
-		if (br_fast_has_crc(r->hdr.type)) {
+		if (br_pkt_has_crc(r->hdr.type)) {
 			s->arqn = (r->crc_ok && !r->cut_off) ? 1u : 0u;
 		}
 		if (r->hdr.type == BR_PKT_NULL) {
 			return NULL; /* a NULL wants no answer */
 		}
-		const uint8_t slots = br_fast_slot_count(r->hdr.type);
+		const uint8_t slots = br_pkt_slot_count(r->hdr.type);
 		const uint8_t i     = (slots == 1u) ? 0u : (slots == 3u) ? 1u : 2u;
 		if (i > 1u || !x->reply_ok[i]) {
 			x->late = true;

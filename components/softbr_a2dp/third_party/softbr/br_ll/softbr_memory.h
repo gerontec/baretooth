@@ -19,16 +19,6 @@
 #ifndef BR_HOT_IN_IRAM
 #define BR_HOT_IN_IRAM 0              /* the central's code from an answer to the next packet runs from flash (br_fast.h) */
 #endif
-#ifndef BR_CONST_TABLES
-/* The CRC, whitening and cipher tables stay in flash. Not where an ESP32-C3 or S3 may be connected to: it takes 1000
- * to 1300 us instead of about 750 to build an answer then, and hears too little of a busy central
- * (docs/hardware-hacks.md 103). */
-#if SOFTBR_WITH_INCOMING && (defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3))
-#define BR_CONST_TABLES 0
-#else
-#define BR_CONST_TABLES 1
-#endif
-#endif
 #ifndef BTC_MEDIA_AHEAD_MS
 #define BTC_MEDIA_AHEAD_MS 100u       /* SBC encoded ahead into the media queue */
 #endif
