@@ -374,6 +374,7 @@ $('demo').onclick = async e => {
   e.target.disabled = true
   const { demo } = await import('./demo.js')
   await add([demo()])
+  player.pick(player.tracks.at(-1).id)
 }
 
 let over = 0

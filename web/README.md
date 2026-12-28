@@ -4,7 +4,9 @@ A web page that installs the [`web_player`](../examples/web_player) firmware on 
 files from your computer on Bluetooth headphones, through the board. The browser reads and decodes the files and sends
 the sound to the board over USB, so the page needs no server and the files stay on your computer.
 
-Page: https://pcider.github.io/baretooth/
+Get it as one file: [`baretooth-player.html`](https://github.com/pcider/baretooth/releases/download/player/baretooth-player.html)
+
+![The page with a board and headphones connected, playing the demo tune](../docs/web-player.png)
 
 ## Use it
 
@@ -12,8 +14,8 @@ You need a board with the chip's own USB port connected, a cable that carries da
 [Web Serial](https://developer.mozilla.org/en-US/docs/Web/API/Web_Serial_API): Chrome, Edge or Opera on a computer, or
 Firefox from version 151.
 
-1. Select the board. If it doesn't run the player yet, install it. That replaces the program on the board, and pairings
-   stay.
+1. Open the file and select the board ("USB JTAG/serial debug unit" in the browser's list). If it doesn't run the player
+   yet, install it. That replaces the program on the board, and pairings stay.
 2. Put the headphones in pairing mode, search, and connect. Next time the page reconnects them by itself.
 3. Add music files, or drop them on the page, and press Play. The buttons on the headphones work too.
 
@@ -61,8 +63,11 @@ With real boards (ESP32-C3 and C6) the page has only been tried in Chromium on L
 ## Publish it
 
 The [workflow](../.github/workflows/web.yml) builds the firmware for the three chips, tests the page and keeps it as an
-artifact on every push. On the default branch it also publishes the page to GitHub Pages, once the repository is
-public, its Pages source is "GitHub Actions" and it has the variable `PAGES` with the value `on`.
+artifact on every push. If the repository has the variable `PUBLISH` with the value `on`, each push to the default
+branch also updates two copies:
+
+- the one-file page in the release `player` ([`scripts/release.sh`](scripts/release.sh))
+- the page on GitHub Pages, once the repository is public and its Pages source is "GitHub Actions"
 
 The page contains the firmware, so if you publish it you pass on this library in binary form and have to offer the
 source under the AGPL. The link at the bottom of the page leads to the commit it was built from; in a fork, change `REPO`

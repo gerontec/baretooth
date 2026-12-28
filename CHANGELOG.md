@@ -9,7 +9,7 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic 
 ### Added
 - **A music player in the browser**: a [web page](web/README.md) installs the new `examples/web_player` on an ESP32-C3,
   S3 or C6 and plays music files from the computer on Bluetooth headphones. CI builds and tests it, and can publish it
-  to GitHub Pages.
+  as one file to download and on GitHub Pages.
 
 ## [0.3.0] - 2026-12-27
 

@@ -10,12 +10,30 @@ Classic's Basic Rate link layer runs in software ("Soft-BR") on the chip's 1 Msy
 (LMP, L2CAP, SDP, AVDTP, AVRCP, an integer SBC encoder and an SBC decoder) runs on the same chip. It needs no second
 chip and does not use Bluedroid.
 
+You can hear it on your own headphones in a few minutes: [try it in your browser](#try-it-in-your-browser).
+
 BareTooth was called softbr-a2dp up to version 0.2.0. The code keeps the old name: the component is `softbr_a2dp`,
 functions start with `softbr_` and settings with `SOFTBR_`.
 
 The library is the ESP-IDF component in [`components/softbr_a2dp`](components/softbr_a2dp); its
 [README](components/softbr_a2dp/README.md) has the details (requirements, `sdkconfig` options, usage notes, build-time
 settings, how it works) and [`docs/api.md`](components/softbr_a2dp/docs/api.md) the full API.
+
+## Try it in your browser
+
+The [web player](web) installs a music player on the board and sends it the music from your computer. You need an
+ESP32-C3, S3 or C6 board, a USB cable, Bluetooth headphones or a speaker, and Chrome or Edge on a computer.
+
+1. Download [`baretooth-player.html`](https://github.com/pcider/baretooth/releases/download/player/baretooth-player.html)
+   and open it in Chrome or Edge. The firmware for all three chips is inside.
+2. Connect the board, press "Select board" and select "USB JTAG/serial debug unit" in the list.
+3. Press "Install player". This takes about ten seconds and replaces the program on the board.
+4. Put the headphones in pairing mode, press "Search", and connect them.
+5. Press "Try the demo tune", or add your own music files. They stay on your computer.
+
+If the board is not in the list or something else goes wrong, see [the player's README](web/README.md#if-something-doesnt-work).
+
+<img src="docs/web-player.png" width="600" alt="The web player: a board and headphones are connected, and the demo tune plays">
 
 ## How is this possible?
 

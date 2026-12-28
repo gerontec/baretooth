@@ -90,6 +90,9 @@ test('the buttons on the headphones, volume, seek and the space bar', async ({ p
   await expect(page.locator('#phones-name')).toHaveText('Test Phones')
   await page.getByRole('button', { name: 'Try the demo tune' }).click()
   await expect(page.locator('#tracks li')).toContainText('Prelude in C')
+  await page.waitForFunction(() => sim.playing) // at once, as the button says
+  await page.evaluate(() => sim.say({ t: 'key', key: 'pause' }))
+  await page.waitForFunction(() => !sim.playing)
   await page.evaluate(() => sim.say({ t: 'key', key: 'play' }))
   await page.waitForFunction(() => sim.playing)
   await page.evaluate(() => sim.say({ t: 'key', key: 'pause' }))

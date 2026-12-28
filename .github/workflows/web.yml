@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Additional permission under AGPL section 7: see ADDITIONAL-PERMISSION.md
-# The web player: firmware for the three chips, the page around it, tests in a browser, and the page on GitHub Pages.
-# Publishing needs a public repository, Pages with "GitHub Actions" as its source, and the repository variable PAGES=on
+# The web player: firmware for the three chips, the page around it, tests in browsers. With the repository variable
+# PUBLISH=on, the default branch also puts the one-file page in the release "player" and, once the repository is public
+# and Pages has "GitHub Actions" as its source, the page on GitHub Pages
 name: Web player
 
 on:
@@ -106,10 +107,31 @@ jobs:
         with:
           path: web/dist
 
-  publish:
+  download:
     needs: page
     if: >-
-      github.event_name != 'pull_request' && !github.event.repository.private && vars.PAGES == 'on' &&
+      github.event_name != 'pull_request' && vars.PUBLISH == 'on' &&
+      github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: download
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: baretooth-player-one-file
+      - run: web/scripts/release.sh index.html "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  pages:
+    needs: page
+    if: >-
+      github.event_name != 'pull_request' && !github.event.repository.private && vars.PUBLISH == 'on' &&
       github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     permissions:
