@@ -223,6 +223,15 @@ menu "BareTooth"
                 The radio's counters and the last protocol messages as text. A report of a problem needs it; a product
                 that is finished does not.
 
+        config SOFTBR_PROFILER
+            bool "Profiler (tools/profile.py)"
+            depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6
+            default n
+            help
+                Notes 2000 times a second which instruction the processor is at and for which task, three times for some
+                6 seconds from 40 seconds after the start, and prints it. It takes up to 108 KB of memory while it runs.
+                For work on this library or an application, not for a product.
+
     endmenu
 
     menu "Memory"

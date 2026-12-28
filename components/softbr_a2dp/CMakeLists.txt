@@ -57,6 +57,10 @@ if(CONFIG_SOFTBR_A2DP_SINK OR CONFIG_SOFTBR_VOICE)
     list(APPEND ROLE_SRCS "src/sink_usbpcm.c" "src/sbc_dec.c" ${OI_SRCS})
 endif()
 
+if(CONFIG_SOFTBR_PROFILER)
+    list(APPEND ROLE_SRCS "src/softbr_prof.c")
+endif()
+
 idf_component_register(
     SRCS
         "src/softbr_a2dp.c" "src/sbr_store.c" "src/kv_cache.c"
@@ -147,4 +151,8 @@ set_source_files_properties(${OI_SRCS} PROPERTIES COMPILE_OPTIONS "-fwrapv")
 
 if(COMMAND softbr_port_link)
     softbr_port_link()
+endif()
+
+if(CONFIG_SOFTBR_PROFILER)
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,-u,softbr_prof_start") # it starts by itself, nothing calls it
 endif()
