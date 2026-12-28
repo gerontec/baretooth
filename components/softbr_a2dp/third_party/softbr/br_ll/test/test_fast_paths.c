@@ -307,13 +307,20 @@ static int test_fast_isr(void)
 		static uint32_t turn;
 		if (ciphered && (++turn & 1u)) {
 			/* in two goes, the second perhaps twice (the interrupt in the middle of the task's) */
-			br_fast_rx_prepare(&ctx, sw, uap, seed, ks, 32u);
-			CHECK(ctx.mask_len == 32u, "mask of 32 bytes");
-			const br_fast_rx_t early = ctx;
-			br_fast_rx_extend(&ctx, seed, &ks[32], BR_FAST_BODY_MAX);
+			const uint8_t first = (turn & 4u) ? 32u : 0u; /* 0: nothing before the header has come */
+			br_fast_rx_prepare(&ctx, sw, uap, seed, first ? ks : NULL, first);
+			CHECK(ctx.mask_len == first, "mask of the first bytes");
+			if (first == 0u) {
+				br_fast_res_t none;
+				uint8_t left[BR_FAST_BODY_MAX];
+				br_fast_rx_decode(&ctx, &ind, &none, left);
+				CHECK(!none.hec_ok || (br_pkt_has_crc(none.hdr.type) ? none.cut_off && !none.crc_ok : !none.cut_off),
+						"a payload without a key stream asks for it");
+			}
+			br_fast_rx_extend(&ctx, seed, &ks[first], BR_FAST_BODY_MAX);
 			if (turn & 2u) {
-				ctx.mask_len = early.mask_len;
-				br_fast_rx_extend(&ctx, seed, &ks[32], BR_FAST_BODY_MAX);
+				ctx.mask_len = first;
+				br_fast_rx_extend(&ctx, seed, &ks[first], BR_FAST_BODY_MAX);
 			}
 			br_fast_rx_t once;
 			br_fast_rx_prepare(&once, sw, uap, seed, ks, BR_FAST_BODY_MAX);

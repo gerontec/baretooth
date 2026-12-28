@@ -146,11 +146,13 @@ typedef struct {
 	br_fast_rx_t fast;
 	br_fast_rx_t fast_plain;  /* while encryption is starting: the central may still send in clear */
 	bool     try_plain;
-	uint8_t  mask_to;         /* what fast's mask has to cover for a 3-slot packet, 0: it does. The rest of the key stream
-	                           * is made from key_state once the header says that such a packet comes (sl_mask_more) */
+	uint8_t  mask_first;      /* the bytes that fast's mask covered from the start: 0, or SL_KS_FIRST and key_state is the */
+	uint8_t  mask_to;         /* state after them. What it has to cover for a 3-slot packet, 0: no more. The key stream for
+	                           * that is made once the header says that a payload comes (sl_mask_more) */
 	br_e0_t  key_state;
+	uint8_t  kc_prime[16];
 	/* written from the interrupt */
-	volatile bool want_more;  /* ... and it does */
+	volatile uint8_t want;    /* ... and it does: this many bytes */
 	volatile bool replied;
 	volatile bool replied_data;
 	volatile bool first_tx;   /* the data packet went out for the first time */
@@ -267,6 +269,7 @@ typedef struct {
 	uint8_t  again_n;         /* ... and so many still to wait for */
 	br_slot_after_t slot_after[2]; /* local change: after a 1-slot [0] or 3-slot [1] answer of ours */
 	uint8_t  tx_idle;         /* exchanges since we last had something to send, up to SL_TX_IDLE */
+	uint8_t  short_idle;      /* ... since the last 1-slot packet with a payload, up to SL_SHORT_IDLE */
 	uint8_t  ks_d[2];         /* local change: clock ticks from an exchange that heard nothing [0], or a packet [1], to
 	                           * the one after it, as last time (sl_ks_ahead; 0: not known) */
 	uint16_t load_n;          /* local change: BR_VS_GET_LOAD */

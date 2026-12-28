@@ -65,7 +65,7 @@ typedef struct {
 /* ks: the E0 keystream of the slot from the first payload bit on, or NULL for a packet that is not encrypted. */
 void br_fast_rx_prepare(br_fast_rx_t *ctx, uint64_t sw_air, uint8_t uap, uint8_t whiten_seed7, const uint8_t *ks,
 		uint16_t payload_bytes);
-/* Makes the mask cover payload_bytes instead of the mask_len it had, a multiple of 4: ks is the key stream from there on.
+/* Makes the mask cover payload_bytes instead of the mask_len it had, a multiple of 4 or 0: ks is the key stream from there on.
  * The packet may be coming in meanwhile, and an interrupt may do the same thing in the middle of it. */
 void br_fast_rx_extend(br_fast_rx_t *ctx, uint8_t whiten_seed7, const uint8_t *ks, uint16_t payload_bytes);
 /* Local change, voice: after br_fast_rx_prepare, take type 7 as an HV3 (with_crc false) or EV3 of len bytes. */

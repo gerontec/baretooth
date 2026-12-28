@@ -3377,9 +3377,9 @@ IRAM_ATTR static bool look_cb(gptimer_handle_t t, const gptimer_alarm_event_data
                 rep_header(ts);
                 if (s_rep.st == REP_PUSHED) {
                     look_arm(s_rep.final_at);
-                    if (s_rep.slots == 3u && s_poll_task) {
-                        vTaskNotifyGiveFromISR(s_poll_task, &woken); /* br_engine_rx_more */
-                    }
+                }
+                if (s_poll_task && br_engine_rx_wants(s_eng)) {
+                    vTaskNotifyGiveFromISR(s_poll_task, &woken); /* br_engine_rx_more */
                 }
             }
         } else if ((int32_t)(t0 - (s_rep.win_to + C3_LOOK_FIRST_US + 2u * C3_LOOK_STEP_US)) < 0) {

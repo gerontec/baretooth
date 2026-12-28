@@ -44,12 +44,14 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 void br_crypto_e0_xor(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk,
 		uint8_t *data, size_t len_bytes);
 /* The key stream in pieces: the state before its first bit, and the next len_bytes of it. The start costs as much as 27
- * bytes. br_crypto_e0_next is in RAM and may run in an interrupt. */
+ * bytes, and needs the tables of br_crypto_e0_init (br_crypto_kc_prime and br_crypto_e0_keystream call it). An interrupt may
+ * call br_crypto_e0_next, and br_crypto_e0_start too with BR_E0_START_IN_IRAM (softbr_memory.h). */
 typedef struct {
 	uint32_t r1, r2, lo3, hi3, lo4, hi4;
 	uint8_t  blend;      /* c_t in bits 1..0, c_(t-1) in bits 3..2 */
 	uint8_t  blend_last; /* the blend the last symbol was made with */
 } br_e0_t;
+void br_crypto_e0_init(void);
 void br_crypto_e0_start(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk, br_e0_t *state);
 void br_crypto_e0_next(br_e0_t *state, uint8_t *out_ks, size_t len_bytes);
 

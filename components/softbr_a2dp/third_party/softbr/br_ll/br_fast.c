@@ -204,6 +204,10 @@ void BR_ISR_CODE br_fast_rx_decode(const br_fast_rx_t *ctx, const br_radio_rx_in
 		total = (uint32_t)ctx->sync_len + (crc ? 2u : 0u);
 	} else if (br_pkt_has_crc(type)) {
 		const bool multi = br_pkt_is_multislot(type);
+		if (ctx->mask_len == 0u) { /* no key stream yet: br_fast_rx_extend first */
+			out->cut_off = true;
+			return;
+		}
 		if (have < (multi ? 30 : 15)) {
 			out->cut_off = true;
 			return;

@@ -18,7 +18,7 @@ FLASH = {"esp32c3": ((0x3C000000, 0x3C800000), (0x42000000, 0x42800000)),
 # These run in a task or after a panic, and may read flash. HOT: BR_HOT in br_fast.h, in RAM for speed only.
 HOT = ("br_i_prepare_next_acl_tx", "br_i_e0_cipher", "queue_pair", "br_i_pick_clk", "br_i_process_acl_ack",
        "pair_built_in_time", "br_air_build_packet_tx", "build", "br_air_extract_rx", "extract", "take_packet", "rx_bits",
-       "br_crypto_e0_xor", "br_hop_connection_79", "connection_channel", "hop_sum")
+       "br_crypto_e0_xor", "br_hop_connection_79", "connection_channel", "hop_sum", "br_engine_rx_more")
 TASK = {"esp32c6": HOT + ("br_c6_recycle_cb", "__wrap_esp_panic_handler"), "esp32c3": HOT, "esp32s3": HOT}
 
 

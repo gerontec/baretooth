@@ -16,6 +16,9 @@
 #endif
 
 #if SOFTBR_MEMORY_LOW
+#ifndef BR_E0_START_IN_IRAM
+#define BR_E0_START_IN_IRAM 0         /* 1.3 KB: the interrupt cannot start a key stream then (br_slave.c) */
+#endif
 #ifndef BR_HOT_IN_IRAM
 #define BR_HOT_IN_IRAM 0              /* the central's code from an answer to the next packet runs from flash (br_fast.h) */
 #endif
@@ -62,6 +65,9 @@
 #endif
 #endif /* SOFTBR_MEMORY_LOW */
 
+#ifndef BR_E0_START_IN_IRAM
+#define BR_E0_START_IN_IRAM 1
+#endif
 #ifndef BR_HOT_IN_IRAM
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
 #define BR_HOT_IN_IRAM 1

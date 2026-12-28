@@ -1859,7 +1859,8 @@ size_t br_c6_peripheral_text(char *out, size_t size)
 			"inquiry heard %lu answered %lu (names %lu, refused %lu) | page heard %lu answered %lu late %lu fhs %lu links %lu | exchanges %lu "
 			"heard %lu (3-slot %lu) replies %lu (3-slot %lu, data %lu, late %lu, skipped %lu) lost %lu dt %ld..%ld "
 			"switches %lu build %lu us | radio: armed %lu moved %lu early %lu late %lu refused %lu no end %lu long %lu "
-			"isr max %lu/%lu/%lu us | items refused %lu late %lu overrun %lu, no slot %lu, linked %lu",
+			"isr max %lu/%lu/%lu us | items refused %lu late %lu overrun %lu, no slot %lu, linked %lu | key streams made after "
+			"the header %lu, in the interrupt %lu",
 			(unsigned long)d.inq_heard, (unsigned long)d.inq_answered, (unsigned long)d.eir_sent,
 			(unsigned long)d.eir_refused, (unsigned long)d.ids_heard,
 			(unsigned long)d.ids_answered, (unsigned long)d.answers_late, (unsigned long)d.fhs_heard,
@@ -1871,7 +1872,8 @@ size_t br_c6_peripheral_text(char *out, size_t size)
 			(unsigned long)r.reply_late, (unsigned long)r.reply_refused, (unsigned long)r.reply_no_end,
 			(unsigned long)r.rx_long, (unsigned long)r.reply_isr_max_us, (unsigned long)r.reply_long_max_us,
 			(unsigned long)r.reply_early_max_us, (unsigned long)r.insert_fail, (unsigned long)r.insert_late,
-			(unsigned long)r.rx_overrun, (unsigned long)r.no_slot, (unsigned long)r.slot_linked);
+			(unsigned long)r.rx_overrun, (unsigned long)r.no_slot, (unsigned long)r.slot_linked,
+			(unsigned long)d.more_task, (unsigned long)d.more_isr);
 	if (n < 0 || (size_t)n >= size) {
 		return (n < 0) ? 0u : size - 1u;
 	}

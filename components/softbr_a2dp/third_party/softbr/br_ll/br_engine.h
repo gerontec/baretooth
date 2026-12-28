@@ -115,7 +115,7 @@ typedef struct {
 	/* local change: extended inquiry responses queued behind an FHS, and those the radio refused */
 	uint32_t eir_sent;
 	uint32_t eir_refused;
-	/* the key stream of a 3-slot packet, after its first 32 bytes: made by the task while the packet came in, and by the
+	/* key streams made once the header had said that a payload comes: by the task while the packet came in, and by the
 	 * interrupt at its end because the task had not got to it */
 	uint32_t more_task;
 	uint32_t more_isr;
@@ -137,9 +137,10 @@ void br_engine_on_timer(br_engine_t *eng);
  * the platform reports the slot with br_engine_on_rx_done afterwards as usual (and the answer with
  * br_engine_on_tx_done, its slot_tag set). */
 const br_radio_tx_req_t *br_engine_pick_reply(br_engine_t *eng, uint32_t rx_tag, const br_radio_rx_ind_t *ind);
-/* Peripheral role, from the radio's task: to call soon after br_engine_peek or br_engine_reply_guess has said 3 slots,
- * while the packet is still coming in. Makes what of its key stream is missing; br_engine_pick_reply does it otherwise,
- * which takes some 120 us in the interrupt. */
+/* Peripheral role: from the radio interrupt, after br_engine_peek or br_engine_reply_guess: the packet that is coming in
+ * needs a key stream. Then br_engine_rx_more is to be called soon from the radio's task and makes it. Otherwise
+ * br_engine_pick_reply does, which takes up to 200 us in the interrupt. */
+bool br_engine_rx_wants(const br_engine_t *eng);
 void br_engine_rx_more(br_engine_t *eng);
 /* Local change: from the radio interrupt, before br_engine_pick_reply or instead of it: what the bytes received so far
  * say about a packet of the central. 0: nothing for us (yet). Else its length in slots (1, 3, 5), with

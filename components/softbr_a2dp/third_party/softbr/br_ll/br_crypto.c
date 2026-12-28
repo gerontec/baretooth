@@ -228,6 +228,7 @@ static void gf2_add_shifted(uint32_t acc[4], const uint32_t *p, uint8_t words, u
 
 void br_crypto_kc_prime(const uint8_t kc[16], uint8_t key_len_bytes, uint8_t out_kc_prime[16])
 {
+	br_crypto_e0_init();
 	const uint8_t  len  = key_len_bytes < 1u ? 1u : (key_len_bytes > 16u ? 16u : key_len_bytes);
 	const uint32_t low  = k_g1_low[len - 1u];
 	const uint8_t  size = (uint8_t)(8u * len - 1u); /* bits, less one: 128 does fit */
@@ -280,8 +281,9 @@ typedef br_e0_t e0_t;
 static uint32_t g_e0_spread[256];
 static uint8_t  g_e0_pair[(((E0_SUMS - 1u) << 3 | (E0_SUMS - 1u)) + 1u) << 4];
 
-/* One symbol from the sum y of the output bits: the next blend value | z << 4. */
-static uint8_t e0_combine(uint8_t blend, uint8_t y)
+/* One symbol from the sum y of the output bits: the next blend value | z << 4. In line: br_crypto_e0_start may run in an
+ * interrupt. */
+BR_ALWAYS_INLINE uint8_t e0_combine(uint8_t blend, uint8_t y)
 {
 	const uint8_t c  = (uint8_t)(blend & 3u);
 	const uint8_t p  = (uint8_t)(blend >> 2);
@@ -291,7 +293,7 @@ static uint8_t e0_combine(uint8_t blend, uint8_t y)
 	return (uint8_t)(((((y + c) >> 1) ^ c ^ t2) & 3u) | (c << 2) | (z << 4));
 }
 
-static void e0_init_tables(void)
+void br_crypto_e0_init(void)
 {
 	if (g_e0_spread[1] != 0u) {
 		return;
@@ -350,12 +352,14 @@ BR_ALWAYS_INLINE uint32_t e0_next4b(uint32_t lo, uint32_t hi, uint32_t a)
 	return ((lo >> 31) ^ (hi << 1) ^ (lo >> 28) ^ (lo >> 20) ^ a) & 0xFu;
 }
 
-/* A start comes with each window and each packet. From flash an ESP32-C3 needed twice as long for it as the work takes,
- * most of that for the cache (2026-12-28): in RAM with the other hot code, and small rather than unrolled. */
-#if defined(ESP_PLATFORM) && !defined(__clang__)
-#define E0_SMALL BR_HOT __attribute__((noinline, optimize("Os")))
-#else
+/* A start comes with each packet, and an interrupt may have to make it. From flash an ESP32-C3 needed twice as long for it
+ * as the work takes, most of that for the cache (2026-12-28). In RAM, and small rather than unrolled. */
+#if !defined(ESP_PLATFORM) || defined(__clang__)
 #define E0_SMALL
+#elif BR_E0_START_IN_IRAM
+#define E0_SMALL BR_ISR_CODE __attribute__((noinline, optimize("Os")))
+#else
+#define E0_SMALL BR_HOT __attribute__((noinline, optimize("Os")))
 #endif
 
 /* Eight clocks with input and without symbols. in: the input bits, on: the clocks in which the feedback counts, both the
@@ -427,8 +431,6 @@ static E0_SMALL void e0_input(uint8_t in[7], uint32_t head, uint8_t head_bits, c
 
 E0_SMALL void br_crypto_e0_start(const uint8_t kc_prime[16], const uint8_t master_bd_addr[6], uint32_t clk, br_e0_t *state)
 {
-	e0_init_tables();
-
 	/* Figure 4.6 of the specification, from the right end of each row on; the clock without its lowest bit */
 	const uint32_t cl = (clk >> 1) & 0x3FFFFFFu;
 	const uint8_t *const adr = master_bd_addr;
@@ -492,6 +494,7 @@ void br_crypto_e0_keystream(const uint8_t kc_prime[16], const uint8_t master_bd_
 		uint8_t *out_ks, size_t len_bytes)
 {
 	br_e0_t s;
+	br_crypto_e0_init();
 	br_crypto_e0_start(kc_prime, master_bd_addr, clk, &s);
 	e0_run(&s, out_ks, len_bytes);
 }
