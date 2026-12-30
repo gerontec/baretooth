@@ -127,6 +127,15 @@ menu "BareTooth"
                 somebody else. With all others the link is as without it. Off by default: it has not run with devices of
                 other makes. The board gets another Bluetooth address with it: devices have to pair again.
 
+        config SOFTBR_PEER_ENCRYPTION
+            bool "Let the other device ask for encryption"
+            default n
+            help
+                For speakers that authenticate the board and ask for encryption themselves when the audio channel is
+                requested, and fall silent when the board has started it before (Pioneer X-HM36D). The board then
+                pairs, asks for the channel in clear and encrypts when it is told to; sound only goes over an
+                encrypted link. A device that never asks does not connect. Off: the board starts the encryption.
+
         config SOFTBR_SNIFF
             bool "Sniff mode while nothing plays"
             default y

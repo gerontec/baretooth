@@ -128,6 +128,7 @@ A phone, computer, headset or speaker is named here once it has been tried by ha
 | Baseus Bass BH1 Lite (headphones) | ESP32-C6, source | 0.2.0, 2026-12-23 | 44.1 kHz stereo, tracks of 24 s and 46 s; crackles in the first 15 s (162 packets lost) while the bitpool came down from 35 to 16, clean after that |
 | Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, AAC | before 0.3.0, 2026-12-24 | AAC-LC 96 kbit/s, 44.1 kHz stereo, a track of 45 s: no frame lost, one short dropout heard |
 | Baseus Bass BH1 Lite (headphones) | ESP32-C3, source, [web player](web) | after 0.3.0, 2026-12-28 | played from Firefox on macOS, sounds good; no figures taken |
+| Pioneer X-HM36D (hi-fi system) | ESP32-S3, source, `CONFIG_SOFTBR_PEER_ENCRYPTION` | after 0.3.0, 2026-12-30 | 44.1 kHz stereo, bitpool 31, five runs of about 18 s, no packet lost, a spoken sentence heard; does not connect without the option |
 
 Both boards reconnected from a saved pairing. The other runs with headphones in these documents are from earlier
 versions, so they give no names.

@@ -51,6 +51,9 @@
 #ifndef SOFTBR_WITH_SECURE_CONNECTIONS
 #define SOFTBR_WITH_SECURE_CONNECTIONS 0 /* pair with P-256 and encrypt with AES-CCM, with devices that can; off by default */
 #endif
+#ifndef SOFTBR_WITH_PEER_ENCRYPTION
+#define SOFTBR_WITH_PEER_ENCRYPTION 0 /* as the central, let the other device ask for encryption; off by default */
+#endif
 #ifndef SOFTBR_WITH_SNIFF
 #define SOFTBR_WITH_SNIFF 1      /* sniff mode: both devices meet only now and then while nothing plays */
 #endif

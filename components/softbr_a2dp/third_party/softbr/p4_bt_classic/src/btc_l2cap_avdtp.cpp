@@ -329,7 +329,9 @@ static bool psm_allowed(const btc_upper_t *u, uint16_t psm)
 
 static btc_l2cap_chan_t *open_outgoing_chan(btc_upper_t *u, uint16_t psm, btc_chan_role_t role)
 {
-    if (!psm_allowed(u, psm) || (!kAvrcp && psm == BTC_L2CAP_PSM_AVCTP) || (!kA2dp && psm == BTC_L2CAP_PSM_AVDTP)) {
+    /* Local change: with SOFTBR_WITH_PEER_ENCRYPTION the request for a channel goes out in clear, as it is what makes the
+     * peer ask for encryption. What the channel carries still waits for it (psm_allowed). */
+    if ((!SOFTBR_WITH_PEER_ENCRYPTION && !psm_allowed(u, psm)) || (!kAvrcp && psm == BTC_L2CAP_PSM_AVCTP) || (!kA2dp && psm == BTC_L2CAP_PSM_AVDTP)) {
         return nullptr;
     }
     btc_l2cap_chan_t *existing = find_chan_by_role(u, role);

@@ -1023,6 +1023,14 @@ static void begin_encryption_flow(btc_lmp_t *lmp)
     if (lmp->enc_started || is_periph(lmp)) {
         return;
     }
+#if SOFTBR_WITH_PEER_ENCRYPTION
+    /* Local change: some speakers authenticate us and ask for encryption themselves once the audio channel is requested.
+     * The setup ends here in clear, and their LMP_encryption_mode_req starts the encryption (see that case). */
+    if (!lmp->setup_finished && !sc_link(lmp)) {
+        finish_setup(lmp, true, 0u);
+        return;
+    }
+#endif
     lmp->enc_started = true;
     uint8_t p[2] = { (uint8_t)((LMP_ENCRYPTION_MODE_REQ << 1) | my_init_tid(lmp)), 1u };
     tx_pdu(lmp, p, 2u);

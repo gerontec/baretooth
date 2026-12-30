@@ -210,3 +210,8 @@ The end of a link, marked "local change": HCI_Disconnect sends LMP_detach and en
 acknowledged it, after 200 ms at the latest (start_detach, br_i_detach_step in br_engine.c, called from br_slave.c too);
 a peer's LMP_detach ends the link with its reason once it has had time to hear our acknowledgement. Upstream dropped the
 link without a word. Test: run_detach in sim/sim_duplex.c.
+
+Encryption when the peripheral asks for it, marked "local change", off by default (SOFTBR_WITH_PEER_ENCRYPTION):
+begin_encryption_flow in btc_lmp.cpp ends the setup in clear, the peripheral's LMP_encryption_mode_req starts the
+encryption, and open_outgoing_chan in btc_l2cap_avdtp.cpp sends the request for a channel before that. Run on hardware
+with a Pioneer X-HM36D and an ESP32-S3; no host test.

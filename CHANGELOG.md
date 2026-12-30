@@ -14,6 +14,9 @@ Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic 
   doing, and `tools/profile.py` turns them into shares by part of the library, task, function or source line, and
   compares two builds ([README](README.md#profiling-a-board)).
 
+- `CONFIG_SOFTBR_PEER_ENCRYPTION` (off by default) for speakers that ask for encryption themselves and fall silent when
+  the board starts it, such as the Pioneer X-HM36D.
+
 ### Changed
 - **Less processor load**, most of it because a packet's key stream is only made once the packet comes. Between an
   ESP32-C3 and an ESP32-C6 the load of a C6 that receives music fell from 58 to 33 %, of a C3 that receives it from 58 to
